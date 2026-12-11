@@ -1,0 +1,511 @@
+#include "brp0_format.h"
+
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+static bool near_d(double a, double b, double eps = 1e-6) {
+    return std::fabs(a - b) <= eps;
+}
+
+static brp0::CachedBodyData make_sample_cached_plate() {
+    brp0::CachedBodyData b;
+    b.body_name = "TestPlate";
+    b.revision_id = "rev1";
+
+    // 100 x 60 x 10 mm plate in local [0..100, 0..60, 0..10]
+    brp0::BRP0_Edge e0{};
+    e0.curve_type = brp0::CURVE_LINE;
+    e0.p0[0] = 0.0; e0.p0[1] = 0.0; e0.p0[2] = 10.0;
+    e0.p1[0] = 100.0; e0.p1[1] = 0.0; e0.p1[2] = 10.0;
+
+    brp0::BRP0_Edge e1{};
+    e1.curve_type = brp0::CURVE_ARC;
+    e1.p0[0] = 50.0; e1.p0[1] = 30.0; e1.p0[2] = 10.0;
+    e1.p1[0] = 0.0; e1.p1[1] = 0.0; e1.p1[2] = 1.0;
+    e1.p2[0] = 1.0; e1.p2[1] = 0.0; e1.p2[2] = 0.0;
+    e1.radius = 10.0;
+    e1.start_angle = 0.0;
+    e1.end_angle = 3.14159265358979323846;
+
+    brp0::BRP0_Edge e2{};
+    e2.curve_type = brp0::CURVE_CIRCLE;
+    e2.p0[0] = 50.0; e2.p0[1] = 30.0; e2.p0[2] = 10.0;
+    e2.p1[0] = 0.0; e2.p1[1] = 0.0; e2.p1[2] = 1.0;
+    e2.radius = 5.0;
+
+    brp0::BRP0_Edge e3{};
+    e3.curve_type = brp0::CURVE_NURBS;
+    e3.nurbs_degree = 1;
+    e3.nurbs_ctrl_start = 0;
+    e3.nurbs_ctrl_count = 2;
+    e3.nurbs_knot_start = 0;
+    e3.nurbs_knot_count = 4;
+
+    b.edges = {e0, e1, e2, e3};
+
+    brp0::BRP0_Nurbs_Ctrl c0{{0.0, 60.0, 10.0}, 1.0};
+    brp0::BRP0_Nurbs_Ctrl c1{{100.0, 60.0, 10.0}, 1.0};
+    b.nurbs_ctrls = {c0, c1};
+    b.nurbs_knots = {0.0, 0.0, 1.0, 1.0};
+
+    b.coedges = {
+        {0, 0, 0, 0},
+        {1, 0, 0, 0},
+        {2, 1, 1, 0},
+        {3, 0, 0, 0},
+    };
+    b.loops = {
+        {0, 0, 3, 1},
+        {0, 2, 1, 0},
+    };
+
+    b.mesh_verts = {
+        {{0.0f, 0.0f, 10.0f}, {0.0f, 0.0f, 1.0f}, 0, 0},
+        {{100.0f, 0.0f, 10.0f}, {0.0f, 0.0f, 1.0f}, 0, 0},
+        {{100.0f, 60.0f, 10.0f}, {0.0f, 0.0f, 1.0f}, 0, 0},
+        {{0.0f, 60.0f, 10.0f}, {0.0f, 0.0f, 1.0f}, 0, 0},
+    };
+    b.mesh_indices = {0, 1, 2, 0, 2, 3};
+
+    brp0::BRP0_Face f{};
+    f.origin[2] = 10.0;
+    f.normal[2] = 1.0;
+    f.u_axis[0] = 1.0;
+    f.v_axis[1] = 1.0;
+    f.area = 6000.0;
+    f.loop_start = 0;
+    f.loop_count = 2;
+    f.surface_type = brp0::SURFACE_PLANE;
+    f.mesh_index_start = 0;
+    f.mesh_index_count = 6;
+    b.faces = {f};
+
+    b.bbox_min[0] = 0.0; b.bbox_min[1] = 0.0; b.bbox_min[2] = 0.0;
+    b.bbox_max[0] = 100.0; b.bbox_max[1] = 60.0; b.bbox_max[2] = 10.0;
+    b.valid = true;
+    return b;
+}
+
+static void test_serializer_and_instancing() {
+    brp0::CachedBodyData plate = make_sample_cached_plate();
+    brp0::BRP0Builder builder;
+
+    // Body 0: identity transform
+    const uint32_t b0 = brp0::emit_transformed_body(
+        builder, plate, brp0::RigidTransform::identity(), "Plate_1", 0, 0, brp0::BRP0_BODY_FLAG_SOLID
+    );
+    assert(b0 == 0);
+
+    // Body 1: +90 deg rotation around Z and translation (20, 30, 5) cm = (200, 300, 50) mm
+    // x' = (0, 1, 0), y' = (-1, 0, 0), z' = (0, 0, 1)
+    const double orig_cm[3] = {20.0, 30.0, 5.0};
+    const double x_ax[3] = {0.0, 1.0, 0.0};
+    const double y_ax[3] = {-1.0, 0.0, 0.0};
+    const double z_ax[3] = {0.0, 0.0, 1.0};
+    const brp0::RigidTransform xf = brp0::RigidTransform::from_cm_axes(orig_cm, x_ax, y_ax, z_ax);
+    assert(xf.is_rigid_positive && !xf.is_identity);
+
+    const uint32_t b1 = brp0::emit_transformed_body(
+        builder, plate, xf, "Plate_2", 0, 1, brp0::BRP0_BODY_FLAG_SOLID
+    );
+    assert(b1 == 1);
+
+    builder.add_component("tok:plate", "TestPlate", b0, 0, 0, 2, brp0::BRP0_COMP_FLAG_LEAF);
+    builder.add_node(brp0::U32_MAX_VAL, 0, b0, "TestPlate:1", 0, brp0::BRP0_NODE_FLAG_LEAF);
+    builder.add_node(brp0::U32_MAX_VAL, 0, b1, "TestPlate:2", 0, brp0::BRP0_NODE_FLAG_LEAF);
+
+    const std::vector<uint8_t> raw = builder.serialize();
+    assert(raw.size() >= sizeof(brp0::BRP0_Header));
+    assert(raw.size() % 8 == 0);
+
+    brp0::BRP0_Header hdr{};
+    std::memcpy(&hdr, raw.data(), sizeof(hdr));
+    assert(hdr.magic == brp0::BRP0_MAGIC);
+    assert(hdr.version == brp0::BRP0_VERSION);
+    assert(hdr.total_bytes == raw.size());
+    assert(hdr.component_count == 1);
+    assert(hdr.node_count == 2);
+    assert(hdr.body_count == 2);
+    assert(hdr.face_count == 2);
+    assert(hdr.loop_count == 4);
+    assert(hdr.coedge_count == 8);
+    assert(hdr.edge_count == 8);
+    assert(hdr.nurbs_ctrl_count == 4);
+    assert(hdr.nurbs_knot_count == 8);
+    assert(hdr.mesh_vert_count == 8);
+    assert(hdr.mesh_index_count == 12);
+
+    // Check transformed Face 1 (origin = (200, 300, 60), u_axis = (0,1,0), v_axis = (-1,0,0), normal = (0,0,1))
+    const auto* faces = reinterpret_cast<const brp0::BRP0_Face*>(raw.data() + hdr.faces_offset);
+    assert(faces[1].body_id == 1);
+    assert(faces[1].loop_start == 2);
+    assert(faces[1].mesh_index_start == 6);
+    assert(near_d(faces[1].origin[0], 200.0) && near_d(faces[1].origin[1], 300.0) && near_d(faces[1].origin[2], 60.0));
+    assert(near_d(faces[1].u_axis[0], 0.0) && near_d(faces[1].u_axis[1], 1.0) && near_d(faces[1].u_axis[2], 0.0));
+    assert(near_d(faces[1].v_axis[0], -1.0) && near_d(faces[1].v_axis[1], 0.0) && near_d(faces[1].v_axis[2], 0.0));
+    assert(near_d(faces[1].normal[0], 0.0) && near_d(faces[1].normal[1], 0.0) && near_d(faces[1].normal[2], 1.0));
+
+    // Check transformed Edges 4..7 and NURBS ctrl rebase
+    const auto* edges = reinterpret_cast<const brp0::BRP0_Edge*>(raw.data() + hdr.edges_offset);
+    // Line (0,0,10)->(100,0,10) maps to (200,300,60)->(200,400,60)
+    assert(near_d(edges[4].p0[0], 200.0) && near_d(edges[4].p0[1], 300.0) && near_d(edges[4].p0[2], 60.0));
+    assert(near_d(edges[4].p1[0], 200.0) && near_d(edges[4].p1[1], 400.0) && near_d(edges[4].p1[2], 60.0));
+    // Arc refVector (1,0,0) maps to (0,1,0); center (50,30,10) maps to (200-30, 300+50, 60) = (170, 350, 60)
+    assert(near_d(edges[5].p0[0], 170.0) && near_d(edges[5].p0[1], 350.0) && near_d(edges[5].p0[2], 60.0));
+    assert(near_d(edges[5].p2[0], 0.0) && near_d(edges[5].p2[1], 1.0) && near_d(edges[5].p2[2], 0.0));
+    // NURBS indices rebased
+    assert(edges[7].nurbs_ctrl_start == 2 && edges[7].nurbs_knot_start == 4);
+
+    // Check transformed mesh vertex & index rebasing
+    const auto* mverts = reinterpret_cast<const brp0::BRP0_Mesh_Vertex*>(raw.data() + hdr.mesh_verts_offset);
+    const auto* midxs = reinterpret_cast<const uint32_t*>(raw.data() + hdr.mesh_idxs_offset);
+    assert(mverts[5].body_id == 1 && mverts[5].face_id == 1);
+    assert(near_d(mverts[5].pos[0], 200.0, 1e-4) && near_d(mverts[5].pos[1], 400.0, 1e-4) && near_d(mverts[5].pos[2], 60.0, 1e-4));
+    assert(midxs[6] == 4 && midxs[7] == 5 && midxs[8] == 6);
+
+    // Check Body 1 rotated bbox: local [0..100, 0..60, 10] -> world [140..200, 300..400, 60]
+    const auto* bodies = reinterpret_cast<const brp0::BRP0_Body*>(raw.data() + hdr.bodies_offset);
+    assert(near_d(bodies[1].bbox_min[0], 140.0, 1e-4) && near_d(bodies[1].bbox_min[1], 300.0, 1e-4));
+    assert(near_d(bodies[1].bbox_max[0], 200.0, 1e-4) && near_d(bodies[1].bbox_max[1], 400.0, 1e-4));
+}
+
+static void test_http_post_loopback() {
+    std::string h, p, path;
+    assert(brp0::parse_http_url("http://127.0.0.1:18490/api/design", h, p, path));
+    assert(h == "127.0.0.1" && p == "18490" && path == "/api/design");
+
+    brp0::CachedBodyData plate = make_sample_cached_plate();
+    brp0::BRP0Builder builder;
+    brp0::emit_transformed_body(builder, plate, brp0::RigidTransform::identity(), "LoopPlate", 0, 0, brp0::BRP0_BODY_FLAG_SOLID);
+    builder.add_component("tok:loop", "LoopPlate", 0, 0, 0, 1, brp0::BRP0_COMP_FLAG_LEAF);
+    builder.add_node(brp0::U32_MAX_VAL, 0, 0, "LoopPlate:1", 0, brp0::BRP0_NODE_FLAG_LEAF);
+    const std::vector<uint8_t> payload = builder.serialize();
+
+    WSADATA wsa{};
+    assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+
+    SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(listen_sock != INVALID_SOCKET);
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0; // ephemeral port
+    assert(bind(listen_sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(listen(listen_sock, 1) == 0);
+
+    sockaddr_in bound{};
+    int blen = sizeof(bound);
+    assert(getsockname(listen_sock, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+    const unsigned short port = ntohs(bound.sin_port);
+
+    std::string rx_header;
+    std::vector<uint8_t> rx_body;
+    std::thread server_thread([&]() {
+        SOCKET client = accept(listen_sock, nullptr, nullptr);
+        if (client == INVALID_SOCKET) return;
+        std::string buf;
+        char tmp[4096];
+        size_t hdr_end = std::string::npos;
+        while (hdr_end == std::string::npos) {
+            const int n = recv(client, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+            buf.append(tmp, static_cast<size_t>(n));
+            hdr_end = buf.find("\r\n\r\n");
+        }
+        if (hdr_end != std::string::npos) {
+            rx_header = buf.substr(0, hdr_end);
+            rx_body.assign(buf.begin() + static_cast<std::ptrdiff_t>(hdr_end + 4), buf.end());
+            while (rx_body.size() < payload.size()) {
+                const int n = recv(client, tmp, sizeof(tmp), 0);
+                if (n <= 0) break;
+                rx_body.insert(rx_body.end(), reinterpret_cast<uint8_t*>(tmp), reinterpret_cast<uint8_t*>(tmp) + n);
+            }
+            const char* resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+            send(client, resp, static_cast<int>(std::strlen(resp)), 0);
+        }
+        closesocket(client);
+    });
+
+    const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/api/design";
+    const brp0::HttpPostResult res = brp0::http_post_brp0_win32(
+        payload.data(), payload.size(), url, "CppTestDesign", 5000
+    );
+    server_thread.join();
+    closesocket(listen_sock);
+    WSACleanup();
+
+    assert(res.ok);
+    assert(res.status_code == 200);
+    assert(res.response_body == "{\"status\":\"ok\"}");
+    assert(rx_header.find("X-Design-Name: CppTestDesign") != std::string::npos);
+    assert(rx_body == payload);
+}
+
+static void test_mirrored_rigid_transform() {
+    brp0::CachedBodyData plate = make_sample_cached_plate();
+
+    // Reflection across YZ plane (x -> -x) + translation (10, 0, 0) cm = (100, 0, 0) mm
+    const double mat_row_major[16] = {
+        -1.0, 0.0, 0.0, 10.0,
+         0.0, 1.0, 0.0,  0.0,
+         0.0, 0.0, 1.0,  0.0,
+         0.0, 0.0, 0.0,  1.0,
+    };
+    const brp0::RigidTransform mxf = brp0::RigidTransform::from_matrix4x4_cm(mat_row_major, true);
+    assert(mxf.is_rigid && mxf.is_mirrored && !mxf.is_rigid_positive && !mxf.is_identity);
+
+    // Also verify col-major produces identical RigidTransform
+    const double mat_col_major[16] = {
+        -1.0, 0.0, 0.0, 0.0,
+         0.0, 1.0, 0.0, 0.0,
+         0.0, 0.0, 1.0, 0.0,
+        10.0, 0.0, 0.0, 1.0,
+    };
+    const brp0::RigidTransform mxf_col = brp0::RigidTransform::from_matrix4x4_cm(mat_col_major, false);
+    assert(mxf_col.is_rigid && mxf_col.is_mirrored);
+    assert(near_d(mxf_col.origin_mm[0], 100.0) && near_d(mxf_col.x_axis[0], -1.0));
+
+    brp0::BRP0Builder builder;
+    const uint32_t bid = brp0::emit_transformed_body(
+        builder, plate, mxf, "MirroredPlate", 0, 0, brp0::BRP0_BODY_FLAG_SOLID
+    );
+    assert(bid == 0);
+    const std::vector<uint8_t> raw = builder.serialize();
+    brp0::BRP0_Header hdr{};
+    std::memcpy(&hdr, raw.data(), sizeof(hdr));
+
+    const auto* faces = reinterpret_cast<const brp0::BRP0_Face*>(raw.data() + hdr.faces_offset);
+    const auto* coedges = reinterpret_cast<const brp0::BRP0_CoEdge*>(raw.data() + hdr.coedges_offset);
+    const auto* edges = reinterpret_cast<const brp0::BRP0_Edge*>(raw.data() + hdr.edges_offset);
+    const auto* midxs = reinterpret_cast<const uint32_t*>(raw.data() + hdr.mesh_idxs_offset);
+
+    // Outward normal (0,0,1) preserved; u_axis (-1,0,0); v_axis flipped to (0,-1,0) so (u,v,n) is right-handed!
+    assert(near_d(faces[0].normal[2], 1.0));
+    assert(near_d(faces[0].u_axis[0], -1.0));
+    assert(near_d(faces[0].v_axis[1], -1.0));
+
+    // Arc (edge 1) & Circle (edge 2) normals must be negated: (0, 0, -1)
+    assert(near_d(edges[1].p0[0], 50.0) && near_d(edges[1].p0[1], 30.0));
+    assert(near_d(edges[1].p1[2], -1.0)); // negated arc normal
+    assert(near_d(edges[1].p2[0], -1.0)); // reflected ref_vec
+    assert(near_d(edges[2].p1[2], -1.0)); // negated circle normal
+
+    // Loop 0 had 3 coedges (edge_ids 0, 1, 2 with opposed 0, 0, 1) -> reversed to (2, 1, 0) with opposed flipped (0, 1, 1)
+    assert(coedges[0].edge_id == 2 && coedges[0].is_opposed_to_edge == 0);
+    assert(coedges[1].edge_id == 1 && coedges[1].is_opposed_to_edge == 1);
+    assert(coedges[2].edge_id == 0 && coedges[2].is_opposed_to_edge == 1);
+
+    // Mesh triangles swapped (0,1,2) -> (0,2,1) and (0,2,3) -> (0,3,2)
+    assert(midxs[0] == 0 && midxs[1] == 2 && midxs[2] == 1);
+    assert(midxs[3] == 0 && midxs[4] == 3 && midxs[5] == 2);
+}
+
+static void test_area_calculators() {
+    constexpr double PI_VAL = 3.14159265358979323846;
+
+    // 100 x 60 rectangle with radius-10 circular hole: exact area = 6000 - pi*100
+    brp0::CachedBodyData b;
+    auto add_line = [&](double x0, double y0, double x1, double y1) -> uint32_t {
+        brp0::BRP0_Edge e{};
+        e.curve_type = brp0::CURVE_LINE;
+        e.p0[0] = x0; e.p0[1] = y0; e.p0[2] = 0.0;
+        e.p1[0] = x1; e.p1[1] = y1; e.p1[2] = 0.0;
+        b.edges.push_back(e);
+        return static_cast<uint32_t>(b.edges.size() - 1);
+    };
+    const uint32_t l0 = add_line(0, 0, 100, 0);
+    const uint32_t l1 = add_line(100, 0, 100, 60);
+    const uint32_t l2 = add_line(100, 60, 0, 60);
+    const uint32_t l3 = add_line(0, 60, 0, 0);
+    brp0::BRP0_Edge hole{};
+    hole.curve_type = brp0::CURVE_CIRCLE;
+    hole.p0[0] = 50.0; hole.p0[1] = 30.0; hole.p0[2] = 0.0;
+    hole.p1[2] = 1.0;
+    hole.radius = 10.0;
+    b.edges.push_back(hole);
+    const uint32_t lc = static_cast<uint32_t>(b.edges.size() - 1);
+
+    b.coedges = {
+        {l0, 0, 0, 0},
+        {l1, 0, 0, 0},
+        {l2, 0, 0, 0},
+        {l3, 0, 0, 0},
+        {lc, 1, 1, 0}, // CW hole
+    };
+    b.loops = {
+        {0, 0, 4, 1},
+        {0, 4, 1, 0},
+    };
+    brp0::BRP0_Face f{};
+    f.normal[2] = 1.0;
+    f.u_axis[0] = 1.0;
+    f.v_axis[1] = 1.0;
+    f.surface_type = brp0::SURFACE_PLANE;
+    const double area_rect_hole = brp0::compute_planar_face_area_mm2(b, f, 0, 2);
+    assert(near_d(area_rect_hole, 6000.0 - PI_VAL * 100.0, 1e-6));
+
+    // Semicircle (radius 20) + closing diameter line: exact area = 0.5 * pi * 400
+    brp0::CachedBodyData semi;
+    brp0::BRP0_Edge arc{};
+    arc.curve_type = brp0::CURVE_ARC;
+    arc.p0[0] = 0.0; arc.p0[1] = 0.0; arc.p0[2] = 0.0;
+    arc.p1[2] = 1.0;
+    arc.p2[0] = 1.0;
+    arc.radius = 20.0;
+    arc.start_angle = 0.0;
+    arc.end_angle = PI_VAL;
+    semi.edges.push_back(arc);
+    brp0::BRP0_Edge chord{};
+    chord.curve_type = brp0::CURVE_LINE;
+    chord.p0[0] = -20.0; chord.p1[0] = 20.0;
+    semi.edges.push_back(chord);
+    semi.coedges = {{0, 0, 0, 0}, {1, 0, 0, 0}};
+    semi.loops = {{0, 0, 2, 1}};
+    const double area_semi = brp0::compute_planar_face_area_mm2(semi, f, 0, 1);
+    assert(near_d(area_semi, 0.5 * PI_VAL * 400.0, 1e-6));
+
+    // Mesh triangle area (100 x 60 quad = 6000)
+    brp0::CachedBodyData plate = make_sample_cached_plate();
+    const double area_mesh = brp0::compute_mesh_area_mm2(
+        plate.mesh_verts.data(), plate.mesh_verts.size(),
+        plate.mesh_indices.data(), plate.mesh_indices.size()
+    );
+    assert(near_d(area_mesh, 6000.0, 1e-4));
+}
+
+static void test_disk_cache_roundtrip() {
+    std::unordered_map<std::string, brp0::CachedComponentData> cache;
+    brp0::CachedComponentData c;
+    c.comp_revision_id = "comp_rev_42";
+    c.is_sheet_metal = true;
+    c.display_rev_id = "disp_rev_1";
+    c.flat_rev_id = "flat_rev_1";
+    c.score_rev_ids = {"score_rev_1"};
+    c.display_body = make_sample_cached_plate();
+    c.flat_body = make_sample_cached_plate();
+    c.score_bodies = {make_sample_cached_plate()};
+    cache.emplace("tok:panel_01", std::move(c));
+
+    const std::vector<uint8_t> blob = brp0::serialize_component_cache(cache);
+    assert(!blob.empty());
+
+    std::unordered_map<std::string, brp0::CachedComponentData> loaded;
+    assert(brp0::deserialize_component_cache(blob.data(), blob.size(), loaded));
+    assert(loaded.size() == 1);
+    auto it = loaded.find("tok:panel_01");
+    assert(it != loaded.end());
+    assert(it->second.comp_revision_id == "comp_rev_42");
+    assert(it->second.is_sheet_metal);
+    assert(it->second.display_body.valid);
+    assert(it->second.display_body.faces.size() == 1);
+    assert(it->second.display_body.edges.size() == 4);
+    assert(it->second.display_body.mesh_verts.size() == 4);
+    assert(it->second.score_bodies.size() == 1);
+
+    // Truncated/corrupt buffer must fail safely
+    std::unordered_map<std::string, brp0::CachedComponentData> bad;
+    assert(!brp0::deserialize_component_cache(blob.data(), blob.size() / 2, bad));
+}
+
+static void test_parallel_direct_serializer_and_benchmark() {
+    // 1) Byte-for-byte parity between serial BRP0Builder and parallel direct serializer
+    brp0::CachedBodyData plate = make_sample_cached_plate();
+    const double orig_cm[3] = {20.0, 30.0, 5.0};
+    const double x_ax[3] = {0.0, 1.0, 0.0};
+    const double y_ax[3] = {-1.0, 0.0, 0.0};
+    const double z_ax[3] = {0.0, 0.0, 1.0};
+    const brp0::RigidTransform rot_xf = brp0::RigidTransform::from_cm_axes(orig_cm, x_ax, y_ax, z_ax);
+    const double mirror_m[16] = {
+        -1, 0, 0, 50,
+         0, 1, 0, 10,
+         0, 0, 1,  0,
+         0, 0, 0,  1,
+    };
+    const brp0::RigidTransform mir_xf = brp0::RigidTransform::from_matrix4x4_cm(mirror_m, true);
+
+    brp0::BRP0Builder serial_b;
+    std::vector<brp0::ParallelBodyJob> jobs;
+    std::vector<brp0::ParallelNodeDesc> nodes;
+    constexpr size_t N_TEST = 64;
+    for (size_t i = 0; i < N_TEST; ++i) {
+        const brp0::RigidTransform& xf = (i % 3 == 0) ? brp0::RigidTransform::identity()
+                                       : ((i % 3 == 1) ? rot_xf : mir_xf);
+        const std::string bname = "Body_" + std::to_string(i);
+        const uint32_t bid = brp0::emit_transformed_body(
+            serial_b, plate, xf, bname, 0, static_cast<uint32_t>(i), brp0::BRP0_BODY_FLAG_SOLID
+        );
+        jobs.push_back(brp0::ParallelBodyJob{&plate, xf, bname, 0, static_cast<uint32_t>(i), brp0::BRP0_BODY_FLAG_SOLID});
+        nodes.push_back(brp0::ParallelNodeDesc{brp0::U32_MAX_VAL, 0, bid, "Node_" + std::to_string(i), 0, brp0::BRP0_NODE_FLAG_LEAF});
+    }
+    serial_b.add_component("tok:p", "Plate", 0, 0, 0, static_cast<uint32_t>(N_TEST), brp0::BRP0_COMP_FLAG_LEAF);
+    for (const auto& nd : nodes) {
+        serial_b.add_node(nd.parent_node, nd.component_idx, nd.display_body_id, nd.name, nd.depth, nd.flags);
+    }
+    std::vector<brp0::ParallelComponentDesc> comps = {
+        {"tok:p", "Plate", 0, 0, 0, static_cast<uint32_t>(N_TEST), brp0::BRP0_COMP_FLAG_LEAF}
+    };
+
+    const std::vector<uint8_t> raw_serial = serial_b.serialize();
+    brp0::ParallelPool pool;
+    const std::vector<uint8_t> raw_parallel = brp0::serialize_jobs_parallel(jobs, comps, nodes, &pool);
+    assert(raw_serial.size() == raw_parallel.size());
+    assert(std::memcmp(raw_serial.data(), raw_parallel.data(), raw_serial.size()) == 0);
+
+    // 2) Benchmark 1,518 bodies (~24 MB payload, matching 'atakebune' assembly scale)
+    brp0::CachedBodyData heavy = make_sample_cached_plate();
+    heavy.faces.resize(16, heavy.faces[0]);
+    heavy.edges.resize(46, heavy.edges[0]);
+    heavy.loops.resize(20, heavy.loops[0]);
+    heavy.coedges.resize(92, heavy.coedges[0]);
+    heavy.mesh_verts.resize(240, heavy.mesh_verts[0]);
+    heavy.mesh_indices.resize(480, 0);
+
+    std::vector<brp0::ParallelBodyJob> bench_jobs;
+    std::vector<brp0::ParallelNodeDesc> bench_nodes;
+    constexpr size_t N_BENCH = 1518;
+    bench_jobs.reserve(N_BENCH);
+    bench_nodes.reserve(N_BENCH);
+    for (size_t i = 0; i < N_BENCH; ++i) {
+        bench_jobs.push_back(brp0::ParallelBodyJob{
+            &heavy, rot_xf, "PanelBody", static_cast<uint32_t>(i % 162), static_cast<uint32_t>(i), brp0::BRP0_BODY_FLAG_SOLID
+        });
+        bench_nodes.push_back(brp0::ParallelNodeDesc{
+            brp0::U32_MAX_VAL, static_cast<uint32_t>(i % 162), static_cast<uint32_t>(i), "Panel:1", 0, brp0::BRP0_NODE_FLAG_LEAF
+        });
+    }
+    std::vector<brp0::ParallelComponentDesc> bench_comps(162);
+    for (size_t ci = 0; ci < 162; ++ci) {
+        bench_comps[ci] = {"tok:" + std::to_string(ci), "Comp_" + std::to_string(ci), static_cast<uint32_t>(ci), 0, 0, 9, brp0::BRP0_COMP_FLAG_LEAF};
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<uint8_t> bench_raw = brp0::serialize_jobs_parallel(bench_jobs, bench_comps, bench_nodes, &pool);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    assert(bench_raw.size() > 20 * 1024 * 1024);
+    std::printf(
+        "  [bench] 1518 bodies (%zu bytes) parallel direct serialize in %.2f ms (%zu threads)\n",
+        bench_raw.size(), ms, pool.thread_count()
+    );
+    pool.shutdown();
+}
+
+int main() {
+    test_serializer_and_instancing();
+    test_mirrored_rigid_transform();
+    test_area_calculators();
+    test_disk_cache_roundtrip();
+    test_parallel_direct_serializer_and_benchmark();
+    test_http_post_loopback();
+    std::printf("BRP0 C++17 serializer, instancing, parallel emitter & Win32 HTTP POST self-test OK\n");
+    return 0;
+}

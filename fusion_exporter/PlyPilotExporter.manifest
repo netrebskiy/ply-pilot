@@ -1,0 +1,14 @@
+{
+	"autodeskProduct":	"Fusion",
+	"type":	"addin",
+	"id":	"e5c2b93e-9a4e-4d1c-8f31-7b3a91c6a204",
+	"author":	"Ply-Pilot",
+	"description":	{
+		"":	"Native C++ add-in that serializes the active Fusion B-Rep design to BRP0 v2 and HTTP POSTs directly to Ply-Pilot."
+	},
+	"version":	"2.0.0",
+	"runOnStartup":	false,
+	"supportedOS":	"windows",
+	"sourcewindows":	"PlyPilotExporter.cpp",
+	"editEnabled":	false
+}

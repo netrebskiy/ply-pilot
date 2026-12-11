@@ -1,0 +1,772 @@
+package main
+
+// All HLSL shaders are embedded as raw string literals for instant startup and zero runtime file I/O.
+
+UI_SHADER_HLSL :: `
+cbuffer UI_Globals : register(b0) {
+	float2 viewport_size;
+	float2 _pad;
+};
+
+struct UI_Quad_GPU {
+	float4 rect;          // x0, y0, x1, y1 (screen px)
+	float4 clip_rect;     // x0, y0, x1, y1 (screen px)
+	float4 uv_rect;       // u0, v0, u1, v1 (or origin.xy, step_px, radius_px for bullet grid)
+	uint   color;         // RGBA8
+	uint   border_color;  // RGBA8
+	float  corner_radius; // px
+	uint   flags_border;  // low 16 bits = flags (bit 0: glyph, bit 1: shadow, bit 2: bullet grid), high 16 bits = border_px * 16
+};
+
+StructuredBuffer<UI_Quad_GPU> g_quads : register(t0);
+Texture2D<float>              g_font  : register(t1);
+SamplerState                  g_samp  : register(s0);
+
+struct VS_Out {
+	float4 pos           : SV_POSITION;
+	float2 px_pos        : TEXCOORD0;
+	float2 uv            : TEXCOORD1;
+	nointerpolation float4 rect          : TEXCOORD2;
+	nointerpolation float4 clip_rect     : TEXCOORD3;
+	nointerpolation float4 color         : COLOR0;
+	nointerpolation float4 border_color  : COLOR1;
+	nointerpolation float  corner_radius : TEXCOORD4;
+	nointerpolation float  border_px     : TEXCOORD5;
+	nointerpolation uint   flags         : TEXCOORD6;
+	nointerpolation float4 uv_rect       : TEXCOORD7;
+};
+
+float4 unpack_rgba8(uint c) {
+	return float4(
+		float(c & 0xFFu) / 255.0,
+		float((c >> 8u) & 0xFFu) / 255.0,
+		float((c >> 16u) & 0xFFu) / 255.0,
+		float((c >> 24u) & 0xFFu) / 255.0
+	);
+}
+
+VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+	static const float2 CORNERS[6] = {
+		float2(0.0, 0.0),
+		float2(1.0, 0.0),
+		float2(1.0, 1.0),
+		float2(0.0, 0.0),
+		float2(1.0, 1.0),
+		float2(0.0, 1.0),
+	};
+
+	UI_Quad_GPU q = g_quads[iid];
+	float2 t = CORNERS[vid];
+	float2 px = lerp(q.rect.xy, q.rect.zw, t);
+
+	float2 ndc;
+	ndc.x = (px.x / max(viewport_size.x, 1.0)) * 2.0 - 1.0;
+	ndc.y = 1.0 - (px.y / max(viewport_size.y, 1.0)) * 2.0;
+
+	VS_Out o;
+	o.pos = float4(ndc, 0.0, 1.0);
+	o.px_pos = px;
+	o.uv = lerp(q.uv_rect.xy, q.uv_rect.zw, t);
+	o.rect = q.rect;
+	o.clip_rect = q.clip_rect;
+	o.color = unpack_rgba8(q.color);
+	o.border_color = unpack_rgba8(q.border_color);
+	o.corner_radius = q.corner_radius;
+	o.border_px = float((q.flags_border >> 16u) & 0xFFFFu) / 16.0;
+	o.flags = q.flags_border & 0xFFFFu;
+	o.uv_rect = q.uv_rect;
+	return o;
+}
+
+float rounded_box_sdf(float2 p, float2 half_size, float r) {
+	float2 q = abs(p) - half_size + float2(r, r);
+	return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float sd_seg(float2 p, float2 a, float2 b) {
+	float2 pa = p - a;
+	float2 ba = b - a;
+	float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+	return length(pa - ba * h);
+}
+
+float sd_box_2d(float2 p, float2 b) {
+	float2 d = abs(p) - b;
+	return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+}
+
+float eval_ui_icon_sdf(uint id, float2 p, float st) {
+	float d = 1e5;
+	if (id == 1u) { // Chevron_Right
+		d = min(sd_seg(p, float2(-0.24, -0.46), float2(0.28, 0.0)),
+		        sd_seg(p, float2(0.28, 0.0), float2(-0.24, 0.46))) - st;
+	} else if (id == 2u) { // Chevron_Down
+		d = min(sd_seg(p, float2(-0.46, -0.24), float2(0.0, 0.28)),
+		        sd_seg(p, float2(0.0, 0.28), float2(0.46, -0.24))) - st;
+	} else if (id == 3u) { // Cube
+		float2 tp = float2(0.0, -0.76);
+		float2 tr = float2(0.66, -0.38);
+		float2 br = float2(0.66, 0.38);
+		float2 bt = float2(0.0, 0.76);
+		float2 bl = float2(-0.66, 0.38);
+		float2 tl = float2(-0.66, -0.38);
+		d = min(min(sd_seg(p, tp, tr), sd_seg(p, tr, br)), sd_seg(p, br, bt));
+		d = min(d, min(min(sd_seg(p, bt, bl), sd_seg(p, bl, tl)), sd_seg(p, tl, tp)));
+		d = min(d, min(sd_seg(p, float2(0.0, 0.0), bt), min(sd_seg(p, float2(0.0, 0.0), tl), sd_seg(p, float2(0.0, 0.0), tr))));
+		d -= st;
+	} else if (id == 4u) { // Assembly (two grouped nodes)
+		float b1 = abs(sd_box_2d(p - float2(0.20, -0.20), float2(0.38, 0.38))) - st;
+		float b2 = abs(sd_box_2d(p - float2(-0.20, 0.20), float2(0.38, 0.38))) - st;
+		d = min(b1, b2);
+	} else if (id == 5u) { // Sheet
+		float frm = abs(sd_box_2d(p, float2(0.58, 0.68))) - st;
+		float mrk = abs(sd_box_2d(p - float2(0.28, 0.38), float2(0.14, 0.14))) - st;
+		d = min(frm, mrk);
+	} else if (id == 6u) { // Flat_Part (rounded profile + circular hole)
+		float outer = abs(sd_box_2d(p, float2(0.56, 0.38)) - 0.14) - st;
+		float hole  = abs(length(p - float2(-0.08, 0.0)) - 0.20) - st;
+		d = min(outer, hole);
+	} else if (id == 7u) { // Tag
+		d = min(min(sd_seg(p, float2(-0.64, -0.44), float2(0.18, -0.44)),
+		            sd_seg(p, float2(0.18, -0.44), float2(0.70, 0.0))),
+		        min(sd_seg(p, float2(0.70, 0.0), float2(0.18, 0.44)),
+		            sd_seg(p, float2(0.18, 0.44), float2(-0.64, 0.44))));
+		d = min(d, sd_seg(p, float2(-0.64, 0.44), float2(-0.64, -0.44))) - st;
+		d = min(d, length(p - float2(-0.34, 0.0)) - (st * 1.45));
+	} else if (id == 8u) { // Check
+		d = min(sd_seg(p, float2(-0.56, 0.04), float2(-0.14, 0.44)),
+		        sd_seg(p, float2(-0.14, 0.44), float2(0.58, -0.42))) - st * 1.15;
+	} else if (id == 9u) { // Warning
+		d = min(min(sd_seg(p, float2(0.0, -0.68), float2(0.70, 0.62)),
+		            sd_seg(p, float2(0.70, 0.62), float2(-0.70, 0.62))),
+		        sd_seg(p, float2(-0.70, 0.62), float2(0.0, -0.68))) - st;
+		d = min(d, sd_seg(p, float2(0.0, -0.22), float2(0.0, 0.16)) - st);
+		d = min(d, length(p - float2(0.0, 0.40)) - (st * 1.3));
+	} else if (id == 10u) { // Missing (circle + X)
+		d = abs(length(p) - 0.64) - st;
+		d = min(d, sd_seg(p, float2(-0.28, -0.28), float2(0.28, 0.28)) - st);
+		d = min(d, sd_seg(p, float2(0.28, -0.28), float2(-0.28, 0.28)) - st);
+	} else if (id == 11u) { // Plus
+		d = min(sd_seg(p, float2(-0.52, 0.0), float2(0.52, 0.0)),
+		        sd_seg(p, float2(0.0, -0.52), float2(0.0, 0.52))) - st * 1.1;
+	} else if (id == 12u) { // Minus
+		d = sd_seg(p, float2(-0.52, 0.0), float2(0.52, 0.0)) - st * 1.1;
+	} else if (id == 13u) { // Link
+		float l1 = abs(sd_box_2d(p - float2(-0.26, 0.0), float2(0.22, 0.10)) - 0.14) - st;
+		float l2 = abs(sd_box_2d(p - float2(0.26, 0.0), float2(0.22, 0.10)) - 0.14) - st;
+		d = min(min(l1, l2), sd_seg(p, float2(-0.14, 0.0), float2(0.14, 0.0)) - st);
+	} else if (id == 14u) { // Flip
+		float axis = sd_seg(p, float2(0.0, -0.66), float2(0.0, 0.66)) - st * 0.9;
+		float arw = min(sd_seg(p, float2(-0.62, 0.0), float2(-0.22, 0.0)), sd_seg(p, float2(0.22, 0.0), float2(0.62, 0.0)));
+		arw = min(arw, min(sd_seg(p, float2(-0.62, 0.0), float2(-0.40, -0.22)), sd_seg(p, float2(-0.62, 0.0), float2(-0.40, 0.22))));
+		arw = min(arw, min(sd_seg(p, float2(0.62, 0.0), float2(0.40, -0.22)), sd_seg(p, float2(0.62, 0.0), float2(0.40, 0.22)))) - st;
+		d = min(axis, arw);
+	} else if (id == 15u) { // View_Unlaid (single solid cube frame)
+		d = abs(sd_box_2d(p, float2(0.52, 0.52))) - st;
+	} else if (id == 16u) { // View_Hybrid (solid square + ghost offset square)
+		float back = abs(sd_box_2d(p - float2(0.20, -0.20), float2(0.36, 0.36))) - st * 0.9;
+		float frnt = sd_box_2d(p - float2(-0.18, 0.18), float2(0.34, 0.34));
+		d = min(back, frnt);
+	} else if (id == 17u) { // View_All (2x2 filled grid)
+		float q0 = sd_box_2d(p - float2(-0.32, -0.32), float2(0.18, 0.18));
+		float q1 = sd_box_2d(p - float2(0.32, -0.32), float2(0.18, 0.18));
+		float q2 = sd_box_2d(p - float2(-0.32, 0.32), float2(0.18, 0.18));
+		float q3 = sd_box_2d(p - float2(0.32, 0.32), float2(0.18, 0.18));
+		d = min(min(q0, q1), min(q2, q3));
+	} else if (id == 18u) { // Arrow_Left
+		d = min(sd_seg(p, float2(-0.50, 0.0), float2(0.50, 0.0)),
+		        min(sd_seg(p, float2(-0.50, 0.0), float2(-0.04, -0.40)),
+		            sd_seg(p, float2(-0.50, 0.0), float2(-0.04, 0.40)))) - st * 1.1;
+	} else if (id == 19u) { // Arrow_Right
+		d = min(sd_seg(p, float2(-0.50, 0.0), float2(0.50, 0.0)),
+		        min(sd_seg(p, float2(0.50, 0.0), float2(0.04, -0.40)),
+		            sd_seg(p, float2(0.50, 0.0), float2(0.04, 0.40)))) - st * 1.1;
+	} else if (id == 20u) { // Diff
+		float a0 = abs(sd_box_2d(p - float2(-0.20, -0.20), float2(0.36, 0.36))) - st;
+		float a1 = abs(sd_box_2d(p - float2(0.20, 0.20), float2(0.36, 0.36))) - st;
+		d = min(a0, a1);
+	} else if (id == 21u) { // Checkout (left-pointing U-turn restore arrow)
+		float2 q = p - float2(0.24, 0.12);
+		float arc_d = (q.x >= 0.0) ? abs(length(q) - 0.34) : min(length(q - float2(0.0, -0.34)), length(q - float2(0.0, 0.34)));
+		float top_shaft = sd_seg(p, float2(-0.46, -0.22), float2(0.24, -0.22));
+		float bot_tail  = sd_seg(p, float2(-0.24, 0.46), float2(0.24, 0.46));
+		float head = min(sd_seg(p, float2(-0.46, -0.22), float2(-0.14, -0.52)),
+		                 sd_seg(p, float2(-0.46, -0.22), float2(-0.14, 0.08)));
+		d = min(min(top_shaft, bot_tail), min(arc_d, head)) - st;
+	} else if (id == 22u) { // Trash
+		float lid = sd_seg(p, float2(-0.56, -0.36), float2(0.56, -0.36));
+		float hdl = min(sd_seg(p, float2(-0.20, -0.36), float2(-0.20, -0.58)),
+		                min(sd_seg(p, float2(-0.20, -0.58), float2(0.20, -0.58)),
+		                    sd_seg(p, float2(0.20, -0.58), float2(0.20, -0.36))));
+		float bin = min(sd_seg(p, float2(-0.42, -0.36), float2(-0.32, 0.60)),
+		                min(sd_seg(p, float2(0.42, -0.36), float2(0.32, 0.60)),
+		                    sd_seg(p, float2(-0.32, 0.60), float2(0.32, 0.60))));
+		float ribs = min(sd_seg(p, float2(-0.14, -0.14), float2(-0.11, 0.38)),
+		                 sd_seg(p, float2(0.14, -0.14), float2(0.11, 0.38)));
+		d = min(min(lid, hdl), min(bin, ribs)) - st * 0.95;
+	}
+	return d;
+}
+
+float4 ps_main(VS_Out i) : SV_TARGET {
+	// Per-quad clip evaluation (zero scissor state switches)
+	if (i.px_pos.x < i.clip_rect.x || i.px_pos.y < i.clip_rect.y ||
+		i.px_pos.x > i.clip_rect.z || i.px_pos.y > i.clip_rect.w) {
+		discard;
+	}
+
+	if ((i.flags & 1u) != 0u) {
+		float cov = g_font.Sample(g_samp, i.uv);
+		float4 col = i.color;
+		col.a *= cov;
+		if (col.a <= 0.004) {
+			discard;
+		}
+		return col;
+	}
+
+	if ((i.flags & 4u) != 0u) {
+		// O(1) 1-quad procedural bullet grid for Vector Space
+		float step_px = max(i.uv_rect.z, 6.0);
+		float rad_px = max(i.uv_rect.w, 0.8);
+		float2 rel = i.px_pos - i.uv_rect.xy;
+		float2 cell = frac(rel / step_px + 0.5) - 0.5;
+		float dist = length(cell * step_px);
+		float a = 1.0 - smoothstep(rad_px - 0.55, rad_px + 0.55, dist);
+		if (a <= 0.004) {
+			discard;
+		}
+		return float4(i.color.rgb, i.color.a * a);
+	}
+
+	float2 center = 0.5 * (i.rect.xy + i.rect.zw);
+
+	if ((i.flags & 8u) != 0u) {
+		float icon_sz = max(i.uv_rect.z, 8.0);
+		float px_scale = 2.0 / icon_sz;
+		float2 np = (i.px_pos - center) * px_scale;
+		float st = max(i.uv_rect.y, 1.2) * 0.5 * px_scale;
+		uint icon_id = uint(i.uv_rect.x + 0.5);
+		float d = eval_ui_icon_sdf(icon_id, np, st);
+		float a = 1.0 - smoothstep(-0.85 * px_scale, 0.85 * px_scale, d);
+		float4 col = i.color;
+		col.a *= a;
+		if (col.a <= 0.004) {
+			discard;
+		}
+		return col;
+	}
+
+	float2 half_size = 0.5 * (i.rect.zw - i.rect.xy);
+
+	if ((i.flags & 2u) != 0u) {
+		// Soft SDF drop shadow
+		float softness = max(i.corner_radius, 6.0);
+		float2 inner_half = max(half_size - float2(softness, softness), float2(1.0, 1.0));
+		float d = rounded_box_sdf(i.px_pos - center, inner_half, min(softness * 0.5, min(inner_half.x, inner_half.y)));
+		float a = 1.0 - smoothstep(-softness * 0.2, softness, d);
+		float4 col = i.color;
+		col.a *= a * a;
+		if (col.a <= 0.004) {
+			discard;
+		}
+		return col;
+	}
+
+	float r = min(i.corner_radius, min(half_size.x, half_size.y));
+	float d = rounded_box_sdf(i.px_pos - center, half_size, r);
+
+	float aa = 0.75;
+	float outer_alpha = 1.0 - smoothstep(-aa, aa, d);
+	if (outer_alpha <= 0.004) {
+		discard;
+	}
+
+	float4 col = i.color;
+	if (i.border_px > 0.01) {
+		float border_mask = smoothstep(-i.border_px - aa, -i.border_px + aa, d);
+		col = lerp(col, i.border_color, border_mask * i.border_color.a);
+	}
+	col.a *= outer_alpha;
+	return col;
+}
+`
+
+BREP_MESH_SHADER_HLSL :: `
+cbuffer Scene_Globals : register(b0) {
+	float4x4 view_proj;
+	float3   eye_pos;
+	uint     selected_face;
+	float3   light_dir;
+	uint     hovered_face;
+	uint     ghost_pass;
+	uint     diff_active;
+	uint     _pad0;
+	uint     _pad1;
+	uint4    body_flags[256]; // up to 1024 bodies: bit0=sel, bit1=hov, bit2=sent, bit3=add, bit4=mod, bit5=rem, bit6=muted, bit7=hidden, bit8=active_hunk, bit9=warn
+};
+
+uint get_body_flag(uint body_id) {
+	if (body_id >= 1024u) {
+		return 0u;
+	}
+	uint4 v = body_flags[body_id >> 2u];
+	uint lane = body_id & 3u;
+	if (lane == 0u) return v.x;
+	if (lane == 1u) return v.y;
+	if (lane == 2u) return v.z;
+	return v.w;
+}
+
+struct VS_In {
+	float3 pos     : POSITION;
+	float3 normal  : NORMAL;
+	uint   face_id : TEXCOORD0;
+	uint   body_id : TEXCOORD1;
+};
+
+struct VS_Out {
+	float4 pos       : SV_POSITION;
+	float3 world_pos : TEXCOORD0;
+	float3 normal    : TEXCOORD1;
+	nointerpolation uint face_id : TEXCOORD2;
+	nointerpolation uint body_id : TEXCOORD3;
+};
+
+VS_Out vs_main(VS_In i) {
+	VS_Out o;
+	o.pos = mul(view_proj, float4(i.pos, 1.0));
+	o.world_pos = i.pos;
+	o.normal = i.normal;
+	o.face_id = i.face_id;
+	o.body_id = i.body_id;
+	return o;
+}
+
+struct PS_Out {
+	float4 color    : SV_TARGET0;
+	float  sel_mask : SV_TARGET1;
+};
+
+PS_Out ps_main(VS_Out i) {
+	uint bf = get_body_flag(i.body_id);
+	if ((bf & 128u) != 0u) {
+		discard;
+	}
+
+	float3 n = normalize(i.normal);
+	float3 v = normalize(eye_pos - i.world_pos);
+	float3 l1 = normalize(light_dir);
+	float3 l2 = normalize(float3(-0.55, -0.45, 0.70));
+
+	float ndl1 = max(dot(n, l1), 0.0);
+	float ndl2 = max(dot(n, l2), 0.0);
+	float hemi = 0.5 + 0.5 * n.z;
+
+	PS_Out o;
+	if (ghost_pass == 2u) {
+		// Hybrid view mode: translucent cool-slate reference ghost for already-laid parts
+		float3 h_col = float3(0.46, 0.56, 0.72);
+		float rim = 1.0 - max(dot(n, v), 0.0);
+		float3 lit_h = h_col * (0.42 + 0.38 * ndl1 + 0.32 * rim);
+		o.color = float4(saturate(lit_h), 0.16);
+		o.sel_mask = 0.0;
+		return o;
+	}
+	if (ghost_pass != 0u) {
+		// Git-diff ghost mesh for previous/removed geometry (translucent red)
+		float3 ghost_col = ((bf & 256u) != 0u) ? float3(1.0, 0.34, 0.32) : float3(0.94, 0.26, 0.28);
+		float rim = 1.0 - max(dot(n, v), 0.0);
+		float3 lit_g = ghost_col * (0.48 + 0.45 * ndl1 + 0.35 * rim);
+		float ga = ((bf & 256u) != 0u) ? 0.44 : 0.34;
+		o.color = float4(saturate(lit_g), ga);
+		o.sel_mask = 0.0;
+		return o;
+	}
+
+	// Studio dark-theme crisp CAD aluminum / matte graphite palette
+	float3 base_col = ((i.body_id & 1u) == 0u)
+		? float3(0.68, 0.70, 0.74)
+		: float3(0.58, 0.60, 0.64);
+
+	if ((bf & 4u) != 0u && (bf & (8u | 16u | 32u | 64u)) == 0u) {
+		// All view mode: subtle cool-slate tint for parts already laid flat
+		base_col = lerp(base_col, float3(0.40, 0.46, 0.56), 0.48);
+	}
+	if ((bf & 64u) != 0u) {
+		base_col = float3(0.32, 0.33, 0.36);
+	}
+	if ((bf & 8u) != 0u) {
+		base_col = float3(0.24, 0.80, 0.44);
+	} else if ((bf & 16u) != 0u) {
+		base_col = float3(0.30, 0.84, 0.52);
+	} else if ((bf & 32u) != 0u) {
+		base_col = float3(0.90, 0.30, 0.32);
+	}
+
+	bool is_sel_part = (bf & 1u) != 0u;
+	bool is_sel_face = (i.face_id == selected_face);
+	bool is_diff_act = (bf & 256u) != 0u;
+	if (is_sel_part) {
+		base_col = lerp(base_col, float3(0.32, 0.64, 1.0), 0.16);
+	}
+	if (is_sel_face) {
+		base_col = lerp(base_col, float3(0.32, 0.64, 1.0), 0.24);
+	} else if (i.face_id == hovered_face || (bf & 2u) != 0u) {
+		base_col = lerp(base_col, float3(0.92, 0.92, 0.95), 0.35);
+	}
+
+	if (is_diff_act) {
+		base_col = lerp(base_col, float3(1.0, 0.94, 0.60), 0.25);
+	}
+	if ((bf & 512u) != 0u) {
+		base_col = lerp(base_col, float3(0.96, 0.68, 0.18), 0.72);
+	}
+
+	float3 h = normalize(l1 + v);
+	float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.22;
+
+	float3 lit = base_col * (0.26 + 0.18 * hemi + 0.58 * ndl1 + 0.22 * ndl2) + float3(spec, spec, spec);
+	o.color = float4(saturate(lit), 1.0);
+	o.sel_mask = (is_sel_part || is_sel_face || is_diff_act) ? 1.0 : 0.0;
+	return o;
+}
+`
+
+BREP_PICK_SHADER_HLSL :: `
+cbuffer Scene_Globals : register(b0) {
+	float4x4 view_proj;
+	float3   eye_pos;
+	uint     selected_face;
+	float3   light_dir;
+	uint     hovered_face;
+	uint     ghost_pass;
+	uint     diff_active;
+	uint     _pad0;
+	uint     _pad1;
+	uint4    body_flags[256];
+};
+
+uint get_body_flag_pick(uint body_id) {
+	if (body_id >= 1024u) {
+		return 0u;
+	}
+	uint4 v = body_flags[body_id >> 2u];
+	uint lane = body_id & 3u;
+	if (lane == 0u) return v.x;
+	if (lane == 1u) return v.y;
+	if (lane == 2u) return v.z;
+	return v.w;
+}
+
+struct VS_In {
+	float3 pos     : POSITION;
+	float3 normal  : NORMAL;
+	uint   face_id : TEXCOORD0;
+	uint   body_id : TEXCOORD1;
+};
+
+struct VS_Out {
+	float4 pos : SV_POSITION;
+	nointerpolation uint face_id : TEXCOORD0;
+	nointerpolation uint body_id : TEXCOORD1;
+};
+
+VS_Out vs_main(VS_In i) {
+	VS_Out o;
+	o.pos = mul(view_proj, float4(i.pos, 1.0));
+	o.face_id = i.face_id;
+	o.body_id = i.body_id;
+	return o;
+}
+
+uint ps_main(VS_Out i) : SV_TARGET {
+	if ((get_body_flag_pick(i.body_id) & 128u) != 0u) {
+		discard;
+	}
+	return i.face_id + 1u;
+}
+`
+
+BREP_EDGE_SHADER_HLSL :: `
+cbuffer Scene_Globals : register(b0) {
+	float4x4 view_proj;
+	float3   eye_pos;
+	uint     selected_face;
+	float3   light_dir;
+	uint     hovered_face;
+	uint     ghost_pass;
+	uint     diff_active;
+	uint     _pad0;
+	uint     _pad1;
+	uint4    body_flags[256];
+};
+
+uint get_body_flag(uint body_id) {
+	if (body_id >= 1024u) {
+		return 0u;
+	}
+	uint4 v = body_flags[body_id >> 2u];
+	uint lane = body_id & 3u;
+	if (lane == 0u) return v.x;
+	if (lane == 1u) return v.y;
+	if (lane == 2u) return v.z;
+	return v.w;
+}
+
+struct VS_In {
+	float3 pos     : POSITION;
+	uint   edge_id : TEXCOORD0;
+	uint   face_id : TEXCOORD1;
+	uint   flags   : TEXCOORD2; // high 16 bits = body_id
+};
+
+struct VS_Out {
+	float4 pos : SV_POSITION;
+	nointerpolation uint face_id : TEXCOORD0;
+	nointerpolation uint body_id : TEXCOORD1;
+};
+
+VS_Out vs_main(VS_In i) {
+	VS_Out o;
+	o.pos = mul(view_proj, float4(i.pos, 1.0));
+	o.face_id = i.face_id;
+	o.body_id = (i.flags >> 16u) & 0xFFFFu;
+	return o;
+}
+
+float4 ps_main(VS_Out i) : SV_TARGET {
+	uint bf = get_body_flag(i.body_id);
+	if ((bf & 128u) != 0u) {
+		discard;
+	}
+	if (ghost_pass == 2u) {
+		return float4(0.54, 0.66, 0.84, 0.28);
+	}
+	if (ghost_pass != 0u) {
+		return ((bf & 256u) != 0u) ? float4(1.0, 0.50, 0.46, 0.95) : float4(0.98, 0.34, 0.36, 0.78);
+	}
+	if (i.face_id == selected_face || (bf & 1u) != 0u) {
+		return float4(0.25, 0.61, 1.0, 1.0);
+	}
+	if ((bf & 256u) != 0u) {
+		return float4(1.0, 0.90, 0.34, 1.0);
+	}
+	if ((bf & 8u) != 0u) {
+		return float4(0.32, 0.98, 0.56, 1.0);
+	}
+	if ((bf & 16u) != 0u) {
+		return float4(0.98, 0.78, 0.28, 1.0);
+	}
+	if ((bf & 32u) != 0u) {
+		return float4(0.98, 0.38, 0.38, 1.0);
+	}
+	if ((bf & 64u) != 0u) {
+		return float4(0.18, 0.19, 0.21, 1.0);
+	}
+	if ((bf & 4u) != 0u) {
+		return float4(0.14, 0.17, 0.22, 1.0);
+	}
+	return float4(0.06, 0.06, 0.08, 1.0);
+}
+`
+
+SSAO_SHADER_HLSL :: `
+cbuffer SSAO_Globals : register(b0) {
+	float4 vp_rect;      // x0, y0, w, h
+	float  z_near;
+	float  z_far;
+	float  mm_per_px;
+	float  ao_strength;
+};
+
+Texture2DMS<float> g_depth : register(t0);
+
+struct VS_Out {
+	float4 pos : SV_POSITION;
+};
+
+VS_Out vs_main(uint vid : SV_VertexID) {
+	// Fullscreen triangle covering active viewport
+	float2 uv = float2((vid << 1u) & 2u, vid & 2u);
+	VS_Out o;
+	o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+	return o;
+}
+
+float read_z(int2 p, int2 lo, int2 hi) {
+	int2 c = clamp(p, lo, hi);
+	float d = g_depth.Load(c, 0);
+	return z_near + d * (z_far - z_near);
+}
+
+float4 ps_main(VS_Out i) : SV_TARGET {
+	int2 px = int2(i.pos.xy);
+	int2 lo = int2(vp_rect.xy);
+	int2 hi = lo + int2(vp_rect.zw) - int2(1, 1);
+
+	float d0 = g_depth.Load(clamp(px, lo, hi), 0);
+	if (d0 >= 0.99995) {
+		discard;
+	}
+
+	float z0 = z_near + d0 * (z_far - z_near);
+	float zx = read_z(px + int2(1, 0), lo, hi) - read_z(px - int2(1, 0), lo, hi);
+	float zy = read_z(px + int2(0, 1), lo, hi) - read_z(px - int2(0, 1), lo, hi);
+	// Since v.z = z0 - zs = -(dz/dx * dx + dz/dy * dy), +zx/+zy makes dot(nrm, v) == 0 on all flat planes
+	float3 nrm = normalize(float3(zx, zy, 2.0 * mm_per_px));
+
+	// Per-pixel interleaved rotation angle (zero noise texture needed)
+	float ang = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715)))) * 6.2831853;
+	float ca = cos(ang);
+	float sa = sin(ang);
+
+	static const float2 TAPS[12] = {
+		float2( 0.25,  0.10), float2(-0.22,  0.18), float2( 0.12, -0.26), float2(-0.18, -0.20),
+		float2( 0.52,  0.24), float2(-0.48,  0.32), float2( 0.30, -0.50), float2(-0.36, -0.44),
+		float2( 0.88,  0.16), float2(-0.82,  0.40), float2( 0.20, -0.90), float2(-0.56, -0.78),
+	};
+
+	float radius_px = 14.0;
+	float radius_mm = max(radius_px * mm_per_px, 4.0);
+	float z_bias = max(0.45, mm_per_px * 1.1);
+	float occ = 0.0;
+	[unroll]
+	for (int t = 0; t < 12; t++) {
+		float2 rtap = float2(TAPS[t].x * ca - TAPS[t].y * sa, TAPS[t].x * sa + TAPS[t].y * ca);
+		float2 off_px = rtap * radius_px;
+		int2 sp = px + int2(round(off_px));
+		float ds = g_depth.Load(clamp(sp, lo, hi), 0);
+		if (ds >= 0.99995) {
+			continue;
+		}
+		float zs = z_near + ds * (z_far - z_near);
+		float3 v = float3(off_px * mm_per_px, (z0 - z_bias) - zs);
+		float dist = length(v);
+		if (dist > 1e-3 && dist < radius_mm * 2.5) {
+			float ndv = dot(nrm, v / dist);
+			float range_w = saturate(1.0 - dist / (radius_mm * 2.5));
+			occ += saturate(ndv - 0.28) * range_w;
+		}
+	}
+
+	float shade = saturate((occ / 12.0) * ao_strength);
+	return float4(0.0, 0.0, 0.0, shade * 0.62);
+}
+`
+
+OUTLINE_SHADER_HLSL :: `
+cbuffer Outline_Globals : register(b0) {
+	float4 vp_rect;       // x0, y0, w, h
+	float4 outline_color; // RGBA float
+};
+
+Texture2DMS<float> g_sel_mask : register(t0);
+
+struct VS_Out {
+	float4 pos : SV_POSITION;
+};
+
+VS_Out vs_main(uint vid : SV_VertexID) {
+	float2 uv = float2((vid << 1u) & 2u, vid & 2u);
+	VS_Out o;
+	o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+	return o;
+}
+
+float sample_mask(int2 p, int2 lo, int2 hi) {
+	int2 c = clamp(p, lo, hi);
+	float m = 0.0;
+	m += g_sel_mask.Load(c, 0);
+	m += g_sel_mask.Load(c, 1);
+	m += g_sel_mask.Load(c, 2);
+	m += g_sel_mask.Load(c, 3);
+	return m * 0.25;
+}
+
+float4 ps_main(VS_Out i) : SV_TARGET {
+	int2 px = int2(i.pos.xy);
+	int2 lo = int2(vp_rect.xy);
+	int2 hi = lo + int2(vp_rect.zw) - int2(1, 1);
+
+	float center = sample_mask(px, lo, hi);
+	if (center >= 0.999) {
+		discard;
+	}
+
+	float max_m = 0.0;
+	[unroll]
+	for (int dy = -2; dy <= 2; dy++) {
+		[unroll]
+		for (int dx = -2; dx <= 2; dx++) {
+			int d2 = dx * dx + dy * dy;
+			if (d2 == 0 || d2 > 5) {
+				continue;
+			}
+			float w = (d2 <= 2) ? 1.0 : 0.78;
+			max_m = max(max_m, sample_mask(px + int2(dx, dy), lo, hi) * w);
+		}
+	}
+
+	float alpha = saturate(max_m * (1.0 - center));
+	if (alpha <= 0.01) {
+		discard;
+	}
+	return float4(outline_color.rgb, outline_color.a * alpha);
+}
+`
+
+VECTOR_2D_SHADER_HLSL :: `
+cbuffer UI_Globals : register(b0) {
+	float2 viewport_size;
+	float2 _pad;
+};
+
+struct VS_In {
+	float2 pos       : POSITION;
+	uint   color     : COLOR0;
+	float  dash_dist : TEXCOORD0;
+	uint   dash_mode : TEXCOORD1;
+};
+
+struct VS_Out {
+	float4 pos       : SV_POSITION;
+	float2 px_pos    : TEXCOORD0;
+	nointerpolation float4 color : COLOR0;
+	float  dash_dist : TEXCOORD1;
+	nointerpolation uint dash_mode : TEXCOORD2;
+};
+
+float4 unpack_rgba8(uint c) {
+	return float4(
+		float(c & 0xFFu) / 255.0,
+		float((c >> 8u) & 0xFFu) / 255.0,
+		float((c >> 16u) & 0xFFu) / 255.0,
+		float((c >> 24u) & 0xFFu) / 255.0
+	);
+}
+
+VS_Out vs_main(VS_In i) {
+	VS_Out o;
+	float2 ndc;
+	ndc.x = (i.pos.x / max(viewport_size.x, 1.0)) * 2.0 - 1.0;
+	ndc.y = 1.0 - (i.pos.y / max(viewport_size.y, 1.0)) * 2.0;
+	o.pos = float4(ndc, 0.0, 1.0);
+	o.px_pos = i.pos;
+	o.color = unpack_rgba8(i.color);
+	o.dash_dist = i.dash_dist;
+	o.dash_mode = i.dash_mode;
+	return o;
+}
+
+float4 ps_main(VS_Out i) : SV_TARGET {
+	if (i.dash_mode != 0u) {
+		// Crisp dashed line for git-diff removed/old vector contours
+		float phase = fmod(abs(i.dash_dist), 10.0);
+		if (phase > 5.5) {
+			discard;
+		}
+	}
+	return i.color;
+}
+`
