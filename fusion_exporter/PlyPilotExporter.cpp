@@ -109,6 +109,7 @@ struct ExtractProfile {
     double face_geom_ms = 0.0;           // face->geometry(), surface type, plane/cylinder data
     double loops_ms = 0.0;               // loops + coedges, includes edge_ms
     double edge_ms = 0.0;                // serialize_edge_to_cache (edge curve geometry)
+    double tri_ms = 0.0;                 // local planar face triangulation
     double mesh_fetch_ms = 0.0;          // meshManager()->displayMeshes() + LOD pick
     double mesh_read_ms = 0.0;           // node/normal/index arrays + conversion
     double area_ms = 0.0;                // all area work, includes area_api_ms
@@ -120,7 +121,9 @@ struct ExtractProfile {
     size_t planar_faces = 0;
     size_t coedges = 0;
     size_t edges = 0;
-    size_t meshes = 0;
+    size_t tri_faces = 0;                // planar faces triangulated locally
+    size_t tri_fallbacks = 0;            // planar faces that fell back to Fusion's display mesh
+    size_t meshes = 0;                   // faces meshed from Fusion's display meshes
     size_t mesh_verts = 0;
     size_t area_api_calls = 0;
     size_t miss_absent = 0;              // component not in cache
@@ -600,8 +603,24 @@ brp0::CachedBodyData extract_brep_body_cached(
         g_xprof.loops_ms += ms_since(t_loops0);
 
         const uint32_t mesh_idx_start = static_cast<uint32_t>(data.mesh_indices.size());
+        // Planar display faces are triangulated locally from their exact loops: Fusion's per-face
+        // displayMeshes() call costs several ms each. Fusion's mesh is only the fallback.
+        bool local_mesh = false;
+        if (surf_type == brp0::SURFACE_PLANE && mesh_policy == MeshExtractPolicy::DisplaySmartLOD) {
+            const auto t_tri0 = xclock::now();
+            local_mesh = brp0::triangulate_planar_face(
+                data, f, local_face_id, loop_start, static_cast<uint32_t>(data.loops.size()) - loop_start
+            );
+            g_xprof.tri_ms += ms_since(t_tri0);
+            if (local_mesh) {
+                ++g_xprof.tri_faces;
+            } else {
+                ++g_xprof.tri_fallbacks;
+            }
+        }
         const auto t_mesh0 = xclock::now();
-        Ptr<TriangleMesh> mesh = select_face_mesh(face, surf_type, mesh_policy);
+        Ptr<TriangleMesh> mesh;
+        if (!local_mesh) mesh = select_face_mesh(face, surf_type, mesh_policy);
         g_xprof.mesh_fetch_ms += ms_since(t_mesh0);
         if (mesh) {
             const auto t_read0 = xclock::now();
@@ -1262,13 +1281,13 @@ std::vector<uint8_t> serialize_design_to_brp0(const Ptr<Design>& design, ExportT
 std::string format_extract_profile() {
     const ExtractProfile& p = g_xprof;
     const double total = p.body_ms[0] + p.body_ms[1] + p.body_ms[2];
-    const double accounted = p.face_geom_ms + p.loops_ms + p.mesh_fetch_ms + p.mesh_read_ms + p.area_ms + p.bbox_ms;
+    const double accounted = p.face_geom_ms + p.loops_ms + p.tri_ms + p.mesh_fetch_ms + p.mesh_read_ms + p.area_ms + p.bbox_ms;
     char buf[1024];
     std::snprintf(
         buf,
         sizeof(buf),
         "[Ply-Pilot C++] Extract profile: total=%.1f ms (display=%.1f/%zu bodies, flat=%.1f/%zu, surface=%.1f/%zu) | "
-        "face_geom=%.1f loops=%.1f edges=%.1f mesh_fetch=%.1f mesh_read=%.1f area_local=%.1f "
+        "face_geom=%.1f loops=%.1f edges=%.1f tri=%.1f/%zu faces (%zu fallbacks) mesh_fetch=%.1f mesh_read=%.1f area_local=%.1f "
         "area_api=%.1f/%zu calls bbox=%.1f other=%.1f | "
         "faces=%zu (planar=%zu) coedges=%zu edges=%zu meshes=%zu verts=%zu | "
         "miss: %zu absent/%zu stale, disk_cache=%zu entries loaded in %.1f ms",
@@ -1279,6 +1298,7 @@ std::string format_extract_profile() {
         p.face_geom_ms,
         p.loops_ms - p.edge_ms,
         p.edge_ms,
+        p.tri_ms, p.tri_faces, p.tri_fallbacks,
         p.mesh_fetch_ms,
         p.mesh_read_ms,
         p.area_ms - p.area_api_ms,

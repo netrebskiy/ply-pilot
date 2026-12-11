@@ -176,6 +176,7 @@ static void test_serializer_and_instancing() {
     assert(near_d(bodies[1].bbox_max[0], 200.0, 1e-4) && near_d(bodies[1].bbox_max[1], 400.0, 1e-4));
 }
 
+#ifdef _WIN32
 static void test_http_post_loopback() {
     std::string h, p, path;
     assert(brp0::parse_http_url("http://127.0.0.1:18490/api/design", h, p, path));
@@ -249,6 +250,7 @@ static void test_http_post_loopback() {
     assert(rx_header.find("X-Design-Name: CppTestDesign") != std::string::npos);
     assert(rx_body == payload);
 }
+#endif
 
 static void test_mirrored_rigid_transform() {
     brp0::CachedBodyData plate = make_sample_cached_plate();
@@ -382,6 +384,223 @@ static void test_area_calculators() {
     assert(near_d(area_mesh, 6000.0, 1e-4));
 }
 
+struct PlanarFaceFixture {
+    brp0::CachedBodyData b;
+    double o[3], ex[3], ey[3], n[3];
+    uint32_t face_loop_start = 0;
+
+    PlanarFaceFixture(const double origin[3], const double x_axis[3], const double y_axis[3]) {
+        for (int i = 0; i < 3; ++i) {
+            o[i] = origin[i];
+            ex[i] = x_axis[i];
+            ey[i] = y_axis[i];
+        }
+        n[0] = ex[1] * ey[2] - ex[2] * ey[1];
+        n[1] = ex[2] * ey[0] - ex[0] * ey[2];
+        n[2] = ex[0] * ey[1] - ex[1] * ey[0];
+    }
+    void map(double x, double y, double out[3]) const {
+        for (int i = 0; i < 3; ++i) out[i] = o[i] + x * ex[i] + y * ey[i];
+    }
+    void coedge(const brp0::BRP0_Edge& e, bool opposed) {
+        b.edges.push_back(e);
+        b.coedges.push_back({static_cast<uint32_t>(b.edges.size() - 1), static_cast<uint32_t>(b.loops.size()), opposed ? 1u : 0u, 0u});
+    }
+    void line(double x0, double y0, double x1, double y1) {
+        brp0::BRP0_Edge e{};
+        e.curve_type = brp0::CURVE_LINE;
+        map(x0, y0, e.p0);
+        map(x1, y1, e.p1);
+        coedge(e, false);
+    }
+    // CCW arc about the plane normal from a0 to a1 (a1 > a0); opposed walks it from a1 back to a0
+    void arc(double cx, double cy, double r, double a0, double a1, bool opposed) {
+        brp0::BRP0_Edge e{};
+        e.curve_type = brp0::CURVE_ARC;
+        map(cx, cy, e.p0);
+        for (int i = 0; i < 3; ++i) {
+            e.p1[i] = n[i];
+            e.p2[i] = ex[i];
+        }
+        e.radius = r;
+        e.start_angle = a0;
+        e.end_angle = a1;
+        coedge(e, opposed);
+    }
+    void circle(double cx, double cy, double r, bool flip_normal) {
+        brp0::BRP0_Edge e{};
+        e.curve_type = brp0::CURVE_CIRCLE;
+        map(cx, cy, e.p0);
+        for (int i = 0; i < 3; ++i) e.p1[i] = flip_normal ? -n[i] : n[i];
+        e.radius = r;
+        coedge(e, false);
+    }
+    void nurbs2(double x0, double y0, double x1, double y1, double x2, double y2) {
+        brp0::BRP0_Edge e{};
+        e.curve_type = brp0::CURVE_NURBS;
+        e.nurbs_degree = 2;
+        e.nurbs_ctrl_start = static_cast<uint32_t>(b.nurbs_ctrls.size());
+        e.nurbs_ctrl_count = 3;
+        e.nurbs_knot_start = static_cast<uint32_t>(b.nurbs_knots.size());
+        e.nurbs_knot_count = 6;
+        brp0::BRP0_Nurbs_Ctrl c[3]{};
+        map(x0, y0, c[0].pos);
+        map(x1, y1, c[1].pos);
+        map(x2, y2, c[2].pos);
+        for (auto& cc : c) {
+            cc.weight = 1.0;
+            b.nurbs_ctrls.push_back(cc);
+        }
+        b.nurbs_knots.insert(b.nurbs_knots.end(), {0.0, 0.0, 0.0, 1.0, 1.0, 1.0});
+        coedge(e, false);
+    }
+    void end_loop(bool outer, uint32_t coedge_start) {
+        b.loops.push_back({0u, coedge_start, static_cast<uint32_t>(b.coedges.size()) - coedge_start, outer ? 1u : 0u});
+    }
+    uint32_t ce() const { return static_cast<uint32_t>(b.coedges.size()); }
+    brp0::BRP0_Face face() const {
+        brp0::BRP0_Face f{};
+        for (int i = 0; i < 3; ++i) {
+            f.origin[i] = o[i];
+            f.normal[i] = n[i];
+            f.u_axis[i] = ex[i];
+            f.v_axis[i] = ey[i];
+        }
+        f.surface_type = brp0::SURFACE_PLANE;
+        f.loop_start = 0;
+        f.loop_count = static_cast<uint32_t>(b.loops.size());
+        return f;
+    }
+};
+
+struct HoleCircle { double x, y, r; };
+
+static void check_planar_triangulation(PlanarFaceFixture& fx, const std::vector<HoleCircle>& holes) {
+    const brp0::BRP0_Face f = fx.face();
+    const double exact = brp0::compute_planar_face_area_mm2(fx.b, f, 0, f.loop_count);
+    assert(brp0::triangulate_planar_face(fx.b, f, 7u, 0, f.loop_count));
+    const auto& mv = fx.b.mesh_verts;
+    const auto& mi = fx.b.mesh_indices;
+    assert(!mi.empty() && mi.size() % 3 == 0);
+    for (const auto& v : mv) {
+        assert(v.face_id == 7u);
+        const double d = (v.pos[0] - fx.o[0]) * fx.n[0] + (v.pos[1] - fx.o[1]) * fx.n[1] + (v.pos[2] - fx.o[2]) * fx.n[2];
+        assert(std::fabs(d) < 1e-3);
+        assert(near_d(v.normal[0], fx.n[0], 1e-6) && near_d(v.normal[1], fx.n[1], 1e-6) && near_d(v.normal[2], fx.n[2], 1e-6));
+    }
+    double area = 0.0;
+    for (size_t t = 0; t < mi.size(); t += 3) {
+        assert(mi[t] < mv.size() && mi[t + 1] < mv.size() && mi[t + 2] < mv.size());
+        const float* a = mv[mi[t]].pos;
+        const float* b = mv[mi[t + 1]].pos;
+        const float* c = mv[mi[t + 2]].pos;
+        const double ab[3] = {double(b[0]) - a[0], double(b[1]) - a[1], double(b[2]) - a[2]};
+        const double ac[3] = {double(c[0]) - a[0], double(c[1]) - a[1], double(c[2]) - a[2]};
+        const double cr[3] = {ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]};
+        const double along_n = cr[0] * fx.n[0] + cr[1] * fx.n[1] + cr[2] * fx.n[2];
+        assert(along_n > -1e-6); // CCW about the face normal
+        area += 0.5 * along_n;
+        // No triangle may sit inside a hole
+        double cen[3] = {(double(a[0]) + b[0] + c[0]) / 3.0, (double(a[1]) + b[1] + c[1]) / 3.0, (double(a[2]) + b[2] + c[2]) / 3.0};
+        const double lx = (cen[0] - fx.o[0]) * fx.ex[0] + (cen[1] - fx.o[1]) * fx.ex[1] + (cen[2] - fx.o[2]) * fx.ex[2];
+        const double ly = (cen[0] - fx.o[0]) * fx.ey[0] + (cen[1] - fx.o[1]) * fx.ey[1] + (cen[2] - fx.o[2]) * fx.ey[2];
+        for (const HoleCircle& h : holes) {
+            assert(std::hypot(lx - h.x, ly - h.y) > h.r - 0.06);
+        }
+    }
+    // Chordal sampling within PLANAR_MESH_CHORD_TOL_MM keeps the mesh area within 0.3% of the exact area
+    assert(std::fabs(area - exact) <= 3e-3 * exact);
+}
+
+static void test_planar_triangulation() {
+    constexpr double PI_VAL = 3.14159265358979323846;
+
+    // 1. Rectangle with one circular hole (hole circle normal opposite the face)
+    {
+        const double o[3] = {0.0, 0.0, 10.0}, ex[3] = {1.0, 0.0, 0.0}, ey[3] = {0.0, 1.0, 0.0};
+        PlanarFaceFixture fx(o, ex, ey);
+        uint32_t s = fx.ce();
+        fx.line(0, 0, 100, 0); fx.line(100, 0, 100, 60); fx.line(100, 60, 0, 60); fx.line(0, 60, 0, 0);
+        fx.end_loop(true, s);
+        s = fx.ce();
+        fx.circle(50, 30, 10, true);
+        fx.end_loop(false, s);
+        check_planar_triangulation(fx, {{50, 30, 10}});
+    }
+
+    // 2. Tilted plate (normal +X) with a 5x2 grid of holes, a slot and a rectangular cutout
+    {
+        const double o[3] = {5.0, -20.0, 3.0}, ex[3] = {0.0, 1.0, 0.0}, ey[3] = {0.0, 0.0, 1.0};
+        PlanarFaceFixture fx(o, ex, ey);
+        std::vector<HoleCircle> holes;
+        uint32_t s = fx.ce();
+        fx.line(0, 0, 200, 0); fx.line(200, 0, 200, 100); fx.line(200, 100, 0, 100); fx.line(0, 100, 0, 0);
+        fx.end_loop(true, s);
+        for (int gx = 0; gx < 5; ++gx) {
+            for (int gy = 0; gy < 2; ++gy) {
+                const double cx = 20.0 + gx * 30.0, cy = 20.0 + gy * 60.0;
+                s = fx.ce();
+                fx.circle(cx, cy, 6.0, true);
+                fx.end_loop(false, s);
+                holes.push_back({cx, cy, 6.0});
+            }
+        }
+        // Holes run clockwise, as Fusion reports them. Slot: two lines + two opposed semicircle ends
+        s = fx.ce();
+        fx.arc(50, 45, 10, PI_VAL, 2.0 * PI_VAL, true);
+        fx.line(40, 45, 40, 55);
+        fx.arc(50, 55, 10, 0.0, PI_VAL, true);
+        fx.line(60, 55, 60, 45);
+        fx.end_loop(false, s);
+        s = fx.ce();
+        fx.line(170, 40, 170, 60); fx.line(170, 60, 190, 60); fx.line(190, 60, 190, 40); fx.line(190, 40, 170, 40);
+        fx.end_loop(false, s);
+        check_planar_triangulation(fx, holes);
+    }
+
+    // 3. Concave U-shape: spline bottom edge, opposed arc at the bottom of the notch
+    {
+        const double o[3] = {0.0, 0.0, 0.0}, ex[3] = {1.0, 0.0, 0.0}, ey[3] = {0.0, 1.0, 0.0};
+        PlanarFaceFixture fx(o, ex, ey);
+        uint32_t s = fx.ce();
+        fx.nurbs2(0, 0, 50, -10, 100, 0);
+        fx.line(100, 0, 100, 80);
+        fx.line(100, 80, 70, 80);
+        fx.line(70, 80, 70, 40);
+        fx.arc(50, 40, 20, PI_VAL, 2.0 * PI_VAL, true);
+        fx.line(30, 40, 30, 80);
+        fx.line(30, 80, 0, 80);
+        fx.line(0, 80, 0, 0);
+        fx.end_loop(true, s);
+        s = fx.ce();
+        fx.circle(85, 15, 5, true);
+        fx.end_loop(false, s);
+        check_planar_triangulation(fx, {{85, 15, 5}, {50, 60, 20}});
+    }
+
+    // 4. Degenerate loop and missing outer loop fail without touching the mesh
+    {
+        const double o[3] = {0.0, 0.0, 0.0}, ex[3] = {1.0, 0.0, 0.0}, ey[3] = {0.0, 1.0, 0.0};
+        PlanarFaceFixture fx(o, ex, ey);
+        uint32_t s = fx.ce();
+        fx.line(0, 0, 10, 0); fx.line(10, 0, 20, 0); fx.line(20, 0, 0, 0);
+        fx.end_loop(true, s);
+        const brp0::BRP0_Face f = fx.face();
+        assert(!brp0::triangulate_planar_face(fx.b, f, 0u, 0, f.loop_count));
+        assert(fx.b.mesh_verts.empty() && fx.b.mesh_indices.empty());
+
+        PlanarFaceFixture fy(o, ex, ey);
+        s = fy.ce();
+        fy.circle(0, 0, 5, false);
+        fy.end_loop(false, s);
+        const brp0::BRP0_Face g = fy.face();
+        assert(!brp0::triangulate_planar_face(fy.b, g, 0u, 0, g.loop_count));
+        assert(fy.b.mesh_verts.empty() && fy.b.mesh_indices.empty());
+    }
+
+    std::printf("[C++ Test] Planar face triangulation (holes, slots, tilted plane, splines, concave arcs) PASSED.\n");
+}
+
 static void test_disk_cache_roundtrip() {
     std::unordered_map<std::string, brp0::CachedComponentData> cache;
     brp0::CachedComponentData c;
@@ -503,9 +722,12 @@ int main() {
     test_serializer_and_instancing();
     test_mirrored_rigid_transform();
     test_area_calculators();
+    test_planar_triangulation();
     test_disk_cache_roundtrip();
     test_parallel_direct_serializer_and_benchmark();
+#ifdef _WIN32
     test_http_post_loopback();
+#endif
     std::printf("BRP0 C++17 serializer, instancing, parallel emitter & Win32 HTTP POST self-test OK\n");
     return 0;
 }

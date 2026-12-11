@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -790,6 +791,583 @@ inline double compute_planar_face_area_mm2(
         }
     }
     return std::fabs(signed_area);
+}
+
+// --- Planar Face Triangulation (Replaces Fusion displayMeshes() For Planar Faces) ---
+//
+// Fusion's per-face displayMeshes() costs several ms per face. Planar faces are triangulated
+// locally from their exact loops instead: sample each co-edge into a 2D polyline in the face's
+// right-handed basis, bridge holes into the outer loop, then ear-clip. Any failure leaves the
+// body untouched so the caller can fall back to Fusion's mesh.
+
+constexpr double PLANAR_MESH_CHORD_TOL_MM = 0.05;
+constexpr uint32_t PLANAR_MESH_MAX_CURVE_SEGS = 256;
+
+inline bool planar_norm3(double a[3]) {
+    const double l = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    if (l <= 1e-12) return false;
+    const double inv = 1.0 / l;
+    a[0] *= inv;
+    a[1] *= inv;
+    a[2] *= inv;
+    return true;
+}
+
+// Right-handed in-plane basis: n = face normal, u = u_axis made perpendicular to n, v = cross(n, u).
+inline bool planar_face_frame(const BRP0_Face& f, double n[3], double u[3], double v[3]) {
+    n[0] = f.normal[0]; n[1] = f.normal[1]; n[2] = f.normal[2];
+    if (!planar_norm3(n)) return false;
+    const double un = f.u_axis[0] * n[0] + f.u_axis[1] * n[1] + f.u_axis[2] * n[2];
+    u[0] = f.u_axis[0] - n[0] * un;
+    u[1] = f.u_axis[1] - n[1] * un;
+    u[2] = f.u_axis[2] - n[2] * un;
+    if (!planar_norm3(u)) {
+        const double fb[3] = {(std::fabs(n[0]) > 0.9) ? 0.0 : 1.0, (std::fabs(n[0]) > 0.9) ? 1.0 : 0.0, 0.0};
+        const double fn = fb[0] * n[0] + fb[1] * n[1] + fb[2] * n[2];
+        u[0] = fb[0] - n[0] * fn;
+        u[1] = fb[1] - n[1] * fn;
+        u[2] = fb[2] - n[2] * fn;
+        if (!planar_norm3(u)) return false;
+    }
+    v[0] = n[1] * u[2] - n[2] * u[1];
+    v[1] = n[2] * u[0] - n[0] * u[2];
+    v[2] = n[0] * u[1] - n[1] * u[0];
+    return true;
+}
+
+inline uint32_t planar_curve_segments(double radius, double sweep) {
+    constexpr double TWO_PI = 6.28318530717958647692;
+    sweep = std::fabs(sweep);
+    double segs = std::max(1.0, std::ceil(8.0 * sweep / TWO_PI));
+    if (radius > PLANAR_MESH_CHORD_TOL_MM) {
+        const double step = 2.0 * std::acos(1.0 - PLANAR_MESH_CHORD_TOL_MM / radius);
+        if (step > 1e-9) segs = std::max(segs, std::ceil(sweep / step));
+    }
+    return static_cast<uint32_t>(std::min<double>(segs, PLANAR_MESH_MAX_CURVE_SEGS));
+}
+
+// Appends 3D points from the co-edge's start up to (excluding) its end, in co-edge direction.
+inline bool append_coedge_points_3d(
+    const CachedBodyData& body,
+    const BRP0_Edge& e,
+    bool opposed,
+    std::vector<double>& out_xyz
+) {
+    constexpr double TWO_PI = 6.28318530717958647692;
+    auto push = [&](double x, double y, double z) {
+        out_xyz.push_back(x);
+        out_xyz.push_back(y);
+        out_xyz.push_back(z);
+    };
+
+    switch (e.curve_type) {
+    case CURVE_LINE: {
+        const double* s = opposed ? e.p1 : e.p0;
+        push(s[0], s[1], s[2]);
+        return true;
+    }
+    case CURVE_ARC:
+    case CURVE_CIRCLE:
+    case CURVE_ELLIPSE: {
+        // an = curve normal, au = reference (zero-angle) axis, av = cross(an, au); angles run CCW about an
+        double an[3] = {e.p1[0], e.p1[1], e.p1[2]};
+        if (!planar_norm3(an)) return false;
+        double r[3];
+        if (e.curve_type == CURVE_CIRCLE) {
+            r[0] = (std::fabs(an[0]) > 0.9) ? 0.0 : 1.0;
+            r[1] = (std::fabs(an[0]) > 0.9) ? 1.0 : 0.0;
+            r[2] = 0.0;
+        } else {
+            r[0] = e.p2[0]; r[1] = e.p2[1]; r[2] = e.p2[2];
+        }
+        const double rn = r[0] * an[0] + r[1] * an[1] + r[2] * an[2];
+        double au[3] = {r[0] - an[0] * rn, r[1] - an[1] * rn, r[2] - an[2] * rn};
+        if (!planar_norm3(au)) return false;
+        const double av[3] = {
+            an[1] * au[2] - an[2] * au[1],
+            an[2] * au[0] - an[0] * au[2],
+            an[0] * au[1] - an[1] * au[0],
+        };
+        const double ra = e.radius;
+        const double rb = (e.curve_type == CURVE_ELLIPSE) ? e.minor_radius : e.radius;
+        if (ra <= 1e-9 || rb <= 1e-9) return false;
+        const double a0 = (e.curve_type == CURVE_ARC) ? e.start_angle : 0.0;
+        const double a1 = (e.curve_type == CURVE_ARC) ? e.end_angle : TWO_PI;
+        const uint32_t segs = std::max<uint32_t>(
+            planar_curve_segments(std::min(ra, rb), a1 - a0),
+            (e.curve_type == CURVE_ARC) ? 1u : 3u
+        );
+        for (uint32_t s = 0; s < segs; ++s) {
+            const double frac = static_cast<double>(s) / static_cast<double>(segs);
+            const double t = opposed ? (a1 - (a1 - a0) * frac) : (a0 + (a1 - a0) * frac);
+            const double ct = std::cos(t), st = std::sin(t);
+            push(e.p0[0] + ra * ct * au[0] + rb * st * av[0],
+                 e.p0[1] + ra * ct * au[1] + rb * st * av[1],
+                 e.p0[2] + ra * ct * au[2] + rb * st * av[2]);
+        }
+        return true;
+    }
+    case CURVE_NURBS: {
+        const uint32_t n = e.nurbs_ctrl_count;
+        const uint32_t p = e.nurbs_degree;
+        if (n < 2 || e.nurbs_ctrl_start + n > body.nurbs_ctrls.size()) return false;
+        // Sample breakpoints at every distinct knot so degree-1 corners are kept exactly
+        std::vector<double> breaks;
+        const uint32_t kcnt = e.nurbs_knot_count;
+        if (kcnt >= n + p + 1 && e.nurbs_knot_start + kcnt <= body.nurbs_knots.size()) {
+            const double* k = body.nurbs_knots.data() + e.nurbs_knot_start;
+            const double k0 = k[p], k1 = k[n];
+            if (!(k1 > k0)) return false;
+            for (uint32_t i = p; i <= n; ++i) {
+                const double t = (k[i] - k0) / (k1 - k0);
+                if (breaks.empty() || t > breaks.back() + 1e-12) breaks.push_back(t);
+            }
+        }
+        if (breaks.size() < 2) breaks = {0.0, 1.0};
+        double poly_len = 0.0;
+        const BRP0_Nurbs_Ctrl* cp = body.nurbs_ctrls.data() + e.nurbs_ctrl_start;
+        for (uint32_t i = 1; i < n; ++i) {
+            const double dx = cp[i].pos[0] - cp[i - 1].pos[0];
+            const double dy = cp[i].pos[1] - cp[i - 1].pos[1];
+            const double dz = cp[i].pos[2] - cp[i - 1].pos[2];
+            poly_len += std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        const size_t spans = breaks.size() - 1;
+        const double total = (p <= 1)
+            ? static_cast<double>(spans)
+            : std::clamp<double>(std::ceil(poly_len / 0.5), 16.0, static_cast<double>(PLANAR_MESH_MAX_CURVE_SEGS));
+        const size_t per_span = std::max<size_t>(1, static_cast<size_t>(std::ceil(total / static_cast<double>(spans))));
+        for (size_t si = 0; si < spans; ++si) {
+            for (size_t k = 0; k < per_span; ++k) {
+                const double ts = breaks[si] + (breaks[si + 1] - breaks[si]) * static_cast<double>(k) / static_cast<double>(per_span);
+                double pt[3];
+                eval_nurbs_point_3d(body, e, opposed ? (1.0 - ts) : ts, pt);
+                push(pt[0], pt[1], pt[2]);
+            }
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+// Polygon-with-holes ear clipping, ported from mapbox/earcut (ISC License, Copyright (c) 2016 Mapbox):
+// hole bridging with sector checks, degenerate point filtering, local intersection curing and
+// polygon splitting as last resort. The z-order hash is omitted; faces are small enough.
+struct EarNode {
+    uint32_t i;   // index into the caller's point arrays
+    double x, y;
+    int prev, next;
+    bool steiner;
+};
+
+struct EarcutState {
+    std::vector<EarNode> nodes;
+    std::vector<uint32_t>* tris = nullptr;
+    size_t guard = 0; // bounds recursion work on pathological input
+
+    EarNode& n(int k) { return nodes[static_cast<size_t>(k)]; }
+
+    int insert_node(uint32_t i, double x, double y, int last) {
+        const int k = static_cast<int>(nodes.size());
+        nodes.push_back(EarNode{i, x, y, k, k, false});
+        if (last >= 0) {
+            n(k).next = n(last).next;
+            n(k).prev = last;
+            n(n(last).next).prev = k;
+            n(last).next = k;
+        }
+        return k;
+    }
+    void remove_node(int p) {
+        n(n(p).next).prev = n(p).prev;
+        n(n(p).prev).next = n(p).next;
+    }
+    double area(int p, int q, int r) {
+        return (n(q).y - n(p).y) * (n(r).x - n(q).x) - (n(q).x - n(p).x) * (n(r).y - n(q).y);
+    }
+    bool equals(int a, int b) { return n(a).x == n(b).x && n(a).y == n(b).y; }
+    static int sign(double v) { return (v > 0.0) - (v < 0.0); }
+    bool on_segment(int p, int q, int r) {
+        return n(q).x <= std::max(n(p).x, n(r).x) && n(q).x >= std::min(n(p).x, n(r).x) &&
+               n(q).y <= std::max(n(p).y, n(r).y) && n(q).y >= std::min(n(p).y, n(r).y);
+    }
+    bool intersects(int p1, int q1, int p2, int q2) {
+        const int o1 = sign(area(p1, q1, p2));
+        const int o2 = sign(area(p1, q1, q2));
+        const int o3 = sign(area(p2, q2, p1));
+        const int o4 = sign(area(p2, q2, q1));
+        if (o1 != o2 && o3 != o4) return true;
+        if (o1 == 0 && on_segment(p1, p2, q1)) return true;
+        if (o2 == 0 && on_segment(p1, q2, q1)) return true;
+        if (o3 == 0 && on_segment(p2, p1, q2)) return true;
+        if (o4 == 0 && on_segment(p2, q1, q2)) return true;
+        return false;
+    }
+    bool intersects_polygon(int a, int b) {
+        int p = a;
+        do {
+            const int pn = n(p).next;
+            if (n(p).i != n(a).i && n(pn).i != n(a).i && n(p).i != n(b).i && n(pn).i != n(b).i &&
+                intersects(p, pn, a, b)) {
+                return true;
+            }
+            p = pn;
+        } while (p != a);
+        return false;
+    }
+    bool locally_inside(int a, int b) {
+        return area(n(a).prev, a, n(a).next) < 0.0
+            ? (area(a, b, n(a).next) >= 0.0 && area(a, n(a).prev, b) >= 0.0)
+            : (area(a, b, n(a).prev) < 0.0 || area(a, n(a).next, b) < 0.0);
+    }
+    bool middle_inside(int a, int b) {
+        int p = a;
+        bool inside = false;
+        const double mx = (n(a).x + n(b).x) * 0.5, my = (n(a).y + n(b).y) * 0.5;
+        do {
+            const int pn = n(p).next;
+            if (((n(p).y > my) != (n(pn).y > my)) && n(pn).y != n(p).y &&
+                (mx < (n(pn).x - n(p).x) * (my - n(p).y) / (n(pn).y - n(p).y) + n(p).x)) {
+                inside = !inside;
+            }
+            p = pn;
+        } while (p != a);
+        return inside;
+    }
+    static bool point_in_triangle(double ax, double ay, double bx, double by, double cx, double cy, double qx, double qy) {
+        return (cx - qx) * (ay - qy) >= (ax - qx) * (cy - qy) &&
+               (ax - qx) * (by - qy) >= (bx - qx) * (ay - qy) &&
+               (bx - qx) * (cy - qy) >= (cx - qx) * (by - qy);
+    }
+    bool is_valid_diagonal(int a, int b) {
+        return n(n(a).next).i != n(b).i && n(n(a).prev).i != n(b).i && !intersects_polygon(a, b) &&
+               ((locally_inside(a, b) && locally_inside(b, a) && middle_inside(a, b) &&
+                 (area(n(a).prev, a, n(b).prev) != 0.0 || area(a, n(b).prev, b) != 0.0)) ||
+                (equals(a, b) && area(n(a).prev, a, n(a).next) > 0.0 && area(n(b).prev, b, n(b).next) > 0.0));
+    }
+    int split_polygon(int a, int b) {
+        const int a2 = insert_node(n(a).i, n(a).x, n(a).y, -1);
+        const int b2 = insert_node(n(b).i, n(b).x, n(b).y, -1);
+        const int an = n(a).next, bp = n(b).prev;
+        n(a).next = b;
+        n(b).prev = a;
+        n(a2).next = an;
+        n(an).prev = a2;
+        n(b2).next = a2;
+        n(a2).prev = b2;
+        n(bp).next = b2;
+        n(b2).prev = bp;
+        return b2;
+    }
+    int filter_points(int start, int end = -1) {
+        if (start < 0) return start;
+        if (end < 0) end = start;
+        int p = start;
+        bool again;
+        do {
+            again = false;
+            if (!n(p).steiner && (equals(p, n(p).next) || area(n(p).prev, p, n(p).next) == 0.0)) {
+                remove_node(p);
+                p = end = n(p).prev;
+                if (p == n(p).next) break;
+                again = true;
+            } else {
+                p = n(p).next;
+            }
+        } while (again || p != end);
+        return end;
+    }
+    int linked_list(const std::vector<double>& px, const std::vector<double>& py, const std::vector<uint32_t>& ring, bool clockwise) {
+        double sum = 0.0;
+        for (size_t i = 0, j = ring.size() - 1; i < ring.size(); j = i++) {
+            sum += (px[ring[j]] - px[ring[i]]) * (py[ring[i]] + py[ring[j]]);
+        }
+        int last = -1;
+        if (clockwise == (sum > 0.0)) {
+            for (size_t i = 0; i < ring.size(); ++i) last = insert_node(ring[i], px[ring[i]], py[ring[i]], last);
+        } else {
+            for (size_t i = ring.size(); i-- > 0;) last = insert_node(ring[i], px[ring[i]], py[ring[i]], last);
+        }
+        if (last >= 0 && equals(last, n(last).next)) {
+            remove_node(last);
+            last = n(last).next;
+        }
+        return last;
+    }
+    bool sector_contains_sector(int m, int p) {
+        return area(n(m).prev, m, n(p).prev) < 0.0 && area(n(p).next, m, n(m).next) < 0.0;
+    }
+    int find_hole_bridge(int hole, int outer) {
+        int p = outer;
+        const double hx = n(hole).x, hy = n(hole).y;
+        double qx = -std::numeric_limits<double>::infinity();
+        int m = -1;
+        do {
+            const int pn = n(p).next;
+            if (hy <= n(p).y && hy >= n(pn).y && n(pn).y != n(p).y) {
+                const double x = n(p).x + (hy - n(p).y) * (n(pn).x - n(p).x) / (n(pn).y - n(p).y);
+                if (x <= hx && x > qx) {
+                    qx = x;
+                    m = (n(p).x < n(pn).x) ? p : pn;
+                    if (x == hx) return m; // hole touches the outer segment
+                }
+            }
+            p = pn;
+        } while (p != outer);
+        if (m < 0) return -1;
+        const int stop = m;
+        const double mx = n(m).x, my = n(m).y;
+        double tan_min = std::numeric_limits<double>::infinity();
+        p = m;
+        do {
+            if (hx >= n(p).x && n(p).x >= mx && hx != n(p).x &&
+                point_in_triangle(hy < my ? hx : qx, hy, mx, my, hy < my ? qx : hx, hy, n(p).x, n(p).y)) {
+                const double tn = std::fabs(hy - n(p).y) / (hx - n(p).x);
+                if (locally_inside(p, hole) &&
+                    (tn < tan_min || (tn == tan_min && (n(p).x > n(m).x || (n(p).x == n(m).x && sector_contains_sector(m, p)))))) {
+                    m = p;
+                    tan_min = tn;
+                }
+            }
+            p = n(p).next;
+        } while (p != stop);
+        return m;
+    }
+    bool is_ear(int ear) {
+        const int a = n(ear).prev, b = ear, c = n(ear).next;
+        if (area(a, b, c) >= 0.0) return false; // reflex
+        const double ax = n(a).x, bx = n(b).x, cx = n(c).x, ay = n(a).y, by = n(b).y, cy = n(c).y;
+        const double x0 = std::min({ax, bx, cx}), y0 = std::min({ay, by, cy});
+        const double x1 = std::max({ax, bx, cx}), y1 = std::max({ay, by, cy});
+        int p = n(c).next;
+        while (p != a) {
+            if (n(p).x >= x0 && n(p).x <= x1 && n(p).y >= y0 && n(p).y <= y1 &&
+                !(n(p).x == ax && n(p).y == ay) &&
+                point_in_triangle(ax, ay, bx, by, cx, cy, n(p).x, n(p).y) &&
+                area(n(p).prev, p, n(p).next) >= 0.0) {
+                return false;
+            }
+            p = n(p).next;
+        }
+        return true;
+    }
+    void emit(int a, int b, int c) {
+        tris->push_back(n(a).i);
+        tris->push_back(n(b).i);
+        tris->push_back(n(c).i);
+    }
+    int cure_local_intersections(int start) {
+        int p = start;
+        do {
+            const int a = n(p).prev, b = n(n(p).next).next;
+            if (!equals(a, b) && intersects(a, p, n(p).next, b) && locally_inside(a, b) && locally_inside(b, a)) {
+                emit(a, p, b);
+                remove_node(p);
+                remove_node(n(p).next);
+                p = start = b;
+            }
+            p = n(p).next;
+        } while (p != start);
+        return filter_points(p);
+    }
+    void split_earcut(int start) {
+        int a = start;
+        do {
+            int b = n(n(a).next).next;
+            while (b != n(a).prev) {
+                if (n(a).i != n(b).i && is_valid_diagonal(a, b)) {
+                    int c = split_polygon(a, b);
+                    a = filter_points(a, n(a).next);
+                    c = filter_points(c, n(c).next);
+                    earcut_linked(a, 0);
+                    earcut_linked(c, 0);
+                    return;
+                }
+                b = n(b).next;
+            }
+            a = n(a).next;
+        } while (a != start);
+    }
+    void earcut_linked(int ear, int pass) {
+        if (ear < 0 || ++guard > 64) return;
+        int stop = ear;
+        while (n(ear).prev != n(ear).next) {
+            const int prev = n(ear).prev, next = n(ear).next;
+            if (is_ear(ear)) {
+                emit(prev, ear, next);
+                remove_node(ear);
+                ear = n(next).next;
+                stop = n(next).next;
+                continue;
+            }
+            ear = next;
+            if (ear == stop) {
+                if (pass == 0) {
+                    earcut_linked(filter_points(ear), 1);
+                } else if (pass == 1) {
+                    earcut_linked(cure_local_intersections(filter_points(ear)), 2);
+                } else {
+                    split_earcut(ear);
+                }
+                break;
+            }
+        }
+    }
+};
+
+// rings[0] is the outer ring, the rest are holes; any winding. Emits indices into px/py.
+inline bool earcut_rings(
+    const std::vector<double>& px,
+    const std::vector<double>& py,
+    const std::vector<std::vector<uint32_t>>& rings,
+    std::vector<uint32_t>& out_tris
+) {
+    EarcutState st;
+    size_t total = 0;
+    for (const auto& r : rings) total += r.size();
+    st.nodes.reserve(total + 4 * rings.size() + 64);
+    st.tris = &out_tris;
+    out_tris.reserve(3 * (total + 2 * rings.size()));
+    int outer = st.linked_list(px, py, rings[0], true);
+    if (outer < 0 || st.n(outer).next == st.n(outer).prev) return false;
+    if (rings.size() > 1) {
+        std::vector<int> queue;
+        queue.reserve(rings.size() - 1);
+        for (size_t ri = 1; ri < rings.size(); ++ri) {
+            const int list = st.linked_list(px, py, rings[ri], false);
+            if (list < 0) return false;
+            if (list == st.n(list).next) st.n(list).steiner = true;
+            int p = list, leftmost = list;
+            do {
+                if (st.n(p).x < st.n(leftmost).x || (st.n(p).x == st.n(leftmost).x && st.n(p).y < st.n(leftmost).y)) leftmost = p;
+                p = st.n(p).next;
+            } while (p != list);
+            queue.push_back(leftmost);
+        }
+        std::sort(queue.begin(), queue.end(), [&](int a, int b) { return st.n(a).x < st.n(b).x; });
+        for (int hole : queue) {
+            const int bridge = st.find_hole_bridge(hole, outer);
+            if (bridge < 0) return false;
+            const int bridge_rev = st.split_polygon(bridge, hole);
+            st.filter_points(bridge_rev, st.n(bridge_rev).next);
+            outer = st.filter_points(bridge, st.n(bridge).next);
+        }
+    }
+    st.earcut_linked(outer, 0);
+    return !out_tris.empty();
+}
+
+// Appends a triangle mesh for one planar face to body.mesh_verts / body.mesh_indices.
+// Returns false (and appends nothing) when the loops cannot be triangulated cleanly.
+inline bool triangulate_planar_face(
+    CachedBodyData& body,
+    const BRP0_Face& f,
+    uint32_t face_id,
+    uint32_t loop_start,
+    uint32_t loop_count
+) {
+    double n[3], u[3], v[3];
+    if (!planar_face_frame(f, n, u, v)) return false;
+    const uint32_t loop_end = loop_start + loop_count;
+    if (loop_count == 0 || loop_end > body.loops.size()) return false;
+
+    std::vector<double> px, py;               // 2D points of every ring
+    std::vector<std::vector<uint32_t>> rings; // rings[0] = outer after reordering
+    std::vector<double> xyz;
+    int outer_ring = -1;
+    for (uint32_t li = loop_start; li < loop_end; ++li) {
+        const BRP0_Loop& lp = body.loops[li];
+        if (static_cast<size_t>(lp.coedge_start) + lp.coedge_count > body.coedges.size()) return false;
+        xyz.clear();
+        for (uint32_t ci = lp.coedge_start; ci < lp.coedge_start + lp.coedge_count; ++ci) {
+            const BRP0_CoEdge& ce = body.coedges[ci];
+            if (ce.edge_id >= body.edges.size()) return false;
+            if (!append_coedge_points_3d(body, body.edges[ce.edge_id], ce.is_opposed_to_edge != 0, xyz)) return false;
+        }
+        std::vector<uint32_t> ring;
+        for (size_t i = 0; i + 2 < xyz.size(); i += 3) {
+            const double dx = xyz[i + 0] - f.origin[0];
+            const double dy = xyz[i + 1] - f.origin[1];
+            const double dz = xyz[i + 2] - f.origin[2];
+            const double x = dx * u[0] + dy * u[1] + dz * u[2];
+            const double y = dx * v[0] + dy * v[1] + dz * v[2];
+            if (!ring.empty() && std::fabs(px[ring.back()] - x) < 1e-7 && std::fabs(py[ring.back()] - y) < 1e-7) continue;
+            ring.push_back(static_cast<uint32_t>(px.size()));
+            px.push_back(x);
+            py.push_back(y);
+        }
+        while (ring.size() > 1 &&
+               std::fabs(px[ring.front()] - px[ring.back()]) < 1e-7 &&
+               std::fabs(py[ring.front()] - py[ring.back()]) < 1e-7) {
+            ring.pop_back();
+        }
+        if (ring.size() < 3) return false;
+        if (lp.is_outer) {
+            if (outer_ring >= 0) return false;
+            outer_ring = static_cast<int>(rings.size());
+        }
+        rings.push_back(std::move(ring));
+    }
+    if (outer_ring < 0) return false;
+    if (outer_ring != 0) std::swap(rings[0], rings[static_cast<size_t>(outer_ring)]);
+
+    auto cross = [&](uint32_t a, uint32_t b, uint32_t c) {
+        return (px[b] - px[a]) * (py[c] - py[a]) - (py[b] - py[a]) * (px[c] - px[a]);
+    };
+
+    // Outer ring CCW, holes CW; net polygon area for validation
+    double poly_area = 0.0;
+    for (size_t ri = 0; ri < rings.size(); ++ri) {
+        std::vector<uint32_t>& r = rings[ri];
+        double a = 0.0;
+        for (size_t i = 0, j = r.size() - 1; i < r.size(); j = i++) {
+            a += px[r[j]] * py[r[i]] - px[r[i]] * py[r[j]];
+        }
+        a *= 0.5;
+        if ((a > 0.0) != (ri == 0)) {
+            std::reverse(r.begin(), r.end());
+            a = -a;
+        }
+        poly_area += a;
+    }
+    if (!(poly_area > 1e-9)) return false;
+
+    // Triangulate the outer ring with its holes (earcut port below)
+    std::vector<uint32_t> tris;
+    if (!earcut_rings(px, py, rings, tris)) return false;
+
+    // Make every triangle CCW about the face normal, then require exact coverage of the polygon area:
+    // overlapping or missing triangles change the sum, so any bad triangulation falls back to Fusion.
+    double tri_area = 0.0;
+    for (size_t t = 0; t + 2 < tris.size(); t += 3) {
+        double a2 = cross(tris[t], tris[t + 1], tris[t + 2]);
+        if (a2 < 0.0) {
+            std::swap(tris[t + 1], tris[t + 2]);
+            a2 = -a2;
+        }
+        tri_area += 0.5 * a2;
+    }
+    if (tris.empty() || std::fabs(tri_area - poly_area) > 1e-6 * std::max(1.0, poly_area)) return false;
+
+    const uint32_t base = static_cast<uint32_t>(body.mesh_verts.size());
+    body.mesh_verts.reserve(body.mesh_verts.size() + px.size());
+    for (size_t i = 0; i < px.size(); ++i) {
+        BRP0_Mesh_Vertex mv{};
+        mv.pos[0] = static_cast<float>(f.origin[0] + px[i] * u[0] + py[i] * v[0]);
+        mv.pos[1] = static_cast<float>(f.origin[1] + px[i] * u[1] + py[i] * v[1]);
+        mv.pos[2] = static_cast<float>(f.origin[2] + px[i] * u[2] + py[i] * v[2]);
+        mv.normal[0] = static_cast<float>(n[0]);
+        mv.normal[1] = static_cast<float>(n[1]);
+        mv.normal[2] = static_cast<float>(n[2]);
+        mv.face_id = face_id;
+        mv.body_id = 0;
+        body.mesh_verts.push_back(mv);
+    }
+    body.mesh_indices.reserve(body.mesh_indices.size() + tris.size());
+    for (uint32_t idx : tris) body.mesh_indices.push_back(base + idx);
+    return true;
 }
 
 // --- Core Disjoint-Slice Transform Kernel (Supports Proper + Mirrored Rigid Transforms) ---
