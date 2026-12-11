@@ -95,6 +95,39 @@ std::unique_ptr<brp0::ParallelPool> g_pool;
 std::thread g_cache_save_thread;
 int g_matrix_layout = -1; // -1 = untested, 1 = row-major, 2 = col-major, 0 = fallback
 
+using xclock = std::chrono::steady_clock;
+
+inline double ms_since(xclock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(xclock::now() - t0).count();
+}
+
+// Per-export breakdown of extract_brep_body_cached. Fusion API calls run on the main thread only,
+// so a single global reset at the start of each export is enough.
+struct ExtractProfile {
+    double body_ms[3] = {0.0, 0.0, 0.0}; // indexed by MeshExtractPolicy: surface, flat, display
+    size_t bodies[3] = {0, 0, 0};
+    double face_geom_ms = 0.0;           // face->geometry(), surface type, plane/cylinder data
+    double loops_ms = 0.0;               // loops + coedges, includes edge_ms
+    double edge_ms = 0.0;                // serialize_edge_to_cache (edge curve geometry)
+    double mesh_fetch_ms = 0.0;          // meshManager()->displayMeshes() + LOD pick
+    double mesh_read_ms = 0.0;           // node/normal/index arrays + conversion
+    double area_ms = 0.0;                // all area work, includes area_api_ms
+    double area_api_ms = 0.0;            // face->area() fallback
+    double bbox_ms = 0.0;
+    double disk_load_ms = 0.0;
+    size_t disk_entries = 0;
+    size_t faces = 0;
+    size_t planar_faces = 0;
+    size_t coedges = 0;
+    size_t edges = 0;
+    size_t meshes = 0;
+    size_t mesh_verts = 0;
+    size_t area_api_calls = 0;
+    size_t miss_absent = 0;              // component not in cache
+    size_t miss_stale = 0;               // component cached but revision IDs changed
+};
+ExtractProfile g_xprof;
+
 void ensure_runtime_initialized() {
     if (!g_pool) {
         g_pool = std::make_unique<brp0::ParallelPool>();
@@ -103,7 +136,10 @@ void ensure_runtime_initialized() {
         g_disk_cache_loaded = true;
         const std::string cpath = brp0::get_default_cache_path();
         if (!cpath.empty()) {
+            const auto t_load0 = xclock::now();
             brp0::load_component_cache_file(cpath, g_comp_cache);
+            g_xprof.disk_load_ms = ms_since(t_load0);
+            g_xprof.disk_entries = g_comp_cache.size();
         }
     }
 }
@@ -428,6 +464,7 @@ brp0::CachedBodyData extract_brep_body_cached(
     MeshExtractPolicy mesh_policy,
     bool use_evaluator_for_planar
 ) {
+    const auto t_body0 = xclock::now();
     brp0::CachedBodyData data;
     data.body_name = body->name();
     data.revision_id = body->revisionId();
@@ -449,6 +486,8 @@ brp0::CachedBodyData extract_brep_body_cached(
     for (size_t fi = 0; fi < face_count; ++fi) {
         Ptr<BRepFace> face = faces->item(fi);
         if (!face) continue;
+        ++g_xprof.faces;
+        const auto t_geom0 = xclock::now();
 
         const uint32_t local_face_id = static_cast<uint32_t>(data.faces.size());
         Ptr<Surface> geom = face->geometry();
@@ -507,6 +546,10 @@ brp0::CachedBodyData extract_brep_body_cached(
             }
         }
 
+        g_xprof.face_geom_ms += ms_since(t_geom0);
+        if (surf_type == brp0::SURFACE_PLANE) ++g_xprof.planar_faces;
+        const auto t_loops0 = xclock::now();
+
         const uint32_t loop_start = static_cast<uint32_t>(data.loops.size());
         Ptr<BRepLoops> loops = face->loops();
         const size_t loop_cnt = loops ? loops->count() : 0;
@@ -531,7 +574,10 @@ brp0::CachedBodyData extract_brep_body_cached(
                 if (it != edge_id_map.end()) {
                     eid = it->second;
                 } else {
+                    const auto t_edge0 = xclock::now();
                     eid = serialize_edge_to_cache(data, edge);
+                    g_xprof.edge_ms += ms_since(t_edge0);
+                    ++g_xprof.edges;
                     edge_id_map.emplace(tid, eid);
                 }
 
@@ -540,6 +586,7 @@ brp0::CachedBodyData extract_brep_body_cached(
                 ce.loop_id = local_loop_id;
                 ce.is_opposed_to_edge = coedge->isOpposedToEdge() ? 1u : 0u;
                 data.coedges.push_back(ce);
+                ++g_xprof.coedges;
             }
 
             brp0::BRP0_Loop lp{};
@@ -550,9 +597,14 @@ brp0::CachedBodyData extract_brep_body_cached(
             data.loops.push_back(lp);
         }
 
+        g_xprof.loops_ms += ms_since(t_loops0);
+
         const uint32_t mesh_idx_start = static_cast<uint32_t>(data.mesh_indices.size());
+        const auto t_mesh0 = xclock::now();
         Ptr<TriangleMesh> mesh = select_face_mesh(face, surf_type, mesh_policy);
+        g_xprof.mesh_fetch_ms += ms_since(t_mesh0);
         if (mesh) {
+            const auto t_read0 = xclock::now();
             const std::vector<float> coords = mesh->nodeCoordinatesAsFloat();
             const std::vector<float> normals = mesh->normalVectorsAsFloat();
             const std::vector<int> indices = mesh->nodeIndices();
@@ -582,6 +634,9 @@ brp0::CachedBodyData extract_brep_body_cached(
             for (int idx : indices) {
                 data.mesh_indices.push_back(base_vert + static_cast<uint32_t>(idx));
             }
+            g_xprof.mesh_read_ms += ms_since(t_read0);
+            ++g_xprof.meshes;
+            g_xprof.mesh_verts += vert_count;
         }
 
         f.loop_start = loop_start;
@@ -590,6 +645,7 @@ brp0::CachedBodyData extract_brep_body_cached(
         f.mesh_index_count = static_cast<uint32_t>(data.mesh_indices.size()) - mesh_idx_start;
 
         // Compute face area locally to avoid Fusion ASM face->area() integration overhead
+        const auto t_area0 = xclock::now();
         if (surf_type == brp0::SURFACE_PLANE) {
             f.area = brp0::compute_planar_face_area_mm2(data, f, f.loop_start, f.loop_count);
             if (f.area <= 1e-12 && f.mesh_index_count > 0) {
@@ -604,17 +660,27 @@ brp0::CachedBodyData extract_brep_body_cached(
                 data.mesh_indices.data() + f.mesh_index_start, f.mesh_index_count
             );
         } else {
+            const auto t_api0 = xclock::now();
             f.area = face->area() * brp0::CM2_TO_MM2;
+            g_xprof.area_api_ms += ms_since(t_api0);
+            ++g_xprof.area_api_calls;
         }
+        g_xprof.area_ms += ms_since(t_area0);
         data.faces.push_back(f);
     }
 
+    const auto t_bb0 = xclock::now();
     Ptr<BoundingBox3D> bb = body->boundingBox();
     if (bb) {
         pt_to_mm(bb->minPoint(), data.bbox_min);
         pt_to_mm(bb->maxPoint(), data.bbox_max);
     }
+    g_xprof.bbox_ms += ms_since(t_bb0);
     data.valid = true;
+
+    const size_t pi = static_cast<size_t>(mesh_policy);
+    g_xprof.body_ms[pi] += ms_since(t_body0);
+    ++g_xprof.bodies[pi];
     return data;
 }
 
@@ -928,7 +994,9 @@ const brp0::CachedComponentData* ensure_component_cached(
     const std::string flat_rev = (is_sm && cc.nat_flat) ? cc.nat_flat->revisionId() : std::string{};
 
     auto it = g_comp_cache.find(cc.token);
-    if (it != g_comp_cache.end()) {
+    if (it == g_comp_cache.end()) {
+        ++g_xprof.miss_absent;
+    } else {
         const brp0::CachedComponentData& e = it->second;
         bool match = (e.comp_revision_id == comp_rev) &&
                      (e.is_sheet_metal == is_sm) &&
@@ -948,6 +1016,7 @@ const brp0::CachedComponentData* ensure_component_cached(
             ++timings.cache_hits;
             return &it->second;
         }
+        ++g_xprof.miss_stale;
     }
 
     const auto te0 = clock::now();
@@ -978,6 +1047,7 @@ const brp0::CachedComponentData* ensure_component_cached(
 
 std::vector<uint8_t> serialize_design_to_brp0(const Ptr<Design>& design, ExportTimings& timings) {
     using clock = std::chrono::steady_clock;
+    g_xprof = ExtractProfile{};
     ensure_runtime_initialized();
     timings.threads = g_pool ? g_pool->thread_count() : 1;
 
@@ -1189,6 +1259,39 @@ std::vector<uint8_t> serialize_design_to_brp0(const Ptr<Design>& design, ExportT
     return payload;
 }
 
+std::string format_extract_profile() {
+    const ExtractProfile& p = g_xprof;
+    const double total = p.body_ms[0] + p.body_ms[1] + p.body_ms[2];
+    const double accounted = p.face_geom_ms + p.loops_ms + p.mesh_fetch_ms + p.mesh_read_ms + p.area_ms + p.bbox_ms;
+    char buf[1024];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "[Ply-Pilot C++] Extract profile: total=%.1f ms (display=%.1f/%zu bodies, flat=%.1f/%zu, surface=%.1f/%zu) | "
+        "face_geom=%.1f loops=%.1f edges=%.1f mesh_fetch=%.1f mesh_read=%.1f area_local=%.1f "
+        "area_api=%.1f/%zu calls bbox=%.1f other=%.1f | "
+        "faces=%zu (planar=%zu) coedges=%zu edges=%zu meshes=%zu verts=%zu | "
+        "miss: %zu absent/%zu stale, disk_cache=%zu entries loaded in %.1f ms",
+        total,
+        p.body_ms[2], p.bodies[2],
+        p.body_ms[1], p.bodies[1],
+        p.body_ms[0], p.bodies[0],
+        p.face_geom_ms,
+        p.loops_ms - p.edge_ms,
+        p.edge_ms,
+        p.mesh_fetch_ms,
+        p.mesh_read_ms,
+        p.area_ms - p.area_api_ms,
+        p.area_api_ms, p.area_api_calls,
+        p.bbox_ms,
+        total - accounted,
+        p.faces, p.planar_faces, p.coedges, p.edges, p.meshes, p.mesh_verts,
+        p.miss_absent, p.miss_stale,
+        p.disk_entries, p.disk_load_ms
+    );
+    return std::string(buf);
+}
+
 class SendExecuteHandler : public CommandEventHandler {
   public:
     void notify(const Ptr<CommandEventArgs>& eventArgs) override {
@@ -1249,6 +1352,7 @@ class SendExecuteHandler : public CommandEventHandler {
                 post.response_body.c_str()
             );
             Application::log(msg, InfoLogLevel, ConsoleLogType);
+            Application::log(format_extract_profile(), InfoLogLevel, ConsoleLogType);
         } catch (const std::runtime_error& rerr) {
             g_ui->messageBox(rerr.what(), CMD_NAME + " - Export Blocked");
         } catch (const std::exception& ex) {
@@ -1335,6 +1439,7 @@ class ExportFileExecuteHandler : public CommandEventHandler {
                 out_path.c_str()
             );
             Application::log(msg, InfoLogLevel, ConsoleLogType);
+            Application::log(format_extract_profile(), InfoLogLevel, ConsoleLogType);
             g_ui->messageBox(
                 "Exported '" + design_name + "' (" + std::to_string(payload.size()) + " bytes) to:\n" + out_path,
                 EXPORT_FILE_CMD_NAME
