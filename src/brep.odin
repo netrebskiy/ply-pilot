@@ -4482,6 +4482,14 @@ jacobi_sym3_eigenvalues_desc :: proc(m_in: [3][3]f64) -> [3]f64 {
 	return ev
 }
 
+// Planar face areas are exact: the exporter integrates them from the analytic loops. Curved face areas
+// are summed from Fusion's display mesh, whose resolution changes between exports of unchanged geometry,
+// so geometry comparisons leave them out. Curved faces are still compared through their analytic edges
+// and loops, which change whenever the surface itself does.
+face_exact_area :: proc(f: BRP0_Face) -> f64 {
+	return Surface_Type(f.surface_type) == .Plane ? f.area : 0.0
+}
+
 brep_body_extract_invariants :: proc(model: ^BRP0_Model, body_idx: int, allocator := context.temp_allocator) -> Body_Invariant_Sig {
 	if body_idx < 0 || body_idx >= len(model.bodies) {
 		return {}
@@ -4498,7 +4506,7 @@ brep_body_extract_invariants :: proc(model: ^BRP0_Model, body_idx: int, allocato
 		f := model.faces[fi]
 		st := min(int(f.surface_type), 6)
 		sig.surf_counts[st] += 1
-		sig.total_area += f.area
+		sig.total_area += face_exact_area(f)
 		sig.loop_count += f.loop_count
 		loop_total += int(f.loop_count)
 		for li in f.loop_start ..< f.loop_start + f.loop_count {
@@ -4664,7 +4672,7 @@ brep_body_extract_invariants :: proc(model: ^BRP0_Model, body_idx: int, allocato
 			surface_type      = f.surface_type,
 			loop_count        = f.loop_count,
 			coedge_count      = f_coedges,
-			area              = f.area,
+			area              = face_exact_area(f),
 			signed_plane_dist = signed_d,
 			centroid_dist     = length64(fc - sig.centroid),
 		}
