@@ -11764,6 +11764,41 @@ test_rigid_invariant_diff_move_rotate_vs_geometry :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_diff_ignores_curved_face_mesh_area :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+
+	base_raw := test_build_single_comp_plate("tok:plate", "TestPlate", 140.0, 90.0, 18.0, 14.0, {0, 0}, 1, alloc); defer delete(base_raw, alloc)
+
+	// Same B-rep re-sent with a different Fusion display-mesh resolution: curved face areas (summed from
+	// the mesh by the exporter) shift by a few percent while every analytic edge and loop is identical.
+	remesh_raw := slice.clone(base_raw, alloc); defer delete(remesh_raw, alloc)
+	m, lerr := brep_load_from_bytes(remesh_raw)
+	testing.expect(t, lerr == .None, "load remeshed copy")
+	curved := 0
+	for &f in m.faces {
+		if Surface_Type(f.surface_type) != .Plane {
+			f.area *= 1.03
+			curved += 1
+		}
+	}
+	testing.expect(t, curved > 0, "sample plate has curved faces")
+
+	s_base, e1 := snapshot_create_from_bytes(base_raw, 1, "base", nil, alloc); testing.expect(t, e1 == .None, "base snap"); defer snapshot_destroy(s_base, alloc)
+	s_remesh, e2 := snapshot_create_from_bytes(remesh_raw, 2, "remesh", nil, alloc); testing.expect(t, e2 == .None, "remesh snap"); defer snapshot_destroy(s_remesh, alloc)
+
+	d := diff_compute(s_base, s_remesh, nil, alloc); defer diff_destroy(&d)
+	testing.expect(t, !d.active && len(d.changes) == 0, "re-meshed curved faces on unchanged geometry produce zero diff")
+}
+
+@(test)
 test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
