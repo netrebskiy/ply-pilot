@@ -1,4 +1,4 @@
-This repository is a native, handmade Windows CAD B-rep topology viewer and exact 2D vector exporter written in **Odin** (with a companion **Fusion 360 Python exporter**).
+This repository is a native, handmade Windows CAD B-rep topology viewer and exact 2D vector exporter written in **Odin** (with a companion native **C++17 Fusion 360 add-in exporter**).
 
 You are operating as a systems programmer. Complexity is a bug. Every abstraction must pay rent in measurable simplicity, performance, or reliability.
 
@@ -41,7 +41,8 @@ repo/
 ├── AGENTS.md
 ├── build.bat                   # Single build + vet + test + headless verify entry point
 ├── ext/                        # Vendored third-party libs ONLY (-collection:ext=./ext)
-├── fusion_exporter/            # Companion Fusion 360 Python add-in (.brp0 exporter)
+├── assets/                     # app.rc, icon resources
+├── fusion_exporter/            # Companion native C++17 Fusion 360 add-in (.brp0 exporter) + C++ unit tests
 ├── src/                        # Single package: `package main`
 │   ├── main.odin               # Entry point, CLI vs GUI dispatch, App_State, commands
 │   ├── base.odin               # Arenas, math helpers, hashing, profiling, logging
@@ -148,9 +149,9 @@ repo/
 
   * Compute exact arc cardinal extrema for SVG `viewBox` bounding boxes.
 
-* **Fusion 360 Python Add-In (`fusion_exporter/`):**
+* **Fusion 360 C++ Add-In (`fusion_exporter/`):**
 
-  * Strictly use verified definitions from the official Autodesk Fusion API reference manual (`adsk.core`, `adsk.fusion`). Never invent or guess command IDs, class properties, or method signatures.
+  * Strictly use verified definitions from the official Autodesk Fusion C++ API reference manual (`adsk::core`, `adsk::fusion`). Never invent or guess command IDs, class properties, or method signatures.
 
 ## 7. Everything-Is-a-Command & Headless Verification Harness
 
@@ -176,16 +177,39 @@ Every user-facing mutation or export action MUST exist as a variant in the `Comm
 
 ### Build & Verification Commands (Windows)
 
-Run from the repository root via `build.bat`:
+Run `build.bat` from the repository root. It stops at the first failing step:
 
-1. **Strict Debug Build (preserves PDBs for RAD Debugger `raddbg`):**
-   `odin build src -out:build\app.exe -collection:ext=./ext -debug -vet -strict-style`
+0. **Resource Compile** (`rc.exe` from PATH or the Windows 10 SDK):
+   `rc /nologo /fo build\app.res assets\app.rc`
 
-2. **Unit Tests (with leak detection):**
+1. **Strict Debug Build** (GUI subsystem, preserves PDBs for RAD Debugger `raddbg`):
+   `odin build src -out:build\app.exe -resource:build\app.res -collection:ext=./ext -subsystem:windows -debug -vet -strict-style`
+
+2. **Unit Tests** (with leak detection):
    `odin test src -collection:ext=./ext -vet`
 
-3. **Headless Command & Visual Verification:**
-   `build\app.exe --headless tests\scripts\smoke.cmd --dump-state build\state.json --out-dir build\out`
+3–11. **Headless Command & Visual Verification**, one run per script:
+   `build\app.exe --headless tests\scripts\<script>.cmd --dump-state build\<state>.json --out-dir build\out`
+
+   | Step | Script | State dump |
+   | --- | --- | --- |
+   | 3 | `smoke.cmd` | `build\state.json` |
+   | 4 | `workflow_diff.cmd` | `build\state_diff.json` |
+   | 5 | `vector_space.cmd` | `build\state_vector.json` |
+   | 6 | `vector_align_pattern.cmd` | `build\state_align_pattern.json` |
+   | 7 | `fusion_import.cmd` | `build\state_fusion.json` |
+   | 8 | `layflat_valid.cmd` | `build\state_layflat_valid.json` |
+   | 9 | `save_undo.cmd` | `build\state_save_undo.json` |
+   | 10 | `diff_resolve_views.cmd` | `build\state_diff_resolve.json` |
+   | 11 | `versioning.cmd` | `build\state_versioning.json` |
+
+12. **Native C++ Fusion 360 Add-In** (`fusion_exporter\build_addin.bat`, MSVC via `vswhere`/`vcvars64`):
+    * Builds and runs the BRP0 C++17 unit tests: `cl /std:c++17 /W3 /WX ... test_brp0.cpp` -> `build\test_brp0.exe`.
+    * Builds `fusion_exporter\PlyPilotExporter.dll` against the Fusion C++ SDK in `%APPDATA%\Autodesk\Autodesk Fusion 360\API\CPP`. Skipped with a warning when the SDK is not installed.
+
+When adding a new `tests/scripts/*.cmd` script, add a matching step to `build.bat` and to the table above.
+
+All output goes to `build/`, which is git-ignored. Never commit build artifacts. Golden inputs in `tests/golden/` are tracked.
 
 ### Agent Execution Checklist (Do Not Skip)
 
