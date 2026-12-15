@@ -424,7 +424,7 @@ win32_wndproc :: proc "system" (
 
 	case windows.WM_KEYUP, windows.WM_SYSKEYUP:
 		vk := u32(wparam)
-		if vk == windows.VK_CONTROL || vk == windows.VK_SHIFT || vk == windows.VK_MENU || vk == 'W' || vk == 'A' || vk == 'E' {
+		if vk == windows.VK_CONTROL || vk == windows.VK_SHIFT || vk == windows.VK_MENU || vk == 'W' || vk == 'A' || vk == 'E' || vk == 'R' {
 			win.needs_redraw = true
 		}
 		// Swallow Alt key-up so Windows does not activate the invisible system menu focus trap
@@ -487,6 +487,7 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 		w_held          = (u16(windows.GetKeyState('W')) & 0x8000) != 0,
 		a_held          = (u16(windows.GetKeyState('A')) & 0x8000) != 0,
 		e_held          = (u16(windows.GetKeyState('E')) & 0x8000) != 0,
+		r_held          = (u16(windows.GetKeyState('R')) & 0x8000) != 0,
 		keys            = win.keys,
 		key_count       = win.key_count,
 		viewport_w      = f32(win.width),
@@ -615,12 +616,15 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 
 	win.app = &app
 
-	// Present Frame 1 immediately (empty panes + cycling loading bar), then load initial model/project
+	// Present Frame 1 immediately (empty panes), then load CLI project or latest valid project
 	win32_pump_frame(&win)
+	startup_last_path := ""
+	defer if len(startup_last_path) > 0 { delete(startup_last_path, app.allocator) }
 	if len(initial_project_path) > 0 {
 		app_push_command(&app, Cmd_Load_Project{path = initial_project_path})
-	} else {
-		app_push_command(&app, Cmd_Load_Sample{name = "cabinet_v1"})
+	} else if last_path, ok_last := app_load_last_project_path(app.allocator); ok_last {
+		startup_last_path = last_path
+		app_push_command(&app, Cmd_Load_Project{path = startup_last_path})
 	}
 
 	// Idle-friendly main loop: 0.0% idle CPU via WaitMessage()

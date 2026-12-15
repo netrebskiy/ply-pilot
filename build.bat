@@ -15,14 +15,14 @@ if "%RC_EXE%"=="" (
     echo RESOURCE COMPILER ^(rc.exe^) NOT FOUND.
     exit /b 1
 )
-"%RC_EXE%" /nologo /fo build\app.res assets\app.rc
+"%RC_EXE%" /nologo /fo build\PlyPilot.res assets\PlyPilot.rc
 if errorlevel 1 (
     echo RESOURCE COMPILE FAILED.
     exit /b 1
 )
 
 echo [1/12] Strict Debug Build (-subsystem:windows -vet -strict-style)...
-odin build src -out:build\app.exe -resource:build\app.res -collection:ext=./ext -subsystem:windows -debug -vet -strict-style
+odin build src -out:build\PlyPilot.exe -resource:build\PlyPilot.res -collection:ext=./ext -subsystem:windows -debug -vet -strict-style
 if errorlevel 1 (
     echo BUILD FAILED.
     exit /b 1
@@ -36,63 +36,63 @@ if errorlevel 1 (
 )
 
 echo [3/12] Running Headless Smoke Verification (smoke.cmd)...
-build\app.exe --headless tests\scripts\smoke.cmd --dump-state build\state.json --out-dir build\out
+build\PlyPilot.exe --headless tests\scripts\smoke.cmd --dump-state build\state.json --out-dir build\out
 if errorlevel 1 (
     echo HEADLESS SMOKE VERIFICATION FAILED.
     exit /b 1
 )
 
 echo [4/12] Running Headless 4-Pane and Git-Diff Verification (workflow_diff.cmd)...
-build\app.exe --headless tests\scripts\workflow_diff.cmd --dump-state build\state_diff.json --out-dir build\out
+build\PlyPilot.exe --headless tests\scripts\workflow_diff.cmd --dump-state build\state_diff.json --out-dir build\out
 if errorlevel 1 (
     echo HEADLESS WORKFLOW_DIFF VERIFICATION FAILED.
     exit /b 1
 )
 
 echo [5/12] Running Vector Space v2 Verification (vector_space.cmd)...
-build\app.exe --headless tests\scripts\vector_space.cmd --dump-state build\state_vector.json --out-dir build\out
+build\PlyPilot.exe --headless tests\scripts\vector_space.cmd --dump-state build\state_vector.json --out-dir build\out
 if errorlevel 1 (
     echo HEADLESS VECTOR_SPACE VERIFICATION FAILED.
     exit /b 1
 )
 
 echo [6/12] Running Vector Space Align and Pattern Verification (vector_align_pattern.cmd)...
-build\app.exe --headless tests\scripts\vector_align_pattern.cmd --dump-state build\state_align_pattern.json --out-dir build\out
+build\PlyPilot.exe --headless tests\scripts\vector_align_pattern.cmd --dump-state build\state_align_pattern.json --out-dir build\out
 if errorlevel 1 (
     echo HEADLESS VECTOR_ALIGN_PATTERN VERIFICATION FAILED.
     exit /b 1
 )
 
 echo [7/12] Running Fusion Component Import and Layer Verification (fusion_import.cmd)...
-build\app.exe --headless tests\scripts\fusion_import.cmd --dump-state build\state_fusion.json --out-dir build\out
+build\PlyPilot.exe --headless tests\scripts\fusion_import.cmd --dump-state build\state_fusion.json --out-dir build\out
 if errorlevel 1 (
     echo HEADLESS FUSION_IMPORT VERIFICATION FAILED.
     exit /b 1
 )
 
 echo [8/12] Running Golden Fusion Lay-Flat Verification (layflat_valid.cmd)...
-build\app.exe --headless tests\scripts\layflat_valid.cmd --dump-state build\state_layflat_valid.json --out-dir build\out
+build\PlyPilot.exe --headless tests\scripts\layflat_valid.cmd --dump-state build\state_layflat_valid.json --out-dir build\out
 if errorlevel 1 (
     echo HEADLESS LAYFLAT_VALID VERIFICATION FAILED.
     exit /b 1
 )
 
 echo [9/12] Running Undo/Redo and .plyp Save/Open Verification (save_undo.cmd)...
-build\app.exe --headless tests\scripts\save_undo.cmd --dump-state build\state_save_undo.json --out-dir build\out
+build\PlyPilot.exe --headless tests\scripts\save_undo.cmd --dump-state build\state_save_undo.json --out-dir build\out
 if errorlevel 1 (
     echo HEADLESS SAVE_UNDO VERIFICATION FAILED.
     exit /b 1
 )
 
 echo [10/12] Running Design View Modes and Guided Diff Resolution Verification (diff_resolve_views.cmd)...
-build\app.exe --headless tests\scripts\diff_resolve_views.cmd --dump-state build\state_diff_resolve.json --out-dir build\out
+build\PlyPilot.exe --headless tests\scripts\diff_resolve_views.cmd --dump-state build\state_diff_resolve.json --out-dir build\out
 if errorlevel 1 (
     echo HEADLESS DIFF_RESOLVE_VIEWS VERIFICATION FAILED.
     exit /b 1
 )
 
 echo [11/12] Running Versioning ^& Proj_Pool Verification (versioning.cmd)...
-build\app.exe --headless tests\scripts\versioning.cmd --dump-state build\state_versioning.json --out-dir build\out
+build\PlyPilot.exe --headless tests\scripts\versioning.cmd --dump-state build\state_versioning.json --out-dir build\out
 if errorlevel 1 (
     echo HEADLESS VERSIONING VERIFICATION FAILED.
     exit /b 1

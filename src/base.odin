@@ -556,12 +556,53 @@ mat4_ortho_rh_zo :: proc(left, right, bottom, top, z_near, z_far: f32) -> Mat4 {
 	return m
 }
 
-Orbit_Camera :: struct {
+Packed_Orbit_Camera :: struct {
 	target:   Vec3,
-	yaw:      f32, // radians around +Z (CAD Z-up)
-	pitch:    f32, // radians from XY plane
-	distance: f32, // drives orthographic view scale (half_h = distance * 0.42)
+	yaw:      f32,
+	pitch:    f32,
+	distance: f32,
 	fov_y:    f32,
+}
+#assert(size_of(Packed_Orbit_Camera) == 28)
+
+Orbit_Camera :: struct {
+	target:      Vec3,
+	yaw:         f32, // radians around +Z (CAD Z-up)
+	pitch:       f32, // radians from XY plane
+	distance:    f32, // drives orthographic view scale (half_h = distance * 0.42)
+	fov_y:       f32,
+	basis_right: Vec3,
+	basis_up:    Vec3,
+	basis_fwd:   Vec3,
+	has_basis:   bool,
+}
+
+pack_orbit_camera :: proc(cam: Orbit_Camera) -> Packed_Orbit_Camera {
+	return Packed_Orbit_Camera{
+		target   = cam.target,
+		yaw      = cam.yaw,
+		pitch    = cam.pitch,
+		distance = cam.distance,
+		fov_y    = cam.fov_y,
+	}
+}
+
+unpack_orbit_camera :: proc(p: Packed_Orbit_Camera) -> Orbit_Camera {
+	return Orbit_Camera{
+		target   = p.target,
+		yaw      = p.yaw,
+		pitch    = p.pitch,
+		distance = p.distance,
+		fov_y    = p.fov_y,
+	}
+}
+
+vec3_rotate_axis_angle :: proc(v, axis: Vec3, angle: f32) -> Vec3 {
+	if math.abs(angle) <= 1e-8 { return v }
+	k := normalize32(axis)
+	c := math.cos(angle)
+	s := math.sin(angle)
+	return v * c + cross32(k, v) * s + k * (dot32(k, v) * (1.0 - c))
 }
 
 camera_default :: proc() -> Orbit_Camera {
@@ -579,6 +620,9 @@ camera_ortho_half_height :: proc(cam: Orbit_Camera) -> f32 {
 }
 
 camera_basis :: proc(cam: Orbit_Camera) -> (right, up, forward: Vec3) {
+	if cam.has_basis {
+		return cam.basis_right, cam.basis_up, cam.basis_fwd
+	}
 	cp := math.cos(cam.pitch)
 	sp := math.sin(cam.pitch)
 	cy := math.cos(cam.yaw)
@@ -595,6 +639,31 @@ camera_basis :: proc(cam: Orbit_Camera) -> (right, up, forward: Vec3) {
 	right = normalize32(r_raw)
 	up = normalize32(cross32(right, forward))
 	return right, up, forward
+}
+
+camera_free_orbit :: proc(cam: ^Orbit_Camera, dyaw, dpitch: f32, droll: f32 = 0) {
+	right, up, fwd := camera_basis(cam^)
+	if math.abs(dyaw) > 1e-8 {
+		right = vec3_rotate_axis_angle(right, up, dyaw)
+		fwd = vec3_rotate_axis_angle(fwd, up, dyaw)
+	}
+	if math.abs(dpitch) > 1e-8 {
+		up = vec3_rotate_axis_angle(up, right, -dpitch)
+		fwd = vec3_rotate_axis_angle(fwd, right, -dpitch)
+	}
+	if math.abs(droll) > 1e-8 {
+		right = vec3_rotate_axis_angle(right, fwd, droll)
+		up = vec3_rotate_axis_angle(up, fwd, droll)
+	}
+	fwd = normalize32(fwd)
+	right = normalize32(cross32(fwd, up))
+	up = normalize32(cross32(right, fwd))
+	cam.basis_right = right
+	cam.basis_up = up
+	cam.basis_fwd = fwd
+	cam.has_basis = true
+	cam.yaw += dyaw
+	cam.pitch += dpitch
 }
 
 camera_eye_pos :: proc(cam: Orbit_Camera) -> Vec3 {

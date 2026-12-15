@@ -70,6 +70,9 @@ Cmd_Hierarchy_Select_Step :: struct { expand: bool, in_vector: bool }
 Cmd_Enter_Radius_Select :: struct { in_vector: bool }
 Cmd_Select_Radius :: struct { origin_mm: Vec3_f64, radius_mm: f64, in_vector: bool, origin_2d_mm: Vec2_f64 }
 Cmd_Flip_Flat_Side :: struct { item_id: u32 }
+Cmd_Begin_Flat_Face_Select :: struct {}
+Cmd_Stop_Flat_Face_Select :: struct { cancel: bool }
+Cmd_Set_Flat_Face :: struct { item_id: u32, face_id: u32 }
 Cmd_Remove_Flat :: struct { flat_id: u32 }
 Cmd_Select_Flat :: struct { flat_id: u32, additive: bool }
 Cmd_Translate_Selected_Flats :: struct { delta_mm: Vec2_f64 }
@@ -97,6 +100,7 @@ Cmd_Box_Select :: struct {
 	start_pos: Vec2,
 	end_pos:   Vec2,
 	additive:  bool,
+	deselect:  bool,
 }
 
 Cmd_Offset_Thickness :: struct { face_id: u32, delta_mm: f64 }
@@ -135,7 +139,7 @@ Cmd_Toggle_Pane_Search :: struct { panel_id: u32 }
 Cmd_Reset_Layout :: struct {}
 
 Cmd_Set_Camera :: struct { yaw_deg: f32, pitch_deg: f32, distance: f32 }
-Cmd_Orbit_Camera :: struct { dyaw: f32, dpitch: f32 }
+Cmd_Orbit_Camera :: struct { dyaw: f32, dpitch: f32, droll: f32 }
 Cmd_Pan_Camera :: struct { dx_px: f32, dy_px: f32, vp_h: f32 }
 Cmd_Zoom_Camera :: struct { wheel_delta: f32 }
 Cmd_Reset_Camera :: struct {}
@@ -257,6 +261,9 @@ Command :: union {
 	Cmd_Enter_Radius_Select,
 	Cmd_Select_Radius,
 	Cmd_Flip_Flat_Side,
+	Cmd_Begin_Flat_Face_Select,
+	Cmd_Stop_Flat_Face_Select,
+	Cmd_Set_Flat_Face,
 	Cmd_Undo,
 	Cmd_Redo,
 	Cmd_Save_Project,
@@ -759,7 +766,10 @@ App_State :: struct {
 	selected_face:        u32,
 	hovered_face:           u32,
 	hovered_body:           u32,
-	flat_prompt:            Flat_Prompt_State,
+	flat_prompt:                 Flat_Prompt_State,
+	flat_face_select_active:     bool,
+	flat_face_select_dirty:      bool,
+	flat_face_select_undo_cursor: int,
 	outliner_collapsed:        [1024]bool,
 	outliner_vec_collapsed:    [1024]u32,
 	outliner_vec_collapsed_len: int,
@@ -791,18 +801,47 @@ App_State :: struct {
 	vec_panning:             bool,
 	vec_lmb_down:            bool,
 	vec_lmb_pos:             Vec2,
-	vec_transform_active:    bool,
-	vec_transform_rotating:  bool,
+	vec_transform_active:         bool,
+	vec_transform_rotating:       bool,
+	vec_transform_standalone_rot: bool,
+	vec_transform_mode:           Vec_Transform_Mode,
+	vec_axis_lock:           Vec_Axis_Lock,
 	vec_transform_ephemeral: bool,
 	vec_transform_start_mm:  Vec2_f64,
+	vec_spacing_start_dist:  f64,
+	vec_spacing_scale:       f64,
 	vec_rot_pivot_mm:        Vec2_f64,
 	vec_rot_prev_angle:      f64,
 	vec_rot_accum_rad:       f64,
 	vec_rot_snapped_deg:     f64,
 	vec_rot_angle_init:      bool,
 	vec_align:               Vec_Align_State,
+	vec_rot_align:           Vec_Rot_Align_State,
 	vec_pattern:             Vec_Pattern_State,
 	inspector_edit:          Inspector_Edit_State,
+}
+
+Vec_Transform_Mode :: enum u8 {
+	Move,
+	Rotate,
+	Spacing,
+}
+
+Vec_Axis_Lock :: enum u8 {
+	None,
+	X,
+	Y,
+}
+
+Vec_Rot_Align_State :: struct {
+	active:       bool,
+	has_edge:     bool,
+	orig_p0_mm:   Vec2_f64,
+	orig_p1_mm:   Vec2_f64,
+	edge_p0_mm:   Vec2_f64,
+	edge_p1_mm:   Vec2_f64,
+	target_horiz: bool,
+	delta_deg:    f64,
 }
 
 Vec_Align_State :: struct {
@@ -1237,6 +1276,47 @@ app_apply_radius_selection :: proc(app: ^App_State, origin_mm: Vec3_f64, radius_
 	return app_selected_part_count(app)
 }
 
+app_has_selected_flat_part :: proc(app: ^App_State) -> bool {
+	for &it in app.vector_space.items {
+		if it.kind == .Part && it.selected {
+			return true
+		}
+	}
+	return false
+}
+
+app_fill_selected_flat_targets :: proc(app: ^App_State, model: ^BRP0_Model, sel_bodies: []bool) {
+	seen_comp := make([]bool, len(model.components), context.temp_allocator)
+	for &it in app.vector_space.items {
+		if it.kind != .Part || !it.selected { continue }
+		tok := flat_item_token(&app.vector_space, &it)
+		ci := -1
+		if len(tok) > 0 {
+			ci = brep_find_component_by_token(model, tok)
+		}
+		if ci < 0 && it.source_comp_idx != max(u32) && int(it.source_comp_idx) < len(model.components) {
+			ci = int(it.source_comp_idx)
+		}
+		if ci >= 0 && ci < len(model.components) {
+			if seen_comp[ci] { continue }
+			seen_comp[ci] = true
+			if it.source_body_id != max(u32) && int(it.source_body_id) < len(sel_bodies) &&
+			   !brep_body_is_flat_only(model, it.source_body_id) && model.bodies[it.source_body_id].component_idx == u32(ci) {
+				sel_bodies[it.source_body_id] = true
+			} else {
+				for bi in 0 ..< len(sel_bodies) {
+					if !brep_body_is_flat_only(model, u32(bi)) && model.bodies[bi].component_idx == u32(ci) {
+						sel_bodies[bi] = true
+						break
+					}
+				}
+			}
+		} else if it.source_body_id != max(u32) && int(it.source_body_id) < len(sel_bodies) && !brep_body_is_flat_only(model, it.source_body_id) {
+			sel_bodies[it.source_body_id] = true
+		}
+	}
+}
+
 app_selected_part_count :: proc(app: ^App_State) -> int {
 	snap := app_get_snapshot(app)
 	if snap == nil { return 0 }
@@ -1283,6 +1363,8 @@ app_publish_snapshot :: proc(
 		_ = app_create_version_entry(app, .Pre_Fusion_Update, lbl)
 	}
 	app.flat_prompt = Flat_Prompt_State{}
+	app.flat_face_select_active = false
+	app.flat_face_select_dirty = false
 	app.visual_mode = false
 	app.w_select = W_Select_State{}
 	old := intrinsics.atomic_exchange_explicit(&app.snapshot, new_snap, .Acq_Rel)
@@ -1365,10 +1447,60 @@ app_close_auto_diff_solver :: proc(app: ^App_State) {
 	}
 }
 
+app_last_project_config_path :: proc(allocator := context.temp_allocator) -> (path: string, ok: bool) {
+	appdata := os.get_env("APPDATA", context.temp_allocator)
+	if len(appdata) == 0 {
+		return "", false
+	}
+	dir, derr := filepath.join({appdata, "PlyPilot"}, context.temp_allocator)
+	if derr != nil { return "", false }
+	out_p, perr := filepath.join({dir, "last_project.txt"}, allocator)
+	return out_p, perr == nil
+}
+
+app_save_last_project_path :: proc(path: string) {
+	if len(path) == 0 { return }
+	cfg_path, ok := app_last_project_config_path(context.temp_allocator)
+	if !ok { return }
+	if dir := filepath.dir(cfg_path); len(dir) > 0 {
+		_ = os.make_directory_all(dir)
+	}
+	_ = os.write_entire_file(cfg_path, transmute([]u8)path)
+}
+
+app_load_last_project_path :: proc(allocator := context.temp_allocator) -> (path: string, ok: bool) {
+	cfg_path, ok_cfg := app_last_project_config_path(context.temp_allocator)
+	if !ok_cfg || !os.is_file(cfg_path) {
+		return "", false
+	}
+	raw, rerr := os.read_entire_file(cfg_path, context.temp_allocator)
+	if rerr != nil || len(raw) == 0 {
+		return "", false
+	}
+	trimmed := strings.trim_space(string(raw))
+	if len(trimmed) == 0 || !os.is_file(trimmed) {
+		return "", false
+	}
+	f, oerr := os.open(trimmed)
+	if oerr != nil {
+		return "", false
+	}
+	defer os.close(f)
+	hdr: [4]u8
+	n, _ := os.read(f, hdr[:])
+	if n != 4 || (cast(^u32)&hdr[0])^ != PLYP_MAGIC {
+		return "", false
+	}
+	return strings.clone(trimmed, allocator), true
+}
+
 app_set_project_path :: proc(app: ^App_State, path: string) {
 	n := min(len(path), len(app.project_path))
 	if n > 0 { mem.copy(&app.project_path[0], raw_data(path), n) }
 	app.project_path_len = n
+	if !app.headless && n > 0 {
+		app_save_last_project_path(string(app.project_path[:n]))
+	}
 }
 
 app_get_project_path :: proc(app: ^App_State) -> string {
@@ -1494,7 +1626,7 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 	last_str := string(app.last_file_path[:app.last_file_len])
 	meta := Version_Meta{
 		pan_mm             = app.vector_space.pan_mm,
-		camera             = app.camera,
+		camera             = pack_orbit_camera(app.camera),
 		selected_face      = app.selected_face,
 		next_item_id       = app.vector_space.next_item_id,
 		next_part_group_id = app.vector_space.next_part_group_id,
@@ -1513,7 +1645,7 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 	return meta
 }
 
-app_apply_version_meta :: proc(app: ^App_State, meta: Version_Meta, has_prev_snap: bool) {
+app_apply_version_meta :: proc(app: ^App_State, meta: Version_Meta, has_prev_snap: bool, restore_camera: bool = true) {
 	app.selected_face = meta.selected_face
 	for i in 0 ..< MAX_BODY_FLAGS {
 		app.selected_parts[i] = (meta.selected_bits[i >> 3] & (u8(1) << u8(i & 7))) != 0
@@ -1521,14 +1653,16 @@ app_apply_version_meta :: proc(app: ^App_State, meta: Version_Meta, has_prev_sna
 			app.hidden_parts[i] = (meta.hidden_bits[i >> 3] & (u8(1) << u8(i & 7))) != 0
 		}
 	}
-	app.camera = meta.camera
+	if restore_camera {
+		app.camera = unpack_orbit_camera(meta.camera)
+		app.vector_space.pan_mm = meta.pan_mm
+		app.vector_space.zoom = meta.zoom
+	}
 	app_set_last_file(app, str_pool_get(&app.vector_space.str_pool, meta.last_file_str_id))
 	app.vector_space.next_item_id = meta.next_item_id
 	app.vector_space.next_part_group_id = meta.next_part_group_id
 	app.vector_space.selected_item = meta.selected_item
 	app.vector_space.hovered_item = FLAT_ITEM_NONE
-	app.vector_space.pan_mm = meta.pan_mm
-	app.vector_space.zoom = meta.zoom
 	app.diff.mode = Diff_Mode(meta.diff_mode)
 	app.diff.active = has_prev_snap ? (meta.diff_active != 0) : false
 	if meta.has_hidden == 0 {
@@ -1672,7 +1806,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
 		app_collapse_all_outliner_nodes(app)
 	}
 
-	app_apply_version_meta(app, entry.meta, app.prev_snapshot != nil)
+	app_apply_version_meta(app, entry.meta, app.prev_snapshot != nil, false)
 	vector_space_recompute_ids(&app.vector_space)
 	if entry.active_version_id == 0 || version_store_find(&app.versions, entry.active_version_id) >= 0 {
 		app.versions.active_id = entry.active_version_id
@@ -1699,10 +1833,16 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
 
 	app.undo_cursor = target_idx
 	app.flat_prompt = Flat_Prompt_State{}
+	app.flat_face_select_active = false
+	app.flat_face_select_dirty = false
 	app.vec_transform_active = false
 	app.vec_transform_rotating = false
+	app.vec_transform_standalone_rot = false
+	app.vec_transform_mode = .Move
+	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = false
 	app.vec_align = Vec_Align_State{}
+	app.vec_rot_align = Vec_Rot_Align_State{}
 	app.vec_pattern = Vec_Pattern_State{}
 	app.hovered_face = max(u32)
 	app.hovered_body = max(u32)
@@ -1737,8 +1877,10 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 	case Cmd_Remove_Flat, Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats,
 	     Cmd_Add_Sheet, Cmd_Resize_Sheet, Cmd_Set_Sheet_Rank,
 	     Cmd_Set_Label_Height, Cmd_Set_Label_Anchor, Cmd_Set_Flat_Parent,
-	     Cmd_Set_Flat_Transform, Cmd_Delete_Selected_Flats, Cmd_Flip_Flat_Side,
-	     Cmd_Align_Selected_Flats, Cmd_Pattern_Selected_Flats:
+	     Cmd_Set_Flat_Transform, Cmd_Delete_Selected_Flats, Cmd_Flip_Flat_Side, Cmd_Set_Flat_Face,
+	     Cmd_Align_Selected_Flats, Cmd_Pattern_Selected_Flats,
+	     Cmd_Toggle_Hide_Selected, Cmd_Isolate_Selection,
+	     Cmd_Show_All, Cmd_Isolate_Laid, Cmd_Isolate_Unlaid:
 		return true
 	case Cmd_Undo, Cmd_Redo, Cmd_Save_Project, Cmd_Load_Project, Cmd_Create_Version, Cmd_Delete_Version, Cmd_Reload_Model,
 	     Cmd_Save_BRP0, Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection,
@@ -1753,9 +1895,9 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 	     Cmd_Zoom_Camera, Cmd_Reset_Camera, Cmd_Frame_Selection, Cmd_Pan_Zoom_Vector,
 	     Cmd_Set_Font_Size, Cmd_Open_Palette, Cmd_Begin_KB_Insert,
 	     Cmd_Dismiss_Flat_Prompt, Cmd_Select_Node, Cmd_Toggle_Outliner_Section,
-	     Cmd_Collapse_All_Child_Nodes, Cmd_Toggle_Hide_Selected, Cmd_Isolate_Selection,
-	     Cmd_Show_All, Cmd_Isolate_Laid, Cmd_Isolate_Unlaid,
+	     Cmd_Collapse_All_Child_Nodes,
 	     Cmd_Hierarchy_Select_Step, Cmd_Enter_Radius_Select, Cmd_Select_Radius,
+	     Cmd_Begin_Flat_Face_Select, Cmd_Stop_Flat_Face_Select,
 	     Cmd_Render_PNG:
 		return false
 	}
@@ -2314,8 +2456,12 @@ app_commit_loaded_project :: proc(
 	app.flat_prompt = Flat_Prompt_State{}
 	app.vec_transform_active = false
 	app.vec_transform_rotating = false
+	app.vec_transform_standalone_rot = false
+	app.vec_transform_mode = .Move
+	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = false
 	app.vec_align = Vec_Align_State{}
+	app.vec_rot_align = Vec_Rot_Align_State{}
 	app.vec_pattern = Vec_Pattern_State{}
 	app.hovered_face = max(u32)
 	app.hovered_body = max(u32)
@@ -2565,7 +2711,7 @@ app_flat_item_point_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, pt_mm: 
 app_pick_vector_item :: proc(vs: ^Vector_Space_State, vr: Rect, mouse_pos: Vec2, diff_active: bool, diff_mode: Diff_Mode) -> u32 {
 	if !rect_contains(vr, mouse_pos) { return FLAT_ITEM_NONE }
 	pt_mm := vector_screen_to_mm(vs, vr, mouse_pos)
-	pad_mm := 4.0 / max(f64(vs.zoom), 0.1)
+	pad_mm := 4.0 / max(f64(vs.zoom), 0.01)
 
 	kinds := [3]Flat_Item_Kind{.Label, .Part, .Sheet}
 	for k in kinds {
@@ -2851,7 +2997,7 @@ app_focus_diff_change :: proc(app: ^App_State, idx: int) {
 			}
 			if has_b {
 				pad := f64(28.0)
-				z := max(f64(app.vector_space.zoom), 0.1)
+				z := max(f64(app.vector_space.zoom), 0.01)
 				center_mm := Vec2_f64{(b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5}
 				app.vector_space.pan_mm.x = ((f64(vw) * 0.5 - pad) / z) - center_mm.x
 				app.vector_space.pan_mm.y = ((f64(vh) * 0.5 - pad) / z) - center_mm.y
@@ -3068,6 +3214,11 @@ app_build_render_params :: proc(
 
 	if snap != nil {
 		limit := min(len(snap.model.bodies), MAX_BODY_FLAGS)
+		sel_bodies: []bool
+		if app.flat_face_select_active {
+			sel_bodies = make([]bool, limit, context.temp_allocator)
+			app_fill_selected_flat_targets(app, &snap.model, sel_bodies)
+		}
 		ds_match_idx := 0
 		for bi in 0 ..< limit {
 			flags: u32 = 0
@@ -3076,7 +3227,12 @@ app_build_render_params :: proc(
 			is_laid := !is_flat_only && app_is_body_laid(app, u32(bi))
 			is_hidden := app_is_body_hidden_in_design(app, u32(bi))
 
-			if is_hidden {
+			if app.flat_face_select_active {
+				if is_flat_only || !sel_bodies[bi] {
+					p.curr_body_flags[bi] = BODY_FLAG_HIDDEN
+					continue
+				}
+			} else if is_hidden {
 				p.curr_body_flags[bi] = BODY_FLAG_HIDDEN
 				continue
 			}
@@ -3190,6 +3346,18 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	if ok && !app.restoring_undo && app_command_should_record_undo(app, cmd) {
 		is_initial := len(app.undo_stack) == 0 && (app_is_model_load_command(cmd) || len(app.vector_space.items) == 0)
 		app_push_undo_snapshot(app, is_initial)
+	}
+	if app.flat_face_select_active && !app_has_selected_flat_part(app) {
+		_, is_del := cmd.(Cmd_Delete_Selected_Flats)
+		_, is_rem := cmd.(Cmd_Remove_Flat)
+		if is_del || is_rem {
+			app.flat_face_select_active = false
+			app.flat_face_select_dirty = false
+			app.hovered_face = max(u32)
+			app_set_status(app, "Cancelled flat face selection")
+		} else {
+			_ = app_execute_command_inner(app, Cmd_Stop_Flat_Face_Select{cancel = true})
+		}
 	}
 	return ok
 }
@@ -3926,6 +4094,185 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_set_status(app, "Flipped '%s' to %s", src_name, new_flipped ? "Flipped Back" : "Front")
 		return true
 
+	case Cmd_Begin_Flat_Face_Select:
+		snap := app_get_snapshot(app)
+		if snap == nil || !app_has_selected_flat_part(app) {
+			app_set_status(app, "Select a flat part first")
+			return false
+		}
+		app.flat_face_select_active = true
+		app.flat_face_select_dirty = false
+		app.flat_face_select_undo_cursor = app.undo_cursor
+		app.hovered_face = max(u32)
+
+		primary: ^Flat_Item = nil
+		if app.vector_space.selected_item != FLAT_ITEM_NONE {
+			if si := vector_space_find_by_id(&app.vector_space, app.vector_space.selected_item); si >= 0 {
+				it := &app.vector_space.items[si]
+				if it.kind == .Part && it.selected {
+					primary = it
+				}
+			}
+		}
+		if primary == nil {
+			for &it in app.vector_space.items {
+				if it.kind == .Part && it.selected {
+					primary = &it
+					break
+				}
+			}
+		}
+		if primary != nil && primary.source_face_id != max(u32) && int(primary.source_face_id) < len(snap.model.faces) {
+			app.selected_face = primary.source_face_id
+		}
+
+		sel_bodies := make([]bool, len(snap.model.bodies), context.temp_allocator)
+		app_fill_selected_flat_targets(app, &snap.model, sel_bodies)
+		framed := false
+		b: BBox_f64
+		for bi in 0 ..< len(snap.model.bodies) {
+			if brep_body_is_flat_only(&snap.model, u32(bi)) || !sel_bodies[bi] { continue }
+			body := snap.model.bodies[bi]
+			if !framed {
+				b = BBox_f64{min = body.bbox_min, max = body.bbox_max}
+				framed = true
+			} else {
+				for k in 0 ..< 3 {
+					b.min[k] = min(b.min[k], body.bbox_min[k])
+					b.max[k] = max(b.max[k], body.bbox_max[k])
+				}
+			}
+		}
+		if framed {
+			camera_fit_bbox(&app.camera, b)
+		}
+		app_set_status(app, "Flat face selection: click a planar face (Enter: Complete, Esc: Cancel)")
+		return true
+
+	case Cmd_Stop_Flat_Face_Select:
+		if c.cancel && app.flat_face_select_dirty && app.undo_cursor > app.flat_face_select_undo_cursor && app.flat_face_select_undo_cursor >= 0 {
+			sel_ids := make([dynamic]u32, 0, 8, context.temp_allocator)
+			for &it in app.vector_space.items {
+				if it.selected { append(&sel_ids, it.id) }
+			}
+			prev_sel_item := app.vector_space.selected_item
+			if app_restore_undo_entry(app, app.flat_face_select_undo_cursor) {
+				for &it in app.vector_space.items {
+					sel := false
+					for sid in sel_ids {
+						if it.id == sid { sel = true; break }
+					}
+					it.selected = sel
+				}
+				app.vector_space.selected_item = (vector_space_find_by_id(&app.vector_space, prev_sel_item) >= 0) ? prev_sel_item : FLAT_ITEM_NONE
+			}
+		}
+		app.flat_face_select_active = false
+		app.flat_face_select_dirty = false
+		app.hovered_face = max(u32)
+		app_set_status(app, c.cancel ? "Cancelled flat face selection" : "Completed flat face selection")
+		return true
+
+	case Cmd_Set_Flat_Face:
+		snap := app_get_snapshot(app)
+		if snap == nil { return false }
+		model := &snap.model
+		if int(c.face_id) >= len(model.faces) { return false }
+		face := model.faces[c.face_id]
+		if Surface_Type(face.surface_type) != .Plane {
+			app_set_status(app, "Select a planar face")
+			return false
+		}
+		face_body_id := face.body_id
+		face_comp_idx := (int(face_body_id) < len(model.bodies)) ? model.bodies[face_body_id].component_idx : max(u32)
+
+		idx := -1
+		if c.item_id != FLAT_ITEM_NONE {
+			idx = vector_space_find_by_id(&app.vector_space, c.item_id)
+		} else {
+			for &it, i in app.vector_space.items {
+				if it.kind != .Part || !it.selected { continue }
+				if it.source_body_id == face_body_id {
+					idx = i
+					break
+				}
+				if face_comp_idx != max(u32) && int(face_comp_idx) < len(model.components) {
+					tok := flat_item_token(&app.vector_space, &it)
+					ci := -1
+					if len(tok) > 0 {
+						ci = brep_find_component_by_token(model, tok)
+					}
+					if ci < 0 && it.source_comp_idx != max(u32) && int(it.source_comp_idx) < len(model.components) {
+						ci = int(it.source_comp_idx)
+					}
+					if ci == int(face_comp_idx) {
+						idx = i
+						break
+					}
+				}
+			}
+			if idx < 0 && app.vector_space.selected_item != FLAT_ITEM_NONE {
+				si := vector_space_find_by_id(&app.vector_space, app.vector_space.selected_item)
+				if si >= 0 && app.vector_space.items[si].kind == .Part {
+					idx = si
+				}
+			}
+			if idx < 0 {
+				for &it, i in app.vector_space.items {
+					if it.kind == .Part && it.selected {
+						idx = i
+						break
+					}
+				}
+			}
+		}
+		if idx < 0 || app.vector_space.items[idx].kind != .Part { return false }
+		src := app.vector_space.items[idx]
+		src_tok := flat_item_token(&app.vector_space, &src)
+		src_name := flat_item_name(&app.vector_space, &src)
+		comp_idx := -1
+		if len(src_tok) > 0 {
+			comp_idx = brep_find_component_by_token(model, src_tok)
+		}
+		if comp_idx < 0 && src.source_comp_idx != max(u32) && int(src.source_comp_idx) < len(model.components) {
+			comp_idx = int(src.source_comp_idx)
+		}
+
+		new_flipped := false
+		new_proj: Proj_Face_2D
+		perr: Project_Error
+		if comp_idx >= 0 && comp_idx < len(snap.comp_analysis) && snap.comp_analysis[comp_idx].lay_flattable {
+			ca := snap.comp_analysis[comp_idx]
+			if c.face_id == ca.default_front_face {
+				new_flipped = false
+				new_proj, perr = project_component_flat(model, comp_idx, ca, false, context.temp_allocator)
+			} else if c.face_id == ca.default_back_face {
+				new_flipped = true
+				new_proj, perr = project_component_flat(model, comp_idx, ca, true, context.temp_allocator)
+			} else {
+				new_proj, perr = project_planar_face(model, c.face_id, context.temp_allocator)
+			}
+		} else {
+			new_proj, perr = project_planar_face(model, c.face_id, context.temp_allocator)
+		}
+		if perr != .None { return false }
+		new_proj_id := proj_pool_intern(&app.vector_space.proj_pool, new_proj)
+		grp := src.part_group_id
+		for &it in app.vector_space.items {
+			if it.kind != .Part || it.part_group_id != grp { continue }
+			it.proj_id = new_proj_id
+			it.source_face_id = c.face_id
+			it.flipped_side = new_flipped
+			it.arrival_t = 1.0
+		}
+		vector_space_recompute_ids(&app.vector_space)
+		app.selected_face = c.face_id
+		if app.flat_face_select_active {
+			app.flat_face_select_dirty = true
+		}
+		app_set_status(app, "Set flat face #%d on '%s'", c.face_id, src_name)
+		return true
+
 	case Cmd_Remove_Flat:
 		if !vector_space_remove_item(&app.vector_space, c.flat_id) { return false }
 		if app.inspector_edit.item_id == c.flat_id { app.inspector_edit.field = .None }
@@ -4153,7 +4500,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		crossing := c.end_pos.x < c.start_pos.x
 		if c.in_vector {
 			if !app.ui.has_vector_rect { return true }
-			if !c.additive {
+			if !c.additive && !c.deselect {
 				vector_space_clear_selection(&app.vector_space)
 				app.inspector_edit.field = .None
 			}
@@ -4178,15 +4525,31 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 					matched = box_select_matches(sel_box, fr, crossing)
 				}
 				if matched {
-					it.selected = true
-					app.vector_space.selected_item = it.id
+					if c.deselect {
+						it.selected = false
+					} else {
+						it.selected = true
+						app.vector_space.selected_item = it.id
+					}
+				}
+			}
+			if c.deselect {
+				sel_still_valid := false
+				fallback_id := FLAT_ITEM_NONE
+				for &it in app.vector_space.items {
+					if !it.selected { continue }
+					if it.id == app.vector_space.selected_item { sel_still_valid = true }
+					fallback_id = it.id
+				}
+				if !sel_still_valid {
+					app.vector_space.selected_item = fallback_id
 				}
 			}
 			app_set_status(app, "Selected %d item(s)", vector_space_selected_count(&app.vector_space))
 		} else {
 			snap := app_get_snapshot(app)
 			if snap == nil || !app.ui.has_design_rect { return true }
-			if !c.additive {
+			if !c.additive && !c.deselect {
 				app_clear_part_selection(app)
 			}
 			dr := app.ui.design_rect
@@ -4196,7 +4559,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 				if app_is_body_hidden_in_design(app, u32(bi)) { continue }
 				br := app_body_screen_rect(vp, dr, snap.model.bodies[bi])
 				if box_select_matches(sel_box, br, crossing) {
-					app.selected_parts[bi] = true
+					app.selected_parts[bi] = !c.deselect
 				}
 			}
 			app_set_status(app, "Selected %d part(s)", app_selected_part_count(app))
@@ -4795,13 +5158,12 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 	case Cmd_Set_Camera:
 		app.camera.yaw = c.yaw_deg * math.PI / 180.0
 		app.camera.pitch = c.pitch_deg * math.PI / 180.0
-		app.camera.distance = max(f32(5.0), c.distance)
+		app.camera.distance = max(f32(1.0), c.distance)
+		app.camera.has_basis = false
 		return true
 
 	case Cmd_Orbit_Camera:
-		// Free orbit (unclamped yaw & pitch)
-		app.camera.yaw += c.dyaw
-		app.camera.pitch += c.dpitch
+		camera_free_orbit(&app.camera, c.dyaw, c.dpitch, c.droll)
 		return true
 
 	case Cmd_Pan_Camera:
@@ -4813,7 +5175,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 
 	case Cmd_Zoom_Camera:
 		factor := math.pow(f32(0.88), c.wheel_delta)
-		app.camera.distance = clamp_f32(app.camera.distance * factor, 10.0, 5000.0)
+		app.camera.distance = clamp_f32(app.camera.distance * factor, 1.0, 50000.0)
 		return true
 
 	case Cmd_Reset_Camera:
@@ -4851,14 +5213,14 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			if c.has_zoom_pos {
 				world_before = vector_screen_to_mm(&app.vector_space, vr, c.zoom_pos)
 			}
-			app.vector_space.zoom = clamp_f32(app.vector_space.zoom * math.pow(f32(1.12), c.wheel_delta), 0.35, 25.0)
+			app.vector_space.zoom = clamp_f32(app.vector_space.zoom * math.pow(f32(1.12), c.wheel_delta), 0.035, 250.0)
 			if c.has_zoom_pos {
 				world_after := vector_screen_to_mm(&app.vector_space, vr, c.zoom_pos)
 				app.vector_space.pan_mm += world_after - world_before
 			}
 		}
 		if c.dpan_px.x != 0 || c.dpan_px.y != 0 {
-			inv_z := f64(1.0 / max(app.vector_space.zoom, 0.1))
+			inv_z := f64(1.0 / max(app.vector_space.zoom, 0.01))
 			app.vector_space.pan_mm.x += f64(c.dpan_px.x) * inv_z
 			app.vector_space.pan_mm.y += f64(c.dpan_px.y) * inv_z
 		}
@@ -5353,7 +5715,7 @@ vector_mm_to_screen :: proc(vs: ^Vector_Space_State, vr: Rect, p_mm: Vec2_f64) -
 
 vector_screen_to_mm :: proc(vs: ^Vector_Space_State, vr: Rect, screen_pos: Vec2) -> Vec2_f64 {
 	pad := f64(28.0)
-	inv_z := 1.0 / max(f64(vs.zoom), 0.1)
+	inv_z := 1.0 / max(f64(vs.zoom), 0.01)
 	return Vec2_f64{
 		(f64(screen_pos.x) - f64(vr.x0) - pad) * inv_z - vs.pan_mm.x,
 		(f64(screen_pos.y) - f64(vr.y0) - pad) * inv_z - vs.pan_mm.y,
@@ -5774,14 +6136,60 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		}
 	}
 
-	// Minimalist midpoint origin crosshair + dashed lever line during Alt rotation sub-mode
+	// Minimalist midpoint origin crosshair + dashed lever line (or R+A edge-align highlight/guide)
 	if app.vec_transform_active && app.vec_transform_rotating {
 		piv_px := vector_mm_to_screen(vs, vr, app.vec_rot_pivot_mm)
 		guide_col := pack_rgba8(240, 240, 248, 220)
 		arm := f32(6.0)
 		_ = vec2d_push_line(dl, {piv_px.x - arm, piv_px.y}, {piv_px.x + arm, piv_px.y}, guide_col, 0, 0)
 		_ = vec2d_push_line(dl, {piv_px.x, piv_px.y - arm}, {piv_px.x, piv_px.y + arm}, guide_col, 0, 0)
-		_ = vec2d_push_line(dl, piv_px, ui.input.mouse_pos, pack_rgba8(180, 180, 192, 180), 1, 0)
+		if app.vec_rot_align.active {
+			if app.vec_rot_align.has_edge {
+				ghost_col := pack_rgba8(80, 224, 240, 165)
+				for &it in vs.items {
+					if !it.in_transform || it.kind != .Part { continue }
+					w_pos, w_rot := flat_item_world_pose(vs, &it)
+					sz := flat_item_local_size_mm(vs, &it)
+					w_center := w_pos + sz * 0.5
+					g_center := app.vec_rot_pivot_mm + rotate_vec2_cw_deg(w_center - app.vec_rot_pivot_mm, app.vec_rot_align.delta_deg)
+					g_pos := g_center - sz * 0.5
+					g_rot := normalize_deg_180(w_rot + app.vec_rot_align.delta_deg)
+					vector_emit_proj_pool_entry(dl, vs, vr, g_pos, g_rot, it.proj_id, ghost_col, ghost_col, 1, ghost_col, ghost_col)
+				}
+
+				op0 := vector_mm_to_screen(vs, vr, app.vec_rot_align.orig_p0_mm)
+				op1 := vector_mm_to_screen(vs, vr, app.vec_rot_align.orig_p1_mm)
+				ep0 := vector_mm_to_screen(vs, vr, app.vec_rot_align.edge_p0_mm)
+				ep1 := vector_mm_to_screen(vs, vr, app.vec_rot_align.edge_p1_mm)
+				edge_col := pack_rgba8(80, 224, 240, 255)
+				ref_col := pack_rgba8(80, 224, 240, 140)
+
+				// Dashed H/V reference guide along aligned preview edge
+				if app.vec_rot_align.target_horiz {
+					y_ref := (ep0.y + ep1.y) * 0.5
+					x_lo := min(ep0.x, ep1.x) - 40.0
+					x_hi := max(ep0.x, ep1.x) + 40.0
+					_ = vec2d_push_line(dl, {x_lo, y_ref}, {x_hi, y_ref}, ref_col, 1, 0)
+				} else {
+					x_ref := (ep0.x + ep1.x) * 0.5
+					y_lo := min(ep0.y, ep1.y) - 40.0
+					y_hi := max(ep0.y, ep1.y) + 40.0
+					_ = vec2d_push_line(dl, {x_ref, y_lo}, {x_ref, y_hi}, ref_col, 1, 0)
+				}
+
+				// Highlighted reference edge on original item + perpendicular endpoint ticks
+				_ = vec2d_push_line(dl, op0, op1, edge_col, 0, 0)
+				dv := op1 - op0
+				ln := math.hypot(dv.x, dv.y)
+				if ln > 1e-3 {
+					perp := Vec2{-dv.y / ln, dv.x / ln} * 4.0
+					_ = vec2d_push_line(dl, op0 - perp, op0 + perp, edge_col, 0, 0)
+					_ = vec2d_push_line(dl, op1 - perp, op1 + perp, edge_col, 0, 0)
+				}
+			}
+		} else {
+			_ = vec2d_push_line(dl, piv_px, ui.input.mouse_pos, pack_rgba8(180, 180, 192, 180), 1, 0)
+		}
 	}
 
 	// Vector Space 'W+R' 2D radius selection circle guide
@@ -5940,8 +6348,9 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Create Version Checkpoint", "", Cmd_Create_Version{label = "Checkpoint", trigger = .Manual_Checkpoint}},
 		Palette_Item{"New Tab", "Ctrl+T", Cmd_Open_Palette{kind = .Add_Tab, target_panel = target}},
 		Palette_Item{"Send Flat (Selected Parts -> Vector Space)", "F", Cmd_Send_Flat{}},
+		Palette_Item{"Select Flat Face", "", Cmd_Begin_Flat_Face_Select{}},
 		Palette_Item{"Flip Front/Back Side (Selected Flat)", "", Cmd_Flip_Flat_Side{item_id = FLAT_ITEM_NONE}},
-		Palette_Item{"Duplicate Selected Items", "Ctrl+D", Cmd_Duplicate_Selected_Flats{ephemeral = false}},
+		Palette_Item{"Duplicate Selected Items", "Shift+D", Cmd_Duplicate_Selected_Flats{ephemeral = false}},
 		Palette_Item{"Align Selected: Left", "A", Cmd_Align_Selected_Flats{mode = .Left}},
 		Palette_Item{"Align Selected: Right", "A", Cmd_Align_Selected_Flats{mode = .Right}},
 		Palette_Item{"Align Selected: Top", "A", Cmd_Align_Selected_Flats{mode = .Top}},
@@ -5952,14 +6361,9 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Add Sheet (12x12\")", "", Cmd_Add_Sheet{size_mm = {DEFAULT_SHEET_MM, DEFAULT_SHEET_MM}}},
 		Palette_Item{"Delete Selected Vector Items", "Del", Cmd_Delete_Selected_Flats{}},
 		Palette_Item{"Select All Parts", "", Cmd_Select_All_Parts{}},
-		Palette_Item{"Deselect All", "Space", Cmd_Clear_Selection{}},
+		Palette_Item{"Deselect All", "Esc", Cmd_Clear_Selection{}},
 		Palette_Item{"Export Vector Space SVG", "", Cmd_Export_SVG{face_id = max(u32), out_path = "vector_sheet.svg"}},
 		Palette_Item{"Export Vector Space DXF", "", Cmd_Export_DXF{face_id = max(u32), out_path = "vector_sheet.dxf"}},
-		Palette_Item{"Load Sample: Fusion Assembly v1", "", Cmd_Load_Sample{name = "fusion_v1"}},
-		Palette_Item{"Load Update: Fusion Assembly v2", "", Cmd_Load_Sample{name = "fusion_v2"}},
-		Palette_Item{"Load Sample: Cabinet v1", "", Cmd_Load_Sample{name = "cabinet_v1"}},
-		Palette_Item{"Load Update: Cabinet v2 (+1 ~1 -1 Diff)", "", Cmd_Load_Sample{name = "cabinet_v2"}},
-		Palette_Item{"Load Sample: Plate with Hole", "", Cmd_Load_Sample{name = "plate_with_hole"}},
 		Palette_Item{"Reload / Toggle Revision", "", Cmd_Reload_Model{}},
 		Palette_Item{"Diff Mode: Overlay", "", Cmd_Set_Diff_Mode{mode = .Overlay}},
 		Palette_Item{"Diff Mode: New Only", "", Cmd_Set_Diff_Mode{mode = .New_Only}},
@@ -6042,9 +6446,18 @@ app_vector_pane_active :: proc(app: ^App_State, mouse_pos: Vec2) -> bool {
 	return false
 }
 
-app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: bool = false) {
-	if app_compute_transform_participants(&app.vector_space) == 0 {
+app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: bool = false, mode: Vec_Transform_Mode = .Move) {
+	count := app_compute_transform_participants(&app.vector_space)
+	if count == 0 || (mode == .Spacing && count < 2) {
 		return
+	}
+	vr := app_vector_rect_or_default(app)
+	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+	pivot := Vec2_f64{}
+	if mode == .Rotate || mode == .Spacing {
+		ok: bool
+		pivot, ok = vector_space_selected_midpoint_mm(&app.vector_space)
+		if !ok { return }
 	}
 	for &it in app.vector_space.items {
 		if it.in_transform {
@@ -6054,18 +6467,38 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 			it.sub_origin_deg = it.rot_deg
 		}
 	}
-	vr := app_vector_rect_or_default(app)
 	app.vec_transform_active = true
-	app.vec_transform_rotating = false
+	app.vec_transform_mode = mode
+	app.vec_transform_rotating = (mode == .Rotate)
+	app.vec_transform_standalone_rot = (mode == .Rotate)
+	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = ephemeral
-	app.vec_transform_start_mm = vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+	app.vec_transform_start_mm = cur_mm
 	app.vec_rot_accum_rad = 0
 	app.vec_rot_snapped_deg = 0
 	app.vec_rot_angle_init = false
+	app.vec_rot_align = Vec_Rot_Align_State{}
+	app.vec_spacing_scale = 1.0
+	app.vec_spacing_start_dist = 0
+	if mode == .Rotate {
+		app.vec_rot_pivot_mm = pivot
+		d := cur_mm - pivot
+		if math.hypot(d.x, d.y) > 1e-3 {
+			app.vec_rot_prev_angle = math.atan2(d.y, d.x)
+			app.vec_rot_angle_init = true
+		}
+	} else if mode == .Spacing {
+		app.vec_rot_pivot_mm = pivot
+		d := cur_mm - pivot
+		app.vec_spacing_start_dist = math.hypot(d.x, d.y)
+	}
 }
 
 app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos: Vec2) {
 	if !app.vec_transform_active || app.vec_transform_rotating == want_rotating { return }
+	if !want_rotating && app.vec_rot_align.active {
+		app_end_rot_edge_align(app)
+	}
 	for &it in app.vector_space.items {
 		if it.in_transform {
 			it.sub_origin_mm = it.pos_mm
@@ -6074,10 +6507,12 @@ app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos:
 	}
 	vr := app_vector_rect_or_default(app)
 	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+	app.vec_axis_lock = .None
 
 	if want_rotating {
 		pivot, ok := vector_space_selected_midpoint_mm(&app.vector_space)
 		if !ok { return }
+		app.vec_transform_mode = .Rotate
 		app.vec_transform_rotating = true
 		app.vec_rot_pivot_mm = pivot
 		d := cur_mm - pivot
@@ -6091,18 +6526,127 @@ app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos:
 		app.vec_rot_accum_rad = 0
 		app.vec_rot_snapped_deg = 0
 	} else {
+		app.vec_transform_mode = .Move
 		app.vec_transform_rotating = false
 		app.vec_transform_start_mm = cur_mm
 	}
 }
 
-app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, alt_held: bool, freeze_rot_angle: bool) {
+app_apply_vector_rotation_delta :: proc(app: ^App_State, applied_deg: f64) {
+	app.vec_rot_snapped_deg = applied_deg
+	for &it in app.vector_space.items {
+		if !it.in_transform { continue }
+		if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
+			p_pos, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
+			p_center := p_pos + flat_item_local_size_mm(&app.vector_space, &app.vector_space.items[pidx]) * 0.5
+			base_wc := p_center + rotate_vec2_cw_deg(it.sub_origin_mm, p_rot)
+			rot_wc := app.vec_rot_pivot_mm + rotate_vec2_cw_deg(base_wc - app.vec_rot_pivot_mm, applied_deg)
+			it.pos_mm = rotate_vec2_cw_deg(rot_wc - p_center, -p_rot)
+			it.rot_deg = normalize_deg_180(it.sub_origin_deg + applied_deg)
+		} else {
+			flat_apply_rotation_around_pivot(&app.vector_space, &it, it.sub_origin_mm, it.sub_origin_deg, app.vec_rot_pivot_mm, applied_deg)
+		}
+	}
+	vector_space_recompute_ids(&app.vector_space)
+}
+
+app_begin_rot_edge_align :: proc(app: ^App_State) {
+	if !app.vec_transform_active || app.vec_transform_mode != .Rotate { return }
+	for &it in app.vector_space.items {
+		if it.in_transform {
+			it.sub_origin_mm = it.pos_mm
+			it.sub_origin_deg = it.rot_deg
+		}
+	}
+	app.vec_rot_accum_rad = 0
+	app.vec_rot_angle_init = false
+	app.vec_rot_snapped_deg = 0
+	app.vec_rot_align = Vec_Rot_Align_State{active = true}
+	app.vec_align.suppressed_until_up = true
+}
+
+app_update_rot_edge_align :: proc(app: ^App_State, mouse_pos: Vec2) {
+	if !app.vec_transform_active || app.vec_transform_mode != .Rotate || !app.vec_rot_align.active { return }
+	vr := app_vector_rect_or_default(app)
+	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+	hit_tol_mm := f64(14.0 / max(app.vector_space.zoom, 0.01))
+
+	pp := &app.vector_space.proj_pool
+	best_dist := hit_tol_mm + 1.0
+	best_p0, best_p1: Vec2_f64
+	found := false
+
+	for &it in app.vector_space.items {
+		if !it.in_transform || it.kind != .Part { continue }
+		slot := proj_pool_slot(pp, it.proj_id)
+		if slot < 0 { continue }
+		pb := pp.bboxes[slot]
+		base_pos, base_rot := flat_item_world_pose(&app.vector_space, &it)
+		ls := int(pp.loop_start[slot])
+		lc := int(pp.loop_count[slot])
+		for li in 0 ..< lc {
+			lp := pp.loops[ls + li]
+			ss := int(lp.seg_start)
+			for si in 0 ..< int(lp.seg_count) {
+				seg := pp.segs[ss + si]
+				if Proj_Seg_Kind(seg.kind) != .Line { continue }
+				p0 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p0)
+				p1 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p1)
+				if math.hypot(p1.x - p0.x, p1.y - p0.y) < 1e-3 { continue }
+				d := point_to_segment_dist2d(cur_mm, p0, p1)
+				if d <= hit_tol_mm && d < best_dist {
+					best_dist = d
+					best_p0 = p0
+					best_p1 = p1
+					found = true
+				}
+			}
+		}
+	}
+
+	if found {
+		dv := best_p1 - best_p0
+		ang_deg := math.atan2(dv.y, dv.x) * (180.0 / math.PI)
+		quad := int(math.round(ang_deg / 90.0))
+		target_deg := f64(quad) * 90.0
+		delta_deg := normalize_deg_180(target_deg - ang_deg)
+		app.vec_rot_align.has_edge = true
+		app.vec_rot_align.target_horiz = (quad % 2 == 0)
+		app.vec_rot_align.delta_deg = delta_deg
+		app.vec_rot_align.orig_p0_mm = best_p0
+		app.vec_rot_align.orig_p1_mm = best_p1
+		app.vec_rot_align.edge_p0_mm = app.vec_rot_pivot_mm + rotate_vec2_cw_deg(best_p0 - app.vec_rot_pivot_mm, delta_deg)
+		app.vec_rot_align.edge_p1_mm = app.vec_rot_pivot_mm + rotate_vec2_cw_deg(best_p1 - app.vec_rot_pivot_mm, delta_deg)
+	} else {
+		app.vec_rot_align.has_edge = false
+		app.vec_rot_align.delta_deg = 0
+	}
+}
+
+app_end_rot_edge_align :: proc(app: ^App_State) {
+	if !app.vec_rot_align.active { return }
+	if app.vec_rot_align.has_edge {
+		app_apply_vector_rotation_delta(app, app.vec_rot_align.delta_deg)
+	}
+	for &it in app.vector_space.items {
+		if it.in_transform {
+			it.sub_origin_mm = it.pos_mm
+			it.sub_origin_deg = it.rot_deg
+		}
+	}
+	app.vec_rot_accum_rad = 0
+	app.vec_rot_angle_init = false
+	app.vec_rot_snapped_deg = 0
+	app.vec_rot_align = Vec_Rot_Align_State{}
+}
+
+app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held: bool, freeze_rot_angle: bool) {
 	if !app.vec_transform_active { return }
-	app_set_vector_rotation(app, alt_held, mouse_pos)
 	vr := app_vector_rect_or_default(app)
 	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
 
-	if app.vec_transform_rotating {
+	switch app.vec_transform_mode {
+	case .Rotate:
 		d := cur_mm - app.vec_rot_pivot_mm
 		if math.hypot(d.x, d.y) > 1e-3 {
 			ang := math.atan2(d.y, d.x)
@@ -6119,23 +6663,13 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, alt_held: 
 		}
 		raw_deg := app.vec_rot_accum_rad * (180.0 / math.PI)
 		inc :: f64(15.0)
-		snapped_deg := math.round(raw_deg / inc) * inc
-		app.vec_rot_snapped_deg = snapped_deg
-		for &it in app.vector_space.items {
-			if !it.in_transform { continue }
-			if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
-				p_pos, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
-				p_center := p_pos + flat_item_local_size_mm(&app.vector_space, &app.vector_space.items[pidx]) * 0.5
-				base_wc := p_center + rotate_vec2_cw_deg(it.sub_origin_mm, p_rot)
-				rot_wc := app.vec_rot_pivot_mm + rotate_vec2_cw_deg(base_wc - app.vec_rot_pivot_mm, snapped_deg)
-				it.pos_mm = rotate_vec2_cw_deg(rot_wc - p_center, -p_rot)
-				it.rot_deg = normalize_deg_180(it.sub_origin_deg + snapped_deg)
-			} else {
-				flat_apply_rotation_around_pivot(&app.vector_space, &it, it.sub_origin_mm, it.sub_origin_deg, app.vec_rot_pivot_mm, snapped_deg)
-			}
-		}
-	} else {
+		applied_deg := shift_held ? raw_deg : (math.round(raw_deg / inc) * inc)
+		app_apply_vector_rotation_delta(app, applied_deg)
+		return
+	case .Move:
 		delta_mm := cur_mm - app.vec_transform_start_mm
+		if app.vec_axis_lock == .X { delta_mm.y = 0 }
+		if app.vec_axis_lock == .Y { delta_mm.x = 0 }
 		for &it in app.vector_space.items {
 			if !it.in_transform { continue }
 			if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
@@ -6145,12 +6679,42 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, alt_held: 
 				it.pos_mm = it.sub_origin_mm + delta_mm
 			}
 		}
+	case .Spacing:
+		scale := f64(1.0)
+		if app.vec_spacing_start_dist > 1.0 {
+			cur_dist := math.hypot(cur_mm.x - app.vec_rot_pivot_mm.x, cur_mm.y - app.vec_rot_pivot_mm.y)
+			scale = cur_dist / app.vec_spacing_start_dist
+		} else {
+			scale = max(0.0, 1.0 + (cur_mm.x - app.vec_transform_start_mm.x) / 100.0)
+		}
+		app.vec_spacing_scale = scale
+		for &it in app.vector_space.items {
+			if !it.in_transform { continue }
+			if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
+				p_pos, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
+				p_center := p_pos + flat_item_local_size_mm(&app.vector_space, &app.vector_space.items[pidx]) * 0.5
+				base_wc := p_center + rotate_vec2_cw_deg(it.sub_origin_mm, p_rot)
+				offset := (base_wc - app.vec_rot_pivot_mm) * (scale - 1.0)
+				if app.vec_axis_lock == .X { offset.y = 0 }
+				if app.vec_axis_lock == .Y { offset.x = 0 }
+				it.pos_mm = it.sub_origin_mm + rotate_vec2_cw_deg(offset, -p_rot)
+			} else {
+				base_wc := it.sub_origin_mm + flat_item_local_size_mm(&app.vector_space, &it) * 0.5
+				offset := (base_wc - app.vec_rot_pivot_mm) * (scale - 1.0)
+				if app.vec_axis_lock == .X { offset.y = 0 }
+				if app.vec_axis_lock == .Y { offset.x = 0 }
+				it.pos_mm = it.sub_origin_mm + offset
+			}
+		}
 	}
 	vector_space_recompute_ids(&app.vector_space)
 }
 
 app_confirm_vector_transform :: proc(app: ^App_State) {
 	if !app.vec_transform_active { return }
+	if app.vec_rot_align.active {
+		app_end_rot_edge_align(app)
+	}
 	for &it in app.vector_space.items {
 		it.in_transform = false
 		it.ephemeral = false
@@ -6158,7 +6722,11 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	}
 	app.vec_transform_active = false
 	app.vec_transform_rotating = false
+	app.vec_transform_standalone_rot = false
+	app.vec_transform_mode = .Move
+	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = false
+	app.vec_rot_align = Vec_Rot_Align_State{}
 	vector_space_recompute_ids(&app.vector_space)
 	app_push_undo_snapshot(app)
 	app_set_status(app, "Confirmed transform")
@@ -6196,7 +6764,11 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 	}
 	app.vec_transform_active = false
 	app.vec_transform_rotating = false
+	app.vec_transform_standalone_rot = false
+	app.vec_transform_mode = .Move
+	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = false
+	app.vec_rot_align = Vec_Rot_Align_State{}
 	vector_space_recompute_ids(&app.vector_space)
 }
 
@@ -6411,7 +6983,7 @@ app_update_vector_pattern :: proc(app: ^App_State, mouse_pos: Vec2, alt_held: bo
 	vr := app_vector_rect_or_default(app)
 	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
 	raw := cur_mm - p.axis_start_mm
-	zoom := max(f64(app.vector_space.zoom), 0.1)
+	zoom := max(f64(app.vector_space.zoom), 0.01)
 	dist_px := math.hypot(raw.x, raw.y) * zoom
 
 	if p.active_axis == 0 {
@@ -6920,13 +7492,21 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 			continue
 		}
 
-		// 2b. Blender-style 'G' Transform Mode keys (Hold Alt = Rotation, Enter = Confirm, Esc/Space = Cancel)
+		// 2b. Blender-style Vector Transform Mode keys (G=Move + Hold R=Rotate, R=Rotate, S=Spacing, X/Y=Axis Lock, Enter=Confirm, Esc/Space=Cancel)
 		if app.vec_transform_active {
 			switch ev.vk {
 			case VK_RETURN:
 				app_confirm_vector_transform(app)
 			case VK_ESCAPE, VK_SPACE:
 				app_cancel_vector_transform(app)
+			case 'X':
+				if !ev.ctrl && !ev.alt && app.vec_transform_mode != .Rotate {
+					app.vec_axis_lock = (app.vec_axis_lock == .X) ? .None : .X
+				}
+			case 'Y':
+				if !ev.ctrl && !ev.alt && app.vec_transform_mode != .Rotate {
+					app.vec_axis_lock = (app.vec_axis_lock == .Y) ? .None : .Y
+				}
 			}
 			continue
 		}
@@ -6984,7 +7564,7 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 			continue
 		}
 
-		// 3. Global & Pane Shortcuts (S = Command Palette, A = Send Flat, Space = Deselect)
+		// 3. Global & Pane Shortcuts (Space = Command Palette, F = Send Flat, Esc = Deselect)
 		if ev.ctrl && ev.alt {
 			switch ev.vk {
 			case VK_LEFT:  app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Left})
@@ -7011,13 +7591,6 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 				app_push_command(app, Cmd_Load_Project{})
 			case 'T':
 				app_push_command(app, Cmd_Open_Palette{kind = .Add_Tab, target_panel = app.panels.focused})
-			case 'D':
-				if (app_vector_pane_active(app, input.mouse_pos) || vector_space_selected_count(&app.vector_space) > 0) &&
-					vector_space_selected_count(&app.vector_space) > 0 {
-					if app_execute_command(app, Cmd_Duplicate_Selected_Flats{ephemeral = true}) {
-						app_begin_vector_transform(app, input.mouse_pos, true)
-					}
-				}
 			case 'F':
 				if ev.shift {
 					app_push_command(app, Cmd_Toggle_Zoom_Panel{panel_id = app.panels.focused})
@@ -7042,8 +7615,19 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 		}
 
 		switch ev.vk {
+		case 'D':
+			if ev.shift && !ev.alt {
+				if (app_vector_pane_active(app, input.mouse_pos) || vector_space_selected_count(&app.vector_space) > 0) &&
+					vector_space_selected_count(&app.vector_space) > 0 {
+					if app_execute_command(app, Cmd_Duplicate_Selected_Flats{ephemeral = true}) {
+						app_begin_vector_transform(app, input.mouse_pos, true)
+					}
+				}
+			}
 		case 'S':
-			app_push_command(app, Cmd_Open_Palette{kind = .Command, target_panel = app.panels.focused})
+			if app_vector_pane_active(app, input.mouse_pos) && vector_space_selected_count(&app.vector_space) >= 2 {
+				app_begin_vector_transform(app, input.mouse_pos, false, .Spacing)
+			}
 		case 'F':
 			if ev.shift {
 				app_push_command(app, Cmd_Frame_Selection{})
@@ -7064,6 +7648,8 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 				} else if in_design || app.w_select.active {
 					app_push_command(app, Cmd_Enter_Radius_Select{})
 				}
+			} else if app_vector_pane_active(app, input.mouse_pos) {
+				app_begin_vector_transform(app, input.mouse_pos, false, .Rotate)
 			}
 		case 'L':
 			if app_vector_pane_active(app, input.mouse_pos) {
@@ -7092,7 +7678,7 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 			} else if app.vec_pattern.active {
 				app_cancel_vector_pattern(app)
 			} else {
-				app_push_command(app, Cmd_Clear_Selection{})
+				app_push_command(app, Cmd_Open_Palette{kind = .Command, target_panel = app.panels.focused})
 			}
 		case VK_F7:
 			app_push_command(app, ev.shift ? Command(Cmd_Prev_Diff_Change{unresolved_only = true}) : Command(Cmd_Next_Diff_Change{unresolved_only = true}))
@@ -7104,11 +7690,17 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 			if app_vector_pane_active(app, input.mouse_pos) {
 				app_begin_vector_pattern(app, input.mouse_pos)
 			}
+		case VK_RETURN:
+			if app.flat_face_select_active {
+				app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = false})
+			}
 		case VK_ESCAPE:
 			app.visual_mode = false
 			app.w_select = W_Select_State{}
 			if app.diff.relink_active {
 				app_push_command(app, Cmd_Cancel_Relink_Picker{})
+			} else if app.flat_face_select_active {
+				app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = true})
 			} else if app.vec_transform_active {
 				app_cancel_vector_transform(app)
 			} else if app.vec_align.active {
@@ -7452,7 +8044,7 @@ app_emit_vec_outliner_children :: proc(
 			if has_children && ui.input.mouse_pos.x < sig.box.rect.x0 + sig.box.padding[0] + ui.font_size * 1.35 {
 				app_vec_outliner_toggle_collapsed(app, it.id)
 			} else {
-				app_push_command(app, Cmd_Select_Flat{flat_id = it.id, additive = ui.input.ctrl})
+				app_push_command(app, Cmd_Select_Flat{flat_id = it.id, additive = ui.input.ctrl || ui.input.shift})
 			}
 		}
 
@@ -7478,7 +8070,9 @@ app_build_view_contents :: proc(
 	switch kind {
 	case .Design_Space:
 		if uninit_or_loading {
-			ui_emit_loading_bar(ui, view_rect)
+			if app_is_loading(app) {
+				ui_emit_loading_bar(ui, view_rect)
+			}
 			return
 		}
 		ui.design_rect = view_rect
@@ -7669,7 +8263,7 @@ app_build_view_contents :: proc(
 							if !is_leaf && ni < len(app.outliner_collapsed) && ui.input.mouse_pos.x < sig.box.rect.x0 + sig.box.padding[0] + ui.font_size * 1.35 {
 								app.outliner_collapsed[ni] = !app.outliner_collapsed[ni]
 							} else {
-								app_push_command(app, Cmd_Select_Node{node_idx = u32(ni), additive = ui.input.ctrl})
+								app_push_command(app, Cmd_Select_Node{node_idx = u32(ni), additive = ui.input.ctrl || ui.input.shift})
 							}
 						}
 					}
@@ -7745,7 +8339,7 @@ app_build_view_contents :: proc(
 						}
 						if sig.clicked {
 							item_hit = true
-							app_push_command(app, Cmd_Select_Part{body_id = u32(bi), additive = ui.input.ctrl})
+							app_push_command(app, Cmd_Select_Part{body_id = u32(bi), additive = ui.input.ctrl || ui.input.shift})
 						}
 					}
 				}
@@ -7971,8 +8565,13 @@ app_build_view_contents :: proc(
 						if inst_cnt > 1 {
 							insp_kv_row(ui, fmt.tprintf("###insp_pins_%d", panel_id), "Instances", fmt.tprintf("%d sheets", inst_cnt), ui_theme_color(ui, .Text_Muted))
 						}
-						if ui_icon_button(ui, fmt.tprintf("Flip Front / Back###insp_flip_%d", panel_id), .Flip, false, false, true).clicked {
-							app_push_command(app, Cmd_Flip_Flat_Side{item_id = sel_it.id})
+						btn_lbl := app.flat_face_select_active ? fmt.tprintf("Select Flat Side (Active)###insp_flat_face_%d", panel_id) : fmt.tprintf("Select Flat Side###insp_flat_face_%d", panel_id)
+						if ui_icon_button(ui, btn_lbl, .Flip, app.flat_face_select_active, false, true).clicked {
+							if app.flat_face_select_active {
+								app_push_command(app, Cmd_Stop_Flat_Face_Select{})
+							} else {
+								app_push_command(app, Cmd_Begin_Flat_Face_Select{})
+							}
 						}
 					}
 					ui_pop_parent(ui)
@@ -8012,50 +8611,12 @@ app_build_view_contents :: proc(
 					ui_pop_parent(ui)
 				}
 
-				// Quick Actions row
-				act_row := ui_make_box(ui, fmt.tprintf("###insp_acts_%d", panel_id), {})
-				act_row.pref_size = {ui_pct(1.0, 0.0), ui_children_sum(1.0)}
-				act_row.child_layout_axis = .X
-				act_row.gap = 4
-				ui_push_parent(ui, act_row)
-				if sel_it.kind != .Label && sel_it.kind != .Group {
-					bl := ui_icon_button(ui, fmt.tprintf("Label###insp_addl_%d", panel_id), .Plus, false, false, false)
-					bl.box.pref_size[0] = ui_pct(0.34, 0.0)
-					if bl.clicked { app_push_command(app, Cmd_Add_Label{parent_id = sel_it.id, text_height_mm = 8.0, anchor = .Free, ephemeral = false}) }
-					bd := ui_icon_button(ui, fmt.tprintf("Dup###insp_dup_%d", panel_id), .Assembly, false, false, false)
-					bd.box.pref_size[0] = ui_pct(0.33, 0.0)
-					if bd.clicked { app_push_command(app, Cmd_Duplicate_Selected_Flats{ephemeral = false}) }
-					bx := ui_icon_button(ui, fmt.tprintf("Del###insp_del_%d", panel_id), .Minus, false, true, false)
-					bx.box.pref_size[0] = ui_pct(0.33, 0.0)
-					if bx.clicked { app_push_command(app, Cmd_Delete_Selected_Flats{}) }
-				} else {
-					bd := ui_icon_button(ui, fmt.tprintf("Duplicate###insp_dup_%d", panel_id), .Assembly, false, false, false)
-					bd.box.pref_size[0] = ui_pct(0.5, 0.0)
-					if bd.clicked { app_push_command(app, Cmd_Duplicate_Selected_Flats{ephemeral = false}) }
-					bx := ui_icon_button(ui, fmt.tprintf("Delete###insp_del_%d", panel_id), .Minus, false, true, false)
-					bx.box.pref_size[0] = ui_pct(0.5, 0.0)
-					if bx.clicked { app_push_command(app, Cmd_Delete_Selected_Flats{}) }
-				}
-				ui_pop_parent(ui)
-
 				ui_divider(ui, fmt.tprintf("###insp_fx_div_%d", panel_id))
 				ui_section_header(ui, fmt.tprintf("insp_fx_hdr_%d", panel_id), "EFFECTS", "0")
 				_ = ui_label(ui, "No effects applied###insp_fx_empty", true, 1.25)
 			}
 		} else if sel_cnt > 1 {
 			ui_section_header(ui, fmt.tprintf("insp_ms_%d", panel_id), "SELECTION", fmt.tprintf("%d items", sel_cnt), .Assembly)
-			act_row := ui_make_box(ui, fmt.tprintf("###insp_macts_%d", panel_id), {})
-			act_row.pref_size = {ui_pct(1.0, 0.0), ui_children_sum(1.0)}
-			act_row.child_layout_axis = .X
-			act_row.gap = 4
-			ui_push_parent(ui, act_row)
-			bd := ui_icon_button(ui, fmt.tprintf("Duplicate###insp_mdup_%d", panel_id), .Assembly, false, false, false)
-			bd.box.pref_size[0] = ui_pct(0.5, 0.0)
-			if bd.clicked { app_push_command(app, Cmd_Duplicate_Selected_Flats{ephemeral = false}) }
-			bx := ui_icon_button(ui, fmt.tprintf("Delete###insp_mdel_%d", panel_id), .Minus, false, true, false)
-			bx.box.pref_size[0] = ui_pct(0.5, 0.0)
-			if bx.clicked { app_push_command(app, Cmd_Delete_Selected_Flats{}) }
-			ui_pop_parent(ui)
 		} else {
 			ui_section_header(ui, fmt.tprintf("insp_ws_hdr_%d", panel_id), "VECTOR SPACE", "", .Sheet)
 			stat_row := ui_make_box(ui, fmt.tprintf("###insp_stats_%d", panel_id), {})
@@ -8113,7 +8674,7 @@ app_build_view_contents :: proc(
 			insp_kv_row(ui, fmt.tprintf("###sc_g_%d", panel_id), "Move / Rotate", "G / Alt", ui_theme_color(ui, .Text_Muted))
 			insp_kv_row(ui, fmt.tprintf("###sc_a_%d", panel_id), "Align / Center", "A / A+E", ui_theme_color(ui, .Text_Muted))
 			insp_kv_row(ui, fmt.tprintf("###sc_t_%d", panel_id), "Pattern (1D/2D)", "T", ui_theme_color(ui, .Text_Muted))
-			insp_kv_row(ui, fmt.tprintf("###sc_d_%d", panel_id), "Duplicate", "Ctrl+D", ui_theme_color(ui, .Text_Muted))
+			insp_kv_row(ui, fmt.tprintf("###sc_d_%d", panel_id), "Duplicate", "Shift+D", ui_theme_color(ui, .Text_Muted))
 			insp_kv_row(ui, fmt.tprintf("###sc_l_%d", panel_id), "Add Label", "L", ui_theme_color(ui, .Text_Muted))
 			ui_pop_parent(ui)
 		}
@@ -8121,7 +8682,9 @@ app_build_view_contents :: proc(
 
 	case .Diff_Inspector:
 		if uninit_or_loading {
-			ui_emit_loading_bar(ui, view_rect)
+			if app_is_loading(app) {
+				ui_emit_loading_bar(ui, view_rect)
+			}
 			return
 		}
 		sc := ui_make_box(ui, fmt.tprintf("###diff_sc_%d", panel_id), {.Clip, .Scroll_Y, .Allow_Overflow_Y})
@@ -9132,8 +9695,9 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 		ui_pop_parent(ui)
 	}
 
-	// Minimalist Vector Space Mode HUD Pill (Align 'A'/'A+E' and Pattern 'T')
-	if app.palette.kind == .None && app.ui.has_vector_rect && (app.vec_align.active || app.vec_pattern.active) {
+	// Minimalist Vector Space Mode HUD Pill (Align 'A'/'A+E', Pattern 'T', and Rotate 'R'/'R+A')
+	show_rot_hud := app.vec_transform_active && app.vec_transform_mode == .Rotate
+	if app.palette.kind == .None && app.ui.has_vector_rect && (app.vec_align.active || app.vec_pattern.active || show_rot_hud) {
 		vr := app.ui.vector_rect
 		hud_txt := ""
 		hud_border := ui_theme_color(ui, .Selection_Outline)
@@ -9168,6 +9732,17 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 				hud_txt = fmt.tprintf("PATTERN 2D  %dx%d (%d)  |  %s Gap: %.1f mm%s  |  Tab: Axis  |  D: %s",
 					p.count_1, p.count_2, p.count_1 * p.count_2, ax_lbl, act_gap, buf_str, mode_tag)
 			}
+		} else if show_rot_hud {
+			if app.vec_rot_align.active {
+				if app.vec_rot_align.has_edge {
+					dir_lbl := app.vec_rot_align.target_horiz ? "Horizontal" : "Vertical"
+					hud_txt = fmt.tprintf("ALIGN EDGE  |  %s (%+.1f deg)  |  Release A: Keep", dir_lbl, app.vec_rot_align.delta_deg)
+				} else {
+					hud_txt = "ALIGN EDGE  |  Hover a straight edge to align H/V  |  Release A: Keep"
+				}
+			} else {
+				hud_txt = fmt.tprintf("ROTATE: %.1f deg   |   Shift: Free   |   Hold A: Align Edge", app.vec_rot_snapped_deg)
+			}
 		}
 		if len(hud_txt) > 0 {
 			ui_push_parent(ui, ui.floating_root)
@@ -9189,6 +9764,34 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 			ui_pop_parent(ui)
 			ui_pop_parent(ui)
 		}
+	}
+
+	// Floating Cancel / Complete buttons in upper-right corner of Design Space
+	if app.flat_face_select_active && ui.has_design_rect {
+		dr := ui.design_rect
+		ui_push_parent(ui, ui.floating_root)
+		hud := ui_make_box(ui, "###ds_flat_face_hud", {.Floating_X, .Floating_Y, .Draw_Background, .Draw_Border, .Draw_Drop_Shadow})
+		prev_w := rect_width(hud.rect)
+		if prev_w < 10 { prev_w = 240 }
+		hx := clamp(math.round(dr.x1 - prev_w - 10), dr.x0 + 8, max(dr.x0 + 8, dr.x1 - prev_w - 8))
+		hud.fixed_pos = {hx, math.round(dr.y0 + 10)}
+		hud.pref_size = {ui_children_sum(1.0), ui_children_sum(1.0)}
+		hud.child_layout_axis = .X
+		hud.padding = {4, 4}
+		hud.gap = 6
+		hud.bg_color = ui_theme_color(ui, .Floating)
+		hud.border_color = ui_theme_color(ui, .Selection_Outline)
+		hud.border_px = 1.0
+		hud.corner_radius = 2.0
+		ui_push_parent(ui, hud)
+		if ui_button(ui, "Cancel (Esc)###ds_cancel_flat_face", 0, false).clicked {
+			app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = true})
+		}
+		if ui_button(ui, "Complete (Enter)###ds_complete_flat_face", 0, true).clicked {
+			app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = false})
+		}
+		ui_pop_parent(ui)
+		ui_pop_parent(ui)
 	}
 
 	// Non-lay-flattable confirmation prompt modal
@@ -9570,10 +10173,21 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 				st_txt = "Hierarchy Select: Wheel Up=Expand Parent | Wheel Down=Shrink | R=Radius Mode | Release W to finish###st_msg"
 			}
 		} else if app.vec_transform_active {
-			if app.vec_transform_rotating {
-				st_txt = fmt.tprintf("Rotate (%+.0f deg, 15 deg step): Release Alt to Move | MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", app.vec_rot_snapped_deg)
-			} else {
-				st_txt = "Transform: Hold Alt to Rotate | MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg"
+			axis_tag := ""
+			if app.vec_axis_lock == .X { axis_tag = " [X]" }
+			if app.vec_axis_lock == .Y { axis_tag = " [Y]" }
+			switch app.vec_transform_mode {
+			case .Rotate:
+				snap_lbl := input.shift ? "free" : "15 deg step, Shift=Free"
+				if app.vec_transform_standalone_rot {
+					st_txt = fmt.tprintf("Rotate (%+.1f deg, %s): MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", app.vec_rot_snapped_deg, snap_lbl)
+				} else {
+					st_txt = fmt.tprintf("Rotate (%+.1f deg, %s): Release R=Move | MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", app.vec_rot_snapped_deg, snap_lbl)
+				}
+			case .Spacing:
+				st_txt = fmt.tprintf("Spacing (%.2fx%s): X/Y=Lock | MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", app.vec_spacing_scale, axis_tag)
+			case .Move:
+				st_txt = fmt.tprintf("Move%s: X/Y=Lock | Hold R=Rotate | MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", axis_tag)
 			}
 		} else if app.vec_align.active {
 			st_txt = fmt.tprintf("Align (%s): Flick Mouse | Hold E=Center | Release A or LMB Confirm | RMB/Esc Cancel###st_msg", align_mode_label(app.vec_align.mode))
@@ -9612,8 +10226,8 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 		app.vec_align.suppressed_until_up = false
 	}
 
-	if app.vec_transform_active {
-		app_set_vector_rotation(app, input.alt, input.mouse_pos)
+	if app.vec_transform_active && !app.vec_transform_standalone_rot && app.vec_transform_mode != .Spacing {
+		app_set_vector_rotation(app, input.r_held, input.mouse_pos)
 	}
 
 	vec_modal_consumed_click := false
@@ -9717,21 +10331,46 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 		}
 	}
 
-	// --- Blender-style 'G' Transform Mode in Vector Space (Move + Alt Rotation Sub-Mode) ---
+	// --- Blender-style 'G' / 'R' / 'S' Transform Mode in Vector Space ---
 	if app.vec_transform_active {
 		if input.mouse_right_dn {
 			app_cancel_vector_transform(app)
 		} else if input.mouse_left_dn {
 			app_confirm_vector_transform(app)
+		} else if app.vec_transform_mode == .Rotate && input.a_held && !input.ctrl && !input.alt {
+			if !app.vec_rot_align.active {
+				app_begin_rot_edge_align(app)
+			}
+			app_update_rot_edge_align(app, input.mouse_pos)
 		} else {
-			app_update_vector_transform(app, input.mouse_pos, input.alt, app.vec_panning || input.mouse_wheel != 0)
+			if app.vec_rot_align.active {
+				app_end_rot_edge_align(app)
+			}
+			app_update_vector_transform(app, input.mouse_pos, input.shift, app.vec_panning || input.mouse_wheel != 0)
 		}
 	}
 
-	// --- 3D Design Space Controls (RMB = Free Orbit, MMB = Pan, LMB = Pick / Box-Select, Ctrl+LMB = Additive) ---
+	// --- 3D Design Space Controls (RMB = Free Orbit, MMB = Pan, LMB = Pick / Box-Select, Ctrl/Shift+LMB = Additive, Ctrl+Box = Deselect) ---
 	if !overlay_open && !vec_modal_active && !vec_modal_consumed_click && app.ui.has_design_rect {
 		dr := app.ui.design_rect
 		in_design := rect_contains(dr, input.mouse_pos) && !app.ui.mouse_over_ui
+
+		if app.flat_face_select_active && in_design && snap != nil && app.renderer.initialized && !app.design_orbiting && !app.design_panning {
+			rp_hov := app_build_render_params(app, nil, nil)
+			new_hov := max(u32)
+			if fid, hit := render_pick_face(&app.renderer, snap, app.camera, dr, i32(input.mouse_pos.x), i32(input.mouse_pos.y), &rp_hov.curr_body_flags); hit {
+				if int(fid) < len(snap.model.faces) && Surface_Type(snap.model.faces[fid].surface_type) == .Plane {
+					new_hov = fid
+				}
+			}
+			if new_hov != app.hovered_face {
+				app.hovered_face = new_hov
+				app.needs_redraw = true
+			}
+		} else if app.hovered_face != max(u32) {
+			app.hovered_face = max(u32)
+			app.needs_redraw = true
+		}
 
 		if input.w_held && in_design && !text_editing {
 			if !app.w_select.active && app_selected_part_count(app) > 0 {
@@ -9755,17 +10394,29 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 				app_push_command(app, Cmd_Zoom_Camera{wheel_delta = input.mouse_wheel})
 			}
 		}
-		if in_design && input.mouse_right_dn { app.design_orbiting = true }
+		if in_design && (input.mouse_right_dn || (input.mouse_middle_dn && input.shift)) { app.design_orbiting = true }
 		if app.design_orbiting {
-			if input.mouse_right {
+			if input.mouse_right || (input.mouse_middle && input.shift) {
 				if input.mouse_delta.x != 0 || input.mouse_delta.y != 0 {
-					app_push_command(app, Cmd_Orbit_Camera{dyaw = -input.mouse_delta.x * 0.008, dpitch = input.mouse_delta.y * 0.008})
+					c := rect_center(dr)
+					r_lim := f32(0.42) * min(rect_width(dr), rect_height(dr))
+					prev := input.mouse_pos - input.mouse_delta
+					if math.hypot(prev.x - c.x, prev.y - c.y) > r_lim {
+						a_prev := math.atan2(prev.y - c.y, prev.x - c.x)
+						a_cur := math.atan2(input.mouse_pos.y - c.y, input.mouse_pos.x - c.x)
+						droll := a_cur - a_prev
+						if droll > math.PI  { droll -= 2.0 * math.PI }
+						if droll < -math.PI { droll += 2.0 * math.PI }
+						app_push_command(app, Cmd_Orbit_Camera{droll = droll})
+					} else {
+						app_push_command(app, Cmd_Orbit_Camera{dyaw = -input.mouse_delta.x * 0.008, dpitch = input.mouse_delta.y * 0.008})
+					}
 				}
 			} else {
 				app.design_orbiting = false
 			}
 		}
-		if in_design && input.mouse_middle_dn { app.design_panning = true }
+		if in_design && input.mouse_middle_dn && !input.shift { app.design_panning = true }
 		if app.design_panning {
 			if input.mouse_middle {
 				if input.mouse_delta.x != 0 || input.mouse_delta.y != 0 {
@@ -9782,13 +10433,26 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 		if app.design_lmb_down {
 			delta := input.mouse_pos - app.design_lmb_pos
 			moved := math.abs(delta.x) > 4 || math.abs(delta.y) > 4
-			if input.mouse_left && moved {
+			if input.mouse_left && moved && !app.flat_face_select_active {
 				app.ui.box_select = UI_Box_Select{active = true, in_vector = false, start_pos = app.design_lmb_pos, end_pos = input.mouse_pos}
 			}
 			if input.mouse_left_up {
 				if app.ui.box_select.active && !app.ui.box_select.in_vector {
-					app_push_command(app, Cmd_Box_Select{in_vector = false, start_pos = app.ui.box_select.start_pos, end_pos = input.mouse_pos, additive = input.ctrl})
+					app_push_command(app, Cmd_Box_Select{
+						in_vector = false,
+						start_pos = app.ui.box_select.start_pos,
+						end_pos   = input.mouse_pos,
+						additive  = input.shift && !input.ctrl,
+						deselect  = input.ctrl,
+					})
 					app.ui.box_select.active = false
+				} else if app.flat_face_select_active {
+					if snap != nil {
+						rp_tmp := app_build_render_params(app, nil, nil)
+						if fid, hit := render_pick_face(&app.renderer, snap, app.camera, dr, i32(input.mouse_pos.x), i32(input.mouse_pos.y), &rp_tmp.curr_body_flags); hit {
+							app_push_command(app, Cmd_Set_Flat_Face{item_id = FLAT_ITEM_NONE, face_id = fid})
+						}
+					}
 				} else if snap != nil {
 					rp_tmp := app_build_render_params(app, nil, nil)
 					if fid, hit := render_pick_face(&app.renderer, snap, app.camera, dr, i32(input.mouse_pos.x), i32(input.mouse_pos.y), &rp_tmp.curr_body_flags); hit {
@@ -9802,19 +10466,22 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 									target_body_id  = picked_bid,
 								})
 							} else {
-								app_push_command(app, Cmd_Select_Part{body_id = picked_bid, additive = input.ctrl})
+								app_push_command(app, Cmd_Select_Part{body_id = picked_bid, additive = input.ctrl || input.shift})
 							}
 						}
-					} else if !input.ctrl && !(app.diff.relink_active && app.diff.relink_pick_3d) {
+					} else if !input.ctrl && !input.shift && !(app.diff.relink_active && app.diff.relink_pick_3d) {
 						app_push_command(app, Cmd_Clear_Selection{})
 					}
 				}
 				app.design_lmb_down = false
 			}
 		}
+	} else if app.hovered_face != max(u32) {
+		app.hovered_face = max(u32)
+		app.needs_redraw = true
 	}
 
-	// --- 2D Vector Space Selection Controls (LMB = Pick / Box-Select, Ctrl+LMB = Additive) ---
+	// --- 2D Vector Space Selection Controls (LMB = Pick / Box-Select, Ctrl/Shift+LMB = Additive, Ctrl+Box = Deselect) ---
 	if !overlay_open && !vec_modal_active && !vec_modal_consumed_click && app.ui.has_vector_rect {
 		vr := app.ui.vector_rect
 		in_vec := rect_contains(vr, input.mouse_pos) && !app.ui.mouse_over_ui
@@ -9831,11 +10498,17 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 			}
 			if input.mouse_left_up {
 				if app.ui.box_select.active && app.ui.box_select.in_vector {
-					app_push_command(app, Cmd_Box_Select{in_vector = true, start_pos = app.ui.box_select.start_pos, end_pos = input.mouse_pos, additive = input.ctrl})
+					app_push_command(app, Cmd_Box_Select{
+						in_vector = true,
+						start_pos = app.ui.box_select.start_pos,
+						end_pos   = input.mouse_pos,
+						additive  = input.shift && !input.ctrl,
+						deselect  = input.ctrl,
+					})
 					app.ui.box_select.active = false
 				} else if app.vector_space.hovered_item != FLAT_ITEM_NONE {
-					app_push_command(app, Cmd_Select_Flat{flat_id = app.vector_space.hovered_item, additive = input.ctrl})
-				} else if !input.ctrl {
+					app_push_command(app, Cmd_Select_Flat{flat_id = app.vector_space.hovered_item, additive = input.ctrl || input.shift})
+				} else if !input.ctrl && !input.shift {
 					app_push_command(app, Cmd_Clear_Selection{})
 				}
 				app.vec_lmb_down = false
@@ -10126,38 +10799,43 @@ test_async_load_loading_bar_keybinds_and_find_nav :: proc(t: ^testing.T) {
 	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
 	defer app_destroy(&app)
 
-	// Uninitialized state (snap == nil) -> empty pane emits cycling loading bar & sets ui.animating = true
+	// Idle empty state (snap == nil && !app_is_loading) -> stays idle without spinning loading bar
 	app_build_ui(&app, UI_Input{viewport_w = 1000, viewport_h = 600, dt = 0.016}, nil)
-	testing.expect(t, app.ui.animating, "cycling loading bar animates while uninitialized")
+	testing.expect(t, !app.ui.animating, "empty idle state does not spin loading bar")
 	testing.expect(t, !app.ui.has_design_rect, "design space stays empty until loaded")
 
-	// Async non-blocking load on worker pool -> consumes cleanly with 0 leaks
+	// Async non-blocking load on worker pool -> emits cycling loading bar while loading, then consumes cleanly with 0 leaks
 	testing.expect(t, app_dispatch_async_load(&app, .Sample, "cabinet_v1"), "dispatch async load")
+	app_build_ui(&app, UI_Input{viewport_w = 1000, viewport_h = 600, dt = 0.016}, nil)
+	testing.expect(t, app.ui.animating, "cycling loading bar animates while loading")
 	worker_pool_wait_idle(&app.pool)
 	testing.expect(t, app_has_completed_async_load(&app), "async load completed")
 	app_consume_async_load(&app)
 	testing.expect(t, app_get_snapshot(&app) != nil, "snapshot published from worker pool")
 
-	// Keybind 'S' -> opens Command Palette
+	// Keybind 'Space' -> opens Command Palette (and 'S' does not); Space does not deselect
+	_ = app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = true})
+	testing.expect_value(t, app_selected_part_count(&app), 1)
 	in_s := UI_Input{key_count = 1}
 	in_s.keys[0] = UI_Key_Event{vk = 'S'}
 	app_process_keyboard(&app, in_s)
 	app_drain_commands(&app)
-	testing.expect_value(t, app.palette.kind, Palette_Kind.Command)
+	testing.expect_value(t, app.palette.kind, Palette_Kind.None)
 
-	// Close palette with Esc
+	in_sp := UI_Input{key_count = 1}
+	in_sp.keys[0] = UI_Key_Event{vk = VK_SPACE}
+	app_process_keyboard(&app, in_sp)
+	app_drain_commands(&app)
+	testing.expect_value(t, app.palette.kind, Palette_Kind.Command)
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+
+	// Close palette with Esc, then Esc deselects
 	in_esc := UI_Input{key_count = 1}
 	in_esc.keys[0] = UI_Key_Event{vk = VK_ESCAPE}
 	app_process_keyboard(&app, in_esc)
 	app_drain_commands(&app)
 	testing.expect_value(t, app.palette.kind, Palette_Kind.None)
-
-	// Select part 0, press 'Space' -> deselects all
-	_ = app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = true})
-	testing.expect_value(t, app_selected_part_count(&app), 1)
-	in_sp := UI_Input{key_count = 1}
-	in_sp.keys[0] = UI_Key_Event{vk = VK_SPACE}
-	app_process_keyboard(&app, in_sp)
+	app_process_keyboard(&app, in_esc)
 	app_drain_commands(&app)
 	testing.expect_value(t, app_selected_part_count(&app), 0)
 
@@ -10331,31 +11009,35 @@ test_vector_transform_pan_zoom_and_alt_rotation :: proc(t: ^testing.T) {
 	testing.expect(t, app.vector_space.zoom > orig_zoom, "zoom works during G transform")
 	testing.expect(t, math.abs(app.vector_space.pan_mm.x - orig_pan.x) > 1e-3, "pan works during G transform")
 
-	// Holding Alt enters rotation sub-mode with midpoint origin; releasing Alt returns to move mode
+	// Pressing R toggles rotation sub-mode with midpoint origin; pressing R again returns to move mode
 	piv_px := vector_mm_to_screen(&app.vector_space, vr, piv_mm)
 	right_px := Vec2{piv_px.x + 100, piv_px.y}
-	app_update_vector_transform(&app, right_px, true, false)
-	testing.expect(t, app.vec_transform_active && app.vec_transform_rotating, "Holding Alt enters rotation sub-mode")
+	app_set_vector_rotation(&app, true, right_px)
+	testing.expect(t, app.vec_transform_active && app.vec_transform_rotating, "R enters rotation sub-mode")
 	testing.expect(t, math.abs(app.vec_rot_pivot_mm.x - piv_mm.x) < 1e-6 && math.abs(app.vec_rot_pivot_mm.y - piv_mm.y) < 1e-6, "midpoint origin")
 
-	// Rotate cursor by ~32 deg while holding Alt -> snaps to 30 deg (15 deg increments)
+	// Rotate cursor by ~32 deg without Shift -> snaps to 30 deg (15 deg increments)
 	a32 := 32.0 * math.PI / 180.0
 	pos32 := Vec2{piv_px.x + f32(100.0 * math.cos(a32)), piv_px.y + f32(100.0 * math.sin(a32))}
-	app_update_vector_transform(&app, pos32, true, false)
+	app_update_vector_transform(&app, pos32, false, false)
 	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 30.0) < 1e-6, "15 deg snap (32 -> 30)")
 
-	// Continue cursor to ~70 deg while holding Alt -> always 15 deg increments (70 -> 75, no Ctrl 90 deg override)
+	// Continue cursor to ~70 deg without Shift -> always 15 deg increments (70 -> 75)
 	a70 := 70.0 * math.PI / 180.0
 	pos70 := Vec2{piv_px.x + f32(100.0 * math.cos(a70)), piv_px.y + f32(100.0 * math.sin(a70))}
-	app_update_vector_transform(&app, pos70, true, false)
+	app_update_vector_transform(&app, pos70, false, false)
 	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 75.0) < 1e-6, "15 deg snap (70 -> 75)")
 	// Single-part midpoint rotation preserves pos_mm (center stays fixed)
 	testing.expect(t, math.abs(app.vector_space.items[pidx].pos_mm.x - orig_off.x) < 1e-6, "pos_mm stable around own midpoint")
 
-	// Releasing Alt immediately exits rotation sub-mode back to Move while preserving the rotated angle
-	app_update_vector_transform(&app, pos70, false, false)
-	testing.expect(t, app.vec_transform_active && !app.vec_transform_rotating, "Releasing Alt exits rotation sub-mode")
-	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 75.0) < 1e-6, "rotation preserved on Alt release")
+	// Holding Shift disables 15 deg step lock (free rotation)
+	app_update_vector_transform(&app, pos70, true, false)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 70.0) < 0.8, "Shift disables 15 deg angle snap")
+
+	// Pressing R again exits rotation sub-mode back to Move while preserving the rotated angle
+	app_set_vector_rotation(&app, false, pos70)
+	testing.expect(t, app.vec_transform_active && !app.vec_transform_rotating, "R exits rotation sub-mode")
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 70.0) < 0.8, "rotation preserved on R exit")
 
 	// Cancel restores both pos_mm and rot_deg
 	app_cancel_vector_transform(&app)
@@ -12841,4 +13523,456 @@ test_vector_grouping_w_select_and_outliner :: proc(t: ^testing.T) {
 	_ = app_drain_commands(&app)
 	testing.expect(t, !app_vec_outliner_is_collapsed(&app, grp_id), "Group expanded on second click")
 	testing.expect(t, verify_invariants(&app), "invariants valid")
+}
+
+@(test)
+test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init app")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	vr := app.ui.vector_rect
+	dr := app.ui.design_rect
+
+	// 1. Visibility changes are undoable
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Toggle_Hide_Selected{}), "hide part 0")
+	testing.expect(t, app.hidden_parts[0], "part 0 hidden")
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo hide")
+	testing.expect(t, !app.hidden_parts[0], "part 0 visible after undo")
+	testing.expect(t, app_execute_command(&app, Cmd_Redo{}), "redo hide")
+	testing.expect(t, app.hidden_parts[0], "part 0 hidden after redo")
+	testing.expect(t, app_execute_command(&app, Cmd_Show_All{}), "show all")
+	testing.expect(t, !app.hidden_parts[0], "part 0 visible after show all")
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo show all")
+	testing.expect(t, app.hidden_parts[0], "part 0 hidden again after undo show all")
+	testing.expect(t, app_execute_command(&app, Cmd_Show_All{}), "restore all visible")
+
+	// 2. Ctrl+Box Select deselects in 3D Design Space & Vector Space
+	testing.expect(t, app_execute_command(&app, Cmd_Select_All_Parts{}), "select all 3D parts")
+	testing.expect(t, app_selected_part_count(&app) >= 2, "multiple 3D parts selected")
+	snap := app_get_snapshot(&app)
+	vp, _, _, _ := camera_view_proj(app.camera, max(f32(1), rect_width(dr)) / max(f32(1), rect_height(dr)))
+	b0_r := app_body_screen_rect(vp, dr, snap.model.bodies[0])
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{
+		in_vector = false,
+		start_pos = {b0_r.x0 - 4, b0_r.y0 - 4},
+		end_pos   = {b0_r.x1 + 4, b0_r.y1 + 4},
+		deselect  = true,
+	}), "ctrl box deselect 3D part 0")
+	testing.expect(t, !app.selected_parts[0], "part 0 deselected by box")
+	testing.expect(t, app_selected_part_count(&app) >= 1, "other 3D parts kept selected")
+
+	// Send a flat and duplicate it into Vector Space for Spacing / Lock / Rotate tests
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send part 0")
+	id0 := FLAT_ITEM_NONE
+	for it in app.vector_space.items {
+		if it.kind == .Part { id0 = it.id; break }
+	}
+	testing.expect(t, id0 != FLAT_ITEM_NONE, "part 0 in vector space")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "select id0")
+	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{}), "duplicate id0")
+	id1 := app.vector_space.selected_item
+	testing.expect(t, id0 != id1 && id1 != FLAT_ITEM_NONE, "two flat parts created")
+
+	i0 := vector_space_find_by_id(&app.vector_space, id0)
+	i1 := vector_space_find_by_id(&app.vector_space, id1)
+	app.vector_space.items[i0].pos_mm = {100, 100}
+	app.vector_space.items[i1].pos_mm = {300, 200}
+	vector_space_recompute_ids(&app.vector_space)
+
+	// Select both flats, then Ctrl+Box Select deselects id0 while keeping id1
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "select id0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id1, additive = true}), "add id1")
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 2)
+	r0 := app_flat_item_screen_rect(&app.vector_space, vr, &app.vector_space.items[i0])
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{
+		in_vector = true,
+		start_pos = {r0.x0 - 2, r0.y0 - 2},
+		end_pos   = {r0.x1 + 2, r0.y1 + 2},
+		deselect  = true,
+	}), "ctrl box deselect id0")
+	testing.expect(t, !app.vector_space.items[i0].selected && app.vector_space.items[i1].selected, "only id1 remains selected")
+
+	// Reselect both for Vector Space G (X/Y lock + R toggle), standalone R (+ Shift free angle), and S (spacing + X/Y lock)
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = true}), "reselect id0")
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 2)
+	vr_center := rect_center(vr)
+
+	// 3. 'G' mode + 'X' lock & 'Y' lock
+	in_g := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
+	in_g.keys[0] = UI_Key_Event{vk = 'G'}
+	app_gui_frame(&app, in_g)
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Move, "G starts Move mode")
+
+	in_x := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
+	in_x.keys[0] = UI_Key_Event{vk = 'X'}
+	app_gui_frame(&app, in_x)
+	testing.expect(t, app.vec_axis_lock == .X, "X locks horizontal")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}})
+	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.x - 100.0) > 1.0, "X moves horizontally")
+	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.y - 100.0) < 1e-6, "X lock keeps Y fixed")
+
+	in_y := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}, key_count = 1}
+	in_y.keys[0] = UI_Key_Event{vk = 'Y'}
+	app_gui_frame(&app, in_y)
+	testing.expect(t, app.vec_axis_lock == .Y, "Y locks vertical")
+	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.x - 100.0) < 1e-6, "Y lock restores X")
+	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.y - 100.0) > 1.0, "Y moves vertically")
+
+	// Hold R inside G mode -> Rotate while held, return to Move on release, then cancel
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}, r_held = true})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate && app.vec_transform_rotating, "Holding R enters rotation inside G mode")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}, r_held = false})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Move && !app.vec_transform_rotating, "Releasing R returns to Move inside G mode")
+	app_cancel_vector_transform(&app)
+
+	// 4. Standalone 'R' mode + Shift free angle (stays active without holding R)
+	mid_r_mm, ok_rmid := vector_space_selected_midpoint_mm(&app.vector_space)
+	testing.expect(t, ok_rmid, "rot midpoint valid")
+	piv_px := vector_mm_to_screen(&app.vector_space, vr, mid_r_mm)
+	start_r_px := Vec2{piv_px.x + 100, piv_px.y}
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = start_r_px, key_count = 1, keys = {0 = UI_Key_Event{vk = 'R'}}})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate && app.vec_transform_rotating, "Standalone R enters Rotate mode")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = start_r_px, r_held = false})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate && app.vec_transform_rotating, "Standalone R stays in Rotate mode when R released")
+	a_free := 22.0 * math.PI / 180.0
+	pos_free := Vec2{piv_px.x + f32(100.0 * math.cos(a_free)), piv_px.y + f32(100.0 * math.sin(a_free))}
+	app_update_vector_transform(&app, pos_free, false, false)
+	testing.expect(t, math.abs(app.vec_rot_snapped_deg - 15.0) < 1e-6, "Rotate snaps to 15 deg without Shift")
+	app_update_vector_transform(&app, pos_free, true, false)
+	testing.expect(t, math.abs(app.vec_rot_snapped_deg - 22.0) < 0.8, "Shift unlocks free angle in standalone R")
+	app_cancel_vector_transform(&app)
+
+	// 5. 'S' Spacing mode in Vector Space + X/Y lock
+	app.vector_space.items[i0].pos_mm = {100, 100}
+	app.vector_space.items[i1].pos_mm = {300, 200}
+	vector_space_recompute_ids(&app.vector_space)
+	c0_before := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i0])
+	c1_before := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i1])
+	mid_mm, ok_mid := vector_space_selected_midpoint_mm(&app.vector_space)
+	testing.expect(t, ok_mid, "midpoint valid")
+	start_sp_px := vector_mm_to_screen(&app.vector_space, vr, mid_mm + Vec2_f64{50, 0})
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = start_sp_px, key_count = 1, keys = {0 = UI_Key_Event{vk = 'S'}}})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Spacing, "S enters Spacing mode")
+
+	// Move mouse to 2x distance from midpoint -> spacing doubles
+	double_sp_px := vector_mm_to_screen(&app.vector_space, vr, mid_mm + Vec2_f64{100, 0})
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = double_sp_px})
+	c0_2x := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i0])
+	c1_2x := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i1])
+	testing.expect(t, math.abs((c1_2x.x - c0_2x.x) - 2.0 * (c1_before.x - c0_before.x)) < 1.0, "2x X spacing")
+	testing.expect(t, math.abs((c1_2x.y - c0_2x.y) - 2.0 * (c1_before.y - c0_before.y)) < 1.0, "2x Y spacing")
+
+	// Lock X in Spacing mode -> Y spacing stays 1x while X spacing stays 2x
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = double_sp_px, key_count = 1, keys = {0 = UI_Key_Event{vk = 'X'}}})
+	c0_xlock := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i0])
+	c1_xlock := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i1])
+	testing.expect(t, math.abs((c1_xlock.x - c0_xlock.x) - 2.0 * (c1_before.x - c0_before.x)) < 1.0, "X-locked spacing expands X")
+	testing.expect(t, math.abs((c1_xlock.y - c0_xlock.y) - (c1_before.y - c0_before.y)) < 1e-5, "X-locked spacing preserves Y")
+	app_confirm_vector_transform(&app)
+
+	// 6. Undo preserves 3D camera & 2D vector pan/zoom, and 10x zoom limits work
+	testing.expect(t, app_execute_command(&app, Cmd_Orbit_Camera{dyaw = 0.45, dpitch = -0.25}), "orbit camera")
+	testing.expect(t, app_execute_command(&app, Cmd_Pan_Camera{dx_px = 40, dy_px = -20, vp_h = 600}), "pan camera")
+	testing.expect(t, app_execute_command(&app, Cmd_Zoom_Camera{wheel_delta = 60.0}), "zoom in 3D to 10x closer min")
+	testing.expect(t, math.abs(app.camera.distance - 1.0) < 1e-4, "3D zoom in reaches 1.0")
+	testing.expect(t, app_execute_command(&app, Cmd_Zoom_Camera{wheel_delta = -100.0}), "zoom out 3D to 10x farther max")
+	testing.expect(t, math.abs(app.camera.distance - 50000.0) < 1e-2, "3D zoom out reaches 50000.0")
+	testing.expect(t, app_execute_command(&app, Cmd_Pan_Zoom_Vector{wheel_delta = -35.0}), "zoom out 2D to 10x")
+	testing.expect(t, math.abs(app.vector_space.zoom - 0.035) < 1e-5, "2D zoom out reaches 0.035")
+	testing.expect(t, app_execute_command(&app, Cmd_Pan_Zoom_Vector{wheel_delta = 100.0}), "zoom in 2D to 10x")
+	testing.expect(t, math.abs(app.vector_space.zoom - 250.0) < 1e-3, "2D zoom in reaches 250.0")
+
+	cam_before_undo := app.camera
+	vec_pan_before_undo := app.vector_space.pan_mm
+	vec_zoom_before_undo := app.vector_space.zoom
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo after camera moves")
+	testing.expect(t, math.abs(app.camera.yaw - cam_before_undo.yaw) < 1e-6 && math.abs(app.camera.pitch - cam_before_undo.pitch) < 1e-6, "undo preserves camera angle")
+	testing.expect(t, math.abs(app.camera.distance - cam_before_undo.distance) < 1e-4 && math.abs(app.camera.target.x - cam_before_undo.target.x) < 1e-4, "undo preserves camera position")
+	testing.expect(t, math.abs(app.vector_space.zoom - vec_zoom_before_undo) < 1e-6 && math.abs(app.vector_space.pan_mm.x - vec_pan_before_undo.x) < 1e-6, "undo preserves 2D vector pan/zoom")
+	testing.expect(t, verify_invariants(&app), "invariants valid")
+}
+
+@(test)
+test_flat_face_selection_mode :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init app")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	snap := app_get_snapshot(&app)
+	testing.expect(t, snap != nil && len(snap.model.components) >= 2, "multi-component model")
+
+	testing.expect(t, app_execute_command(&app, Cmd_Select_All_Parts{}), "select all")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{skip_non_flat = true}), "send flat")
+
+	// Find two laid-out parts belonging to distinct components
+	part0_id := FLAT_ITEM_NONE
+	part1_id := FLAT_ITEM_NONE
+	comp0 := max(u32)
+	comp1 := max(u32)
+	for &it in app.vector_space.items {
+		if it.kind != .Part { continue }
+		if part0_id == FLAT_ITEM_NONE {
+			part0_id = it.id
+			comp0 = it.source_comp_idx
+		} else if it.source_comp_idx != comp0 {
+			part1_id = it.id
+			comp1 = it.source_comp_idx
+			break
+		}
+	}
+	testing.expect(t, part0_id != FLAT_ITEM_NONE && part1_id != FLAT_ITEM_NONE, "two distinct flat parts")
+
+	// Palette contains "Select Flat Face"
+	app.palette.kind = .Command
+	pal := app_build_palette_items(&app, context.temp_allocator)
+	app.palette.kind = .None
+	has_pal := false
+	has_sample := false
+	for pi in pal {
+		if pi.title == "Select Flat Face" { has_pal = true }
+		if _, is_sample := pi.cmd.(Cmd_Load_Sample); is_sample { has_sample = true }
+	}
+	testing.expect(t, has_pal, "palette has Select Flat Face")
+	testing.expect(t, !has_sample, "palette has no sample commands")
+
+	// Entering with no parts selected fails
+	testing.expect(t, app_execute_command(&app, Cmd_Clear_Selection{}), "clear selection")
+	testing.expect(t, !app_execute_command(&app, Cmd_Begin_Flat_Face_Select{}), "cannot enter flat face select with no parts")
+
+	// Select only first part in Vector Space and enter flat face selection mode
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = part0_id, additive = false}), "select part0")
+	p0_idx := vector_space_find_by_id(&app.vector_space, part0_id)
+	orig_face := app.vector_space.items[p0_idx].source_face_id
+	cam_before := app.camera
+	app.camera.distance = 9999.0
+	testing.expect(t, app_execute_command(&app, Cmd_Begin_Flat_Face_Select{}), "begin flat face select")
+	testing.expect(t, app.flat_face_select_active, "flat_face_select_active true")
+	testing.expect_value(t, app.selected_face, orig_face)
+	testing.expect(t, math.abs(app.camera.distance - 9999.0) > 1.0, "camera fit on enter")
+	_ = cam_before
+
+	rp1 := app_build_render_params(&app, nil, nil)
+	vis_c0 := 0
+	vis_c1 := 0
+	for bi in 0 ..< len(snap.model.bodies) {
+		if brep_body_is_flat_only(&snap.model, u32(bi)) { continue }
+		hidden := (rp1.curr_body_flags[bi] & BODY_FLAG_HIDDEN) != 0
+		if snap.model.bodies[bi].component_idx == comp0 && !hidden { vis_c0 += 1 }
+		if snap.model.bodies[bi].component_idx == comp1 && !hidden { vis_c1 += 1 }
+	}
+	testing.expect(t, vis_c0 == 1, "exactly one instance of selected component visible")
+	testing.expect(t, vis_c1 == 0, "unselected component hidden in flat face selection mode")
+
+	// Additively select second part -> both components show 1 instance each
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = part1_id, additive = true}), "additive select part1")
+	rp2 := app_build_render_params(&app, nil, nil)
+	vis_c1_after := 0
+	for bi in 0 ..< len(snap.model.bodies) {
+		if brep_body_is_flat_only(&snap.model, u32(bi)) { continue }
+		if snap.model.bodies[bi].component_idx == comp1 && (rp2.curr_body_flags[bi] & BODY_FLAG_HIDDEN) == 0 {
+			vis_c1_after += 1
+		}
+	}
+	testing.expect(t, vis_c1_after == 1, "newly selected component shows single instance")
+
+	// Pick opposite face on part0, then Esc cancels & reverts to orig_face
+	ca0 := snap.comp_analysis[comp0]
+	target_face := (orig_face == ca0.default_front_face) ? ca0.default_back_face : ca0.default_front_face
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Face{item_id = FLAT_ITEM_NONE, face_id = target_face}), "set flat face")
+	p0_idx = vector_space_find_by_id(&app.vector_space, part0_id)
+	testing.expect_value(t, app.vector_space.items[p0_idx].source_face_id, target_face)
+
+	in_esc := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, key_count = 1}
+	in_esc.keys[0] = UI_Key_Event{vk = VK_ESCAPE}
+	app_gui_frame(&app, in_esc)
+	testing.expect(t, !app.flat_face_select_active, "Escape cancels flat face selection mode")
+	p0_idx = vector_space_find_by_id(&app.vector_space, part0_id)
+	testing.expect_value(t, app.vector_space.items[p0_idx].source_face_id, orig_face)
+
+	// Re-enter, pick opposite face, Enter completes & keeps target_face
+	testing.expect(t, app_execute_command(&app, Cmd_Begin_Flat_Face_Select{}), "re-enter flat face select")
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Face{item_id = FLAT_ITEM_NONE, face_id = target_face}), "set flat face again")
+	in_ret := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, key_count = 1}
+	in_ret.keys[0] = UI_Key_Event{vk = VK_RETURN}
+	app_gui_frame(&app, in_ret)
+	testing.expect(t, !app.flat_face_select_active, "Enter completes flat face selection mode")
+	p0_idx = vector_space_find_by_id(&app.vector_space, part0_id)
+	testing.expect_value(t, app.vector_space.items[p0_idx].source_face_id, target_face)
+
+	// Clearing selection while active auto-cancels
+	testing.expect(t, app_execute_command(&app, Cmd_Begin_Flat_Face_Select{}), "enter before clear")
+	testing.expect(t, app.flat_face_select_active, "active before clear")
+	testing.expect(t, app_execute_command(&app, Cmd_Clear_Selection{}), "clear selection")
+	testing.expect(t, !app.flat_face_select_active, "auto-cancels when no parts selected")
+	testing.expect(t, verify_invariants(&app), "invariants valid")
+}
+
+@(test)
+test_rotate_edge_align_submode :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init app")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat")
+
+	part_id := FLAT_ITEM_NONE
+	for &it in app.vector_space.items {
+		if it.kind == .Part { part_id = it.id; break }
+	}
+	testing.expect(t, part_id != FLAT_ITEM_NONE, "part exists")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = part_id, additive = false}), "select part")
+	pidx := vector_space_find_by_id(&app.vector_space, part_id)
+	app.vector_space.items[pidx].pos_mm = {120, 120}
+	app.vector_space.items[pidx].rot_deg = 20.0
+	vector_space_recompute_ids(&app.vector_space)
+
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016})
+	vr := app.ui.vector_rect
+	vr_center := rect_center(vr)
+
+	// Find a horizontal-at-0-deg edge on the part (currently tilted by 20 deg)
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	it := &app.vector_space.items[pidx]
+	pp := &app.vector_space.proj_pool
+	slot := proj_pool_slot(pp, it.proj_id)
+	testing.expect(t, slot >= 0, "valid proj slot")
+	pb := pp.bboxes[slot]
+	base_pos, base_rot := flat_item_world_pose(&app.vector_space, it)
+	horiz_mid_px := Vec2{}
+	found_h := false
+	ls := int(pp.loop_start[slot])
+	lp := pp.loops[ls]
+	for si in 0 ..< int(lp.seg_count) {
+		seg := pp.segs[int(lp.seg_start) + si]
+		if Proj_Seg_Kind(seg.kind) != .Line { continue }
+		if math.abs(seg.p1.y - seg.p0.y) < 1e-4 && math.abs(seg.p1.x - seg.p0.x) > 5.0 {
+			wp0 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p0)
+			wp1 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p1)
+			horiz_mid_px = vector_mm_to_screen(&app.vector_space, vr, (wp0 + wp1) * 0.5)
+			found_h = true
+			break
+		}
+	}
+	testing.expect(t, found_h, "found straight edge")
+
+	// Enter R mode
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1, keys = {0 = UI_Key_Event{vk = 'R'}}})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate, "entered R mode")
+
+	// Hold A over empty space -> no edge highlighted, rotation unchanged (20 deg)
+	far_px := Vec2{vr.x0 + 12, vr.y0 + 12}
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = far_px, a_held = true})
+	testing.expect(t, app.vec_rot_align.active && !app.vec_rot_align.has_edge, "no edge highlighted in empty space")
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 20.0) < 1e-6, "rotation unchanged when nothing highlighted")
+
+	// Hover tilted horizontal edge while holding A -> original stays at 20 deg, ghost preview computes -20 deg alignment
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = horiz_mid_px, a_held = true})
+	testing.expect(t, app.vec_rot_align.has_edge && app.vec_rot_align.target_horiz, "edge highlighted and aligned horizontally")
+	testing.expect(t, math.abs(app.vec_rot_align.delta_deg - (-20.0)) < 1e-6, "preview delta is -20 deg")
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 20.0) < 1e-6, "original remains unrotated during A preview")
+
+	// Release A (at same mouse pos) -> applies alignment and maintains 0 deg
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = horiz_mid_px, a_held = false})
+	testing.expect(t, !app.vec_rot_align.active, "exited A sub-mode on release")
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg) < 1e-6, "alignment applied and maintained after releasing A")
+
+	// Confirm R mode
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = horiz_mid_px, mouse_left_dn = true})
+	testing.expect(t, !app.vec_transform_active, "confirmed R mode")
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg) < 1e-6, "confirmed alignment")
+
+	// Test vertical-closest alignment (75 deg -> 90 deg)
+	app.vector_space.items[pidx].rot_deg = 75.0
+	vector_space_recompute_ids(&app.vector_space)
+	base_pos, base_rot = flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
+	edge75_px := Vec2{}
+	for si in 0 ..< int(lp.seg_count) {
+		seg := pp.segs[int(lp.seg_start) + si]
+		if Proj_Seg_Kind(seg.kind) != .Line { continue }
+		if math.abs(seg.p1.y - seg.p0.y) < 1e-4 && math.abs(seg.p1.x - seg.p0.x) > 5.0 {
+			wp0 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p0)
+			wp1 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p1)
+			edge75_px = vector_mm_to_screen(&app.vector_space, vr, (wp0 + wp1) * 0.5)
+			break
+		}
+	}
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1, keys = {0 = UI_Key_Event{vk = 'R'}}})
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = edge75_px, a_held = true})
+	testing.expect(t, app.vec_rot_align.has_edge && !app.vec_rot_align.target_horiz, "75 deg edge aligns vertically")
+	testing.expect(t, math.abs(app.vec_rot_align.delta_deg - 15.0) < 1e-6, "preview delta is +15 deg")
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 75.0) < 1e-6, "original stays at 75 deg during preview")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = edge75_px, a_held = false})
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 90.0) < 1e-6, "rot_deg snaps to 90 deg on release A")
+	app_cancel_vector_transform(&app)
+	testing.expect(t, verify_invariants(&app), "invariants valid")
+}
+
+@(test)
+test_free_orbit_camera :: proc(t: ^testing.T) {
+	cam := camera_default()
+	// Multi-axis 3-DOF free orbit past +-90 deg pitch + roll
+	for _ in 0 ..< 12 {
+		camera_free_orbit(&cam, 0.25, 0.35, 0.18)
+	}
+	testing.expect(t, cam.has_basis, "free orbit uses orthonormal basis")
+	r, u, f := camera_basis(cam)
+	testing.expect(t, math.abs(length32(r) - 1.0) < 1e-4, "right unit length")
+	testing.expect(t, math.abs(length32(u) - 1.0) < 1e-4, "up unit length")
+	testing.expect(t, math.abs(length32(f) - 1.0) < 1e-4, "fwd unit length")
+	testing.expect(t, math.abs(dot32(r, u)) < 1e-4, "right perp up")
+	testing.expect(t, math.abs(dot32(r, f)) < 1e-4, "right perp fwd")
+	testing.expect(t, math.abs(dot32(u, f)) < 1e-4, "up perp fwd")
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "init app")
+	defer app_destroy(&app)
+	testing.expect(t, app_execute_command(&app, Cmd_Orbit_Camera{dyaw = 0.2, dpitch = 0.4, droll = 0.3}), "orbit with roll")
+	testing.expect(t, app.camera.has_basis, "basis enabled after Cmd_Orbit_Camera")
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Camera{yaw_deg = 45, pitch_deg = 30, distance = 200}), "set camera")
+	testing.expect(t, !app.camera.has_basis, "Cmd_Set_Camera resets has_basis")
+	testing.expect(t, app_execute_command(&app, Cmd_Orbit_Camera{droll = 0.5}), "roll only")
+	testing.expect(t, app.camera.has_basis, "basis enabled after roll")
+	testing.expect(t, app_execute_command(&app, Cmd_Reset_Camera{}), "reset camera")
+	testing.expect(t, !app.camera.has_basis, "Cmd_Reset_Camera resets has_basis")
 }

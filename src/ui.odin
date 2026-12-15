@@ -206,6 +206,7 @@ UI_Input :: struct {
 	w_held:          bool,
 	a_held:          bool,
 	e_held:          bool,
+	r_held:          bool,
 	keys:            [UI_MAX_KEY_EVENTS]UI_Key_Event,
 	key_count:       int,
 	viewport_w:      f32,

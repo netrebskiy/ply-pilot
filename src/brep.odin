@@ -8534,7 +8534,7 @@ Version_Trigger :: enum u8 {
 
 Version_Meta :: struct #align(8) {
 	pan_mm:             Vec2_f64,
-	camera:             Orbit_Camera,
+	camera:             Packed_Orbit_Camera,
 	selected_face:      u32,
 	next_item_id:       u32,
 	next_part_group_id: u32,
@@ -9053,7 +9053,7 @@ Scene_Meta :: struct {
 	selected_parts: [MAX_BODY_FLAGS]bool,
 	hidden_parts:   [MAX_BODY_FLAGS]bool,
 	has_hidden:     bool,
-	camera:         Orbit_Camera,
+	camera:         Packed_Orbit_Camera,
 	diff_active:    bool,
 	diff_mode:      Diff_Mode,
 	last_file_path: string,
@@ -9295,7 +9295,7 @@ scene_deserialize_v1_v3 :: proc(
 	sel_bits: [MAX_BODY_FLAGS / 8]u8
 	ok_sb := bin_read_bytes(&r, &sel_bits[0], len(sel_bits))
 	ok_cam: bool
-	meta.camera, ok_cam = bin_read_val(&r, Orbit_Camera)
+	meta.camera, ok_cam = bin_read_val(&r, Packed_Orbit_Camera)
 	diff_active_u8, ok_da := bin_read_val(&r, u8)
 	diff_mode_u8, ok_dm := bin_read_val(&r, u8)
 	ok_dvm := true

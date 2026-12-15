@@ -556,6 +556,26 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return app_execute_command(app, Cmd_Flip_Flat_Side{item_id = fid})
 
+	case "begin_flat_face_select":
+		return app_execute_command(app, Cmd_Begin_Flat_Face_Select{})
+
+	case "stop_flat_face_select":
+		cancel := len(toks) >= 2 && (toks[1] == "cancel" || toks[1] == "true" || toks[1] == "1")
+		return app_execute_command(app, Cmd_Stop_Flat_Face_Select{cancel = cancel})
+
+	case "cancel_flat_face_select":
+		return app_execute_command(app, Cmd_Stop_Flat_Face_Select{cancel = true})
+
+	case "set_flat_face":
+		if len(toks) < 3 {
+			log_msg(.Error, "Line %d: set_flat_face requires <item_id> <face_id>", line_num)
+			return false
+		}
+		iid, ok0 := strconv.parse_int(toks[1])
+		fid, ok1 := strconv.parse_int(toks[2])
+		if !ok0 || !ok1 || iid < 0 || fid < 0 { return false }
+		return app_execute_command(app, Cmd_Set_Flat_Face{item_id = u32(iid), face_id = u32(fid)})
+
 	case "remove_flat":
 		if len(toks) < 2 {
 			log_msg(.Error, "Line %d: remove_flat requires <flat_id>", line_num)
