@@ -8,7 +8,10 @@ translate_flats 35 20
 rotate_flats 90
 undo
 redo
+split_panel down profiler
+open_view versions
 save_project save_undo.plyp
+reset_layout
 load_sample fusion_v2
 undo
 load_project save_undo.plyp

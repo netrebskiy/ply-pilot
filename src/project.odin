@@ -138,6 +138,7 @@ app_prune_unused_resources :: proc(app: ^App_State, compact_proj_always := false
 				marks[slot] = 1
 			}
 		}
+		for it in app.vector_space.overlays { mark_id(pp, marks, it.proj_id) }
 		for it in app.vector_space.items {
 			if it.kind == .Part {
 				mark_id(pp, marks, it.proj_id)
@@ -217,6 +218,7 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 }
 
 app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_snap: bool, restore_camera: bool = true) {
+	overlay_refresh(app,true)
 	meta := saved
 	app.selected_face = meta.selected_face
 	sel, hidden := meta.selected_bits[:], meta.hidden_bits[:]
@@ -265,13 +267,13 @@ app_create_version_entry :: proc(app: ^App_State, trigger: Version_Trigger, labe
 }
 
 app_pack_live_items :: proc(vs: ^Vector_Space_State, allocator := context.allocator) -> []Packed_Flat_Item {
-	n := len(vs.items)
+	n := len(vs.items) + len(vs.overlays) + len(vs.art)
 	if n == 0 {
 		return nil
 	}
 	out := make([]Packed_Flat_Item, n, allocator)
-	for it, i in vs.items {
-		out[i] = pack_flat_item(it)
+	for i in 0 ..< n {
+		out[i] = pack_workspace_item(vs, i)
 	}
 	return out
 }
@@ -282,7 +284,7 @@ app_undo_items :: proc(app: ^App_State, index: int) -> []Packed_Flat_Item {
 	for app.undo_stack[base].patch { base -= 1 }
 	items := app.undo_stack[base].items
 	if base == index { return items }
-	out := make([]Packed_Flat_Item, len(items), context.temp_allocator)
+	out := make([]Packed_Flat_Item, app.undo_stack[index].item_count, context.temp_allocator)
 	copy(out, items)
 	for &change in app.undo_stack[base+1:index+1] {
 		copy(out[change.first:], change.items)
@@ -291,6 +293,7 @@ app_undo_items :: proc(app: ^App_State, index: int) -> []Packed_Flat_Item {
 }
 
 app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) {
+	overlay_refresh(app,false)
 	// Discard redo tail if branching from an earlier history point
 	if app.undo_cursor + 1 < len(app.undo_stack) {
 		for i := app.undo_cursor + 1; i < len(app.undo_stack); i += 1 {
@@ -303,19 +306,19 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) 
 
 	meta := app_capture_version_meta(app)
 	app.next_undo_gen += 1
-	n := len(app.vector_space.items)
+	n := len(app.vector_space.items) + len(app.vector_space.overlays) + len(app.vector_space.art)
 	first, end := 0, n
 	if app.undo_cursor >= 0 && n > 0 && app.next_undo_gen % 16 != 0 {
 		prev := app_undo_items(app, app.undo_cursor)
-		if len(prev) == n {
-			for first < n && pack_flat_item(app.vector_space.items[first]) == prev[first] { first += 1 }
-			for end > first && pack_flat_item(app.vector_space.items[end-1]) == prev[end-1] { end -= 1 }
+		if len(prev) <= n {
+			for first < len(prev) && pack_workspace_item(&app.vector_space, first) == prev[first] { first += 1 }
+			for end > first && len(prev) == n && pack_workspace_item(&app.vector_space, end-1) == prev[end-1] { end -= 1 }
 		}
 	}
 	packed_items: []Packed_Flat_Item
 	if end > first {
 		packed_items = make([]Packed_Flat_Item, end-first, app.allocator)
-		for i in first ..< end { packed_items[i-first] = pack_flat_item(app.vector_space.items[i]) }
+		for i in first ..< end { packed_items[i-first] = pack_workspace_item(&app.vector_space, i) }
 	}
 	entry := Undo_Entry{
 		gen               = app.next_undo_gen,
@@ -325,6 +328,7 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) 
 		active_version_id = app.versions.active_id,
 		items             = packed_items,
 		patch             = end-first < n,
+		item_count        = n,
 		first             = first,
 	}
 	append(&app.undo_stack, entry)
@@ -335,6 +339,12 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) 
 		if app.undo_stack[1].patch {
 			next := &app.undo_stack[1]
 			base := app.undo_stack[0].items
+			if next.item_count > len(base) {
+				grown := make([]Packed_Flat_Item, next.item_count, app.allocator)
+				copy(grown, base)
+				if len(base) > 0 { delete(base, app.allocator) }
+				base = grown
+			}
 			copy(base[next.first:], next.items)
 			if len(next.items) > 0 { delete(next.items, app.allocator) }
 			next.items, next.patch, next.first = base, false, 0
@@ -404,10 +414,12 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
 
 	// Fast POD item restore (zero serialization / deserialization)
 	clear(&app.vector_space.items)
+	clear(&app.vector_space.overlays)
+	clear(&app.vector_space.art)
 	restored := app_undo_items(app, target_idx)
 	reserve(&app.vector_space.items, len(restored))
 	for p in restored {
-		append(&app.vector_space.items, unpack_flat_item(p))
+		restore_workspace_item(&app.vector_space, p)
 	}
 
 	if blobs_changed {
@@ -536,7 +548,13 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 		label := string(st.name_buf[:st.name_len])
 		switch st.kind {
 		case .Snapshot:
-			if st.branch_base != nil {
+			if st.reject_source != nil {
+				base := st.branch_base
+				raw := brep_reject_components(&base.model, &st.reject_source.model, st.reject_tokens)
+				if len(raw) > 0 {
+					st.result_snap, st.result_err = snapshot_alloc_raw_only(raw, st.generation, base.source_label, st.allocator)
+				}
+			} else if st.branch_base != nil {
 				base, incoming := st.branch_base, st.result_snap
 				raw := brep_replace_branch(&base.model, &incoming.model, st.branch_target)
 				snapshot_destroy(incoming, st.allocator)
@@ -606,6 +624,7 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 					st.result_ok = false
 				} else {
 					st.result_meta = unpack_res.meta
+					st.result_layout = unpack_res.layout
 					st.result_curr_blob_id = unpack_res.curr_blob_id
 					st.result_prev_blob_id = unpack_res.prev_blob_id
 					st.result_blobs = unpack_res.blobs
@@ -770,6 +789,7 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 		app_set_status(app, "Export failed: %s", job.path)
 	}
 	if job.vs.items != nil { delete(job.vs.items) }
+	delete(job.vs.item_slots)
 	for &e in job.vs.label_cache { proj_face_destroy(&e.proj, app.allocator) }
 	if job.vs.label_cache != nil { delete(job.vs.label_cache) }
 	if job.vs.str_pool.allocator.procedure != nil { str_pool_destroy(&job.vs.str_pool) }
@@ -803,8 +823,11 @@ app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, s
 	if !clipboard { job.path = strings.clone(app_resolve_out_path(app, path), app.allocator) }
 	if face_id == max(u32) {
 		job.vs = app.vector_space
+		job.vs.item_slots = nil
+		job.vs.label_heads = {}
 		job.vs.items = make([dynamic]Flat_Item, len(app.vector_space.items), app.allocator)
 		copy(job.vs.items[:], app.vector_space.items[:])
+		vector_index_items(&job.vs)
 		job.vs.label_cache = make([dynamic]Label_Cache_Entry, app.allocator)
 		job.vs.str_pool = str_pool_clone(&app.vector_space.str_pool, app.allocator)
 	}
@@ -902,6 +925,63 @@ app_consume_async_save :: proc(app: ^App_State) {
 	app.needs_redraw = true
 }
 
+app_finish_rejection :: proc(app: ^App_State, snap: ^Render_Snapshot) {
+	old := intrinsics.atomic_exchange_explicit(&app.snapshot, snap, .Acq_Rel)
+	app.curr_blob_id = app_register_brep_blob(app,snap.model.raw,snap.source_label)
+	app_resize_body_state(app,snap)
+	app_clear_part_selection(app)
+	app.hovered_body, app.hovered_face = max(u32), max(u32)
+	d := diff_compute(app.prev_snapshot,snap,&app.vector_space,app.allocator)
+	for &ch in d.changes {
+		for prev in app.diff.changes {
+			if prev.component_token == ch.component_token && prev.kind == ch.kind && prev.resolution != .Pending {
+				ch.resolution = prev.resolution
+				break
+			}
+		}
+	}
+	diff_destroy(&app.diff)
+	app.diff = d
+	for ch in app.diff.changes {
+		if ch.resolution != .Pending { app_diff_clear_body_flags_for_change(app,ch) }
+	}
+	diff_recompute_counts(&app.diff)
+	overlay_reconcile(app, old, snap)
+	vector_space_apply_model_diff(&app.vector_space,snap,&app.diff)
+	app_sync_hidden_to_laid(app)
+	snapshot_destroy(old,app.allocator)
+	if i := diff_find_next_unresolved(&app.diff,-1); i >= 0 {
+		app_focus_diff_change(app,i)
+	} else {
+		app_close_auto_diff_solver(app)
+	}
+	app_set_status(app,"Restored components (%d pending)",app.diff.unresolved_count)
+}
+
+app_reject_components :: proc(app: ^App_State, tokens: []string) -> bool {
+	base := app_get_snapshot(app)
+	app.next_gen += 1
+	if app.headless {
+		raw := brep_reject_components(&base.model,&app.prev_snapshot.model,tokens)
+		if len(raw) == 0 { return false }
+		snap, err := snapshot_create_from_bytes(raw,app.next_gen,base.source_label,&app.pool,app.allocator)
+		if err != .None { return false }
+		app_finish_rejection(app,snap)
+		return true
+	}
+	st := &app.async_load
+	st^ = Async_Load_State{
+		kind = .Snapshot, generation = app.next_gen, allocator = app.allocator, in_flight = true,
+		branch_base = base, reject_source = app.prev_snapshot, reject_tokens = make([]string,len(tokens),app.allocator),
+	}
+	copy(st.reject_tokens,tokens)
+	if !worker_pool_dispatch(&app.pool,Job_Request{kind = .Ingest_BRP0_Buf, proc_fn = spmd_async_load_job, user_data = st}) {
+		async_load_cleanup_unconsumed(st,app.allocator)
+		return false
+	}
+	return true
+}
+
 app_dispatch_async_load_snapshot :: proc(app: ^App_State, snap: ^Render_Snapshot, target: int) -> bool {
 	if snap == nil { return false }
 	if app_is_loading(app) {
@@ -984,6 +1064,7 @@ app_commit_loaded_project :: proc(
 	prev_blob_id: u32,
 	blobs: []PLYP2_Parsed_Blob,
 	diff_computed: Model_Diff,
+	layout: ^PLYP_Layout,
 ) {
 	app_clear_undo_history(app)
 	old_curr := intrinsics.atomic_exchange_explicit(&app.snapshot, new_curr, .Acq_Rel)
@@ -1024,7 +1105,10 @@ app_commit_loaded_project :: proc(
 	vector_space_recompute_ids(&app.vector_space)
 	app_collapse_all_outliner_nodes(app)
 	app_reconcile_diff_after_restore(app)
-	if app.diff.active && len(app.diff.changes) > 0 {
+	if plyp_restore_layout(layout, &app.panels) {
+		app.diff_panel_auto_opened = false
+		app.ui.drag_tab = {}
+	} else if app.diff.active && len(app.diff.changes) > 0 {
 		app_open_and_focus_diff_solver(app)
 	} else {
 		app_close_auto_diff_solver(app)
@@ -1093,6 +1177,7 @@ app_consume_async_load :: proc(app: ^App_State) {
 				st.result_prev_blob_id,
 				st.result_blobs[:],
 				diff_tmp,
+				&st.result_layout,
 			)
 		} else {
 			app_set_status(app, "Open failed '%s': %v", label, err)
@@ -1125,6 +1210,10 @@ app_consume_async_load :: proc(app: ^App_State) {
 			app.prev_blob_id = prev_bid
 
 			clear(&app.vector_space.items)
+			clear(&app.vector_space.overlays)
+			clear(&app.vector_space.art)
+			append(&app.vector_space.art, ..st.result_vs.art[:])
+			for it in st.result_vs.overlays { append(&app.vector_space.overlays, it) }
 			for it in st.result_vs.items {
 				append(&app.vector_space.items, it)
 			}
@@ -1152,6 +1241,17 @@ app_consume_async_load :: proc(app: ^App_State) {
 		return
 	}
 
+	if st.reject_source != nil {
+		if ok && snap != nil {
+			st.result_snap = nil
+			app_finish_rejection(app,snap)
+			app_record_undo_after_model_load(app)
+		} else {
+			app_set_status(app,"Cannot restore an ambiguous or missing parent. Reject the full update instead.")
+		}
+		async_load_cleanup_unconsumed(st,app.allocator)
+		return
+	}
 	branch := st.branch_base != nil
 	st.result_snap = nil
 	async_load_cleanup_unconsumed(st, app.allocator)
@@ -1245,6 +1345,7 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 		if pn > 0 { mem.copy(&st.path_buf[0], raw_data(full_path), pn) }
 		st.path_len = pn
 		st.ser_input = PLYP2_Serialize_Input{
+			layout       = plyp_pack_layout(&app.panels),
 			str_pool     = &st.str_pool,
 			proj_pool    = &st.proj_pool,
 			versions     = &st.versions,
@@ -1272,6 +1373,7 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 	defer delete(blob_list)
 	packed_items := app_pack_live_items(&app.vector_space, context.temp_allocator)
 	ser_in := PLYP2_Serialize_Input{
+		layout       = plyp_pack_layout(&app.panels),
 		str_pool     = &app.vector_space.str_pool,
 		proj_pool    = &app.vector_space.proj_pool,
 		versions     = &app.versions,
@@ -1392,6 +1494,7 @@ app_load_project :: proc(app: ^App_State, c: Cmd_Load_Project) -> bool {
 		unpack_res.prev_blob_id,
 		unpack_res.blobs[:],
 		diff_computed,
+		&unpack_res.layout,
 	)
 	return true
 }
@@ -1407,7 +1510,7 @@ app_restore_version :: proc(app: ^App_State, c: Cmd_Restore_Version) -> bool {
 	target_meta := app.versions.metas[slot]
 
 	if target_curr == app.curr_blob_id && target_prev == app.prev_blob_id {
-		version_store_extract_items(&app.versions, slot, &app.vector_space.items)
+		version_store_extract_items(&app.versions, slot, &app.vector_space)
 		app.versions.active_id = c.version_id
 		app_apply_version_meta(app, target_meta, app.prev_snapshot != nil)
 		vector_space_recompute_ids(&app.vector_space)
@@ -1474,7 +1577,7 @@ app_restore_version :: proc(app: ^App_State, c: Cmd_Restore_Version) -> bool {
 		st.result_vs.str_pool = str_pool_clone(&app.vector_space.str_pool, app.allocator)
 		st.result_vs.proj_pool = proj_pool_clone(&app.vector_space.proj_pool, app.allocator)
 		st.has_result_vs = true
-		version_store_extract_items(&app.versions, slot, &st.result_vs.items)
+		version_store_extract_items(&app.versions, slot, &st.result_vs)
 		if !worker_pool_dispatch(&app.pool, Job_Request{kind = .Restore_Version, proc_fn = spmd_async_load_job, user_data = st}) {
 			async_load_cleanup_unconsumed(st, app.allocator)
 			return false
@@ -1511,7 +1614,7 @@ app_restore_version :: proc(app: ^App_State, c: Cmd_Restore_Version) -> bool {
 	app.curr_blob_id = target_curr
 	app.prev_blob_id = target_prev
 
-	version_store_extract_items(&app.versions, slot, &app.vector_space.items)
+	version_store_extract_items(&app.versions, slot, &app.vector_space)
 	app.versions.active_id = c.version_id
 	diff_destroy(&app.diff)
 	if new_curr != nil && new_prev != nil {

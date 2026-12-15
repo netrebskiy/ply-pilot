@@ -21,7 +21,7 @@ if errorlevel 1 (
 )
 
 echo [C++ 1/2] Building and running BRP0 C++17 standalone unit tests...
-cl /nologo /O2 /MD /EHsc /std:c++17 /W3 /WX /DNDEBUG /DWIN32 /D_WINDOWS /DUNICODE /D_UNICODE ^
+cl /nologo /O2 /MD /EHsc /std:c++17 /W3 /WX /UNDEBUG /DWIN32 /D_WINDOWS /DUNICODE /D_UNICODE ^
     "%SCRIPT_DIR%test_brp0.cpp" /Fo:"%REPO_DIR%\build\test_brp0.obj" /Fe:"%REPO_DIR%\build\test_brp0.exe" ^
     /link ws2_32.lib
 if errorlevel 1 (
@@ -29,7 +29,7 @@ if errorlevel 1 (
     exit /b 1
 )
 "%REPO_DIR%\build\test_brp0.exe"
-if errorlevel 1 (
+if not "!errorlevel!"=="0" (
     echo C++ UNIT TEST RUN FAILED.
     exit /b 1
 )

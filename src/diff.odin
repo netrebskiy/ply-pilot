@@ -97,6 +97,58 @@ Model_Diff :: struct {
 	bar_collapsed:     bool,
 }
 
+// Index by current occurrence. Removed leaves inherit their nearest surviving ancestor.
+Diff_Tree :: struct {
+	change, pending, removed_parent: []int,
+}
+
+diff_tree :: proc(app: ^App_State) -> Diff_Tree {
+	snap := app_get_snapshot(app)
+	if snap == nil || !app.diff.active { return {} }
+	m := &snap.model
+	a := context.temp_allocator
+	t := Diff_Tree{make([]int, len(m.nodes), a), make([]int, len(m.nodes), a), make([]int, len(app.diff.changes), a)}
+	by_comp := make(map[u32]int, a)
+	parents := make(map[string]int, a)
+	for n, i in m.nodes {
+		if n.flags & BRP0_NODE_FLAG_LEAF != 0 { continue }
+		if tok := brep_component_token(m, int(n.component_idx)); tok != "" {
+			if tok in parents { parents[tok] = -1 } else { parents[tok] = i }
+		}
+	}
+	for ch, ci in app.diff.changes {
+		t.removed_parent[ci] = -1
+		if ch.resolution != .Pending { continue }
+		if ch.kind != .Removed {
+			by_comp[ch.curr_comp_idx] = ci + 1
+			continue
+		}
+		if app.prev_snapshot == nil { continue }
+		old := &app.prev_snapshot.model
+		for n in old.nodes {
+			if n.component_idx != ch.prev_comp_idx { continue }
+			for p := n.parent_node; int(p) < len(old.nodes); p = old.nodes[p].parent_node {
+				tok := brep_component_token(old, int(old.nodes[p].component_idx))
+				if idx, ok := parents[tok]; ok && idx >= 0 {
+					t.removed_parent[ci] = idx
+					t.pending[idx] += 1
+					break
+				}
+			}
+			break
+		}
+	}
+	for i := len(m.nodes)-1; i >= 0; i -= 1 {
+		n := m.nodes[i]
+		if v := by_comp[n.component_idx]; v > 0 {
+			t.change[i] = v
+			t.pending[i] += 1
+		}
+		if int(n.parent_node) < len(m.nodes) { t.pending[n.parent_node] += t.pending[i] }
+	}
+	return t
+}
+
 diff_destroy :: proc(d: ^Model_Diff) {
 	ch_alloc := d.changes.allocator
 	delete(d.curr_body_diff)
@@ -794,6 +846,9 @@ brep_components_geometrically_equal :: proc(
 	dw = cw - pw
 	dh = ch - ph
 	dt = ct - pt
+	// Fusion can rotate the planar UV frame without editing the body. Its
+	// projected bounding box then changes even though the analytic edges match.
+	if body_eq { dw, dh = 0, 0 }
 	if math.abs(dw) > DIFF_DIST_TOL_MM || math.abs(dh) > DIFF_DIST_TOL_MM || math.abs(dt) > DIFF_DIST_TOL_MM {
 		reasons |= {.Dimensions}
 	}

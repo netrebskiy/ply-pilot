@@ -17,10 +17,23 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 	}
 
 	// 2. Vector Space v2 invariants (Flat_Item: unique IDs, unique sheet_rank, valid acyclic parent_id, no NaNs)
+	for it, i in app.vector_space.overlays {
+		if it.id == 0 || proj_pool_slot(&app.vector_space.proj_pool, it.proj_id) < 0 ||
+		   math.is_nan(it.pos_mm.x) || math.is_nan(it.pos_mm.y) || math.is_nan(it.rot_deg) { return false }
+		for prev in app.vector_space.overlays[:i] {
+			if prev.id == it.id { return false }
+			if !it.stale && !prev.stale && it.source_comp_idx == prev.source_comp_idx &&
+			   (it.source_comp_idx != max(u32) || it.source_body_id == prev.source_body_id) { return false }
+		}
+	}
+	for l in app.vector_space.art {
+		if l.id == 0 || !overlay_valid_line(l.a,l.b) || l.layer > .Score { return false }
+	}
+	for l in app.vector_space.fragments { if !overlay_valid_line(l.a,l.b) { return false } }
 	sheet_ranks_used: [MAX_SHEET_COUNT]bool
 	for it, i in app.vector_space.items {
 		if it.id == FLAT_ITEM_NONE {
-			log_msg(.Error, "Invariant violation: Vector Space item at %d has FLAT_ITEM_NONE id", i)
+			log_msg(.Error, "Invariant violation: Arrange item at %d has FLAT_ITEM_NONE id", i)
 			return false
 		}
 		for j in i + 1 ..< len(app.vector_space.items) {
@@ -30,7 +43,7 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 			}
 		}
 		if math.is_nan(it.pos_mm.x) || math.is_nan(it.pos_mm.y) || math.is_nan(it.rot_deg) {
-			log_msg(.Error, "Invariant violation: Vector Space item #%d has NaN pos or rotation", it.id)
+			log_msg(.Error, "Invariant violation: Arrange item #%d has NaN pos or rotation", it.id)
 			return false
 		}
 		if it.kind == .Sheet {
@@ -51,26 +64,26 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 			if it.proj_id != PROJ_ID_NONE {
 				pb, ok_pb := proj_pool_bbox(&app.vector_space.proj_pool, it.proj_id)
 				if !ok_pb {
-					log_msg(.Error, "Invariant violation: Vector Space item #%d dangling proj_id #%d", it.id, it.proj_id)
+					log_msg(.Error, "Invariant violation: Arrange item #%d dangling proj_id #%d", it.id, it.proj_id)
 					return false
 				}
 				if pb.min.x > pb.max.x + 1e-6 || pb.min.y > pb.max.y + 1e-6 {
-					log_msg(.Error, "Invariant violation: Vector Space item #%d inverted bbox", it.id)
+					log_msg(.Error, "Invariant violation: Arrange item #%d inverted bbox", it.id)
 					return false
 				}
 			}
 			if it.prev_proj_id != PROJ_ID_NONE && proj_pool_slot(&app.vector_space.proj_pool, it.prev_proj_id) < 0 {
-				log_msg(.Error, "Invariant violation: Vector Space item #%d dangling prev_proj_id #%d", it.id, it.prev_proj_id)
+				log_msg(.Error, "Invariant violation: Arrange item #%d dangling prev_proj_id #%d", it.id, it.prev_proj_id)
 				return false
 			}
 			if it.pending_proj_id != PROJ_ID_NONE {
 				pb, ok_pb := proj_pool_bbox(&app.vector_space.proj_pool, it.pending_proj_id)
 				if !ok_pb {
-					log_msg(.Error, "Invariant violation: Vector Space item #%d dangling pending_proj_id #%d", it.id, it.pending_proj_id)
+					log_msg(.Error, "Invariant violation: Arrange item #%d dangling pending_proj_id #%d", it.id, it.pending_proj_id)
 					return false
 				}
 				if pb.min.x > pb.max.x + 1e-6 || pb.min.y > pb.max.y + 1e-6 {
-					log_msg(.Error, "Invariant violation: Vector Space item #%d inverted pending_proj bbox", it.id)
+					log_msg(.Error, "Invariant violation: Arrange item #%d inverted pending_proj bbox", it.id)
 					return false
 				}
 			}
@@ -129,7 +142,7 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 			return false
 		}
 		for pit in u.items {
-			if pit.kind == u8(Flat_Item_Kind.Part) {
+			if pit.kind == u8(Flat_Item_Kind.Part) || pit.kind == PACKED_OVERLAY {
 				if pit.proj_id != PROJ_ID_NONE && proj_pool_slot(&app.vector_space.proj_pool, pit.proj_id) < 0 {
 					log_msg(.Error, "Invariant violation: undo entry %d dangling proj_id=%d", ui, pit.proj_id)
 					return false
@@ -177,7 +190,7 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 			return false
 		}
 		for k in st ..< st + cnt {
-			if app.versions.items.kind[k] == u8(Flat_Item_Kind.Part) {
+			if app.versions.items.kind[k] == u8(Flat_Item_Kind.Part) || app.versions.items.kind[k] == PACKED_OVERLAY {
 				pid := app.versions.items.proj_id[k]
 				if pid != PROJ_ID_NONE && proj_pool_slot(&app.vector_space.proj_pool, pid) < 0 {
 					log_msg(.Error, "Invariant violation: version v%d dangling proj_id=%d", app.versions.ids[vi], pid)
@@ -303,6 +316,9 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 	fmt.sbprintf(
 		&sb,
 		"{{\n" +
+		"  \"art_count\": %d,\n" +
+		"  \"fragment_count\": %d,\n" +
+		"  \"overlay_count\": %d,\n" +
 		"  \"command_count\": %d,\n" +
 		"  \"snapshot_generation\": %d,\n" +
 		"  \"source_label\": \"%s\",\n" +
@@ -348,6 +364,8 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		"  \"last_export\": \"%s\",\n" +
 		"  \"status\": \"%s\"\n" +
 		"}}\n",
+		len(app.vector_space.art), len(app.vector_space.fragments),
+		len(app.vector_space.overlays),
 		app.command_count,
 		gen,
 		esc_src,
@@ -491,6 +509,48 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		additive := len(toks) >= 3 && (toks[2] == "add" || toks[2] == "true" || toks[2] == "1")
 		return app_execute_command(app, Cmd_Select_Part{body_id = u32(bid), additive = additive})
 
+	case "box_select_mm":
+		if len(toks) != 6 { return false }
+		coords: [4]f64
+		for &v, i in coords {
+			x, ok := strconv.parse_f64(toks[i + 1])
+			if !ok { return false }
+			v = x
+		}
+		expected, valid := strconv.parse_int(toks[5])
+		if !valid { return false }
+		if !app.ui.has_vector_rect { app_build_ui(app, UI_Input{viewport_w = 1440, viewport_h = 820, dt = 0.016}, nil) }
+		vr := app.ui.vector_rect
+		if !app.ui.has_vector_rect || !app_execute_command(app, Cmd_Box_Select{
+			in_vector = true,
+			start_pos = vector_mm_to_screen(&app.vector_space, vr, {coords[0], coords[1]}),
+			end_pos   = vector_mm_to_screen(&app.vector_space, vr, {coords[2], coords[3]}),
+		}) { return false }
+		actual := vector_space_selected_count(&app.vector_space)
+		if actual != expected { log_msg(.Error, "Line %d: expected %d selected, got %d", line_num, expected, actual) }
+		return actual == expected
+
+	case "edit_selected":
+		if len(toks) < 3 { return false }
+		field: Inspector_Field
+		switch toks[1] {
+		case "x": field = .Pos_X
+		case "y": field = .Pos_Y
+		case "rotation": field = .Rot_Deg
+		case "width": field = .Sheet_W
+		case "height": field = .Sheet_H
+		case "label_height": field = .Label_Height
+		case: return false
+		}
+		return app_execute_command(app, Cmd_Edit_Selected{field, strings.join(toks[2:], " ", context.temp_allocator)})
+	case "frame_arrange":
+		app_build_ui(app, UI_Input{viewport_w = 1440, viewport_h = 820, dt = 0.016}, nil)
+		return app_execute_command(app, Cmd_Frame_Selection{arrange = true})
+	case "select_component":
+		if len(toks) != 2 { return false }
+		id, ok := strconv.parse_int(toks[1])
+		if !ok || id < 0 || id >= int(max(u32)) { return false }
+		return app_execute_command(app, Cmd_Select_Component{u32(id)})
 	case "select_flat":
 		if len(toks) < 2 {
 			log_msg(.Error, "Line %d: select_flat requires <flat_id> [add]", line_num)
@@ -523,16 +583,44 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		additive := len(toks) >= 3 && (toks[2] == "add" || toks[2] == "true" || toks[2] == "1")
 		return app_execute_command(app, Cmd_Select_Node{node_idx = u32(nid), additive = additive})
 
+	case "toggle_vector_branch":
+		if len(toks) != 2 { return false }
+		id, ok := strconv.parse_int(toks[1])
+		return ok && id >= 0 && app_execute_command(app, Cmd_Toggle_Vector_Branch{item_id = u32(id)})
+
+	case "preview_spacing":
+		if len(toks) < 2 || len(toks) > 3 { return false }
+		scale, valid := strconv.parse_f64(toks[1])
+		center, ok := vector_space_selected_midpoint_mm(&app.vector_space)
+		if !valid || scale < 0 || !ok { return false }
+		axis := Vec_Axis_Lock.None
+		if len(toks) == 3 {
+			switch toks[2] {
+			case "x": axis = .X
+			case "y": axis = .Y
+			case: return false
+			}
+		}
+		vr := app_vector_rect_or_default(app)
+		return app_execute_command(app, Cmd_Preview_Spacing{
+			start_px = vector_mm_to_screen(&app.vector_space, vr, center + Vec2_f64{100, 0}),
+			end_px   = vector_mm_to_screen(&app.vector_space, vr, center + Vec2_f64{100 * scale, 0}),
+			axis     = axis,
+		})
+
+	case "cancel_spacing":
+		return app_execute_command(app, Cmd_Cancel_Spacing{})
+
 	case "toggle_outliner_section":
 		if len(toks) < 2 {
-			log_msg(.Error, "Line %d: toggle_outliner_section requires <design|vector>", line_num)
+			log_msg(.Error, "Line %d: toggle_outliner_section requires <3d|arrange>", line_num)
 			return false
 		}
 		sec := Outliner_Section.Design_Space
 		switch strings.to_lower(toks[1], context.temp_allocator) {
-		case "design", "design_space":
+		case "3d", "design", "design_space":
 			sec = .Design_Space
-		case "vector", "vector_space":
+		case "arrange", "vector", "vector_space":
 			sec = .Vector_Space
 		case:
 			log_msg(.Error, "Line %d: unknown outliner section '%s'", line_num, toks[1])
@@ -540,6 +628,78 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return app_execute_command(app, Cmd_Toggle_Outliner_Section{section = sec})
 
+	case "overlay_line":
+		if len(toks) != 5 { return false }
+		v: [4]f64
+		for &x,i in v {
+			value,ok := strconv.parse_f64(toks[i+1])
+			if !ok { return false }
+			x = value
+		}
+		return app_execute_command(app,Cmd_Overlay_Line{a={v[0],v[1]},b={v[2],v[3]},layer=app.overlay_view.layer})
+	case "overlay_layer":
+		if len(toks) != 2 { return false }
+		layer: Proj_Layer
+		switch toks[1] {
+		case "cut": layer = .Cut
+		case "score": layer = .Score
+		case "engrave": layer = .Engrave
+		case: return false
+		}
+		return app_execute_command(app,Cmd_Overlay_Layer{layer})
+	case "overlay_delete": return app_execute_command(app,Cmd_Overlay_Delete{})
+	case "overlay_fit": return app_execute_command(app,Cmd_Overlay_View{fit=true})
+	case "overlay_q": return app_execute_command(app,Cmd_Overlay_Tool{mode=.Prefix})
+	case "overlay_w": return app.overlay_view.mode == .Prefix && app_execute_command(app,Cmd_Overlay_Tool{mode=.Line})
+	case "overlay_escape": return app_execute_command(app,Cmd_Overlay_Tool{mode=.Off})
+	case "overlay_click":
+		if len(toks) < 3 { return false }
+		x,xok := strconv.parse_f64(toks[1])
+		y,yok := strconv.parse_f64(toks[2])
+		if !xok || !yok { return false }
+		return overlay_click(app,{x,y},len(toks)>3 && toks[3]=="ctrl",false)
+	case "expect_art", "expect_fragments", "select_art":
+		if len(toks) != 2 { return false }
+		n,ok := strconv.parse_int(toks[1])
+		if !ok || n < 0 { return false }
+		if toks[0] == "expect_art" { return len(app.vector_space.art) == n }
+		if toks[0] == "expect_fragments" { return len(app.vector_space.fragments) == n }
+		return app_execute_command(app,Cmd_Select_Overlay{id=u32(n),line=true})
+	case "begin_overlay_pick":
+		return app_execute_command(app, Cmd_Send_Overlay{pick = true})
+	case "expect_overlay_pos":
+		if len(toks) != 4 { return false }
+		id, valid := strconv.parse_int(toks[1])
+		x, ok_x := strconv.parse_f64(toks[2])
+		y, ok_y := strconv.parse_f64(toks[3])
+		if !valid || !ok_x || !ok_y { return false }
+		for it in app.vector_space.overlays {
+			if int(it.id) == id { return math.abs(it.pos_mm.x-x) < 1e-6 && math.abs(it.pos_mm.y-y) < 1e-6 }
+		}
+		return false
+	case "send_overlay":
+		if len(toks) != 2 || (toks[1] != "3d" && toks[1] != "arrange") { return false }
+		return app_execute_command(app, Cmd_Send_Overlay{arrange = toks[1] == "arrange"})
+	case "overlay_face", "pick_overlay_face", "remove_overlay", "select_overlay", "relink_overlay", "expect_overlays", "expect_stale_overlays":
+		if len(toks) != 2 { return false }
+		n, ok := strconv.parse_int(toks[1])
+		if !ok || n < 0 || n >= int(max(u32)) { return false }
+		id := u32(n)
+		switch toks[0] {
+		case "overlay_face": return app_execute_command(app, Cmd_Send_Overlay{face = id, explicit = true})
+		case "pick_overlay_face": return app_execute_command(app, Cmd_Overlay_Pick{face = id})
+		case "remove_overlay": return app_execute_command(app, Cmd_Remove_Overlay{id = id})
+		case "select_overlay": return app_execute_command(app, Cmd_Select_Overlay{id = id})
+		case "relink_overlay": return app_execute_command(app, Cmd_Send_Overlay{relink = id})
+		case "expect_overlays": return len(app.vector_space.overlays) == n
+		case "expect_stale_overlays":
+			count := 0
+			for it in app.vector_space.overlays { if it.stale { count += 1 } }
+			return count == n
+		}
+		return false
+	case "cancel_overlay_pick":
+		return app_execute_command(app, Cmd_Overlay_Pick{cancel = true})
 	case "send_flat":
 		skip := len(toks) >= 2 && (toks[1] == "skip_non_flat" || toks[1] == "force" || toks[1] == "true" || toks[1] == "1")
 		return app_execute_command(app, Cmd_Send_Flat{skip_non_flat = skip})
@@ -811,6 +971,39 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		unres := len(toks) >= 2 && (toks[1] == "unresolved" || toks[1] == "true" || toks[1] == "1")
 		return app_execute_command(app, Cmd_Prev_Diff_Change{unresolved_only = unres})
 
+	case "classify_selected":
+		if len(toks) != 2 { return false }
+		tol, ok := parse_length_mm(toks[1])
+		return ok && app_execute_command(app, Cmd_Set_Hole{id = FLAT_ITEM_NONE, loop = -1, tolerance_mm = tol})
+	case "classify_holes":
+		if len(toks) != 3 { return false }
+		id, ok := strconv.parse_int(toks[1])
+		tol, valid := strconv.parse_f64(toks[2])
+		return ok && valid && id > 0 && app_execute_command(app,Cmd_Set_Hole{id = u32(id),loop = -1,tolerance_mm = tol})
+	case "set_hole":
+		if len(toks) != 4 || (toks[3] != "slot" && toks[3] != "decorative") { return false }
+		id, ok := strconv.parse_int(toks[1])
+		loop, valid := strconv.parse_int(toks[2])
+		return ok && valid && id > 0 && app_execute_command(app,Cmd_Set_Hole{id = u32(id), loop = loop, slot = toks[3] == "slot"})
+	case "reject_branch", "reject_change":
+		if len(toks) != 2 { return false }
+		idx, ok := strconv.parse_int(toks[1])
+		if !ok || idx < 0 { return false }
+		return app_execute_command(app, Cmd_Reject_Changes{node = toks[0] == "reject_branch" ? idx : -1, change = idx})
+	case "accept_branch", "keep_branch":
+		if len(toks) != 2 { return false }
+		idx, ok := strconv.parse_int(toks[1])
+		return ok && app_execute_command(app, Cmd_Review_Branch{node = idx, keep = toks[0] == "keep_branch"})
+	case "snap_move", "snap_rotate":
+		rot := toks[0] == "snap_rotate"
+		if len(toks) != (rot ? 7 : 5) { return false }
+		v: [6]f64
+		for token, i in toks[1:] {
+			value, ok := strconv.parse_f64(token)
+			if !ok { return false }
+			v[i] = value
+		}
+		return app_execute_command(app, Cmd_Snap_Transform{origin = {v[0],v[1]}, target = {v[2],v[3]}, reference = {v[4],v[5]}, rotate = rot})
 	case "resolve_accept":
 		idx := -1
 		if len(toks) >= 2 {
@@ -913,6 +1106,10 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 	case "toggle_zoom":
 		return app_execute_command(app, Cmd_Toggle_Zoom_Panel{panel_id = PANEL_NULL})
 
+	case "profile_start":
+		return app_execute_command(app, Cmd_Profiler{.Start})
+	case "profile_stop":
+		return app_execute_command(app, Cmd_Profiler{.Stop})
 	case "reset_layout":
 		return app_execute_command(app, Cmd_Reset_Layout{})
 
@@ -921,12 +1118,13 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		delta, ok := strconv.parse_f32(toks[1])
 		return ok && app_execute_command(app, Cmd_Set_Font_Size{delta_px = delta})
 
-	case "vector_view":
+	case "vector_view", "overlay_view":
 		if len(toks) != 4 { return false }
 		x, x_ok := strconv.parse_f32(toks[1])
 		y, y_ok := strconv.parse_f32(toks[2])
 		wheel, wheel_ok := strconv.parse_f32(toks[3])
 		if !x_ok || !y_ok || !wheel_ok { return false }
+		if toks[0] == "overlay_view" { return app_execute_command(app,Cmd_Overlay_View{pan={x,y},wheel=wheel}) }
 		return app_execute_command(app, Cmd_Pan_Zoom_Vector{dpan_px = {x, y}, wheel_delta = wheel})
 
 	case "camera":

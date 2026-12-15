@@ -428,7 +428,7 @@ win32_wndproc :: proc "system" (
 
 	case windows.WM_KEYUP, windows.WM_SYSKEYUP:
 		vk := u32(wparam)
-		if vk == windows.VK_CONTROL || vk == windows.VK_SHIFT || vk == windows.VK_MENU || vk == 'W' || vk == 'A' || vk == 'E' || vk == 'R' {
+		if vk == windows.VK_CONTROL || vk == windows.VK_SHIFT || vk == windows.VK_MENU || vk == 'W' || vk == 'A' || vk == 'E' || vk == 'R' || vk == 'G' || vk == 'S' {
 			win.needs_redraw = true
 		}
 		// Swallow Alt key-up so Windows does not activate the invisible system menu focus trap
@@ -491,6 +491,8 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 		w_held          = (u16(windows.GetKeyState('W')) & 0x8000) != 0,
 		a_held          = (u16(windows.GetKeyState('A')) & 0x8000) != 0,
 		e_held          = (u16(windows.GetKeyState('E')) & 0x8000) != 0,
+		g_held          = (u16(windows.GetKeyState('G')) & 0x8000) != 0,
+		s_held          = (u16(windows.GetKeyState('S')) & 0x8000) != 0,
 		r_held          = (u16(windows.GetKeyState('R')) & 0x8000) != 0,
 		keys            = win.keys,
 		key_count       = win.key_count,

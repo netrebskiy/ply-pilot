@@ -38,7 +38,12 @@ Scene_Globals_CB :: struct #align(16) {
 
 UI_Globals_CB :: struct #align(16) {
 	viewport_size: Vec2,
-	_pad:          Vec2,
+	pan:           Vec2,
+	pivot, delta:  Vec2,
+	rotation, spacing: Vec2,
+	hover:         u32,
+	zoom_delta:    f32,
+	_pad:          [2]u32,
 }
 
 SSAO_Globals_CB :: struct #align(16) {
@@ -65,11 +70,29 @@ Vector_Run :: struct {
 	first, count, instance, copies: u32,
 }
 
+Vector_Instance :: struct {
+	pose: [4]f32,
+	flags, id: u32,
+}
+
+VECTOR_BATCH_VERTS :: 64
+Vector_Block :: struct {
+	instance: Vector_Instance,
+	first, count: u32,
+}
+#assert(size_of(Vector_Block) == 32)
+#assert(size_of(Vector_2D_Vertex) == 20)
+
 Vector_2D_Draw_List :: struct {
+	constants: UI_Globals_CB,
+	retained, reuse, culled: bool,
+	base_count, base_runs: int,
+	instance_flags, hover_id: u32,
 	pattern_active: bool,
 	uses: []u32,
-	meshes: map[[6]u32][2]u32,
-	instances: [dynamic][4]f32,
+	meshes: map[[7]u32][2]u32,
+	ghost_meshes: [][2]u32,
+	instances: [dynamic]Vector_Instance,
 	runs: [dynamic]Vector_Run,
 	raw_start: int,
 	verts: []Vector_2D_Vertex,
@@ -77,7 +100,7 @@ Vector_2D_Draw_List :: struct {
 }
 
 #assert(size_of(Scene_Globals_CB) == 112)
-#assert(size_of(UI_Globals_CB) == 16)
+#assert(size_of(UI_Globals_CB) == 64)
 #assert(size_of(SSAO_Globals_CB) == 32)
 #assert(size_of(Outline_Globals_CB) == 32)
 #assert(size_of(Vector_2D_Vertex) == 20)
@@ -111,7 +134,58 @@ Pick_Key :: struct {
 	x, y: i32,
 }
 
+GPU_Timer :: struct {
+	frame: u64,
+	queries: [3]^d3d11.IQuery,
+	pending: bool,
+}
+
+Frame_Profile :: struct {
+	frame, gpu_frame: u64,
+	design_reused: bool,
+	gpu_ms, present_ms, ui_ms, submit_ms: f64,
+	design_submit_ms, vector_submit_ms: f64,
+	vector_bytes, vector_draws: int,
+}
+
+// Sample completed frames only. Never flush or spin waiting for a timestamp.
+gpu_timer_begin :: proc(r: ^D3D11_Renderer) -> ^GPU_Timer {
+	q := &r.timers[r.timer_index]
+	r.timer_index = (r.timer_index+1)%len(r.timers)
+	if q.queries[2] == nil { return nil }
+	if q.pending {
+		info: d3d11.QUERY_DATA_TIMESTAMP_DISJOINT
+		start, end: u64
+		if r.ctx->GetData(cast(^d3d11.IAsynchronous)q.queries[0], &info, size_of(info), 1) != 0 ||
+		   r.ctx->GetData(cast(^d3d11.IAsynchronous)q.queries[1], &start, size_of(start), 1) != 0 ||
+		   r.ctx->GetData(cast(^d3d11.IAsynchronous)q.queries[2], &end, size_of(end), 1) != 0 { return nil }
+		if !info.Disjoint && info.Frequency > 0 && end >= start {
+			r.profile.gpu_frame = q.frame
+			r.profile.gpu_ms = f64(end-start)*1000/f64(info.Frequency)
+		}
+	}
+	q.frame = r.profile.frame
+	r.ctx->Begin(cast(^d3d11.IAsynchronous)q.queries[0])
+	r.ctx->End(cast(^d3d11.IAsynchronous)q.queries[1])
+	return q
+}
+
+Design_Key :: struct {
+	current, previous, flags, ghost_flags: u64,
+	camera: Orbit_Camera,
+	design, vector: Rect,
+	selected, hovered: u32,
+	outline: [4]f32,
+	diff, draw, ghost, solid, has_design, has_vector: bool,
+}
+
 D3D11_Renderer :: struct {
+	design_key: Design_Key,
+	design_valid: bool,
+	clear_vector_ps: ^d3d11.IPixelShader,
+	timers: [6]GPU_Timer,
+	timer_index: int,
+	profile: Frame_Profile,
 	pick_key: Pick_Key,
 	pick_pending, pick_valid: bool,
 	pick_id: u32,
@@ -170,6 +244,16 @@ D3D11_Renderer :: struct {
 	vec2d_ps:              ^d3d11.IPixelShader,
 	vec2d_layout:          ^d3d11.IInputLayout,
 	vec2d_vb:              ^d3d11.IBuffer,
+	batch_vs:              ^d3d11.IVertexShader,
+	batch_layout:          ^d3d11.IInputLayout,
+	line_words:            ^d3d11.IShaderResourceView,
+	block_count:           int,
+	block_verts:           u32,
+	guide_vb:              ^d3d11.IBuffer,
+	vectors_valid:         bool,
+	vector_pixels_valid:   bool,
+	vector_constants:      UI_Globals_CB,
+	vector_guides_hash:    u64,
 	vec2d_instances:       ^d3d11.IBuffer,
 	instance_capacity:     int,
 
@@ -225,7 +309,12 @@ safe_release :: proc(com: ^^$T) {
 
 vec2d_flush_raw :: proc(dl: ^Vector_2D_Draw_List) {
 	if dl.count == dl.raw_start { return }
-	append(&dl.runs, Vector_Run{u32(dl.raw_start), u32(dl.count - dl.raw_start), 0, 1})
+	instance := u32(0)
+	if dl.instance_flags & 4 != 0 {
+		instance = u32(len(dl.instances))
+		append(&dl.instances, Vector_Instance{pose = {0,0,1,0}, flags = dl.instance_flags})
+	}
+	append(&dl.runs, Vector_Run{u32(dl.raw_start), u32(dl.count - dl.raw_start), instance, 1})
 	dl.raw_start = dl.count
 }
 
@@ -268,6 +357,7 @@ compile_hlsl :: proc(source: string, entry: cstring, target: cstring) -> (blob: 
 render_release_size_targets :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.rtv)
 	safe_release(&r.color_tex)
+	r.design_valid = false
 	safe_release(&r.msaa_rtv)
 	safe_release(&r.msaa_color_tex)
 	safe_release(&r.msaa_sel_mask_srv)
@@ -448,6 +538,10 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	if r.device->CreatePixelShader(ui_ps_blob->GetBufferPointer(), ui_ps_blob->GetBufferSize(), nil, &r.ui_ps) < 0 { return false }
 
 	// GPU SSAO shaders
+	clear_blob, clear_ok := compile_hlsl(SSAO_SHADER_HLSL, "clear_vector", "ps_5_0")
+	if !clear_ok { return false }
+	defer clear_blob->Release()
+	if r.device->CreatePixelShader(clear_blob->GetBufferPointer(), clear_blob->GetBufferSize(), nil, &r.clear_vector_ps) < 0 { return false }
 	ssao_vs_blob, ok_svs := compile_hlsl(SSAO_SHADER_HLSL, "vs_main", "vs_5_0")
 	if !ok_svs { return false }
 	defer ssao_vs_blob->Release()
@@ -472,14 +566,23 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	if !ok_v2vs { return false }
 	defer v2_vs_blob->Release()
 	if r.device->CreateVertexShader(v2_vs_blob->GetBufferPointer(), v2_vs_blob->GetBufferSize(), nil, &r.vec2d_vs) < 0 { return false }
-	v2_elems := [5]d3d11.INPUT_ELEMENT_DESC{
+	v2_elems := [6]d3d11.INPUT_ELEMENT_DESC{
 		{SemanticName = "POSITION", Format = .R32G32_FLOAT, AlignedByteOffset = 0, InputSlotClass = .VERTEX_DATA},
 		{SemanticName = "COLOR", SemanticIndex = 0, Format = .R32_UINT, AlignedByteOffset = 8, InputSlotClass = .VERTEX_DATA},
 		{SemanticName = "TEXCOORD", SemanticIndex = 0, Format = .R32_FLOAT, AlignedByteOffset = 12, InputSlotClass = .VERTEX_DATA},
 		{SemanticName = "TEXCOORD", SemanticIndex = 1, Format = .R32_UINT, AlignedByteOffset = 16, InputSlotClass = .VERTEX_DATA},
 		{SemanticName = "TEXCOORD", SemanticIndex = 2, Format = .R32G32B32A32_FLOAT, InputSlot = 1, InputSlotClass = .INSTANCE_DATA, InstanceDataStepRate = 1},
+		{SemanticName = "TEXCOORD", SemanticIndex = 3, Format = .R32G32_UINT, InputSlot = 1, AlignedByteOffset = 16, InputSlotClass = .INSTANCE_DATA, InstanceDataStepRate = 1},
 	}
 	if r.device->CreateInputLayout(&v2_elems[0], u32(len(v2_elems)), v2_vs_blob->GetBufferPointer(), v2_vs_blob->GetBufferSize(), &r.vec2d_layout) < 0 { return false }
+	batch, batch_ok := compile_hlsl(VECTOR_2D_SHADER_HLSL, "vs_batch", "vs_5_0")
+	if !batch_ok { return false }
+	defer batch->Release()
+	if r.device->CreateVertexShader(batch->GetBufferPointer(), batch->GetBufferSize(), nil, &r.batch_vs) < 0 { return false }
+	elems := [3]d3d11.INPUT_ELEMENT_DESC{v2_elems[4], v2_elems[5], v2_elems[5]}
+	elems[2].SemanticIndex = 4
+	elems[2].AlignedByteOffset = 24
+	if r.device->CreateInputLayout(&elems[0], 3, batch->GetBufferPointer(), batch->GetBufferSize(), &r.batch_layout) < 0 { return false }
 	v2_ps_blob, ok_v2ps := compile_hlsl(VECTOR_2D_SHADER_HLSL, "ps_main", "ps_5_0")
 	if !ok_v2ps { return false }
 	defer v2_ps_blob->Release()
@@ -568,8 +671,15 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 		BindFlags      = {.VERTEX_BUFFER},
 		CPUAccessFlags = {.WRITE},
 	}
+	v2_vb_desc.BindFlags += {.SHADER_RESOURCE}
 	if r.device->CreateBuffer(&v2_vb_desc, nil, &r.vec2d_vb) < 0 { return false }
+	words := d3d11.SHADER_RESOURCE_VIEW_DESC{Format = .R32_UINT, ViewDimension = .BUFFER}
+	words.Buffer.NumElements = v2_vb_desc.ByteWidth/4
+	if r.device->CreateShaderResourceView(r.vec2d_vb, &words, &r.line_words) < 0 { return false }
+	v2_vb_desc.BindFlags = {.VERTEX_BUFFER}
 
+	v2_vb_desc.ByteWidth = 4096 * size_of(Vector_2D_Vertex)
+	if r.device->CreateBuffer(&v2_vb_desc, nil, &r.guide_vb) < 0 { return false }
 	if !render_upload_font_atlas(r, font) { return false }
 
 	samp_desc := d3d11.SAMPLER_DESC{
@@ -662,6 +772,12 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	}
 	if r.device->CreateBlendState(&bs_opaque_desc, &r.bs_opaque) < 0 { return false }
 
+	for &q in r.timers {
+		for &query, i in q.queries {
+			desc := d3d11.QUERY_DESC{Query = i == 0 ? .TIMESTAMP_DISJOINT : .TIMESTAMP}
+			if r.device->CreateQuery(&desc, &query) < 0 { break }
+		}
+	}
 	r.initialized = true
 	return true
 }
@@ -739,6 +855,7 @@ render_resize :: proc(r: ^D3D11_Renderer, w, h: u32) -> bool {
 }
 
 render_destroy :: proc(r: ^D3D11_Renderer) {
+	for &q in r.timers { for &query in q.queries { safe_release(&query) } }
 	safe_release(&r.prev_mesh_vb)
 	safe_release(&r.prev_mesh_ib)
 	safe_release(&r.prev_edge_vb)
@@ -771,6 +888,10 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.mesh_layout)
 
 	safe_release(&r.vec2d_instances)
+	safe_release(&r.guide_vb)
+	safe_release(&r.line_words)
+	safe_release(&r.batch_layout)
+	safe_release(&r.batch_vs)
 	safe_release(&r.vec2d_vb)
 	safe_release(&r.vec2d_layout)
 	safe_release(&r.vec2d_ps)
@@ -782,6 +903,7 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 
 	safe_release(&r.ssao_cb)
 	safe_release(&r.ssao_ps)
+	safe_release(&r.clear_vector_ps)
 	safe_release(&r.ssao_vs)
 
 	safe_release(&r.font_samp)
@@ -987,6 +1109,11 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		return
 	}
 
+	submit := timer_start()
+	r.profile.frame += 1
+	r.profile.gpu_frame = 0
+	timer := gpu_timer_begin(r)
+	r.profile.vector_bytes, r.profile.vector_draws = 0, 0
 	render_upload_brep_buffers(
 		r, p.curr_snap, &r.uploaded_gen,
 		&r.mesh_vb, &r.mesh_ib, &r.mesh_index_count,
@@ -1001,11 +1128,23 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	// Deep black canvas clear on 4x MSAA target
 	clear_col := [4]f32{0.035, 0.035, 0.040, 1.0}
 	r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, r.msaa_dsv)
-	r.ctx->ClearRenderTargetView(r.msaa_rtv, &clear_col)
-	r.ctx->ClearDepthStencilView(r.msaa_dsv, {.DEPTH}, 1.0, 0)
+	// UI is composited after resolve. Keep the previous design pixels in the MSAA target.
+	key := Design_Key{
+		r.uploaded_gen, r.prev_uploaded_gen, hash_bytes_simd(transmute([]u8)p.curr_body_flags),
+		hash_bytes_simd(transmute([]u8)p.prev_body_flags), p.cam, p.design_rect, p.vector_rect,
+		p.selected_face, p.hovered_face, p.outline_color, p.diff_active, p.draw_curr_3d,
+		p.draw_prev_ghost, p.prev_solid_mode, p.has_design_rect, p.has_vector_rect,
+	}
+	reuse := r.design_valid && key == r.design_key
+	r.profile.design_reused = reuse
+	r.design_key, r.design_valid = key, true
+	if !reuse {
+		r.ctx->ClearRenderTargetView(r.msaa_rtv, &clear_col)
+		r.ctx->ClearDepthStencilView(r.msaa_dsv, {.DEPTH}, 1.0, 0)
+	}
 
 	// --- Pass 1A: 3D Orthographic Design Space (4x MSAA + GPU SSAO + Analytic Edges + Ghost Pass) ---
-	if p.has_design_rect && rect_width(p.design_rect) >= 4 && rect_height(p.design_rect) >= 4 {
+	if !reuse && p.has_design_rect && rect_width(p.design_rect) >= 4 && rect_height(p.design_rect) >= 4 {
 		vw := max(f32(1), rect_width(p.design_rect))
 		vh := max(f32(1), rect_height(p.design_rect))
 		vp := d3d11.VIEWPORT{
@@ -1146,21 +1285,53 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		MaxDepth = 1.0,
 	}
 	r.ctx->RSSetViewports(1, &full_vp)
+	// The UI is composited after resolve. When neither viewport nor guides
+	// changed, the previous MSAA vector pixels are already the desired result.
+	list := p.vec2d_list
+	// A stationary guide should not force a redraw of the full vector layer.
+	stable := p.has_vector_rect && list != nil && list.retained && list.count-list.base_count <= 64
+	guides: u64
+	if stable && list.count > list.base_count {
+		guides = hash_bytes_simd(transmute([]u8)list.verts[list.base_count:list.count])
+	}
+	keep_vectors := reuse && stable && list.reuse && r.vector_pixels_valid &&
+	                list.constants == r.vector_constants && guides == r.vector_guides_hash
+	r.vector_pixels_valid = stable
+	if stable { r.vector_constants, r.vector_guides_hash = list.constants, guides }
+	if reuse && p.has_vector_rect && !keep_vectors {
+		sc := d3d11.RECT{left = i32(p.vector_rect.x0), top = i32(p.vector_rect.y0), right = i32(p.vector_rect.x1), bottom = i32(p.vector_rect.y1)}
+		r.ctx->RSSetState(r.rs_vec2d_scissor)
+		r.ctx->RSSetScissorRects(1, &sc)
+		r.ctx->OMSetDepthStencilState(r.ds_ui, 0)
+		r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
+		r.ctx->IASetInputLayout(nil)
+		r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
+		r.ctx->VSSetShader(r.ssao_vs, nil, 0)
+		r.ctx->PSSetShader(r.clear_vector_ps, nil, 0)
+		r.ctx->Draw(3, 0)
+	}
 
 	mapped_cb: d3d11.MAPPED_SUBRESOURCE
 	if r.ctx->Map(r.ui_cb, 0, .WRITE_DISCARD, {}, &mapped_cb) >= 0 {
 		ucb := cast(^UI_Globals_CB)mapped_cb.pData
-		ucb^ = UI_Globals_CB{viewport_size = {f32(r.width), f32(r.height)}}
+		ucb^ = {}
+		if p.vec2d_list != nil { ucb^ = p.vec2d_list.constants }
+		ucb.viewport_size = {f32(r.width), f32(r.height)}
 		r.ctx->Unmap(r.ui_cb, 0)
 	}
 
+	r.profile.design_submit_ms = timer_elapsed_ms(submit)
 	// --- Pass 1B: 2D Exact Vector Space (4x MSAA Antialiased Curves + Dashed Git-Diff Overlay) ---
-	if p.has_vector_rect && p.vec2d_list != nil && p.vec2d_list.count > 0 {
-		v_count := min(p.vec2d_list.count, VEC2D_MAX_VERTS)
+	if !keep_vectors && p.has_vector_rect && p.vec2d_list != nil && p.vec2d_list.count > 0 {
+		dl := p.vec2d_list
+		v_count := dl.retained ? dl.base_count : min(dl.count, VEC2D_MAX_VERTS)
 		mapped_v2: d3d11.MAPPED_SUBRESOURCE
-		if r.ctx->Map(r.vec2d_vb, 0, .WRITE_DISCARD, {}, &mapped_v2) >= 0 {
+		r.vectors_valid = dl.reuse
+		if !dl.reuse && r.ctx->Map(r.vec2d_vb, 0, .WRITE_DISCARD, {}, &mapped_v2) >= 0 {
+			r.profile.vector_bytes += v_count*size_of(Vector_2D_Vertex)
 			mem.copy(mapped_v2.pData, raw_data(p.vec2d_list.verts), v_count * size_of(Vector_2D_Vertex))
 			r.ctx->Unmap(r.vec2d_vb, 0)
+			r.vectors_valid = dl.retained
 		}
 		sc := d3d11.RECT{
 			left   = i32(clamp_f32(p.vector_rect.x0, 0, f32(r.width))),
@@ -1168,13 +1339,36 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			right  = i32(clamp_f32(p.vector_rect.x1, 0, f32(r.width))),
 			bottom = i32(clamp_f32(p.vector_rect.y1, 0, f32(r.height))),
 		}
-		dl := p.vec2d_list
-		strides := [2]u32{size_of(Vector_2D_Vertex), size_of([4]f32)}
+		strides := [2]u32{size_of(Vector_2D_Vertex), size_of(Vector_Instance)}
 		offsets: [2]u32
-		if len(dl.instances) > r.instance_capacity {
-			capacity := max(256, len(dl.instances) * 2)
+		// Bound expansion for pathological high-detail geometry. Short draw lists
+		// and overflow use ordinary instancing with no padding.
+		run_count := dl.retained ? dl.base_runs : len(dl.runs)
+		if !dl.reuse {
+			r.block_count = 0
+			if run_count >= 256 && len(dl.instances) >= 2 {
+				// Allow 8 MiB or one block per instance, whichever is larger.
+				// Increase block width before falling back to individual draws.
+				budget := max(262144, len(dl.instances))
+				for width := u32(VECTOR_BATCH_VERTS); width <= 512; width *= 2 {
+					r.block_count = 0
+					for run in dl.runs[:run_count] {
+						r.block_count += int((run.count+width-1)/width)*int(run.copies)
+						if r.block_count > budget { break }
+					}
+					r.block_verts = width
+					if r.block_count <= budget { break }
+					r.block_count = 0
+				}
+			}
+		}
+		// Keep the two identity instances at the start for dynamic guides.
+		prefix := r.block_count > 0 ? 2 : len(dl.instances)
+		instance_bytes := prefix*size_of(Vector_Instance) + r.block_count*size_of(Vector_Block)
+		if instance_bytes > r.instance_capacity {
+			capacity := max(256*size_of(Vector_Instance), instance_bytes * 2)
 			desc := d3d11.BUFFER_DESC{
-				ByteWidth = u32(capacity * size_of([4]f32)), Usage = .DYNAMIC,
+				ByteWidth = u32(capacity), Usage = .DYNAMIC,
 				BindFlags = {.VERTEX_BUFFER}, CPUAccessFlags = {.WRITE},
 			}
 			buf: ^d3d11.IBuffer
@@ -1195,15 +1389,60 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->VSSetShader(r.vec2d_vs, nil, 0)
 		r.ctx->PSSetShader(r.vec2d_ps, nil, 0)
 		r.ctx->VSSetConstantBuffers(0, 1, &r.ui_cb)
-		if len(dl.instances) <= r.instance_capacity && r.ctx->Map(r.vec2d_instances, 0, .WRITE_DISCARD, {}, &mapped_v2) >= 0 {
-			mem.copy(mapped_v2.pData, raw_data(dl.instances), len(dl.instances) * size_of([4]f32))
+		if !dl.reuse {
+			if instance_bytes > r.instance_capacity || r.ctx->Map(r.vec2d_instances, 0, .WRITE_DISCARD, {}, &mapped_v2) < 0 {
+				r.vectors_valid = false
+				return
+			}
+			r.profile.vector_bytes += instance_bytes
+			mem.copy(mapped_v2.pData, raw_data(dl.instances), prefix*size_of(Vector_Instance))
+			if r.block_count > 0 {
+				blocks := cast([^]Vector_Block)(&(cast([^]u8)mapped_v2.pData)[2*size_of(Vector_Instance)])
+				at := 0
+				for run in dl.runs[:run_count] {
+					for j in 0 ..< run.copies {
+						instance := dl.instances[run.instance+j]
+						for start := u32(0); start < run.count; start += r.block_verts {
+							blocks[at] = {instance, run.first+start, min(run.count-start, r.block_verts)}
+							at += 1
+						}
+					}
+				}
+			}
 			r.ctx->Unmap(r.vec2d_instances, 0)
-			for run in dl.runs {
+		}
+		if r.block_count > 0 {
+			stride, offset := u32(size_of(Vector_Block)), u32(2*size_of(Vector_Instance))
+			r.ctx->IASetInputLayout(r.batch_layout)
+			r.ctx->IASetVertexBuffers(1, 1, &r.vec2d_instances, &stride, &offset)
+			r.ctx->VSSetShader(r.batch_vs, nil, 0)
+			r.ctx->VSSetShaderResources(0, 1, &r.line_words)
+			r.ctx->DrawInstanced(r.block_verts, u32(r.block_count), 0, 0)
+			r.profile.vector_draws = 1
+			empty: ^d3d11.IShaderResourceView
+			r.ctx->VSSetShaderResources(0, 1, &empty)
+			r.ctx->IASetInputLayout(r.vec2d_layout)
+			r.ctx->IASetVertexBuffers(1, 1, &r.vec2d_instances, &strides[1], &offsets[1])
+			r.ctx->VSSetShader(r.vec2d_vs, nil, 0)
+		} else {
+			r.profile.vector_draws = run_count
+			for run in dl.runs[:run_count] {
 				r.ctx->DrawInstanced(run.count, run.copies, run.first, run.instance)
 			}
 		}
+		if dl.retained && dl.count > v_count && r.ctx->Map(r.guide_vb, 0, .WRITE_DISCARD, {}, &mapped_v2) >= 0 {
+			n := min(dl.count-v_count, 4096)
+			bytes := n*size_of(Vector_2D_Vertex)
+			mem.copy(mapped_v2.pData, &dl.verts[v_count], bytes)
+			r.ctx->Unmap(r.guide_vb, 0)
+			r.ctx->IASetVertexBuffers(0, 1, &r.guide_vb, &strides[0], &offsets[0])
+			r.ctx->DrawInstanced(u32(n), 1, 0, 1)
+			r.profile.vector_bytes += bytes
+			r.profile.vector_draws += 1
+		}
 	}
 
+	r.profile.vector_submit_ms = timer_elapsed_ms(submit)-r.profile.design_submit_ms
 	// Resolve 4x MSAA scene -> final 1x RGBA8 target before crisp pixel-snapped UI pass
 	r.ctx->OMSetRenderTargets(0, nil, nil)
 	if r.headless {
@@ -1246,8 +1485,17 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->VSSetShaderResources(0, 1, &null_srv)
 	}
 
+	if timer != nil {
+		r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[2])
+		r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[0])
+		timer.pending = true
+	}
+	r.profile.submit_ms = timer_elapsed_ms(submit)
+	r.profile.present_ms = 0
 	if !r.headless && r.swapchain != nil {
+		wait := timer_start()
 		_ = r.swapchain->Present(1, {})
+		r.profile.present_ms = timer_elapsed_ms(wait)
 	}
 }
 

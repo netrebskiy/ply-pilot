@@ -627,9 +627,70 @@ brep_replace_branch :: proc(base, incoming: ^BRP0_Model, node_idx: int) -> []u8 
 		target += 1
 		break
 	}
+	return brep_combine_nodes(base, incoming, target, end, root)
+}
+
+// A revision decision applies to every occurrence of a component. Insert old leaves
+// under the matching parent, preserving the current tree order and unrelated edits.
+brep_reject_components :: proc(base, old: ^BRP0_Model, tokens: []string) -> []u8 {
+	a := context.temp_allocator
+	reject := make(map[string]bool, a)
+	for tok in tokens {
+		if tok == "" { return nil }
+		reject[tok] = true
+	}
+	parents := make(map[string]int, a)
+	for n,i in base.nodes {
+		if n.flags & BRP0_NODE_FLAG_LEAF != 0 { continue }
+		tok := brep_component_token(base,int(n.component_idx))
+		if tok in parents { parents[tok] = -1 } else { parents[tok] = i }
+	}
+	// Destination indices are one-based. Zero excludes a source occurrence.
+	dst := [2][]u32{make([]u32,len(base.nodes),a),make([]u32,len(old.nodes),a)}
+	old_parent := make([]u32,len(old.nodes),a)
+	first := make([]int,len(base.nodes)+1,a)
+	next := make([]int,len(old.nodes),a)
+	for i := len(old.nodes)-1; i >= 0; i -= 1 {
+		n := old.nodes[i]
+		if !reject[brep_component_token(old,int(n.component_idx))] { continue }
+		if n.flags & BRP0_NODE_FLAG_LEAF == 0 { return nil }
+		at := len(base.nodes)
+		old_parent[i] = max(u32)
+		if n.parent_node != max(u32) {
+			tok := brep_component_token(old,int(old.nodes[n.parent_node].component_idx))
+			p, ok := parents[tok]
+			if tok == "" || !ok || p < 0 { return nil }
+			old_parent[i] = u32(p)
+			at = p+1
+		}
+		next[i] = first[at]
+		first[at] = i+1
+	}
+	count := u32(0)
+	for i in 0 ..= len(base.nodes) {
+		for link := first[i]; link != 0; link = next[link-1] {
+			j := link-1
+			count += 1
+			dst[1][j] = count
+			if old_parent[j] != max(u32) { old_parent[j] = dst[0][old_parent[j]]-1 }
+		}
+		if i == len(base.nodes) { break }
+		n := base.nodes[i]
+		if reject[brep_component_token(base,int(n.component_idx))] {
+			if n.flags & BRP0_NODE_FLAG_LEAF == 0 { return nil }
+			continue
+		}
+		count += 1
+		dst[0][i] = count
+	}
+	if count == 0 { return nil }
+	return brep_combine_nodes(base,old,0,0,{},dst,old_parent,int(count))
+}
+
+brep_combine_nodes :: proc(base, incoming: ^BRP0_Model, target,end: int, root: BRP0_Node, dst := [2][]u32{}, old_parent: []u32 = nil, count := 0) -> []u8 {
 	b: BRP0_Builder
 	brep_builder_init(&b)
-	resize(&b.nodes, len(base.nodes) - (end - target) + len(incoming.nodes))
+	resize(&b.nodes, count > 0 ? count : len(base.nodes) - (end - target) + len(incoming.nodes))
 	a := context.temp_allocator
 	for m, source in ([2]^BRP0_Model{base, incoming}) {
 		node_map := make([]u32, len(m.nodes), a)
@@ -638,6 +699,7 @@ brep_replace_branch :: proc(base, incoming: ^BRP0_Model, node_idx: int) -> []u8 
 		edges := make([]u32, len(m.edges), a)
 		verts := make([]u32, len(m.mesh_verts), a)
 		for node, ni in m.nodes {
+			if count > 0 && dst[source][ni] == 0 { continue }
 			if source == 0 && ni >= target && ni < end { continue }
 			if node.component_idx == max(u32) { return nil }
 			ci := node.component_idx
@@ -645,7 +707,7 @@ brep_replace_branch :: proc(base, incoming: ^BRP0_Model, node_idx: int) -> []u8 
 				c := m.components[ci]
 				tok := brep_component_token(m, int(ci))
 				// A component shared across the boundary needs a full export to update every instance.
-				if source == 0 && brep_find_component_by_token(incoming, tok) >= 0 { return nil }
+				if count == 0 && source == 0 && brep_find_component_by_token(incoming, tok) >= 0 { return nil }
 				c.token_offset, c.token_len = brep_builder_add_string(&b, tok)
 				c.name_offset, c.name_len = brep_builder_add_string(&b, brep_component_name(m, int(ci)))
 				c.visible_qty = 0
@@ -657,7 +719,15 @@ brep_replace_branch :: proc(base, incoming: ^BRP0_Model, node_idx: int) -> []u8 
 			b.components[n.component_idx].visible_qty += 1
 			n.name_offset, n.name_len = brep_builder_add_string(&b, brep_node_name(m, ni))
 			idx := ni
-			if source == 1 {
+			if count > 0 {
+				idx = int(dst[source][ni])-1
+				if source == 1 {
+					n.parent_node = old_parent[ni]
+					n.depth = n.parent_node == max(u32) ? 0 : b.nodes[n.parent_node].depth+1
+				} else if n.parent_node != max(u32) {
+					n.parent_node = dst[0][n.parent_node]-1
+				}
+			} else if source == 1 {
 				idx += target
 				n.depth += root.depth
 				n.parent_node = node.parent_node == max(u32) ? root.parent_node : node.parent_node + u32(target)

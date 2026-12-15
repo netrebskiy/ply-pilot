@@ -200,6 +200,7 @@ UI_Input :: struct {
 	a_held:          bool,
 	e_held:          bool,
 	r_held:          bool,
+	g_held, s_held: bool,
 	keys:            [UI_MAX_KEY_EVENTS]UI_Key_Event,
 	key_count:       int,
 	viewport_w:      f32,
@@ -236,6 +237,7 @@ UI_Box :: struct {
 
 	// Per-frame configuration
 	flags:             UI_Box_Flags,
+	histogram:         []f32,
 	label:             string,
 	pref_size:         [2]UI_Size,
 	min_size:          [2]f32,
@@ -293,6 +295,9 @@ View_Kind :: enum u8 {
 	Diff_Inspector = 4,
 	Export_Log     = 5,
 	Versions       = 6,
+	Profiler       = 7,
+	Overlay        = 8,
+	BOM            = 9,
 }
 
 Panel_Split_Dir :: enum u8 {
@@ -432,9 +437,9 @@ UI_State :: struct {
 view_kind_title :: proc(kind: View_Kind) -> string {
 	switch kind {
 	case .Design_Space:
-		return "Design Space"
+		return "3D"
 	case .Vector_Space:
-		return "Vector Space"
+		return "Arrange"
 	case .Outliner:
 		return "Outliner"
 	case .Inspector:
@@ -445,6 +450,12 @@ view_kind_title :: proc(kind: View_Kind) -> string {
 		return "Export Log"
 	case .Versions:
 		return "Versions"
+	case .BOM:
+		return "BOM"
+	case .Overlay:
+		return "Overlay"
+	case .Profiler:
+		return "Debug Profiler"
 	}
 	return "View"
 }
@@ -452,9 +463,9 @@ view_kind_title :: proc(kind: View_Kind) -> string {
 view_kind_from_name :: proc(name: string) -> (View_Kind, bool) {
 	lower := strings.to_lower(name, context.temp_allocator)
 	switch lower {
-	case "design", "design_space":
+	case "3d", "design", "design_space":
 		return .Design_Space, true
-	case "vector", "vector_space":
+	case "arrange", "vector", "vector_space":
 		return .Vector_Space, true
 	case "outliner":
 		return .Outliner, true
@@ -466,6 +477,12 @@ view_kind_from_name :: proc(name: string) -> (View_Kind, bool) {
 		return .Export_Log, true
 	case "versions", "version", "history", "versions_inspector":
 		return .Versions, true
+	case "bom", "components":
+		return .BOM, true
+	case "overlay":
+		return .Overlay, true
+	case "profiler", "debug_profiler":
+		return .Profiler, true
 	}
 	return .Design_Space, false
 }
@@ -851,6 +868,7 @@ ui_make_box :: proc(ui: ^UI_State, spec: string, flags: UI_Box_Flags) -> ^UI_Box
 	box.last_frame_index = ui.frame_index
 
 	box.flags = flags
+	box.histogram = nil
 	box.label = strings.clone(display, arena_allocator(&ui.frame_arena))
 	box.pref_size = {}
 	box.min_size = {}
@@ -1293,6 +1311,7 @@ ui_emit_box_recursive :: proc(ui: ^UI_State, box: ^UI_Box, parent_clip: Rect) {
 	clip := parent_clip
 	if .Clip in box.flags {
 		clip = rect_intersect(parent_clip, box.rect)
+		if clip.x1 <= clip.x0 || clip.y1 <= clip.y0 { return }
 	}
 
 	if (.Draw_Background in box.flags) && box.transparency < 0.99 && rect_contains(box.rect, ui.input.mouse_pos) {
@@ -1347,6 +1366,19 @@ ui_emit_box_recursive :: proc(ui: ^UI_State, box: ^UI_Box, parent_clip: Rect) {
 			})
 		}
 
+		if len(box.histogram) > 0 {
+			r := box.rect
+			step := rect_width(r)/f32(len(box.histogram))
+			for h, i in box.histogram {
+				if h <= 0 { continue }
+				x := r.x1-f32(i)*step
+				ui_push_quad(&ui.draw_list, UI_Quad{
+					rect = {math.round(x-step), r.y1-max(f32(1), math.round(h*rect_height(r))), math.round(x), r.y1},
+					clip_rect = {clip.x0, clip.y0, clip.x1, clip.y1},
+					color = ui_apply_alpha(box.text_color, box.transparency),
+				})
+			}
+		}
 		if (.Draw_Text in box.flags) && len(box.label) > 0 {
 			sz := ui_measure_text(&ui.font, box.label)
 			tx := box.rect.x0 + box.padding[0]

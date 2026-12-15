@@ -29,6 +29,16 @@ vector_screen_to_mm :: proc(vs: ^Vector_Space_State, vr: Rect, screen_pos: Vec2)
 	}
 }
 
+// Conservative under rotation. Reject before tessellation, instance upload and draw submission.
+vector_offscreen :: proc(vr: Rect, center: Vec2, size: Vec2_f64, zoom: f32) -> bool {
+	r := f32(size.x + size.y) * zoom * 0.5 + 130
+	return center.x+r < vr.x0 || center.x-r > vr.x1 || center.y+r < vr.y0 || center.y-r > vr.y1
+}
+
+// Retained meshes allow several wheel ticks of magnification while keeping
+// the same maximum 0.35 pixel chord error.
+VECTOR_ZOOM_HEADROOM :: 1.6
+
 vector_emit_proj_face :: proc(
 	dl: ^Vector_2D_Draw_List,
 	vs: ^Vector_Space_State,
@@ -43,6 +53,8 @@ vector_emit_proj_face :: proc(
 	engrave_col: u32 = 0,
 ) {
 	b := proj.bbox
+	size := b.max - b.min
+	if dl.instance_flags & 6 == 0 && vector_offscreen(vr, vector_mm_to_screen(vs, vr, offset_mm + size*0.5), size, vs.zoom) { dl.culled = true; return }
 	map_pt :: proc(vs: ^Vector_Space_State, vr: Rect, offset_mm: Vec2_f64, rotation_deg: f64, b: BBox2_f64, p: Vec2_f64) -> Vec2 {
 		local := flat_map_point_sheet_mm(offset_mm, rotation_deg, b, p)
 		return vector_mm_to_screen(vs, vr, local)
@@ -67,7 +79,7 @@ vector_emit_proj_face :: proc(
 					? normalize_angle_2pi(seg.end_angle - seg.start_angle) \
 					: normalize_angle_2pi(seg.start_angle - seg.end_angle)
 				if span <= 1e-9 { span = 2.0 * math.PI }
-				r_px := seg.radius * f64(vs.zoom)
+				r_px := seg.radius * f64(vs.zoom) * (dl.retained ? VECTOR_ZOOM_HEADROOM : 1.0)
 				cos_v := clamp_f64(1.0 - 0.35 / max(r_px, 1.0), -1.0, 1.0)
 				dth := max(f64(1e-3), 2.0 * math.acos(cos_v))
 				steps := clamp(int(math.ceil(span / dth)), 8, 256)
@@ -80,7 +92,7 @@ vector_emit_proj_face :: proc(
 					prev_p = cur_p
 				}
 			case .Circle:
-				r_px := seg.radius * f64(vs.zoom)
+				r_px := seg.radius * f64(vs.zoom) * (dl.retained ? VECTOR_ZOOM_HEADROOM : 1.0)
 				cos_v := clamp_f64(1.0 - 0.35 / max(r_px, 1.0), -1.0, 1.0)
 				dth := max(f64(1e-3), 2.0 * math.acos(cos_v))
 				steps := clamp(int(math.ceil(2.0 * math.PI / dth)), 24, 256)
@@ -107,7 +119,7 @@ vector_emit_proj_face :: proc(
 					{f64(sc1.x), f64(sc1.y)},
 					{f64(sc2.x), f64(sc2.y)},
 					{f64(sp1.x), f64(sp1.y)},
-					0.35,
+					0.35 / (dl.retained ? VECTOR_ZOOM_HEADROOM : 1.0),
 					&pts,
 				)
 				for i := 1; i < len(pts); i += 1 {
@@ -135,32 +147,46 @@ vector_emit_proj_pool_entry :: proc(
 	dash_mode: u32,
 	score_col: u32 = 0,
 	engrave_col: u32 = 0,
+	art_first: int = 0, art_count: int = 0,
 ) {
 	pp := &vs.proj_pool
 	slot := proj_pool_slot(pp, proj_id)
 	if slot < 0 { return }
 	b := pp.bboxes[slot]
 	center := vector_mm_to_screen(vs, vr, offset_mm + (b.max - b.min) * 0.5)
-	angle := rotation_deg * (math.PI / 180.0)
-	c, s := f32(math.cos(angle)), f32(math.sin(angle))
-	if dl.uses[slot] <= 1 && !dl.pattern_active {
+	if dl.instance_flags & 6 == 0 && vector_offscreen(vr, center, b.max-b.min, vs.zoom) { dl.culled = true; return }
+	c, s := f32(1), f32(0)
+	if rotation_deg != 0 {
+		angle := rotation_deg * (math.PI / 180.0)
+		c, s = f32(math.cos(angle)), f32(math.sin(angle))
+	}
+	if !dl.retained && dl.uses[slot] <= 1 && !dl.pattern_active {
 		// Keep unique parts in the same draw as adjacent uninstanced lines.
 		first := dl.count
-		vector_emit_local_mesh(dl, vs, slot, outer_col, inner_col, dash_mode, score_col, engrave_col)
+		vector_emit_local_mesh(dl, vs, slot, outer_col, inner_col, dash_mode, score_col, engrave_col, vs.fragments[art_first:art_first+art_count])
 		for &v in dl.verts[first:dl.count] {
 			v.pos = center + Vec2{v.pos.x*c - v.pos.y*s, v.pos.x*s + v.pos.y*c}
 		}
 		return
 	}
 
-	key := [6]u32{proj_id, outer_col, inner_col, dash_mode, score_col, engrave_col}
+	key := [7]u32{proj_id, outer_col, inner_col, dash_mode, score_col, engrave_col, art_count > 0 ? u32(art_first+1) : 0}
 	vec2d_flush_raw(dl)
-	mesh, cached := dl.meshes[key]
+	// Every cell in this pattern uses the same ghost colors and dash mode.
+	ghost := dl.pattern_active && dash_mode == 1 && len(dl.ghost_meshes) > 0
+	mesh: [2]u32
+	cached := false
+	if ghost {
+		mesh = dl.ghost_meshes[slot]
+		cached = mesh[1] != 0
+	} else {
+		mesh, cached = dl.meshes[key]
+	}
 	if !cached {
 		first := dl.count
-		vector_emit_local_mesh(dl, vs, slot, outer_col, inner_col, dash_mode, score_col, engrave_col)
+		vector_emit_local_mesh(dl, vs, slot, outer_col, inner_col, dash_mode, score_col, engrave_col, vs.fragments[art_first:art_first+art_count])
 		mesh = {u32(first), u32(dl.count - first)}
-		dl.meshes[key] = mesh
+		if ghost { dl.ghost_meshes[slot] = mesh } else { dl.meshes[key] = mesh }
 		dl.raw_start = dl.count
 	}
 	if mesh[1] == 0 { return }
@@ -170,12 +196,13 @@ vector_emit_proj_pool_entry :: proc(
 	} else {
 		append(&dl.runs, Vector_Run{mesh[0], mesh[1], u32(len(dl.instances)), 1})
 	}
-	append(&dl.instances, [4]f32{center.x, center.y, c, s})
+	append(&dl.instances, Vector_Instance{{center.x, center.y, c, s}, dl.instance_flags, dl.hover_id})
 }
 
 vector_emit_local_mesh :: proc(
 	dl: ^Vector_2D_Draw_List, vs: ^Vector_Space_State, slot: int,
 	outer_col, inner_col, dash_mode, score_col, engrave_col: u32,
+	art: []Overlay_Line,
 ) {
 	pp := &vs.proj_pool
 	b := pp.bboxes[slot]
@@ -189,6 +216,9 @@ vector_emit_local_mesh :: proc(
 	for li in 0 ..< lc {
 		lp := pp.loops[ls + li]
 		col := (lp.is_outer != 0) ? outer_col : inner_col
+		if lp.is_outer == 0 && Proj_Layer(lp.layer) == .Cut && dash_mode == 0 && outer_col != inner_col {
+			col = lp.is_slot != 0 ? pack_rgba8(255,214,0,255) : pack_rgba8(255,128,0,255)
+		}
 		switch Proj_Layer(lp.layer) {
 		case .Cut:
 		case .Score:
@@ -209,10 +239,11 @@ vector_emit_local_mesh :: proc(
 					? normalize_angle_2pi(seg.end_angle - seg.start_angle) \
 					: normalize_angle_2pi(seg.start_angle - seg.end_angle)
 				if span <= 1e-9 { span = 2.0 * math.PI }
-				r_px := seg.radius * f64(vs.zoom)
+				r_px := seg.radius * f64(vs.zoom) * (dl.retained ? VECTOR_ZOOM_HEADROOM : 1.0)
 				cos_v := clamp_f64(1.0 - 0.35 / max(r_px, 1.0), -1.0, 1.0)
 				dth := max(f64(1e-3), 2.0 * math.acos(cos_v))
-				steps := clamp(int(math.ceil(span / dth)), 8, 256)
+				// At overview scale the existing 0.35 px chord tolerance is enough.
+				steps := clamp(int(math.ceil(span / dth)), r_px < 2 ? 1 : 8, 256)
 				prev_p := Vec2_f64{seg.center.x + seg.radius * math.cos(seg.start_angle), seg.center.y + seg.radius * math.sin(seg.start_angle)}
 				for s in 1 ..= steps {
 					t := f64(s) / f64(steps)
@@ -222,10 +253,10 @@ vector_emit_local_mesh :: proc(
 					prev_p = cur_p
 				}
 			case .Circle:
-				r_px := seg.radius * f64(vs.zoom)
+				r_px := seg.radius * f64(vs.zoom) * (dl.retained ? VECTOR_ZOOM_HEADROOM : 1.0)
 				cos_v := clamp_f64(1.0 - 0.35 / max(r_px, 1.0), -1.0, 1.0)
 				dth := max(f64(1e-3), 2.0 * math.acos(cos_v))
-				steps := clamp(int(math.ceil(2.0 * math.PI / dth)), 24, 256)
+				steps := clamp(int(math.ceil(2.0 * math.PI / dth)), r_px < 2 ? 4 : 24, 256)
 				prev_p := Vec2_f64{seg.center.x + seg.radius, seg.center.y}
 				for s in 1 ..= steps {
 					ang := 2.0 * math.PI * f64(s) / f64(steps)
@@ -252,7 +283,7 @@ vector_emit_local_mesh :: proc(
 					{f64(sc1.x), f64(sc1.y)},
 					{f64(sc2.x), f64(sc2.y)},
 					{f64(sp1.x), f64(sp1.y)},
-					0.35,
+					0.35 / (dl.retained ? VECTOR_ZOOM_HEADROOM : 1.0),
 					&pts,
 				)
 				for i := 1; i < len(pts); i += 1 {
@@ -266,21 +297,59 @@ vector_emit_local_mesh :: proc(
 			}
 		}
 	}
+	for stroke in art {
+		color := stroke.layer == .Score ? score_col : (stroke.layer == .Engrave ? engrave_col : outer_col)
+		_ = vec2d_push_line(dl,map_pt(vs,b,stroke.a),map_pt(vs,b,stroke.b),color)
+	}
+}
+
+Vector_Cache_Key :: struct {
+	revision: u64,
+	count: int,
+	zoom: f32,
+	rect: Rect,
+	selection_color: u32,
+	preview: bool,
+	design_selection: u64,
+	bom_hover: u32,
+	pattern: Vec_Pattern_State,
+}
+
+Inspector_Summary :: struct {
+	valid: bool,
+	revision: u64,
+	items, snapshot: rawptr,
+	count, first, sel_cnt, members, instances: int,
+	kind_counts: [Flat_Item_Kind]int,
+	same_kind, same_group, has_group, mixed_parent, mixed_anchor: bool,
+	mixed_host, mixed_side, mixed_size, can_classify: bool,
+	numbers: [Inspector_Field]struct { ready, mixed: bool, value: f64 },
+}
+
+Vector_Cache :: struct {
+	inspector: Inspector_Summary,
+	links_revision: u64,
+	links_items: rawptr,
+	links_count: int,
+	links: [dynamic]bool,
+	links_valid: bool,
+	links_generation: u64,
+	culled: bool,
+	tree: [dynamic]Vector_Tree_Row,
+	tree_revision: u64,
+	tree_items: rawptr,
+	pick: [dynamic]Pick_Block,
+	pick_revision: u64,
+	pick_items: rawptr,
+	pick_count: int,
+	key: Vector_Cache_Key,
+	pan: Vec2_f64,
+	count: int,
+	runs: [dynamic]Vector_Run,
 }
 
 app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Draw_List) {
 	if dl == nil || rect_width(vr) < 8 || rect_height(vr) < 8 { return }
-	dl.pattern_active = app.vec_pattern.active
-	dl.uses = make([]u32, len(app.vector_space.proj_pool.ids), context.temp_allocator)
-	for &item in app.vector_space.items {
-		if item.kind != .Part { continue }
-		if slot := proj_pool_slot(&app.vector_space.proj_pool, item.proj_id); slot >= 0 { dl.uses[slot] += 1 }
-	}
-	dl.meshes = make(map[[6]u32][2]u32, context.temp_allocator)
-	dl.instances = make([dynamic][4]f32, 0, len(app.vector_space.items) + 1, context.temp_allocator)
-	dl.runs = make([dynamic]Vector_Run, 0, len(app.vector_space.items) + 1, context.temp_allocator)
-	append(&dl.instances, [4]f32{0, 0, 1, 0})
-	defer vec2d_flush_raw(dl)
 	vs := &app.vector_space
 	ui := &app.ui
 
@@ -301,196 +370,377 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	vs_search, vs_search_sel := app_active_pane_search(app, .Vector_Space)
 	mouse_in_vec := rect_contains(vr, ui.input.mouse_pos) && app.palette.kind == .None && !ui.drag_tab.active
 	vec_modal_active := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active
-	if mouse_in_vec && !vec_modal_active {
-		vs.hovered_item = app_pick_vector_item(vs, vr, ui.input.mouse_pos, app.diff.active, app.diff.mode)
+	if mouse_in_vec && !vec_modal_active && !ui.input.mouse_middle && ui.input.mouse_wheel == 0 {
+		vs.hovered_item = app_pick_vector_item(vs, vr, ui.input.mouse_pos, app.diff.active, app.diff.mode, &app.vector_cache)
 	} else {
 		vs.hovered_item = FLAT_ITEM_NONE
 	}
 
-	// Build search match state per item index in deterministic array order
-	vs_match_idx := 0
-	is_search_hit := make([]bool, len(vs.items), context.temp_allocator)
-	is_search_dim := make([]bool, len(vs.items), context.temp_allocator)
-	if len(vs_search) > 0 {
-		for &it, idx in vs.items {
-			if fuzzy_match_ci(app_flat_item_search_text(vs, &it), vs_search) {
-				is_search_hit[idx] = (vs_match_idx == vs_search_sel)
-				vs_match_idx += 1
-			} else {
-				is_search_dim[idx] = true
+	// Cache the base layer. Cursor guides remain a separate, small dynamic stream.
+	cache := &app.vector_cache
+	dl.retained = app.renderer.initialized && len(vs.items) >= 128 && !app.diff.active &&
+	              !app.vec_align.active && len(vs_search) == 0 &&
+	              (!app.vec_transform_active || app.gpu_preview)
+	if !dl.retained && app.gpu_preview { app_materialize_preview(app) }
+	if dl.retained {
+		dl.constants.hover = vs.hovered_item
+		key := Vector_Cache_Key{vs.revision, len(vs.items), vs.zoom, vr, col_selected, app.gpu_preview,
+			hash_bytes_simd(transmute([]u8)app.selected_parts), app.bom_hover, app.vec_pattern}
+		if pat := &app.vec_pattern; pat.active && vector_pattern_dynamic(app) {
+			// Only cell counts and overlap color affect retained geometry.
+			key.pattern = Vec_Pattern_State{active = true, count_1 = pat.count_1, count_2 = pat.count_2,
+			                                base_center_mm = pat.base_center_mm}
+			if vector_pattern_overlap(pat) { key.pattern.gap_1_mm = -1 }
+			dl.constants.pivot = {f32(pat.step_1_mm.x)*vs.zoom, f32(pat.step_1_mm.y)*vs.zoom}
+			dl.constants.delta = {f32(pat.step_2_mm.x)*vs.zoom, f32(pat.step_2_mm.y)*vs.zoom}
+		}
+		// Reproject the previous pixel coordinates around the viewport origin.
+		// The expanded viewport must cover every newly visible pixel.
+		ratio := vs.zoom / max(cache.key.zoom, f32(0.001))
+		shift := (vs.pan_mm-cache.pan)*f64(vs.zoom)
+		origin := Vec2{vr.x0+28, vr.y0+28}
+		translation := Vec2{f32(shift.x), f32(shift.y)} + origin*(1-ratio)
+		covered := max(math.abs(shift.x), math.abs(shift.y)) < 4096
+		if cache.culled {
+			covered = (vr.x0-128)*ratio+translation.x <= vr.x0 && (vr.x1+128)*ratio+translation.x >= vr.x1 &&
+			          (vr.y0-128)*ratio+translation.y <= vr.y0 && (vr.y1+128)*ratio+translation.y >= vr.y1
+		}
+		base := key
+		base.zoom = cache.key.zoom
+		dl.reuse = app.renderer.vectors_valid && cache.key == base && ratio >= 0.5 && ratio <= VECTOR_ZOOM_HEADROOM && covered &&
+		           (!app.vec_pattern.active || ratio == 1)
+		if dl.reuse {
+			dl.constants.pan = translation
+			dl.constants.zoom_delta = ratio-1
+			dl.count, dl.raw_start = cache.count, cache.count
+			dl.runs = cache.runs
+		} else {
+			app.renderer.vectors_valid = false
+			cache.key, cache.pan = key, vs.pan_mm
+		}
+		if app.gpu_preview {
+			cb := &dl.constants
+			cb.pivot = vector_mm_to_screen(vs,vr,app.vec_rot_pivot_mm)
+			cb.rotation = {1,0}
+			switch app.vec_transform_mode {
+			case .Move:
+				cb.pivot = {}
+				cb.delta = {f32(app.preview_delta.x)*vs.zoom,f32(app.preview_delta.y)*vs.zoom}
+			case .Rotate:
+				a := app.vec_rot_snapped_deg*math.PI/180
+				cb.rotation = {f32(math.cos(a)),f32(math.sin(a))}
+			case .Spacing:
+				d := f32(app.vec_spacing_scale-1)
+				cb.spacing = {app.vec_axis_lock == .Y ? 0 : d, app.vec_axis_lock == .X ? 0 : d}
 			}
 		}
 	}
-
-	// Draw in semantic Z-order: Sheet -> Part -> Label
-	active_diff_pg := u32(0)
-	if app.diff.active && app.diff.active_change >= 0 && app.diff.active_change < len(app.diff.changes) {
-		active_diff_pg = app.diff.changes[app.diff.active_change].part_group_id
-	}
-	relink_pg := u32(0)
-	if app.diff.relink_active && app.diff.relink_change_idx >= 0 && app.diff.relink_change_idx < len(app.diff.changes) {
-		relink_pg = app.diff.changes[app.diff.relink_change_idx].part_group_id
-	}
-	snap := app_get_snapshot(app)
-
-	draw_order := [3]Flat_Item_Kind{.Sheet, .Part, .Label}
-	for kind in draw_order {
-		for &it, idx in vs.items {
-			if it.kind != kind { continue }
-			if it.kind == .Part && app.diff.active && app.diff.mode == .Changes_Only && it.diff_kind == .Unchanged { continue }
-
-			if it.arrival_t > 0.005 {
-				dt := clamp_f32(ui.input.dt, 0.001, 0.05)
-				nxt, anim := exp_smooth_f32(it.arrival_t, 0.0, 6.0, dt)
-				it.arrival_t = nxt
-				if anim { ui.animating = true }
+	if !dl.reuse {
+		design := app_get_snapshot(app)
+		selected_comp := []bool{}
+		if design != nil {
+			selected_comp = make([]bool, len(design.model.components), context.temp_allocator)
+			for body, i in design.model.bodies {
+				if i < len(app.selected_parts) && app.selected_parts[i] && int(body.component_idx) < len(selected_comp) {
+					selected_comp[body.component_idx] = true
+				}
 			}
-
-			is_sel := it.selected || flat_item_has_selected_group_ancestor(vs, &it)
-			is_hov := vs.hovered_item == it.id
-			search_dim := is_search_dim[idx]
-			search_hit := is_search_hit[idx]
-			w_pos, w_rot := flat_item_world_pose(vs, &it)
-
-			if it.kind == .Sheet {
-				col := col_sheet
-				if search_dim {
-					col = col_dim
-				} else if is_sel {
-					col = col_selected
-				} else if is_hov || search_hit {
-					col = col_sheet_hov
-				}
-				corners := flat_item_world_corners_mm(vs, &it)
-				dist: f32 = 0
-				for k in 0 ..< 4 {
-					p0 := vector_mm_to_screen(vs, vr, corners[k])
-					p1 := vector_mm_to_screen(vs, vr, corners[(k + 1) % 4])
-					dist = vec2d_push_line(dl, p0, p1, col, 0, dist)
-				}
-				continue
+		}
+		dl.pattern_active = app.vec_pattern.active
+		if !dl.retained {
+			dl.uses = make([]u32, len(app.vector_space.proj_pool.ids), context.temp_allocator)
+			for &item in app.vector_space.items {
+				if item.kind != .Part { continue }
+				if slot := proj_pool_slot(&app.vector_space.proj_pool, item.proj_id); slot >= 0 { dl.uses[slot] += 1 }
 			}
-
-			if it.kind == .Label {
-				col := col_label
-				if search_dim {
-					col = col_dim
-				} else if is_sel {
-					col = col_selected
-				} else if is_hov || search_hit {
-					col = col_white
+		}
+		dl.meshes = make(map[[7]u32][2]u32, context.temp_allocator)
+		dl.instances = make([dynamic]Vector_Instance, 0, len(app.vector_space.items) + 2, context.temp_allocator)
+		dl.runs = make([dynamic]Vector_Run, 0, len(app.vector_space.items) + 1, context.temp_allocator)
+		append(&dl.instances, Vector_Instance{pose = {0, 0, 1, 0}})
+		if dl.retained {
+			dl.instances[0].flags = 1
+			append(&dl.instances, Vector_Instance{pose = {0,0,1,0}})
+		}
+		// Build search match state per item index in deterministic array order
+		vs_match_idx := 0
+		is_search_hit, is_search_dim: []bool
+		if len(vs_search) > 0 {
+			is_search_hit = make([]bool, len(vs.items), context.temp_allocator)
+			is_search_dim = make([]bool, len(vs.items), context.temp_allocator)
+			for &it, idx in vs.items {
+				if fuzzy_match_ci(app_flat_item_search_text(vs, &it), vs_search) {
+					is_search_hit[idx] = (vs_match_idx == vs_search_sel)
+					vs_match_idx += 1
+				} else {
+					is_search_dim[idx] = true
 				}
-				if lp_proj := vector_space_get_label_proj(vs, &it); lp_proj != nil {
-					vector_emit_proj_face(dl, vs, vr, w_pos, w_rot, lp_proj, col, col, 0)
-				}
-				continue
 			}
+		}
 
-			// .Part (with non-destructive old/new git-diff overlay, focus halo, and live re-link preview)
-			has_prev := flat_item_has_prev_proj(&it)
-			has_pend := flat_item_has_pending_proj(&it)
-			show_old := (!app.diff.active && has_prev) || (app.diff.active && app.diff.mode != .New_Only)
-			show_new := !app.diff.active || app.diff.mode != .Old_Only
+		// Draw in semantic Z-order: Sheet -> Part -> Label
+		active_diff_pg := u32(0)
+		if app.diff.active && app.diff.active_change >= 0 && app.diff.active_change < len(app.diff.changes) {
+			active_diff_pg = app.diff.changes[app.diff.active_change].part_group_id
+		}
+		relink_pg := u32(0)
+		if app.diff.relink_active && app.diff.relink_change_idx >= 0 && app.diff.relink_change_idx < len(app.diff.changes) {
+			relink_pg = app.diff.changes[app.diff.relink_change_idx].part_group_id
+		}
+		snap := app_get_snapshot(app)
+		bom: []bool
+		if snap != nil { bom = bom_members(&snap.model, app.bom_hover) }
 
-			if it.diff_kind == .Removed {
-				if show_old {
-					vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, it.proj_id, col_removed, col_removed, 1)
+		draw_order := [3]Flat_Item_Kind{.Sheet, .Part, .Label}
+		for kind in draw_order {
+			for &it, idx in vs.items {
+				if it.kind != kind { continue }
+				if it.kind == .Part && app.diff.active && app.diff.mode == .Changes_Only && it.diff_kind == .Unchanged { continue }
+
+				if it.arrival_t > 0.005 {
+					dt := clamp_f32(ui.input.dt, 0.001, 0.05)
+					nxt, anim := exp_smooth_f32(it.arrival_t, 0.0, 6.0, dt)
+					it.arrival_t = nxt
+					if anim { ui.animating = true }
 				}
-			} else if has_pend {
-				if show_old {
-					vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, it.proj_id, col_removed, col_removed, 1)
+
+				is_sel := it.selected || flat_item_has_selected_group_ancestor(vs, &it)
+				if it.kind == .Part && !it.detached && it.diff_kind != .Removed {
+					is_sel = is_sel || (int(it.source_body_id) < len(app.selected_parts) && app.selected_parts[it.source_body_id]) ||
+					         (int(it.source_comp_idx) < len(selected_comp) && selected_comp[it.source_comp_idx])
 				}
-				if show_new {
-					nc := is_sel ? col_selected : (is_hov ? col_white : col_added)
-					vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, it.pending_proj_id, nc, nc, 0, nc, nc)
+				is_hov := vs.hovered_item == it.id
+				if dl.retained {
+					dl.instance_flags = 1
+					if app.gpu_preview && it.in_transform { dl.instance_flags |= 2 }
+					dl.hover_id = is_sel ? 0 : it.id
+					is_hov = false
 				}
-			} else {
-				if has_prev && show_old {
-					vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, it.prev_proj_id, col_removed, col_removed, 1)
+				if len(bom) > 0 {
+					id := bom_component_id(vs, &it, &snap.model)
+					is_hov = is_hov || (int(id) < len(bom) && bom[id])
 				}
-				if show_new {
-					oc := col_part
-					ic := col_part
-					sc_col := col_score
-					eg_col := col_engrave
+				search_dim := len(vs_search) > 0 && is_search_dim[idx]
+				search_hit := len(vs_search) > 0 && is_search_hit[idx]
+				w_pos, w_rot := flat_item_world_pose(vs, &it)
+
+				// Sheets and labels are emitted in screen coordinates. Give moving
+				// strokes their own instance, relative to the spacing participant.
+				owner := -1
+				if app.gpu_preview && it.kind != .Part {
+					owner = it.in_transform ? idx : flat_item_geometric_parent_idx(vs, &it)
+					if owner >= 0 && vs.items[owner].in_transform {
+						vec2d_flush_raw(dl)
+						dl.instance_flags = 3
+					} else {
+						owner = -1
+						dl.instance_flags = 1
+					}
+				}
+				defer {
+					if dl.retained && it.kind != .Part && dl.count > dl.raw_start {
+						center: Vec2
+						if owner >= 0 {
+							center = vector_mm_to_screen(vs, vr, flat_item_world_center_mm(vs, &vs.items[owner]))
+							for &v in dl.verts[dl.raw_start:dl.count] { v.pos -= center }
+						}
+						append(&dl.runs, Vector_Run{u32(dl.raw_start), u32(dl.count-dl.raw_start), u32(len(dl.instances)), 1})
+						append(&dl.instances, Vector_Instance{pose = {center.x, center.y, 1, 0}, flags = dl.instance_flags, id = dl.hover_id})
+						dl.raw_start = dl.count
+					}
+				}
+				if it.kind == .Sheet {
+					if owner < 0 && vector_offscreen(vr, vector_mm_to_screen(vs, vr, w_pos+it.size_mm*0.5), it.size_mm, vs.zoom) { dl.culled = true; continue }
+					col := col_sheet
 					if search_dim {
-						oc = col_dim
-						ic = col_dim
-						sc_col = col_dim
-						eg_col = col_dim
-					} else if app.diff.active {
-						if it.stale {
+						col = col_dim
+					} else if is_sel {
+						col = col_selected
+					} else if is_hov || search_hit {
+						col = col_sheet_hov
+					}
+					corners := flat_item_world_corners_mm(vs, &it)
+					dist: f32 = 0
+					for k in 0 ..< 4 {
+						p0 := vector_mm_to_screen(vs, vr, corners[k])
+						p1 := vector_mm_to_screen(vs, vr, corners[(k + 1) % 4])
+						dist = vec2d_push_line(dl, p0, p1, col, 0, dist)
+					}
+					continue
+				}
+
+				if it.kind == .Label {
+					col := col_label
+					if search_dim {
+						col = col_dim
+					} else if is_sel {
+						col = col_selected
+					} else if is_hov || search_hit {
+						col = col_white
+					}
+					if lp_proj := vector_space_get_label_proj(vs, &it); lp_proj != nil {
+						vector_emit_proj_face(dl, vs, vr, w_pos, w_rot, lp_proj, col, col, 0)
+					}
+					continue
+				}
+
+				// .Part (with non-destructive old/new git-diff overlay, focus halo, and live re-link preview)
+				old, current := flat_visible_projections(&it, app.diff.active, app.diff.mode)
+				if old != PROJ_ID_NONE {
+					vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, old, col_removed, col_removed, 1)
+				}
+				if current != PROJ_ID_NONE {
+					if flat_item_has_pending_proj(&it) {
+						nc := is_sel ? col_selected : (is_hov ? col_white : col_added)
+						vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, current, nc, nc, 0, nc, nc)
+					} else {
+						oc := col_part
+						ic := pack_rgba8(255,128,0,255)
+						sc_col := col_score
+						eg_col := col_engrave
+						if search_dim {
+							oc = col_dim
+							ic = col_dim
+							sc_col = col_dim
+							eg_col = col_dim
+						} else if app.diff.active {
+							if it.stale {
+								oc = col_warn
+								ic = col_warn
+							} else {
+								switch it.diff_kind {
+								case .Added, .Modified, .Moved:
+									oc = col_added
+									ic = col_added
+								case .Unchanged:
+									oc = col_unchanged
+									ic = col_unchanged
+								case .Removed:
+									oc = col_removed
+									ic = col_removed
+								}
+							}
+							sc_col = oc
+							eg_col = oc
+						} else if it.overhang_warn {
 							oc = col_warn
 							ic = col_warn
-						} else {
-							switch it.diff_kind {
-							case .Added, .Modified, .Moved:
-								oc = col_added
-								ic = col_added
-							case .Unchanged:
-								oc = col_unchanged
-								ic = col_unchanged
-							case .Removed:
-								oc = col_removed
-								ic = col_removed
-							}
 						}
-						sc_col = oc
-						eg_col = oc
-					} else if it.overhang_warn {
-						oc = col_warn
-						ic = col_warn
+						if is_sel {
+							oc = col_selected
+							if app.diff.active { ic = col_selected }
+							sc_col = col_selected
+							eg_col = col_selected
+						} else if is_hov || search_hit {
+							oc = col_white
+							ic = col_white
+						}
+						vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, current, oc, ic, 0, sc_col, eg_col, it.art_first, it.art_count)
 					}
-					if is_sel {
-						oc = col_selected
-						ic = col_selected
-						sc_col = col_selected
-						eg_col = col_selected
-					} else if is_hov || search_hit {
-						oc = col_white
-						ic = col_white
-					}
-					vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, it.proj_id, oc, ic, 0, sc_col, eg_col)
 				}
-			}
 
-			// Live Re-link candidate preview over missing part
-			if snap != nil && relink_pg != 0 && it.part_group_id == relink_pg &&
-			   (app.diff.relink_hover_comp != max(u32) || app.diff.relink_hover_body != max(u32)) {
-				cand_proj: Proj_Face_2D
-				perr := Project_Error.Face_Not_Planar
-				if app.diff.relink_hover_comp != max(u32) && int(app.diff.relink_hover_comp) < len(snap.comp_analysis) &&
-				   snap.comp_analysis[app.diff.relink_hover_comp].lay_flattable {
-					cand_proj, perr = project_component_flat(&snap.model, int(app.diff.relink_hover_comp), snap.comp_analysis[app.diff.relink_hover_comp], it.flipped_side, context.temp_allocator)
-				} else if app.diff.relink_hover_body != max(u32) && int(app.diff.relink_hover_body) < len(snap.model.bodies) {
-					if fid, ok_f := brep_best_planar_face_for_body(&snap.model, app.diff.relink_hover_body); ok_f {
-						cand_proj, perr = project_planar_face(&snap.model, fid, context.temp_allocator)
+				// Live Re-link candidate preview over missing part
+				if snap != nil && relink_pg != 0 && it.part_group_id == relink_pg &&
+				   (app.diff.relink_hover_comp != max(u32) || app.diff.relink_hover_body != max(u32)) {
+					cand_proj: Proj_Face_2D
+					perr := Project_Error.Face_Not_Planar
+					if app.diff.relink_hover_comp != max(u32) && int(app.diff.relink_hover_comp) < len(snap.comp_analysis) &&
+					   snap.comp_analysis[app.diff.relink_hover_comp].lay_flattable {
+						cand_proj, perr = project_component_flat(&snap.model, int(app.diff.relink_hover_comp), snap.comp_analysis[app.diff.relink_hover_comp], it.flipped_side, context.temp_allocator)
+					} else if app.diff.relink_hover_body != max(u32) && int(app.diff.relink_hover_body) < len(snap.model.bodies) {
+						if fid, ok_f := brep_best_planar_face_for_body(&snap.model, app.diff.relink_hover_body); ok_f {
+							cand_proj, perr = project_planar_face(&snap.model, fid, context.temp_allocator)
+						}
+					}
+					if perr == .None {
+						col_relink := pack_rgba8(80, 224, 240, 235)
+						vector_emit_proj_face(dl, vs, vr, w_pos, w_rot, &cand_proj, col_relink, col_relink, 1)
 					}
 				}
-				if perr == .None {
-					col_relink := pack_rgba8(80, 224, 240, 235)
-					vector_emit_proj_face(dl, vs, vr, w_pos, w_rot, &cand_proj, col_relink, col_relink, 1)
-				}
-			}
 
-			// Crisp corner-bracket focus halo around active conflict in Vector Space
-			if app.diff.active && active_diff_pg != 0 && it.part_group_id == active_diff_pg {
-				corners := flat_item_world_corners_mm(vs, &it)
-				sc_c: [4]Vec2
-				for k in 0 ..< 4 { sc_c[k] = vector_mm_to_screen(vs, vr, corners[k]) }
-				halo_col := pack_rgba8(255, 224, 96, 235)
-				arm := f32(8.0)
-				for k in 0 ..< 4 {
-					p := sc_c[k]
-					n_next := sc_c[(k + 1) % 4] - p
-					n_prev := sc_c[(k + 3) % 4] - p
-					ln := max(length32({n_next.x, n_next.y, 0}), 1.0)
-					lp := max(length32({n_prev.x, n_prev.y, 0}), 1.0)
-					_ = vec2d_push_line(dl, p, p + n_next * (min(arm, ln * 0.4) / ln), halo_col, 0, 0)
-					_ = vec2d_push_line(dl, p, p + n_prev * (min(arm, lp * 0.4) / lp), halo_col, 0, 0)
+				// Crisp corner-bracket focus halo around active conflict in Vector Space
+				if app.diff.active && active_diff_pg != 0 && it.part_group_id == active_diff_pg {
+					corners := flat_item_world_corners_mm(vs, &it)
+					sc_c: [4]Vec2
+					for k in 0 ..< 4 { sc_c[k] = vector_mm_to_screen(vs, vr, corners[k]) }
+					halo_col := pack_rgba8(255, 224, 96, 235)
+					arm := f32(8.0)
+					for k in 0 ..< 4 {
+						p := sc_c[k]
+						n_next := sc_c[(k + 1) % 4] - p
+						n_prev := sc_c[(k + 3) % 4] - p
+						ln := max(length32({n_next.x, n_next.y, 0}), 1.0)
+						lp := max(length32({n_prev.x, n_prev.y, 0}), 1.0)
+						_ = vec2d_push_line(dl, p, p + n_next * (min(arm, ln * 0.4) / ln), halo_col, 0, 0)
+						_ = vec2d_push_line(dl, p, p + n_prev * (min(arm, lp * 0.4) / lp), halo_col, 0, 0)
+					}
 				}
 			}
 		}
+
+		if dl.retained {
+			if app.vec_pattern.active {
+				dl.instance_flags, dl.hover_id = 1, 0
+				vector_emit_pattern(app, vr, dl, col_warn)
+			}
+			vec2d_flush_raw(dl)
+			if cache.runs.allocator.procedure == nil { cache.runs = make([dynamic]Vector_Run, app.allocator) }
+			clear(&cache.runs)
+			append(&cache.runs, ..dl.runs[:])
+			cache.count, cache.culled = dl.count, dl.culled
+		}
+	}
+	if dl.retained {
+		dl.base_count, dl.base_runs = dl.count, len(dl.runs)
+	} else {
+		app.renderer.vectors_valid = false
+	}
+	defer { if !dl.retained { vec2d_flush_raw(dl) } }
+
+	// Spacing moves centers while retaining each profile's size.
+	if s := app.vec_snap; app.vec_transform_active && s.stage != .Off {
+		p := s.found ? vector_mm_to_screen(vs,vr,s.hit) : ui.input.mouse_pos
+		col := pack_rgba8(66,240,210,255)
+		if s.stage != .Origin {
+			_ = vec2d_push_line(dl,vector_mm_to_screen(vs,vr,s.origin),p,col,1,0)
+		}
+		if s.found {
+			for j in 0 ..< 4 {
+				d := [4]Vec2{{-6,0},{0,-6},{6,0},{0,6}}
+				_ = vec2d_push_line(dl,p+d[j],p+d[(j+1)%4],col,0,0)
+			}
+		}
+	}
+	if app.vec_transform_active && app.vec_transform_mode == .Spacing {
+		pivot := vector_mm_to_screen(vs, vr, app.vec_rot_pivot_mm)
+		guide := pack_rgba8(105, 204, 245, 185)
+		marker := pack_rgba8(113, 225, 252, 255)
+		if app.vec_axis_lock == .X {
+			_ = vec2d_push_line(dl, {vr.x0, pivot.y}, {vr.x1, pivot.y}, guide, 1)
+		} else if app.vec_axis_lock == .Y {
+			_ = vec2d_push_line(dl, {pivot.x, vr.y0}, {pivot.x, vr.y1}, guide, 1)
+		}
+		guides := 0
+		for &it in vs.items {
+			if !it.in_transform { continue }
+			if guides == 128 { break }
+			origin := it
+			origin.pos_mm = it.tx_origin_mm
+			origin.label_anchor = it.tx_origin_anchor
+			a := vector_mm_to_screen(vs, vr, flat_item_world_center_mm(vs, &origin))
+			b := vector_mm_to_screen(vs, vr, flat_item_world_center_mm(vs, &it))
+			if app.gpu_preview { b = a+(a-pivot)*dl.constants.spacing }
+			if !rect_contains(vr,a) && !rect_contains(vr,b) { continue }
+			guides += 1
+			_ = vec2d_push_line(dl, pivot, a, pack_rgba8(155, 164, 177, 140), 1)
+			_ = vec2d_push_line(dl, a, b, guide)
+			_ = vec2d_push_line(dl, a - Vec2{3, 3}, a + Vec2{3, 3}, guide)
+			_ = vec2d_push_line(dl, a - Vec2{3, -3}, a + Vec2{3, -3}, guide)
+			_ = vec2d_push_line(dl, b - Vec2{5, 0}, b + Vec2{5, 0}, marker)
+			_ = vec2d_push_line(dl, b - Vec2{0, 5}, b + Vec2{0, 5}, marker)
+		}
+		_ = vec2d_push_line(dl, pivot - Vec2{7, 0}, pivot + Vec2{7, 0}, col_white)
+		_ = vec2d_push_line(dl, pivot - Vec2{0, 7}, pivot + Vec2{0, 7}, col_white)
 	}
 
 	// Minimalist midpoint origin crosshair + dashed lever line (or R+A edge-align highlight/guide)
@@ -629,52 +879,87 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		}
 	}
 
-	// Zero-alloc Pattern ('T') ghost previews + Axis 1 / Axis 2 guides
-	if app.vec_pattern.active {
-		pat := &app.vec_pattern
-		include, any_sel := vector_space_collect_include_mask(vs, context.temp_allocator)
-		if any_sel {
-			overlap := pat.gap_1_mm < -1e-3 || (pat.rectangular && pat.gap_2_mm < -1e-3)
-			ghost_col := overlap ? col_warn : pack_rgba8(80, 224, 240, 210)
-			ghost_inner := overlap ? col_warn : pack_rgba8(80, 224, 240, 155)
-			for j in 0 ..< pat.count_2 {
-				for i in 0 ..< pat.count_1 {
-					if i == 0 && j == 0 { continue }
-					cell_off := pat.step_1_mm * f64(i) + pat.step_2_mm * f64(j)
-					for &it, idx in vs.items {
-						if !include[idx] { continue }
-						w_pos, w_rot := flat_item_world_pose(vs, &it)
-						if it.kind == .Sheet {
-							corners := flat_item_world_corners_mm(vs, &it)
-							dist: f32 = 0
-							for k in 0 ..< 4 {
-								p0 := vector_mm_to_screen(vs, vr, corners[k] + cell_off)
-								p1 := vector_mm_to_screen(vs, vr, corners[(k + 1) % 4] + cell_off)
-								dist = vec2d_push_line(dl, p0, p1, ghost_col, 1, dist)
-							}
-						} else if it.kind == .Label {
-							if lp_proj := vector_space_get_label_proj(vs, &it); lp_proj != nil {
-								vector_emit_proj_face(dl, vs, vr, w_pos + cell_off, w_rot, lp_proj, ghost_col, ghost_inner, 0)
-							}
-						} else {
-							vector_emit_proj_pool_entry(dl, vs, vr, w_pos + cell_off, w_rot, it.proj_id, ghost_col, ghost_inner, 0)
-						}
-					}
-					cp := vector_mm_to_screen(vs, vr, pat.base_center_mm + cell_off)
-					_ = vec2d_push_line(dl, {cp.x - 3, cp.y}, {cp.x + 3, cp.y}, ghost_col, 0, 0)
-					_ = vec2d_push_line(dl, {cp.x, cp.y - 3}, {cp.x, cp.y + 3}, ghost_col, 0, 0)
-				}
-			}
+	if app.vec_pattern.active && !dl.retained {
+		vector_emit_pattern(app, vr, dl, col_warn)
+	}
+	vector_emit_pattern_axes(app, vr, dl)
+}
 
-			c0_px := vector_mm_to_screen(vs, vr, pat.base_center_mm)
-			c1_px := vector_mm_to_screen(vs, vr, pat.base_center_mm + pat.step_1_mm * f64(max(pat.count_1 - 1, 1)))
-			ax1_col := (pat.active_axis == 0) ? pack_rgba8(80, 224, 240, 240) : pack_rgba8(160, 176, 196, 170)
-			_ = vec2d_push_line(dl, c0_px, c1_px, ax1_col, 1, 0)
-			if pat.rectangular && pat.count_2 >= 2 {
-				c2_px := vector_mm_to_screen(vs, vr, pat.base_center_mm + pat.step_2_mm * f64(max(pat.count_2 - 1, 1)))
-				ax2_col := (pat.active_axis == 1) ? pack_rgba8(80, 224, 240, 240) : pack_rgba8(160, 176, 196, 170)
-				_ = vec2d_push_line(dl, c0_px, c2_px, ax2_col, 1, 0)
+// Keep CPU culling for exceptionally large previews to bound retained uploads.
+vector_pattern_dynamic :: proc(app: ^App_State) -> bool {
+	pat := &app.vec_pattern
+	return !app.gpu_preview && len(app.vector_space.items)*pat.count_1*pat.count_2 <= 262144
+}
+
+vector_pattern_overlap :: proc(pat: ^Vec_Pattern_State) -> bool {
+	return pat.gap_1_mm < -1e-3 || (pat.rectangular && pat.gap_2_mm < -1e-3)
+}
+
+vector_emit_pattern :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Draw_List, col_warn: u32) {
+	vs := &app.vector_space
+	pat := &app.vec_pattern
+	include, any_sel := vector_space_collect_include_mask(vs, context.temp_allocator)
+	if any_sel {
+		dl.ghost_meshes = make([][2]u32, len(vs.proj_pool.ids), context.temp_allocator)
+		// Avoid growing temporary streams repeatedly for large rectangular arrays.
+		selected := 0
+		for yes in include { if yes { selected += 1 } }
+		extra := min(selected*(pat.count_1*pat.count_2-1), 65536)
+		reserve(&dl.instances, len(dl.instances)+extra)
+		reserve(&dl.runs, len(dl.runs)+extra)
+		overlap := vector_pattern_overlap(pat)
+		dynamic_cells := dl.retained && vector_pattern_dynamic(app)
+		if dynamic_cells { vec2d_flush_raw(dl) }
+		ghost_col := overlap ? col_warn : pack_rgba8(80, 224, 240, 210)
+		ghost_inner := overlap ? col_warn : pack_rgba8(80, 224, 240, 155)
+		for j in 0 ..< pat.count_2 {
+			for i in 0 ..< pat.count_1 {
+				if i == 0 && j == 0 { continue }
+				cell_off := pat.step_1_mm * f64(i) + pat.step_2_mm * f64(j)
+				if dynamic_cells {
+					dl.instance_flags = 5 | (u32(i)<<8) | (u32(j)<<16)
+					cell_off = {}
+				}
+				for &it, idx in vs.items {
+					if !include[idx] { continue }
+					w_pos, w_rot := flat_item_world_pose(vs, &it)
+					if it.kind == .Sheet {
+						corners := flat_item_world_corners_mm(vs, &it)
+						dist: f32 = 0
+						for k in 0 ..< 4 {
+							p0 := vector_mm_to_screen(vs, vr, corners[k] + cell_off)
+							p1 := vector_mm_to_screen(vs, vr, corners[(k + 1) % 4] + cell_off)
+							dist = vec2d_push_line(dl, p0, p1, ghost_col, 1, dist)
+						}
+					} else if it.kind == .Label {
+						if lp_proj := vector_space_get_label_proj(vs, &it); lp_proj != nil {
+							vector_emit_proj_face(dl, vs, vr, w_pos + cell_off, w_rot, lp_proj, ghost_col, ghost_inner, 0)
+						}
+					} else {
+						vector_emit_proj_pool_entry(dl, vs, vr, w_pos + cell_off, w_rot, it.proj_id, ghost_col, ghost_inner, 0)
+					}
+				}
+				cp := vector_mm_to_screen(vs, vr, pat.base_center_mm + cell_off)
+				_ = vec2d_push_line(dl, {cp.x - 3, cp.y}, {cp.x + 3, cp.y}, ghost_col, 0, 0)
+				_ = vec2d_push_line(dl, {cp.x, cp.y - 3}, {cp.x, cp.y + 3}, ghost_col, 0, 0)
+				if dynamic_cells { vec2d_flush_raw(dl) }
 			}
+		}
+		if dynamic_cells { dl.instance_flags = 1 }
+	}
+}
+
+vector_emit_pattern_axes :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Draw_List) {
+	vs := &app.vector_space
+	if pat := &app.vec_pattern; pat.active {
+		c0_px := vector_mm_to_screen(vs, vr, pat.base_center_mm)
+		c1_px := vector_mm_to_screen(vs, vr, pat.base_center_mm + pat.step_1_mm * f64(max(pat.count_1 - 1, 1)))
+		ax1_col := (pat.active_axis == 0) ? pack_rgba8(80, 224, 240, 240) : pack_rgba8(160, 176, 196, 170)
+		_ = vec2d_push_line(dl, c0_px, c1_px, ax1_col, 1, 0)
+		if pat.rectangular && pat.count_2 >= 2 {
+			c2_px := vector_mm_to_screen(vs, vr, pat.base_center_mm + pat.step_2_mm * f64(max(pat.count_2 - 1, 1)))
+			ax2_col := (pat.active_axis == 1) ? pack_rgba8(80, 224, 240, 240) : pack_rgba8(160, 176, 196, 170)
+			_ = vec2d_push_line(dl, c0_px, c2_px, ax2_col, 1, 0)
 		}
 	}
 }

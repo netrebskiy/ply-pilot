@@ -24,3 +24,9 @@ render_png preview.png 800 600 tests/golden/preview.png
 font_delta 3
 render_png preview_large.png 1920 1080 tests/golden/preview_large.png
 font_delta -3
+
+# Check profiler command dispatch, partial batch flush and docked view rendering.
+profile_start
+open_view profiler
+render_png profiler.png 1400 900
+profile_stop

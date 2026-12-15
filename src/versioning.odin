@@ -262,15 +262,15 @@ version_store_append :: proc(
 	new_id := vstore.next_version_id
 	label_id := str_pool_intern(&vs.str_pool, label)
 	start := u32(len(vstore.items.id))
-	count := u32(len(vs.items))
+	count := u32(len(vs.items) + len(vs.overlays) + len(vs.art))
 
 	m_copy := meta
 	h := hash_bytes_simd((^[size_of(Version_Meta)]u8)(&m_copy)[:])
 	pair := [2]u32{curr_blob_id, prev_blob_id}
 	h = hash_bytes_simd((^[8]u8)(&pair)[:], h)
 
-	for it in vs.items {
-		p := pack_flat_item(it)
+	for i in 0 ..< int(count) {
+		p := pack_workspace_item(vs, i)
 		h = hash_bytes_simd((^[size_of(Packed_Flat_Item)]u8)(&p)[:], h)
 		append(&vstore.items.id, p.id)
 		append(&vstore.items.parent_id, p.parent_id)
@@ -314,8 +314,10 @@ version_store_append :: proc(
 	return new_id
 }
 
-version_store_extract_items :: proc(vstore: ^Version_Store, slot: int, out_items: ^[dynamic]Flat_Item) {
-	clear(out_items)
+version_store_extract_items :: proc(vstore: ^Version_Store, slot: int, vs: ^Vector_Space_State) {
+	clear(&vs.items)
+	clear(&vs.overlays)
+	clear(&vs.art)
 	if slot < 0 || slot >= len(vstore.ids) {
 		return
 	}
@@ -324,7 +326,7 @@ version_store_extract_items :: proc(vstore: ^Version_Store, slot: int, out_items
 	if start < 0 || count < 0 || start + count > len(vstore.items.id) {
 		return
 	}
-	reserve(out_items, count)
+	reserve(&vs.items, count)
 	it_soa := &vstore.items
 	for idx in start ..< start + count {
 		p := Packed_Flat_Item{
@@ -352,7 +354,7 @@ version_store_extract_items :: proc(vstore: ^Version_Store, slot: int, out_items
 			diff_kind       = it_soa.diff_kind[idx],
 			label_anchor    = it_soa.label_anchor[idx],
 		}
-		append(out_items, unpack_flat_item(p))
+		restore_workspace_item(vs, p)
 	}
 }
 
@@ -953,7 +955,68 @@ plyp_parse_project_v1 :: proc(raw: []u8) -> (out: PLYP_Project_Data, ok: bool) {
 
 // --- PLYP v2 Bulk SoA Project Serialization (SPMD Multi-Core) & Parsing ---
 
+// Optional trailer after the blob section. Parent-before-child records keep
+// sibling order without serializing UI pointers, search buffers or transient IDs.
+PLYP_FLAG_LAYOUT :: u32(1 << 2)
+PLYP_Layout_Node :: struct {
+	id, parent: u32,
+	weight: f32,
+	axis, side, count, selected: u8,
+	kinds: [16]u8,
+}
+PLYP_Layout :: struct {
+	version, count, focused, zoom: u32,
+	nodes: [64]PLYP_Layout_Node,
+}
+#assert(size_of(PLYP_Layout) == 2064)
+
+plyp_pack_layout :: proc(pt: ^Panel_Tree) -> (layout: PLYP_Layout) {
+	layout.version, layout.focused, layout.zoom = 1, pt.focused, pt.zoom_root
+	visit :: proc(pt: ^Panel_Tree, id: u32, dst: ^PLYP_Layout) {
+		n := &pt.nodes[id]
+		rec := &dst.nodes[dst.count]
+		dst.count += 1
+		rec.id, rec.parent, rec.weight = id, n.parent, n.pct_of_parent
+		rec.axis, rec.side = u8(n.split_axis), u8(n.tab_side)
+		if n.first == PANEL_NULL {
+			rec.count, rec.selected = u8(n.tab_count), u8(n.selected_tab)
+			for i in 0 ..< n.tab_count { rec.kinds[i] = u8(n.tabs[i].kind) }
+		}
+		for child := n.first; child != PANEL_NULL; child = pt.nodes[child].next {
+			visit(pt, child, dst)
+		}
+	}
+	visit(pt, pt.root, &layout)
+	return
+}
+
+plyp_restore_layout :: proc(layout: ^PLYP_Layout, dest: ^Panel_Tree) -> bool {
+	if layout.version != 1 || layout.count == 0 || layout.count > len(layout.nodes) { return false }
+	pt := Panel_Tree{root = layout.nodes[0].id, focused = layout.focused, zoom_root = layout.zoom}
+	for rec, i in layout.nodes[:layout.count] {
+		if rec.id >= PANEL_POOL_MAX || pt.nodes[rec.id].alive || rec.axis > 1 || rec.side > 1 ||
+		   !(rec.weight > 0 && rec.weight <= 1.001) || rec.count > PANEL_MAX_TABS { return false }
+		if i == 0 {
+			if rec.parent != PANEL_NULL { return false }
+		} else if !panel_is_valid(&pt, rec.parent) || pt.nodes[rec.parent].tab_count != 0 { return false }
+		n := &pt.nodes[rec.id]
+		n^ = Panel_Node{alive = true, first = PANEL_NULL, last = PANEL_NULL, prev = PANEL_NULL,
+			next = PANEL_NULL, parent = PANEL_NULL, split_axis = UI_Axis(rec.axis),
+			pct_of_parent = rec.weight, tab_side = Panel_Tab_Side(rec.side),
+			tab_count = int(rec.count), selected_tab = int(rec.selected)}
+		for k in 0 ..< n.tab_count {
+			if rec.kinds[k] > u8(max(View_Kind)) { return false }
+			n.tabs[k] = {panel_next_view_id(&pt), View_Kind(rec.kinds[k])}
+		}
+		if i > 0 { panel_link_child_back(&pt, rec.parent, rec.id) }
+	}
+	if valid, _ := panel_tree_verify_invariants(&pt); !valid { return false }
+	dest^ = pt
+	return true
+}
+
 PLYP2_Serialize_Input :: struct {
+	layout: PLYP_Layout,
 	str_pool:     ^String_Pool,
 	proj_pool:    ^Proj_Pool,
 	versions:     ^Version_Store,
@@ -1150,6 +1213,11 @@ plyp2_build_copy_plan :: proc(
 	blobs_size := cursor - blobs_off
 
 	flags := u32(0)
+	if inp.layout.version != 0 {
+		flags |= PLYP_FLAG_LAYOUT
+		append(&task_list, PLYP2_Copy_Task{dst_offset = cursor, src = &inp.layout, size = size_of(PLYP_Layout)})
+		cursor += size_of(PLYP_Layout)
+	}
 	if inp.curr_blob_id != 0 { flags |= PLYP_FLAG_HAS_CURR_BRP0 }
 	if inp.prev_blob_id != 0 { flags |= PLYP_FLAG_HAS_PREV_BRP0 }
 
@@ -1203,6 +1271,7 @@ plyp2_serialize_spmd_proc :: proc(user_data: rawptr) {
 }
 
 PLYP_Unpack_Result :: struct {
+	layout: PLYP_Layout,
 	is_v1:           bool,
 	meta:            Version_Meta,
 	legacy_last_dir: string,
@@ -1301,6 +1370,13 @@ plyp_parse_and_unpack :: proc(
 		return {}, false
 	}
 
+	if hdr.flags & PLYP_FLAG_LAYOUT != 0 {
+		offset := hdr.blobs_offset + hdr.blobs_size
+		if check_range(len(raw), offset, size_of(PLYP_Layout)) {
+			mem.copy(&res.layout, &raw[offset], size_of(PLYP_Layout))
+		}
+	}
+
 	// 1. String_Pool
 	{
 		sr := Bin_Reader{data = raw[hdr.string_pool_offset : hdr.string_pool_offset + hdr.string_pool_size]}
@@ -1367,13 +1443,15 @@ plyp_parse_and_unpack :: proc(
 			return {}, false
 		}
 		clear(&vs.items)
+		clear(&vs.overlays)
+		clear(&vs.art)
 		reserve(&vs.items, len(packed))
 		for p in packed {
-			if p.kind > u8(Flat_Item_Kind.Group) || p.diff_kind > u8(Diff_Kind.Moved) || p.label_anchor > u8(Label_Anchor.Bottom_Right) {
+			if p.kind > PACKED_ART || (p.kind == PACKED_ART && (p.sheet_rank > 2 || !overlay_valid_line(p.pos_mm,p.size_mm))) || p.diff_kind > u8(Diff_Kind.Moved) || p.label_anchor > u8(Label_Anchor.Bottom_Right) {
 				delete(res.blobs)
 				return {}, false
 			}
-			append(&vs.items, unpack_flat_item(p))
+			restore_workspace_item(vs, p)
 		}
 		vs.next_item_id = shdr.meta.next_item_id
 		vs.next_part_group_id = shdr.meta.next_part_group_id

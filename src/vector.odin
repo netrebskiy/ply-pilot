@@ -115,7 +115,7 @@ Packed_Proj_Loop :: struct {
 	is_outer:  u8,
 	is_open:   u8,
 	layer:     u8,
-	_pad:      u8,
+	is_slot:   u8,
 }
 #assert(size_of(Packed_Proj_Loop) == 16)
 
@@ -293,6 +293,7 @@ proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D) -> u32 {
 			is_outer  = lp.is_outer ? 1 : 0,
 			is_open   = lp.is_open ? 1 : 0,
 			layer     = u8(lp.layer),
+			is_slot   = lp.is_slot ? 1 : 0,
 		})
 		for seg in lp.segments {
 			pc := u32(len(seg.points))
@@ -319,8 +320,53 @@ proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D) -> u32 {
 		rel_seg += u32(len(lp.segments))
 	}
 
+	return proj_pool_intern_packed(pp,p.face_id,p.basis,p.bbox,tmp_loops[:],tmp_segs[:],tmp_px[:],tmp_py[:])
+}
+
+// Class edits produce a new pool entry so duplicates and undo retain their old layer.
+proj_pool_set_hole :: proc(pp: ^Proj_Pool, id: u32, loop_idx: int, slot_hole: bool, thickness,tolerance: f64) -> u32 {
+	slot := proj_pool_slot(pp,id)
+	if slot < 0 || loop_idx < -1 || loop_idx >= int(pp.loop_count[slot]) { return PROJ_ID_NONE }
+	ls := pp.loop_start[slot]
+	loops := make([]Packed_Proj_Loop,pp.loop_count[slot],context.temp_allocator)
+	copy(loops,pp.loops[ls:ls+pp.loop_count[slot]])
+	for &lp,i in loops {
+		if loop_idx >= 0 && loop_idx != i { continue }
+		if lp.is_outer != 0 || lp.is_open != 0 || Proj_Layer(lp.layer) != .Cut {
+			if loop_idx >= 0 { return PROJ_ID_NONE }
+			continue
+		}
+		if loop_idx >= 0 {
+			lp.is_slot = slot_hole ? 1 : 0
+		} else {
+			shape := Proj_Loop{segments = make([dynamic]Proj_Segment,0,int(lp.seg_count),context.temp_allocator)}
+			for seg in pp.segs[lp.seg_start:lp.seg_start+lp.seg_count] {
+				append(&shape.segments,Proj_Segment{kind = Proj_Seg_Kind(seg.kind),p0 = seg.p0,p1 = seg.p1,center = seg.center,radius = seg.radius,start_angle = seg.start_angle,end_angle = seg.end_angle,is_ccw = seg.is_ccw != 0})
+			}
+			lp.is_slot = project_is_slot(&shape,thickness,tolerance) ? 1 : 0
+		}
+	}
+	ss := loops[0].seg_start
+	last := loops[len(loops)-1]
+	segs := make([]Packed_Proj_Seg,last.seg_start+last.seg_count-ss,context.temp_allocator)
+	if len(segs) == 0 { return PROJ_ID_NONE }
+	copy(segs,pp.segs[ss:ss+u32(len(segs))])
+	ps := segs[0].pt_start
+	tail := segs[len(segs)-1]
+	end := tail.pt_start+tail.pt_count
+	for &l in loops { l.seg_start -= ss }
+	for &seg in segs { seg.pt_start -= ps }
+	// The pool may grow while interning, so keep the input independent of it.
+	x := make([]f64,end-ps,context.temp_allocator)
+	y := make([]f64,end-ps,context.temp_allocator)
+	copy(x,pp.pts_x[ps:end])
+	copy(y,pp.pts_y[ps:end])
+	return proj_pool_intern_packed(pp,pp.face_ids[slot],pp.bases[slot],pp.bboxes[slot],loops,segs,x,y)
+}
+
+proj_pool_intern_packed :: proc(pp: ^Proj_Pool, face_id: u32, basis: Planar_Basis, bounds: BBox2_f64, tmp_loops: []Packed_Proj_Loop, tmp_segs: []Packed_Proj_Seg, tmp_px,tmp_py: []f64) -> u32 {
+	bb := bounds
 	// Deterministic 64-bit SIMD content hash over normalized geometry + bbox
-	bb := p.bbox
 	h := hash_bytes_simd((^[size_of(BBox2_f64)]u8)(&bb)[:])
 	if len(tmp_loops) > 0 {
 		h = hash_bytes_simd(slice.bytes_from_ptr(raw_data(tmp_loops), len(tmp_loops) * size_of(Packed_Proj_Loop)), h)
@@ -355,7 +401,7 @@ proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D) -> u32 {
 					a := pp.loops[ls + li]
 					b := tmp_loops[li]
 					if (a.seg_start - u32(ss)) != b.seg_start || a.seg_count != b.seg_count ||
-					   a.group_id != b.group_id || a.is_outer != b.is_outer || a.is_open != b.is_open || a.layer != b.layer {
+					   a.group_id != b.group_id || a.is_outer != b.is_outer || a.is_open != b.is_open || a.layer != b.layer || a.is_slot != b.is_slot {
 						match = false
 						break
 					}
@@ -405,9 +451,9 @@ proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D) -> u32 {
 
 	append(&pp.ids, new_id)
 	append(&pp.hashes, h)
-	append(&pp.face_ids, p.face_id)
-	append(&pp.bases, p.basis)
-	append(&pp.bboxes, p.bbox)
+	append(&pp.face_ids, face_id)
+	append(&pp.bases, basis)
+	append(&pp.bboxes, bb)
 	append(&pp.loop_start, base_loop)
 	append(&pp.loop_count, u32(len(tmp_loops)))
 
@@ -551,6 +597,7 @@ proj_pool_equals_proj :: proc(pp: ^Proj_Pool, id: u32, b: ^Proj_Face_2D) -> bool
 
 // Derived single-line label stroke cache (never serialized into undo, versions, or .plyp)
 Label_Cache_Entry :: struct {
+	next: u32,
 	hash:      u64,
 	height_mm: f64,
 	text:      [64]u8,
@@ -599,7 +646,7 @@ Flat_Item :: struct {
 	sub_origin_mm:    Vec2_f64,
 	sub_origin_deg:   f64,
 
-	// Sheet payload (kind == .Sheet)
+	// Sheets store their rank. Overhanging parts store host rank + 1 for undo and project reload.
 	size_mm:          Vec2_f64,
 	sheet_rank:       u16,
 
@@ -634,6 +681,11 @@ Flat_Item :: struct {
 	computed_id_len:  u8,
 	overhang_warn:    bool,
 	arrival_t:        f32,
+	// Translation-independent, excluded from Packed_Flat_Item.
+	art_first, art_count: int,
+	bounds_proj_id:   u32,
+	bounds_rot_deg:   f64,
+	bounds_local:     BBox2_f64,
 }
 
 PACKED_FLAG_SELECTED :: u8(1 << 0)
@@ -736,8 +788,15 @@ unpack_flat_item :: proc(p: Packed_Flat_Item) -> Flat_Item {
 }
 
 Vector_Space_State :: struct {
+	item_slots: map[u32]int,
+	label_count: int,
+	label_heads: [256]u32, // One-based indices survive label_cache reallocations.
+	revision: u64,
 	allocator:           mem.Allocator,
 	items:               [dynamic]Flat_Item,
+	overlays:            [dynamic]Flat_Item,
+	art, fragments:      [dynamic]Overlay_Line,
+	art_dirty:           bool,
 	str_pool:            String_Pool,
 	proj_pool:           Proj_Pool,
 	label_cache:         [dynamic]Label_Cache_Entry,
@@ -763,6 +822,18 @@ flat_item_has_prev_proj :: proc(it: ^Flat_Item) -> bool {
 
 flat_item_has_pending_proj :: proc(it: ^Flat_Item) -> bool {
 	return it.pending_proj_id != PROJ_ID_NONE
+}
+
+// Drawing and selection share the same old/new projection IDs.
+flat_visible_projections :: proc(it: ^Flat_Item, active: bool, mode: Diff_Mode) -> (old, current: u32) {
+	if active && mode == .Changes_Only && it.diff_kind == .Unchanged { return 0, 0 }
+	if active ? mode != .New_Only : flat_item_has_prev_proj(it) {
+		old = (it.diff_kind == .Removed || flat_item_has_pending_proj(it)) ? it.proj_id : it.prev_proj_id
+	}
+	if it.diff_kind != .Removed && (!active || mode != .Old_Only) {
+		current = flat_item_has_pending_proj(it) ? it.pending_proj_id : it.proj_id
+	}
+	return
 }
 
 flat_item_computed_id :: proc(it: ^Flat_Item) -> string {
@@ -996,18 +1067,24 @@ vector_space_ensure_label_proj :: proc(vs: ^Vector_Space_State, text: string, he
 	n := min(len(text), 64)
 	tstr := text[:n]
 	key_h := fnv64a_str(tstr)
-	for &e in vs.label_cache {
+	bucket := key_h % len(vs.label_heads)
+	for link := vs.label_heads[bucket]; link != 0; {
+		e := &vs.label_cache[link-1]
+		link = e.next
 		if e.hash == key_h && int(e.text_len) == n && math.abs(e.height_mm - h) <= 1e-6 && string(e.text[:n]) == tstr {
 			return &e.proj
 		}
 	}
-	if len(vs.label_cache) >= 256 {
+	// Keep at least one working set of sheet labels across redraws.
+	if len(vs.label_cache) >= max(256, 2*vs.label_count) {
 		for &e in vs.label_cache {
 			proj_face_destroy(&e.proj, vs.allocator)
 		}
 		clear(&vs.label_cache)
+		vs.label_heads = {}
 	}
 	entry := Label_Cache_Entry{
+		next      = vs.label_heads[bucket],
 		hash      = key_h,
 		height_mm = h,
 		text_len  = u8(n),
@@ -1017,6 +1094,7 @@ vector_space_ensure_label_proj :: proc(vs: ^Vector_Space_State, text: string, he
 		mem.copy(&entry.text[0], raw_data(tstr), n)
 	}
 	append(&vs.label_cache, entry)
+	vs.label_heads[bucket] = u32(len(vs.label_cache))
 	return &vs.label_cache[len(vs.label_cache) - 1].proj
 }
 
@@ -1042,7 +1120,11 @@ flat_item_destroy :: proc(it: ^Flat_Item, allocator: mem.Allocator) {
 
 vector_space_find_by_id :: proc(vs: ^Vector_Space_State, item_id: u32) -> int {
 	if item_id == FLAT_ITEM_NONE { return -1 }
-	for it, idx in vs.items {
+	// Append-only projects keep IDs in slot order. Check before falling back after deletions.
+	if item_id > 0 && int(item_id) <= len(vs.items) && vs.items[item_id-1].id == item_id { return int(item_id)-1 }
+	// Edits can move slots between rebuilds. Validate before using the index.
+	if i, ok := vs.item_slots[item_id]; ok && i < len(vs.items) && vs.items[i].id == item_id { return i }
+	for &it, idx in vs.items {
 		if it.id == item_id { return idx }
 	}
 	return -1
@@ -1207,13 +1289,13 @@ flat_item_world_corners_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> [
 }
 
 // Exact rotated world-mm bounding box (including exact arc cardinal extrema)
-flat_item_world_bbox_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> (b: BBox2_f64, ok: bool) {
+flat_item_world_bbox_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, rotated: ^map[[2]u64]BBox2_f64 = nil) -> (b: BBox2_f64, ok: bool) {
 	if it.kind == .Group {
 		init := false
 		for &ch in vs.items {
 			if ch.kind == .Group { continue }
 			if flat_item_is_descendant_of(vs, ch.id, it.id) {
-				if cb, has_cb := flat_item_world_bbox_mm(vs, &ch); has_cb {
+				if cb, has_cb := flat_item_world_bbox_mm(vs, &ch, rotated); has_cb {
 					bbox2_expand_point(&b, cb.min, &init)
 					bbox2_expand_point(&b, cb.max, &init)
 				}
@@ -1271,6 +1353,28 @@ flat_item_world_bbox_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> (b: 
 		h := pb.max.y - pb.min.y
 		return BBox2_f64{min = pos, max = pos + Vec2_f64{w, h}}, true
 	}
+	if it.bounds_proj_id != it.proj_id || it.bounds_rot_deg != rot {
+		// Identical projections at the same world angle differ only by translation.
+		key := [2]u64{u64(it.proj_id), transmute(u64)rot}
+		shared: BBox2_f64
+		found := false
+		if rotated != nil { shared, found = rotated^[key] }
+		if found {
+			it.bounds_local = shared
+		} else {
+			it.bounds_local = flat_part_rotated_bounds(vs, it, slot, rot)
+			if rotated != nil { rotated^[key] = it.bounds_local }
+		}
+		it.bounds_proj_id = it.proj_id
+		it.bounds_rot_deg = rot
+	}
+	return {pos + it.bounds_local.min, pos + it.bounds_local.max}, true
+}
+
+flat_part_rotated_bounds :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, slot: int, rot: f64) -> (b: BBox2_f64) {
+	pp := &vs.proj_pool
+	pb := pp.bboxes[slot]
+	pos := Vec2_f64{}
 	theta := rot * (math.PI / 180.0)
 	init := false
 	ls := int(pp.loop_start[slot])
@@ -1317,17 +1421,175 @@ flat_item_world_bbox_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> (b: 
 	}
 	if !init {
 		sz := flat_item_local_size_mm(vs, it)
-		return BBox2_f64{min = pos, max = pos + sz}, true
+		return {max = sz}
 	}
-	return b, true
+	return b
 }
 
-sheet_contains_point_mm :: proc(vs: ^Vector_Space_State, sheet: ^Flat_Item, pt_mm: Vec2_f64, tol: f64 = 1e-4) -> bool {
-	pos, rot := flat_item_world_pose(vs, sheet)
-	sz := flat_item_local_size_mm(vs, sheet)
-	center := pos + sz * 0.5
-	local := rotate_vec2_cw_deg(pt_mm - center, -rot)
-	return math.abs(local.x) <= sz.x * 0.5 + tol && math.abs(local.y) <= sz.y * 0.5 + tol
+bbox_inside_mm :: proc(b, box: BBox2_f64) -> bool {
+	return b.min.x >= box.min.x && b.min.y >= box.min.y && b.max.x <= box.max.x && b.max.y <= box.max.y
+}
+
+// A point query accumulates even-odd parity. A crossing query stops at the first contour hit.
+Contour_Query :: struct {
+	box: BBox2_f64,
+	point, inside: bool,
+}
+
+contour_line :: proc(q: ^Contour_Query, a, b: Vec2_f64) -> bool {
+	if !q.point { return segment_intersects_rect(a, b, q.box) }
+	p := q.box.min
+	if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+		q.inside = !q.inside
+	}
+	return false
+}
+
+// Transform the query corners to unit-circle coordinates, preserving tangencies.
+contour_ellipse :: proc(q: ^Contour_Query, c, u, v: Vec2_f64) -> bool {
+	det := u.x * v.y - u.y * v.x
+	if math.abs(det) < 1e-14 { return false }
+	lo, hi := q.box.min, q.box.max
+	corners := [4]Vec2_f64{lo, {hi.x, lo.y}, hi, {lo.x, hi.y}}
+	outside := false
+	for &p in corners {
+		d := p - c
+		p = Vec2_f64{d.x * v.y - d.y * v.x, u.x * d.y - u.y * d.x} / det
+		inside := p.x * p.x + p.y * p.y <= 1
+		if q.point {
+			if inside { q.inside = !q.inside }
+			return false
+		}
+		if !inside { outside = true }
+	}
+	if !outside { return false }
+	if bbox_inside_mm({c, c}, q.box) { return true }
+	for p, i in corners {
+		if point_to_segment_dist2d({}, p, corners[(i + 1) % 4]) <= 1 { return true }
+	}
+	return false
+}
+
+contour_arc :: proc(q: ^Contour_Query, c, a, b: Vec2_f64, r, a0, a1: f64, ccw: bool) -> bool {
+	if q.point {
+		p := q.box.min
+		d := p - c
+		// Replace the arc by its chord, then XOR the circular segment between them.
+		_ = contour_line(q, a, b)
+		if d.x*d.x + d.y*d.y <= r*r {
+			side := (b.x-a.x)*(p.y-a.y) - (b.y-a.y)*(p.x-a.x)
+			if (ccw ? side < 0 : side > 0) { q.inside = !q.inside }
+		}
+		return false
+	}
+	if bbox_inside_mm({a, a}, q.box) || bbox_inside_mm({b, b}, q.box) { return true }
+	for axis in 0 ..< 2 {
+		j := 1 - axis
+		for edge in ([2]f64{q.box.min[axis], q.box.max[axis]}) {
+			d := edge - c[axis]
+			if math.abs(d) > r { continue }
+			h := math.sqrt(max(0.0, r*r - d*d))
+			for offset in ([2]f64{-h, h}) {
+				if c[j]+offset < q.box.min[j] || c[j]+offset > q.box.max[j] { continue }
+				angle := axis == 0 ? math.atan2(offset, d) : math.atan2(d, offset)
+				if angle_in_arc_sweep(a0, a1, angle, ccw) { return true }
+			}
+		}
+	}
+	return false
+}
+
+// Prune the control hull before splitting. No per-hover point buffers.
+contour_cubic :: proc(q: ^Contour_Query, a, u, v, b: Vec2_f64, depth := 0) -> bool {
+	if max(a.y, u.y, v.y, b.y) < q.box.min.y || min(a.y, u.y, v.y, b.y) > q.box.max.y ||
+	   max(a.x, u.x, v.x, b.x) < q.box.min.x || (!q.point && min(a.x, u.x, v.x, b.x) > q.box.max.x) { return false }
+	if depth >= 20 || (q.point && min(a.x, u.x, v.x, b.x) > q.box.min.x) ||
+	   max(point_to_segment_dist2d(u, a, b), point_to_segment_dist2d(v, a, b)) < 1e-6 {
+		return contour_line(q, a, b)
+	}
+	au, uv, vb := (a+u)*0.5, (u+v)*0.5, (v+b)*0.5
+	l, h := (au+uv)*0.5, (uv+vb)*0.5
+	mid := (l+h)*0.5
+	return contour_cubic(q, a, au, l, mid, depth+1) || contour_cubic(q, mid, h, vb, b, depth+1)
+}
+
+part_contour_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, box: BBox2_f64, point: bool, cuts_only := false) -> bool {
+	pp := &vs.proj_pool
+	slot := proj_pool_slot(pp, it.proj_id)
+	if slot < 0 { return false }
+	pos, rot := flat_item_world_pose(vs, it)
+	pb := pp.bboxes[slot]
+	theta := rot * (math.PI / 180.0)
+	q := Contour_Query{box = box, point = point}
+	start := pp.loop_start[slot]
+	for lp in pp.loops[start : start + pp.loop_count[slot]] {
+		if (point || cuts_only) && (lp.is_open != 0 || Proj_Layer(lp.layer) != .Cut) { continue }
+		for seg in pp.segs[lp.seg_start : lp.seg_start + lp.seg_count] {
+			kind := Proj_Seg_Kind(seg.kind)
+			switch kind {
+			case .Line:
+				if contour_line(&q, flat_map_point_sheet_mm(pos, rot, pb, seg.p0), flat_map_point_sheet_mm(pos, rot, pb, seg.p1)) { return true }
+			case .Arc:
+				c := flat_map_point_sheet_mm(pos, rot, pb, seg.center)
+				a := flat_map_point_sheet_mm(pos, rot, pb, seg.p0)
+				b := flat_map_point_sheet_mm(pos, rot, pb, seg.p1)
+				if contour_arc(&q, c, a, b, seg.radius, theta - seg.start_angle, theta - seg.end_angle, seg.is_ccw == 0) { return true }
+			case .Circle:
+				c := flat_map_point_sheet_mm(pos, rot, pb, seg.center)
+				if contour_ellipse(&q, c, {seg.radius, 0}, {0, seg.radius}) { return true }
+			case .Polyline:
+				if (seg.c1 != Vec2_f64{} && seg.c2 != Vec2_f64{}) {
+					c := flat_map_point_sheet_mm(pos, rot, pb, seg.center)
+					u := flat_map_point_sheet_mm(pos, rot, pb, seg.center + seg.c1) - c
+					v := flat_map_point_sheet_mm(pos, rot, pb, seg.center + seg.c2) - c
+					if contour_ellipse(&q, c, u, v) { return true }
+					continue
+				}
+				prev: Vec2_f64
+				for i in seg.pt_start ..< seg.pt_start + seg.pt_count {
+					p := flat_map_point_sheet_mm(pos, rot, pb, {pp.pts_x[i], pp.pts_y[i]})
+					if i != seg.pt_start && contour_line(&q, prev, p) { return true }
+					prev = p
+				}
+			case .Cubic_Bezier:
+				if contour_cubic(&q, flat_map_point_sheet_mm(pos, rot, pb, seg.p0), flat_map_point_sheet_mm(pos, rot, pb, seg.c1),
+				                 flat_map_point_sheet_mm(pos, rot, pb, seg.c2), flat_map_point_sheet_mm(pos, rot, pb, seg.p1)) { return true }
+			}
+		}
+	}
+	return q.inside
+}
+
+// Measure exact curve extrema along the sheet axes. Only an existing owner survives partial overlap.
+Sheet_Bounds :: struct {
+	item: ^Flat_Item,
+	center, half, extent: Vec2_f64,
+	rot: f64,
+}
+
+part_sheet_relation :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, sheet: Sheet_Bounds, pos: Vec2_f64, rot: f64, half: Vec2_f64) -> (contained, overlaps: bool) {
+	sh_rot, sh_half := sheet.rot, sheet.half
+	center := rotate_vec2_cw_deg((pos + half) - sheet.center, -sh_rot)
+	if math.abs(rot-sh_rot) < 1e-12 {
+		if math.abs(center.x)+half.x <= sh_half.x+1e-3 && math.abs(center.y)+half.y <= sh_half.y+1e-3 { return true, true }
+		if math.abs(center.x) >= sh_half.x+half.x || math.abs(center.y) >= sh_half.y+half.y { return false, false }
+	}
+	reach := half.x + half.y
+	if math.abs(center.x) > sh_half.x + reach || math.abs(center.y) > sh_half.y + reach { return false, false }
+
+	// A part well inside the sheet needs no curve walk, even while rotating.
+	if math.abs(center.x) + reach <= sh_half.x && math.abs(center.y) + reach <= sh_half.y { return true, true }
+	local := it^
+	local.parent_id = FLAT_ITEM_NONE
+	local.pos_mm = center - half
+	local.rot_deg = rot - sh_rot
+	b, ok := flat_item_world_bbox_mm(vs, &local)
+	if !ok { return false, false }
+	box := BBox2_f64{-sh_half, sh_half}
+	tol := Vec2_f64{1e-3, 1e-3}
+	if bbox_inside_mm(b, {-sh_half - tol, sh_half + tol}) { return true, true }
+	if b.max.x <= box.min.x || b.max.y <= box.min.y || b.min.x >= box.max.x || b.min.y >= box.max.y { return false, false }
+	return false, part_contour_hit(vs, &local, box, false) || part_contour_hit(vs, &local, {}, true)
 }
 
 flat_item_is_descendant_of :: proc(vs: ^Vector_Space_State, item_id, ancestor_id: u32) -> bool {
@@ -1345,7 +1607,20 @@ flat_item_is_descendant_of :: proc(vs: ^Vector_Space_State, item_id, ancestor_id
 }
 
 // Recomputes all Sheet IDs, Part host_sheet_id + overhang + group IDs (e.g. AB1), and Label vector strokes
+vector_index_items :: proc(vs: ^Vector_Space_State) {
+	clear(&vs.item_slots)
+	vs.label_count = 0
+	for &it, i in vs.items {
+		if it.kind == .Label { vs.label_count += 1 }
+		if it.id == u32(i+1) { continue }
+		if vs.item_slots == nil { vs.item_slots = make(map[u32]int, len(vs.items), vs.allocator) }
+		vs.item_slots[it.id] = i
+	}
+}
+
 vector_space_recompute_ids :: proc(vs: ^Vector_Space_State) {
+	vs.revision += 1
+	vector_index_items(vs)
 	// 1. Sheet & Group IDs & reset sheet-derived fields
 	for &it in vs.items {
 		if it.kind == .Sheet {
@@ -1361,69 +1636,125 @@ vector_space_recompute_ids :: proc(vs: ^Vector_Space_State) {
 		}
 	}
 
-	// 2. Host sheet membership (by Part center inside Sheet rect) & overhang check
+	vector_update_hosts(vs, false)
+	vector_update_part_ids(vs)
+}
+
+// Preview only moving parts. Commit reconciles stationary parts and label IDs once.
+vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool) -> (changed: bool) {
+	sheets := make([dynamic]Sheet_Bounds, 0, min(len(vs.items), MAX_SHEET_COUNT), context.temp_allocator)
+	for si := len(vs.items)-1; si >= 0; si -= 1 {
+		sh := &vs.items[si]
+		if sh.kind != .Sheet { continue }
+		pos, rot := flat_item_world_pose(vs, sh)
+		half := flat_item_local_size_mm(vs, sh)*0.5
+		extent := half
+		if math.abs(rot) >= 1e-12 {
+			extent = {half.x+half.y, half.x+half.y}
+		}
+		append(&sheets, Sheet_Bounds{sh, pos+half, half, extent, rot})
+	}
+	// Bound adjacent sheets without changing overlap priority.
+	BLOCK :: 16
+	blocks := make([]BBox2_f64, (len(sheets)+BLOCK-1)/BLOCK, context.temp_allocator)
+	for sheet, i in sheets {
+		init := i%BLOCK != 0
+		bbox2_expand_point(&blocks[i/BLOCK], sheet.center-sheet.extent, &init)
+		bbox2_expand_point(&blocks[i/BLOCK], sheet.center+sheet.extent, &init)
+	}
 	for &it in vs.items {
-		if it.kind != .Part { continue }
+		if it.kind != .Part || (preview && !it.in_transform) { continue }
 		if it.diff_kind == .Removed {
 			it.host_sheet_id = FLAT_ITEM_NONE
+			it.sheet_rank = 0
 			it.overhang_warn = false
 			continue
 		}
-		center := flat_item_world_center_mm(vs, &it)
+		pos, rot := flat_item_world_pose(vs, &it)
+		half := flat_item_local_size_mm(vs, &it) * 0.5
 		host_id := FLAT_ITEM_NONE
-		for si := len(vs.items) - 1; si >= 0; si -= 1 {
-			sh := &vs.items[si]
-			if sh.kind != .Sheet || (sh.ephemeral && !it.ephemeral) { continue }
-			if sheet_contains_point_mm(vs, sh, center) {
+		saved_rank := it.sheet_rank
+		it.sheet_rank = 0
+		it.overhang_warn = false
+		center := pos + half
+		reach := half.x + half.y + 1e-3
+		for i := 0; i < len(sheets); i += 1 {
+			if i%BLOCK == 0 {
+				b := blocks[i/BLOCK]
+				if center.x+reach < b.min.x || center.y+reach < b.min.y ||
+				   center.x-reach > b.max.x || center.y-reach > b.max.y {
+					i += BLOCK-1
+					continue
+				}
+			}
+			sheet := &sheets[i]
+			if math.abs(center.x-sheet.center.x) > sheet.extent.x+reach ||
+			   math.abs(center.y-sheet.center.y) > sheet.extent.y+reach { continue }
+			sh := sheet.item
+			if sh.ephemeral && !it.ephemeral { continue }
+			contained, overlaps := part_sheet_relation(vs, &it, sheet^, pos, rot, half)
+			if contained {
 				host_id = sh.id
+				it.sheet_rank = 0
+				it.overhang_warn = false
 				break
 			}
-		}
-		it.host_sheet_id = host_id
-		it.overhang_warn = false
-		if host_id != FLAT_ITEM_NONE {
-			if sidx := vector_space_find_by_id(vs, host_id); sidx >= 0 {
-				sh := &vs.items[sidx]
-				for c in flat_item_world_corners_mm(vs, &it) {
-					if !sheet_contains_point_mm(vs, sh, c, 1e-3) {
-						it.overhang_warn = true
-						break
-					}
+			if overlaps {
+				it.overhang_warn = true
+				if it.host_sheet_id == sh.id || (it.host_sheet_id == FLAT_ITEM_NONE && saved_rank == sh.sheet_rank + 1) {
+					host_id = sh.id
+					it.sheet_rank = sh.sheet_rank + 1
 				}
 			}
 		}
+		if it.host_sheet_id != host_id {
+			changed = true
+			if preview { vs.revision += 1 }
+		}
+		it.host_sheet_id = host_id
 	}
+	return changed
+}
 
+// Alignment preserves group membership and sheet ranks. Only host changes affect numbering.
+vector_commit_alignment :: proc(vs: ^Vector_Space_State) {
+	vs.revision += 1
+	if vector_update_hosts(vs, false) { vector_update_part_ids(vs) }
+}
+
+vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 	// 3. Part sheet_group_id + stable creation-order numbering per group
 	Group_Entry :: struct {
-		part_group_id: u32,
 		min_item_id:   u32,
 		group_str:     string,
+		first:         int,
 	}
-	groups := make([dynamic]Group_Entry, 0, 16, context.temp_allocator)
-	for it in vs.items {
+	groups := make([dynamic]Group_Entry, 0, len(vs.items), context.temp_allocator)
+	by_id := make(map[u32]int, len(vs.items), context.temp_allocator)
+	next := make([]int, len(vs.items), context.temp_allocator)
+	for &it, i in vs.items {
 		if it.kind != .Part || it.diff_kind == .Removed { continue }
-		found := -1
-		for g, gi in groups {
-			if g.part_group_id == it.part_group_id {
-				found = gi
-				break
-			}
+		gi, found := by_id[it.part_group_id]
+		if !found {
+			gi = len(groups)
+			by_id[it.part_group_id] = gi
+			append(&groups, Group_Entry{min_item_id = it.id, first = -1})
 		}
-		if found < 0 {
-			append(&groups, Group_Entry{part_group_id = it.part_group_id, min_item_id = it.id})
-		} else if it.id < groups[found].min_item_id {
-			groups[found].min_item_id = it.id
+		g := &groups[gi]
+		// Older projects could store a different hole assignment on each copy.
+		if g.first >= 0 && it.part_group_id != 0 {
+			it.proj_id = vs.items[g.first].proj_id
 		}
+		g.min_item_id = min(g.min_item_id, it.id)
+		next[i] = g.first
+		g.first = i
 	}
 
 	for &g in groups {
 		ranks: [MAX_SHEET_COUNT]bool
 		any_sheet := false
-		for it in vs.items {
-			if it.kind != .Part || it.diff_kind == .Removed || it.part_group_id != g.part_group_id {
-				continue
-			}
+		for i := g.first; i >= 0; i = next[i] {
+			it := &vs.items[i]
 			if it.host_sheet_id != FLAT_ITEM_NONE {
 				if sidx := vector_space_find_by_id(vs, it.host_sheet_id); sidx >= 0 {
 					r := vs.items[sidx].sheet_rank
@@ -1449,15 +1780,10 @@ vector_space_recompute_ids :: proc(vs: ^Vector_Space_State) {
 	}
 
 	// Sort groups by (group_str, min_item_id) so identical sheet groups get stable 1, 2, 3...
-	for i in 1 ..< len(groups) {
-		key := groups[i]
-		j := i - 1
-		for j >= 0 && (groups[j].group_str > key.group_str || (groups[j].group_str == key.group_str && groups[j].min_item_id > key.min_item_id)) {
-			groups[j + 1] = groups[j]
-			j -= 1
-		}
-		groups[j + 1] = key
-	}
+	slice.sort_by(groups[:], proc(a, b: Group_Entry) -> bool {
+		if a.group_str == b.group_str { return a.min_item_id < b.min_item_id }
+		return a.group_str < b.group_str
+	})
 
 	prev_group := ""
 	seq_num := 0
@@ -1469,10 +1795,8 @@ vector_space_recompute_ids :: proc(vs: ^Vector_Space_State) {
 			seq_num += 1
 		}
 		full_id := fmt.tprintf("%s%d", g.group_str, seq_num)
-		for &it in vs.items {
-			if it.kind == .Part && it.diff_kind != .Removed && it.part_group_id == g.part_group_id {
-				flat_item_set_computed_id(&it, full_id)
-			}
+		for i := g.first; i >= 0; i = next[i] {
+			flat_item_set_computed_id(&vs.items[i], full_id)
 		}
 	}
 
@@ -1586,6 +1910,9 @@ vector_space_init :: proc(vs: ^Vector_Space_State, allocator := context.allocato
 	vs^ = Vector_Space_State{
 		allocator     = allocator,
 		items         = make([dynamic]Flat_Item, 0, 32, allocator),
+		overlays      = make([dynamic]Flat_Item, 0, 0, allocator),
+		art           = make([dynamic]Overlay_Line, allocator),
+		fragments     = make([dynamic]Overlay_Line, allocator),
 		label_cache   = make([dynamic]Label_Cache_Entry, 0, 16, allocator),
 		selected_item = FLAT_ITEM_NONE,
 		hovered_item  = FLAT_ITEM_NONE,
@@ -1601,26 +1928,37 @@ vector_space_destroy :: proc(vs: ^Vector_Space_State) {
 		flat_item_destroy(&it, vs.allocator)
 	}
 	delete(vs.items)
+	delete(vs.overlays)
+	delete(vs.art)
+	delete(vs.fragments)
 	for &e in vs.label_cache {
 		proj_face_destroy(&e.proj, vs.allocator)
 	}
 	delete(vs.label_cache)
+	delete(vs.item_slots)
 	proj_pool_destroy(&vs.proj_pool)
 	str_pool_destroy(&vs.str_pool)
 	vs^ = Vector_Space_State{}
 }
 
-vector_space_clear :: proc(vs: ^Vector_Space_State) {
+vector_space_clear :: proc(vs: ^Vector_Space_State, keep_history_pools := false) {
+	vs.revision += 1
 	for &it in vs.items {
 		flat_item_destroy(&it, vs.allocator)
 	}
 	clear(&vs.items)
+	clear(&vs.overlays)
+	clear(&vs.art)
+	clear(&vs.fragments)
 	for &e in vs.label_cache {
 		proj_face_destroy(&e.proj, vs.allocator)
 	}
 	clear(&vs.label_cache)
-	proj_pool_clear(&vs.proj_pool)
-	str_pool_clear(&vs.str_pool)
+	vs.label_heads = {}
+	if !keep_history_pools {
+		proj_pool_clear(&vs.proj_pool)
+		str_pool_clear(&vs.str_pool)
+	}
 	vs.next_item_id = 0
 	vs.next_part_group_id = 0
 	vs.selected_item = FLAT_ITEM_NONE
@@ -1768,36 +2106,37 @@ vector_space_remove_item :: proc(vs: ^Vector_Space_State, item_id: u32) -> bool 
 }
 
 vector_space_delete_selected :: proc(vs: ^Vector_Space_State) -> int {
-	to_remove := make([]bool, len(vs.items), context.temp_allocator)
-	for it, i in vs.items {
-		if it.selected {
-			to_remove[i] = true
+	remove, any_sel := vector_space_collect_include_mask(vs)
+	if !any_sel { return 0 }
+
+	// Mark surviving group chains before moving any slots. A group survives
+	// only if it still contains a non-group descendant.
+	live := make([]bool, len(vs.items), context.temp_allocator)
+	for &it, i in vs.items {
+		if remove[i] || it.kind == .Group { continue }
+		parent := it.parent_id
+		for parent != FLAT_ITEM_NONE {
+			pi := vector_space_find_by_id(vs, parent)
+			if pi < 0 || live[pi] || vs.items[pi].kind != .Group { break }
+			live[pi] = true
+			parent = vs.items[pi].parent_id
 		}
 	}
-	// Cascade to any children whose ancestor is deleted
-	for it, i in vs.items {
-		if to_remove[i] { continue }
-		for p, pi in vs.items {
-			if to_remove[pi] && flat_item_is_descendant_of(vs, it.id, p.id) {
-				to_remove[i] = true
-				break
-			}
+
+	kept, deleted := 0, 0
+	for &it, i in vs.items {
+		if remove[i] || (it.kind == .Group && !live[i]) {
+			if remove[i] { deleted += 1 }
+			if vs.selected_item == it.id { vs.selected_item = FLAT_ITEM_NONE }
+			if vs.hovered_item == it.id { vs.hovered_item = FLAT_ITEM_NONE }
+			flat_item_destroy(&it, vs.allocator)
+			continue
 		}
+		if kept != i { vs.items[kept] = it }
+		kept += 1
 	}
-	deleted := 0
-	for i := len(vs.items) - 1; i >= 0; i -= 1 {
-		if !to_remove[i] { continue }
-		rid := vs.items[i].id
-		flat_item_destroy(&vs.items[i], vs.allocator)
-		ordered_remove(&vs.items, i)
-		if vs.selected_item == rid { vs.selected_item = FLAT_ITEM_NONE }
-		if vs.hovered_item == rid { vs.hovered_item = FLAT_ITEM_NONE }
-		deleted += 1
-	}
-	if deleted > 0 {
-		vector_space_prune_empty_groups(vs)
-		vector_space_recompute_ids(vs)
-	}
+	resize(&vs.items, kept)
+	vector_space_recompute_ids(vs)
 	return deleted
 }
 
@@ -1815,11 +2154,12 @@ vector_space_collect_include_mask :: proc(vs: ^Vector_Space_State, allocator := 
 	// Include attached parent_id children (e.g. Sheet's Label, Part's Label), but NOT unselected Parts on a Sheet
 	for it, i in vs.items {
 		if include[i] { continue }
-		for p, pi in vs.items {
-			if include[pi] && flat_item_is_descendant_of(vs, it.id, p.id) {
-				include[i] = true
-				break
-			}
+		parent := it.parent_id
+		for depth := 0; parent != FLAT_ITEM_NONE && depth < 16; depth += 1 {
+			pi := vector_space_find_by_id(vs, parent)
+			if pi < 0 { break }
+			if include[pi] { include[i] = true; break }
+			parent = vs.items[pi].parent_id
 		}
 	}
 	return include, true
@@ -1896,8 +2236,10 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 	}
 
 	// Pre-check available sheet ranks before mutating anything
+	clone_count := 0
 	sheet_clone_cnt := 0
 	for it, i in vs.items {
+		if include[i] { clone_count += 1 }
 		if include[i] && it.kind == .Sheet { sheet_clone_cnt += 1 }
 	}
 	free_ranks, has_ranks := vector_space_collect_free_sheet_ranks(vs, sheet_clone_cnt, context.temp_allocator)
@@ -1906,8 +2248,7 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 	}
 
 	// Save prior selection on original items and clear selection so only clones become selected
-	id_map_old := make([dynamic]u32, 0, n_orig, context.temp_allocator)
-	id_map_new := make([dynamic]u32, 0, n_orig, context.temp_allocator)
+	clone_index := make(map[u32]int, clone_count, context.temp_allocator)
 
 	for &it in vs.items {
 		it.prev_selected = it.selected
@@ -1924,14 +2265,13 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 	}
 
 	sheet_ri := 0
-	clones := make([dynamic]Flat_Item, 0, n_orig, context.temp_allocator)
+	clones := make([dynamic]Flat_Item, 0, clone_count, context.temp_allocator)
 	for i in 0 ..< n_orig {
 		if !include[i] { continue }
 		src := &vs.items[i]
 		vs.next_item_id += 1
 		nid := vs.next_item_id
-		append(&id_map_old, src.id)
-		append(&id_map_new, nid)
+		clone_index[src.id] = len(clones)
 
 		clone := flat_item_clone_for_vs(vs, src, nid, src.prev_selected, mark_ephemeral)
 		if clone.kind == .Sheet {
@@ -1948,21 +2288,12 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 	// Hosted parts store world coordinates, attached labels store local coordinates.
 	for &c in clones {
 		if c.kind == .Part && c.host_sheet_id != FLAT_ITEM_NONE {
-			for old, k in id_map_old {
-				if old != c.host_sheet_id { continue }
-				c.pos_mm += clones[k].pos_mm - vs.items[vector_space_find_by_id(vs, old)].pos_mm
+			if k, found := clone_index[c.host_sheet_id]; found {
+				c.pos_mm += clones[k].pos_mm - vs.items[vector_space_find_by_id(vs, c.host_sheet_id)].pos_mm
 				c.host_sheet_id = clones[k].id
-				break
 			}
 		}
-		if c.parent_id != FLAT_ITEM_NONE {
-			for k in 0 ..< len(id_map_old) {
-				if id_map_old[k] == c.parent_id {
-					c.parent_id = id_map_new[k]
-					break
-				}
-			}
-		}
+		if k, found := clone_index[c.parent_id]; found { c.parent_id = clones[k].id }
 	}
 
 	vs.selected_item = FLAT_ITEM_NONE
@@ -1994,13 +2325,16 @@ vector_space_collect_align_top_indices :: proc(vs: ^Vector_Space_State, allocato
 	for &it, i in vs.items {
 		if !it.selected { continue }
 		skip := false
-		if it.parent_id != FLAT_ITEM_NONE {
-			for &anc in vs.items {
-				if anc.selected && flat_item_is_descendant_of(vs, it.id, anc.id) {
-					skip = true
-					break
-				}
+		parent := it.parent_id
+		for _ in 0 ..< 8 {
+			if parent == FLAT_ITEM_NONE { break }
+			pidx := vector_space_find_by_id(vs, parent)
+			if pidx < 0 { break }
+			if vs.items[pidx].selected {
+				skip = true
+				break
 			}
+			parent = vs.items[pidx].parent_id
 		}
 		if !skip && it.kind == .Part && it.host_sheet_id != FLAT_ITEM_NONE {
 			if sidx := vector_space_find_by_id(vs, it.host_sheet_id); sidx >= 0 && vs.items[sidx].selected {
@@ -2014,8 +2348,9 @@ vector_space_collect_align_top_indices :: proc(vs: ^Vector_Space_State, allocato
 	return indices[:]
 }
 
-vector_space_align_target_info :: proc(vs: ^Vector_Space_State) -> (top_count: int, ref_bbox: BBox2_f64, ok: bool) {
-	top := vector_space_collect_align_top_indices(vs, context.temp_allocator)
+vector_space_align_target_info :: proc(vs: ^Vector_Space_State, indices: []int = nil) -> (top_count: int, ref_bbox: BBox2_f64, ok: bool) {
+	top := indices
+	if top == nil { top = vector_space_collect_align_top_indices(vs) }
 	top_count = len(top)
 	if top_count >= 2 {
 		init := false
@@ -2047,14 +2382,102 @@ vector_space_align_target_info :: proc(vs: ^Vector_Space_State) -> (top_count: i
 	return top_count, {}, false
 }
 
-vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode) -> (moved_count: int, ref_bbox: BBox2_f64, ok: bool) {
-	top := vector_space_collect_align_top_indices(vs, context.temp_allocator)
-	_, ref_bbox, ok = vector_space_align_target_info(vs)
-	if !ok { return 0, {}, false }
-	if mode == .None { return 0, ref_bbox, true }
-
+align_delta :: proc(mode: Align_Mode, ref_bbox, ib: BBox2_f64) -> Vec2_f64 {
 	ref_cx := (ref_bbox.min.x + ref_bbox.max.x) * 0.5
 	ref_cy := (ref_bbox.min.y + ref_bbox.max.y) * 0.5
+
+	delta := Vec2_f64{0, 0}
+	switch mode {
+	case .None:
+	case .Left:     delta.x = ref_bbox.min.x - ib.min.x
+	case .Right:    delta.x = ref_bbox.max.x - ib.max.x
+	case .Top:      delta.y = ref_bbox.min.y - ib.min.y
+	case .Bottom:   delta.y = ref_bbox.max.y - ib.max.y
+	case .Center_H: delta.y = ref_cy - (ib.min.y + ib.max.y) * 0.5
+	case .Center_V: delta.x = ref_cx - (ib.min.x + ib.max.x) * 0.5
+	}
+	return delta
+}
+
+Align_Parts_Job :: struct {
+	vs: ^Vector_Space_State,
+	top: []int,
+	mode: Align_Mode,
+	ref_bbox: BBox2_f64,
+	moved: [MAX_LANES]int,
+	bounds: [MAX_LANES]BBox2_f64,
+	use_preview_ref: bool,
+}
+
+align_parts_job :: proc(data: rawptr) {
+	job := cast(^Align_Parts_Job)data
+	lo, hi := lane_range(len(job.top))
+	if !job.use_preview_ref {
+		// Each lane owns at least one part and warms only its own bounds.
+		local: BBox2_f64
+		init := false
+		for idx in job.top[lo:hi] {
+			b, _ := flat_item_world_bbox_mm(job.vs, &job.vs.items[idx])
+			bbox2_expand_point(&local, b.min, &init)
+			bbox2_expand_point(&local, b.max, &init)
+		}
+		job.bounds[lane_idx()] = local
+		lane_sync()
+		if lane_idx() == 0 {
+			init = false
+			for b in job.bounds[:lane_count()] {
+				bbox2_expand_point(&job.ref_bbox, b.min, &init)
+				bbox2_expand_point(&job.ref_bbox, b.max, &init)
+			}
+		}
+		lane_sync()
+	}
+	if job.mode == .None { return }
+	count := 0
+	for idx in job.top[lo:hi] {
+		it := &job.vs.items[idx]
+		ib, _ := flat_item_world_bbox_mm(job.vs, it)
+		delta := align_delta(job.mode, job.ref_bbox, ib)
+		if math.abs(delta.x) <= 1e-9 && math.abs(delta.y) <= 1e-9 { continue }
+		it.pos_mm += delta
+		count += 1
+	}
+	job.moved[lane_idx()] = count
+}
+
+vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode, pool: ^Worker_Pool, preview_ref: ^BBox2_f64 = nil) -> (moved_count: int, ref_bbox: BBox2_f64, ok: bool) {
+	top := vector_space_collect_align_top_indices(vs, context.temp_allocator)
+	if len(top) >= 1024 {
+		independent := true
+		for idx in top {
+			it := &vs.items[idx]
+			if it.kind != .Part || it.parent_id != FLAT_ITEM_NONE {
+				independent = false
+				break
+			}
+		}
+		if independent {
+			job := Align_Parts_Job{vs = vs, top = top, mode = mode}
+			if preview_ref != nil {
+				job.use_preview_ref = true
+				job.ref_bbox = preview_ref^
+			}
+			if !worker_pool_dispatch_and_wait(pool, {kind = .Custom, proc_fn = align_parts_job, user_data = &job}) {
+				lane_run_inline(align_parts_job, &job)
+			}
+			for n in job.moved { moved_count += n }
+			if preview_ref == nil && moved_count > 0 { vector_commit_alignment(vs) }
+			return moved_count, job.ref_bbox, true
+		}
+	}
+
+	if preview_ref != nil {
+		ref_bbox, ok = preview_ref^, true
+	} else {
+		_, ref_bbox, ok = vector_space_align_target_info(vs, top)
+	}
+	if !ok { return 0, {}, false }
+	if mode == .None { return 0, ref_bbox, true }
 
 	apply_world_delta :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, delta: Vec2_f64) {
 		flat_item_bake_bottom_right_anchor(vs, it)
@@ -2069,16 +2492,7 @@ vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode) -
 	for idx in top {
 		ib, has_ib := flat_item_world_bbox_mm(vs, &vs.items[idx])
 		if !has_ib { continue }
-		delta := Vec2_f64{0, 0}
-		switch mode {
-		case .None:
-		case .Left:     delta.x = ref_bbox.min.x - ib.min.x
-		case .Right:    delta.x = ref_bbox.max.x - ib.max.x
-		case .Top:      delta.y = ref_bbox.min.y - ib.min.y
-		case .Bottom:   delta.y = ref_bbox.max.y - ib.max.y
-		case .Center_H: delta.y = ref_cy - (ib.min.y + ib.max.y) * 0.5
-		case .Center_V: delta.x = ref_cx - (ib.min.x + ib.max.x) * 0.5
-		}
+		delta := align_delta(mode, ref_bbox, ib)
 		if math.abs(delta.x) <= 1e-9 && math.abs(delta.y) <= 1e-9 { continue }
 
 		it := &vs.items[idx]
@@ -2114,7 +2528,7 @@ vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode) -
 		moved_count += 1
 	}
 
-	vector_space_recompute_ids(vs)
+	if preview_ref == nil { vector_commit_alignment(vs) }
 	return moved_count, ref_bbox, true
 }
 
@@ -2151,21 +2565,26 @@ vector_space_pattern_selected :: proc(
 		return 0, false
 	}
 
-	// Build parent-included flag per original item so children cloned alongside parents don't double-offset
-	parent_included := make([]bool, n_orig, context.temp_allocator)
-	for i in 0 ..< n_orig {
-		if !include[i] || vs.items[i].parent_id == FLAT_ITEM_NONE { continue }
-		if pidx := vector_space_find_by_id(vs, vs.items[i].parent_id); pidx >= 0 && include[pidx] {
-			parent_included[i] = true
-		}
+	// Each cell has identical clone order. Resolve parent slots once, including
+	// parents that appear after a child in the source array.
+	offsets := make([]int, n_orig, context.temp_allocator)
+	per_cell := 0
+	for yes, i in include {
+		if yes { per_cell += 1; offsets[i] = per_cell }
 	}
+	parents := make([]int, n_orig, context.temp_allocator)
+	for &it, i in vs.items {
+		if !include[i] { continue }
+		if p := vector_space_find_by_id(vs, it.parent_id); p >= 0 { parents[i] = offsets[p] }
+	}
+	reserve(&vs.items, n_orig + 1 + per_cell*(total_cells-1))
 
 	// Create empty structural .Group parent wrapping the original top-level items and all generated copies
 	top_reparent := make([]bool, n_orig, context.temp_allocator)
 	common_parent := FLAT_ITEM_NONE
 	common_parent_init := false
 	for i in 0 ..< n_orig {
-		if !include[i] || parent_included[i] { continue }
+		if !include[i] || parents[i] != 0 { continue }
 		if flat_item_geometric_parent_idx(vs, &vs.items[i]) >= 0 { continue }
 		top_reparent[i] = true
 		if !common_parent_init {
@@ -2202,63 +2621,33 @@ vector_space_pattern_selected :: proc(
 		it.ephemeral = false
 	}
 
-	id_map_old := make([dynamic]u32, 0, n_orig, context.temp_allocator)
-	id_map_new := make([dynamic]u32, 0, n_orig, context.temp_allocator)
-	cell_clones := make([dynamic]Flat_Item, 0, n_orig, context.temp_allocator)
 	sheet_ri := 0
-
 	for j in 0 ..< count_2 {
 		for i in 0 ..< count_1 {
 			if i == 0 && j == 0 { continue }
 			cell_off := step_1_mm * f64(i) + step_2_mm * f64(j)
-			clear(&id_map_old)
-			clear(&id_map_new)
-			clear(&cell_clones)
-
+			base := vs.next_item_id
 			for idx in 0 ..< n_orig {
 				if !include[idx] { continue }
 				src := &vs.items[idx]
 				vs.next_item_id += 1
-				nid := vs.next_item_id
-				append(&id_map_old, src.id)
-				append(&id_map_new, nid)
-
-				clone := flat_item_clone_for_vs(vs, src, nid, src.selected, false)
+				clone := flat_item_clone_for_vs(vs, src, vs.next_item_id, src.selected, false)
 				if clone.kind == .Sheet {
 					clone.sheet_rank = free_ranks[sheet_ri]
 					sheet_ri += 1
 				}
-				geom_pidx := flat_item_geometric_parent_idx(vs, src)
+				if parents[idx] != 0 { clone.parent_id = base + u32(parents[idx]) }
 				if top_reparent[idx] {
-					clone.parent_id = grp_id
 					clone.pos_mm += cell_off
-				} else if geom_pidx < 0 {
+				} else if p := flat_item_geometric_parent_idx(vs, src); p < 0 {
 					clone.pos_mm += cell_off
-				} else if !parent_included[idx] {
+				} else if parents[idx] == 0 {
 					flat_item_bake_bottom_right_anchor(vs, &clone)
-					_, p_rot := flat_item_world_pose(vs, &vs.items[geom_pidx])
+					_, p_rot := flat_item_world_pose(vs, &vs.items[p])
 					clone.pos_mm += rotate_vec2_cw_deg(cell_off, -p_rot)
 				}
-				append(&cell_clones, clone)
-			}
-
-			// Remap parent_id when the parent was cloned in this cell
-			for &c in cell_clones {
-				if c.parent_id != FLAT_ITEM_NONE {
-					for k in 0 ..< len(id_map_old) {
-						if id_map_old[k] == c.parent_id {
-							c.parent_id = id_map_new[k]
-							break
-						}
-					}
-				}
-			}
-
-			for c in cell_clones {
-				append(&vs.items, c)
-				if c.selected {
-					vs.selected_item = c.id
-				}
+				append(&vs.items, clone)
+				if clone.selected { vs.selected_item = clone.id }
 				created_count += 1
 			}
 		}
@@ -2566,22 +2955,30 @@ flat_apply_rotation_around_pivot :: proc(
 vector_space_selected_midpoint_mm :: proc(vs: ^Vector_Space_State) -> (mid: Vec2_f64, ok: bool) {
 	sel_count := 0
 	last_idx := -1
-	b: BBox2_f64
-	init := false
+	has_groups := false
 	for &it, idx in vs.items {
 		if !it.selected { continue }
 		sel_count += 1
 		last_idx = idx
-		if fb, has := flat_item_world_bbox_mm(vs, &it); has {
-			bbox2_expand_point(&b, fb.min, &init)
-			bbox2_expand_point(&b, fb.max, &init)
-		}
+		has_groups = has_groups || it.kind == .Group
 	}
 	if sel_count == 0 {
 		return {}, false
 	}
 	if sel_count == 1 {
 		return flat_item_world_center_mm(vs, &vs.items[last_idx]), true
+	}
+	// Visit each leaf once, even when both it and several ancestors are selected.
+	rotated := make(map[[2]u64]BBox2_f64, context.temp_allocator)
+	b: BBox2_f64
+	init := false
+	for &it in vs.items {
+		if it.kind == .Group { continue }
+		if !it.selected && !(has_groups && flat_item_has_selected_group_ancestor(vs, &it, 8)) { continue }
+		if fb, has := flat_item_world_bbox_mm(vs, &it, &rotated); has {
+			bbox2_expand_point(&b, fb.min, &init)
+			bbox2_expand_point(&b, fb.max, &init)
+		}
 	}
 	return Vec2_f64{(b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5}, init
 }
@@ -2727,6 +3124,14 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 	// 2. Parts (Black cut contours)
 	has_score := false
 	has_engrave := false
+	emit_art :: proc(sb: ^strings.Builder, vs: ^Vector_Space_State, it: ^Flat_Item, pos: Vec2_f64, rot: f64, pb, sheet_box: BBox2_f64, layer: Proj_Layer) {
+		for line in vs.fragments[it.art_first:it.art_first+it.art_count] {
+			if line.layer != layer { continue }
+			a := map_svg(pos,rot,pb,sheet_box,line.a)
+			b := map_svg(pos,rot,pb,sheet_box,line.b)
+			fmt.sbprintf(sb,"      <path data-overlay=\"%d\" fill=\"none\" d=\"M %.6f %.6f L %.6f %.6f\" />\n",line.id,a.x,a.y,b.x,b.y)
+		}
+	}
 	fmt.sbprint(&sb, "  <g id=\"parts\" fill=\"none\" stroke=\"#000000\" stroke-width=\"0.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
 	for &it in vs.items {
 		if it.kind != .Part || it.diff_kind == .Removed { continue }
@@ -2737,6 +3142,11 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 		slot := proj_pool_slot(pp, it.proj_id)
 		if slot >= 0 {
 			pb := pp.bboxes[slot]
+			emit_art(&sb,vs,&it,pos,rot,pb,sheet_box,.Cut)
+			for line in vs.fragments[it.art_first:it.art_first+it.art_count] {
+				if line.layer == .Score { has_score = true }
+				if line.layer == .Engrave { has_engrave = true }
+			}
 			ls := int(pp.loop_start[slot])
 			lc := int(pp.loop_count[slot])
 			for li in 0 ..< lc {
@@ -2745,7 +3155,11 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 				if layer == .Score { has_score = true; continue }
 				if layer == .Engrave { has_engrave = true; continue }
 				if lp.seg_count == 0 { continue }
-				fmt.sbprintf(&sb, "      <path data-loop=\"%s\" d=\"", lp.is_outer != 0 ? "outer" : "inner")
+				if lp.is_outer != 0 {
+					fmt.sbprint(&sb, "      <path data-loop=\"outer\" d=\"")
+				} else {
+					fmt.sbprintf(&sb, "      <path data-loop=\"inner\" data-layer=\"%s\" stroke=\"%s\" d=\"", lp.is_slot != 0 ? "SLOT" : "DECORATIVE", lp.is_slot != 0 ? "#FFD600" : "#FF8000")
+				}
 				append_pool_loop_svg_d(&sb, pp, lp, pos, rot, pb, sheet_box)
 				fmt.sbprint(&sb, "\" />\n")
 			}
@@ -2766,6 +3180,7 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 			pb := pp.bboxes[slot]
 			ls := int(pp.loop_start[slot])
 			lc := int(pp.loop_count[slot])
+			emit_art(&sb,vs,&it,pos,rot,pb,sheet_box,.Score)
 			for li in 0 ..< lc {
 				lp := pp.loops[ls + li]
 				if Proj_Layer(lp.layer) != .Score || lp.seg_count == 0 { continue }
@@ -2789,6 +3204,7 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 			pb := pp.bboxes[slot]
 			ls := int(pp.loop_start[slot])
 			lc := int(pp.loop_count[slot])
+			emit_art(&sb,vs,&it,pos,rot,pb,sheet_box,.Engrave)
 			emitted_groups := make([dynamic]u32, 0, 8, context.temp_allocator)
 			for li in 0 ..< lc {
 				lp := pp.loops[ls + li]
@@ -2911,14 +3327,23 @@ export_vector_space_dxf :: proc(vs: ^Vector_Space_State, allocator := context.te
 		pb := pp.bboxes[slot]
 		ls := int(pp.loop_start[slot])
 		lc := int(pp.loop_count[slot])
+		for line in vs.fragments[it.art_first:it.art_first+it.art_count] {
+			a := map_dxf(pos,rot,pb,sheet_box,line.a)
+			b := map_dxf(pos,rot,pb,sheet_box,line.b)
+			name := [Proj_Layer]string{.Cut="OUTER",.Score="SCORE",.Engrave="ENGRAVE"}
+			aci := [Proj_Layer]int{.Cut=7,.Score=3,.Engrave=6}
+			fmt.sbprintf(&sb,"0\nLINE\n8\n%s\n62\n%d\n10\n%.6f\n20\n%.6f\n30\n0.0\n11\n%.6f\n21\n%.6f\n31\n0.0\n",name[line.layer],aci[line.layer],a.x,a.y,b.x,b.y)
+		}
 		for li in 0 ..< lc {
 			lp := pp.loops[ls + li]
 			layer := "OUTER"
 			aci := 7
 			switch Proj_Layer(lp.layer) {
 			case .Cut:
-				layer = (lp.is_outer != 0) ? "OUTER" : "INNER"
-				aci = 7
+				if lp.is_outer == 0 {
+					layer = lp.is_slot != 0 ? "SLOT" : "DECORATIVE"
+					aci = lp.is_slot != 0 ? 2 : 30
+				}
 			case .Score:
 				layer = "SCORE"
 				aci = 3

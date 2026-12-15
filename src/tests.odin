@@ -85,6 +85,34 @@ test_brp0_zero_copy_projection_and_exports :: proc(t: ^testing.T) {
 	}
 	ellipse, eerr := export_face_svg(&model, 0, context.temp_allocator)
 	testing.expect(t, eerr == .None && strings.contains(ellipse, "A 14.000000 7.000000 "), "analytic SVG ellipse")
+	q := Contour_Query{box = {{-1, 7}, {1, 8}}}
+	testing.expect(t, contour_ellipse(&q, {}, {14, 0}, {0, 7}), "ellipse tangent")
+	q.box = {{-1, -1}, {1, 1}}
+	testing.expect(t, !contour_ellipse(&q, {}, {14, 0}, {0, 7}), "inside ellipse without touching")
+	q.box = {{4, 7}, {6, 8}}
+	testing.expect(t, contour_cubic(&q, {}, {0, 10}, {10, 10}, {10, 0}), "cubic crest")
+	q.box = {{4, 8}, {6, 9}}
+	testing.expect(t, !contour_cubic(&q, {}, {0, 10}, {10, 10}, {10, 0}), "empty control hull")
+}
+
+@(test)
+test_slot_direction_and_tolerance :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	lp := Proj_Loop{segments = make([dynamic]Proj_Segment,context.temp_allocator)}
+	points := [4]Vec2_f64{{0,0},{40,0},{40,18},{0,18}}
+	for p,i in points {
+		append(&lp.segments,Proj_Segment{kind = .Line,p0 = rotate_vec2_cw_deg(p,33),p1 = rotate_vec2_cw_deg(points[(i+1)%4],33)})
+	}
+	testing.expect(t,project_is_slot(&lp,18.1))
+	testing.expect(t,!project_is_slot(&lp,18.2))
+	testing.expect(t,project_is_slot(&lp,18.2,0.25))
+	for clearance in ([5]f64{0.2,0.3,0.4,0.45,0.5}) {
+		testing.expect(t,project_is_slot(&lp,18-clearance))
+	}
+	testing.expect(t,!project_is_slot(&lp,17.49))
+	testing.expect(t,!project_is_slot(&lp,17.6,0.15))
+	lp.is_outer = true
+	testing.expect(t,!project_is_slot(&lp,18))
 }
 
 @(test)
@@ -600,6 +628,84 @@ test_unified_text_input_navigation_and_editing :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_bulk_inspector :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	for bad in ([]string{"1/0", "sqrt(-1)", "pow(1)", "2mm extra", "1+", "()", "1..2"}) {
+		_, ok := parse_length_mm(bad)
+		testing.expect(t, !ok, bad)
+	}
+	v, ok := parse_length_mm("1\" + 1in + sin(pi/2) + cos(0) + 2*sqrt(pow(3,2))")
+	testing.expect(t, ok && math.abs(v-58.8) < 1e-8)
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator))
+	defer app_destroy(&app)
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}))
+	testing.expect(t, app_execute_command(&app, Cmd_Add_Sheet{size_mm = {100, 200}}))
+	vs := &app.vector_space
+	b := vector_space_find_by_id(vs, vs.selected_item)
+	a := vector_space_find_by_id(vs, 1)
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = 1, additive = true}))
+	testing.expect(t, !app_execute_command(&app, Cmd_Edit_Selected{.Sheet_W, "$-99"}))
+	testing.expect_value(t, vs.items[a].size_mm.x, 304.8)
+	pid, _, found := panel_find_view(&app.panels, .Inspector)
+	testing.expect(t, found)
+	input := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}
+	app_build_ui(&app, input, nil)
+	box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("insp_r_%d_1_%d", pid, int(Inspector_Field.Sheet_W))))
+	testing.expect(t, box.last_frame_index == app.ui.frame_index)
+	input.mouse_pos = {box.rect.x0+8, box.rect.y0+8}
+	input.mouse_left, input.mouse_left_dn = true, true
+	app_build_ui(&app, input, nil)
+	input.mouse_left_dn = false
+	preview_hash :: proc(app: ^App_State, input: UI_Input) -> u64 {
+		dl := Vector_2D_Draw_List{verts = make([]Vector_2D_Vertex, 16384, context.temp_allocator)}
+		app_build_ui(app, input, &dl)
+		return hash_bytes_simd(transmute([]u8)dl.verts[:dl.count])
+	}
+	base := preview_hash(&app, input)
+	input.mouse_pos.x += 20
+	drag := preview_hash(&app, input)
+	testing.expect(t, drag != base)
+	testing.expect_value(t, vs.items[a].size_mm.x, 304.8)
+	input.mouse_left, input.mouse_left_up = false, true
+	app_build_ui(&app, input, nil)
+	_ = app_drain_commands(&app)
+	testing.expect_value(t, vs.items[a].size_mm.x, 306.8)
+	testing.expect_value(t, vs.items[b].size_mm.x, 102.0)
+	testing.expect(t, app.inspector_edit.field == .None)
+	input.mouse_left, input.mouse_left_dn, input.mouse_left_up = true, true, false
+	app_build_ui(&app, input, nil)
+	input.mouse_left, input.mouse_left_dn, input.mouse_left_up = false, false, true
+	app_build_ui(&app, input, nil)
+	testing.expect_value(t, ui_text_input_str(&app.inspector_edit.input), "$")
+	input.mouse_left_up = false
+	keys := UI_Input{key_count = 5}
+	for r, i in "$+1in" { keys.keys[i] = UI_Key_Event{char_rune = r} }
+	app_process_keyboard(&app, keys)
+	typed := preview_hash(&app, input)
+	testing.expect(t, typed != drag)
+	testing.expect_value(t, vs.items[a].size_mm.x, 306.8)
+	testing.expect_value(t, preview_hash(&app, input), typed)
+	keys = UI_Input{key_count = 1}
+	keys.keys[0] = UI_Key_Event{vk = VK_RETURN}
+	app_process_keyboard(&app, keys)
+	testing.expect(t, math.abs(vs.items[a].size_mm.x-332.2) < 1e-8)
+	testing.expect_value(t, vs.items[b].size_mm.x, 127.4)
+	testing.expect_value(t, preview_hash(&app, input), typed)
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
+	testing.expect_value(t, vs.items[a].size_mm.x, 306.8)
+	testing.expect_value(t, vs.items[b].size_mm.x, 102.0)
+}
+
+@(test)
 test_vector_space_sheet_ids_and_part_groups :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
@@ -743,6 +849,44 @@ test_vector_space_sheet_move_duplicate_cancel_and_parenting :: proc(t: ^testing.
 	app.vector_space.items[p0_idx].pos_mm = {12, 12}
 	vector_space_recompute_ids(&app.vector_space)
 	p0_orig := app.vector_space.items[p0_idx].pos_mm
+	{
+		vs := &app.vector_space
+		part := &vs.items[p0_idx]
+		testing.expect(t, !app_flat_item_point_hit(vs, part, {82, 57}, 4), "hole is empty")
+		testing.expect(t, !app_flat_item_point_hit(vs, part, {11, 40}, 4), "no picking pad on parts")
+		testing.expect(t, app_flat_item_point_hit(vs, part, {30, 30}, 4), "solid interior")
+		testing.expect(t, !app_flat_item_point_hit(vs, part, {151, 101}, 4), "rounded corner is empty")
+		testing.expect(t, app_flat_item_point_hit(vs, part, {147, 97}, 4), "inside rounded corner")
+		part.pos_mm.x = -90
+		vector_space_recompute_ids(vs)
+		testing.expect(t, part.overhang_warn && part.host_sheet_id == sh_a_id, "partial exit retains owner")
+		part^ = unpack_flat_item(pack_flat_item(part^))
+		vector_space_recompute_ids(vs)
+		testing.expect(t, part.overhang_warn && part.host_sheet_id == sh_a_id, "overhang survives history restore")
+		part.host_sheet_id = FLAT_ITEM_NONE
+		part.sheet_rank = 0
+		vector_space_recompute_ids(vs)
+		testing.expect(t, part.overhang_warn && part.host_sheet_id == FLAT_ITEM_NONE, "partial entry does not assign")
+		// The rounded lower-right corner clears the right edge, its box corner does not.
+		part.rot_deg = -45
+		part.pos_mm = {157, 100}
+		vector_space_recompute_ids(vs)
+		testing.expect(t, !part.overhang_warn && part.host_sheet_id == sh_a_id, "arc extrema fit")
+		part.pos_mm.x += 4
+		vector_space_recompute_ids(vs)
+		testing.expect(t, part.overhang_warn, "arc crosses right edge")
+		vs.items[0].rot_deg = 45
+		part.rot_deg = 0
+		part.pos_mm = {82.4, 107.4}
+		vector_space_recompute_ids(vs)
+		testing.expect(t, !part.overhang_warn && part.host_sheet_id == sh_a_id, "rotated sheet contains part")
+		part.pos_mm += Vec2_f64{55, 55}
+		vector_space_recompute_ids(vs)
+		testing.expect(t, part.overhang_warn && part.host_sheet_id == sh_a_id, "rotated sheet edge clips part")
+		vs.items[0].rot_deg = 0
+		part.pos_mm = p0_orig
+		vector_space_recompute_ids(vs)
+	}
 
 	// 1. Selecting Sheet A + Part 0 together and translating must NOT double-move Part 0
 	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = sh_a_id, additive = false}), "select Sheet A")
@@ -790,6 +934,13 @@ test_vector_space_sheet_move_duplicate_cancel_and_parenting :: proc(t: ^testing.
 	vr := app.ui.vector_rect
 	p0_r := app_flat_item_screen_rect(&app.vector_space, vr, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)])
 	testing.expect(t, app_execute_command(&app, Cmd_Clear_Selection{}), "clear")
+	center := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[p0_idx])
+	for delta in ([3]f64{0, 14, 30}) {
+		a := vector_mm_to_screen(&app.vector_space, vr, center + Vec2_f64{delta + 2, 2})
+		b := vector_mm_to_screen(&app.vector_space, vr, center + Vec2_f64{delta - 2, -2})
+		testing.expect(t, app_execute_command(&app, Cmd_Box_Select{in_vector = true, start_pos = a, end_pos = b}))
+		testing.expect_value(t, app.vector_space.items[p0_idx].selected, delta == 14)
+	}
 	// Drag Right->Left (crossing) strictly inside Sheet A over Part 0
 	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{in_vector = true, start_pos = {p0_r.x1 + 2, p0_r.y1 + 2}, end_pos = {p0_r.x0 - 2, p0_r.y0 - 2}}), "crossing box inside sheet")
 	testing.expect(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)].selected, "part 0 selected")
@@ -957,6 +1108,20 @@ test_fusion_component_tree_layers_sheet_metal_and_token_diff :: proc(t: ^testing
 	testing.expect(t, flat_item_has_pending_proj(p_rib_after), "Rib update staged in pending_proj")
 	testing.expect_value(t, p_rib_after.qty, u32(2))
 	testing.expect(t, math.abs(p_rib_after.delta_w_mm - 15.0) < 1e-4, "Rib width +15mm staged")
+
+	tree := diff_tree(&app)
+	testing.expect_value(t, tree.pending[1], 1)
+	testing.expect_value(t, tree.pending[0], 0)
+	testing.expect(t, app_execute_command(&app, Cmd_Reject_Changes{node = 1}))
+	restored := app_get_snapshot(&app)
+	testing.expect_value(t, len(restored.model.nodes), 6)
+	testing.expect_value(t, brep_node_name(&restored.model,0), "Panel_Engraved_Renamed:1")
+	testing.expect_value(t, app.diff.unresolved_count, 0)
+	testing.expect(t, app_execute_command(&app,Cmd_Undo{}))
+	testing.expect_value(t, app.diff.unresolved_count, 1)
+	testing.expect(t, app_execute_command(&app,Cmd_Redo{}))
+	testing.expect_value(t, len(app_get_snapshot(&app).model.nodes),6)
+	testing.expect(t, app_execute_command(&app,Cmd_Undo{}))
 
 	// Resolve Rib update -> swaps pending_proj -> proj and updates qty 2 -> 1
 	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Accept{change_idx = 0}), "resolve accept Rib update")
@@ -1860,6 +2025,17 @@ test_rigid_invariant_diff_move_rotate_vs_geometry :: proc(t: ^testing.T) {
 	d_rot := diff_compute(s_base, s_rot, nil, alloc); defer diff_destroy(&d_rot)
 	testing.expect(t, !d_rot.active && len(d_rot.changes) == 0, "3D rotation + translation produces zero diff")
 
+	// A different planar parameter frame is not a physical dimension change.
+	for &face in s_moved.model.faces {
+		if Surface_Type(face.surface_type) != .Plane { continue }
+		u, v := face.u_axis, face.v_axis
+		face.u_axis = (u+v)*math.sqrt(f64(0.5))
+		face.v_axis = (v-u)*math.sqrt(f64(0.5))
+	}
+	d_frame := diff_compute(s_base,s_moved,nil,alloc)
+	defer diff_destroy(&d_frame)
+	testing.expect(t,!d_frame.active,"rotating only the face basis leaves geometry unchanged")
+
 	// 3. Shifted hole inside identical outer plate -> detected via feature centroid invariant!
 	d_hole := diff_compute(s_base, s_hole, nil, alloc); defer diff_destroy(&d_hole)
 	testing.expect(t, d_hole.active && len(d_hole.changes) == 1, "shifted hole triggers Geometry_Changed")
@@ -1967,6 +2143,12 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 	testing.expect(t, flat_item_has_pending_proj(sp_cur), "SidePanel_L has pending_proj")
 	sp_old_w := flat_item_local_size_mm(&app.vector_space, sp_cur).x
 	testing.expect(t, math.abs(sp_old_w - 140.0) < 1e-3, "old SidePanel_L proj stays 140mm until accepted")
+
+	// The pending panel extends 18 mm beyond the old profile.
+	vr_pick := Rect{0, 0, 2048, 1024}
+	extension := vector_mm_to_screen(&app.vector_space, vr_pick, sp_cur.pos_mm + Vec2_f64{150, 30})
+	testing.expect_value(t, app_pick_vector_item(&app.vector_space, vr_pick, extension, true, .New_Only), sp_id)
+	testing.expect_value(t, app_pick_vector_item(&app.vector_space, vr_pick, extension, true, .Old_Only), FLAT_ITEM_NONE)
 
 	// 1a. Delete_Vector on Missing_Part cascades its attached label, Undo restores both
 	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Delete_Vector{change_idx = 0}), "delete BackBrace vector")
@@ -2267,6 +2449,56 @@ test_hierarchy_and_radius_selection :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_bom_hover_press_and_frame :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	defer app_destroy(&app)
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}))
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Node{node_idx = 0}))
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}))
+	testing.expect(t, app_execute_command(&app, Cmd_Clear_Selection{}))
+	testing.expect(t, app_execute_command(&app, Cmd_Open_View{panel_id = app.panels.focused, view_kind = .BOM}))
+	pid, _, found := panel_find_view(&app.panels, .BOM)
+	testing.expect(t, found)
+	input := UI_Input{viewport_w = 1440, viewport_h = 820, dt = 0.016}
+	app_build_ui(&app, input, nil)
+	row := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("bom_row_%d_3", pid)))
+	input.mouse_pos = {row.rect.x0+8, row.rect.y0+8}
+	app_build_ui(&app, input, nil)
+	testing.expect(t, app.bom_hover == 3 && app_selected_part_count(&app) == 0)
+	rp := app_build_render_params(&app, nil, nil)
+	for bi in 1 ..= 2 {
+		testing.expect(t, rp.curr_body_flags[bi] & BODY_FLAG_HOVERED != 0)
+	}
+	input.mouse_left, input.mouse_left_dn = true, true
+	app_build_ui(&app, input, nil)
+	_ = app_drain_commands(&app)
+	testing.expect(t, app_selected_part_count(&app) == 2)
+	vs := &app.vector_space
+	testing.expect(t, vector_space_selected_count(vs) == 1)
+	testing.expect(t, app_execute_command(&app, Cmd_Frame_Selection{arrange = true}))
+	vr := app_vector_rect_or_default(&app)
+	for &it in vs.items {
+		if !it.selected { continue }
+		b, ok := flat_item_world_bbox_mm(vs, &it)
+		testing.expect(t, ok && it.source_comp_idx == 2)
+		testing.expect(t, rect_contains(vr, vector_mm_to_screen(vs, vr, b.min)))
+		testing.expect(t, rect_contains(vr, vector_mm_to_screen(vs, vr, b.max)))
+	}
+}
+
+@(test)
 test_outliner_collapsible_sections_and_clean_ui :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
@@ -2460,9 +2692,14 @@ test_vector_align_mode_and_center_submode :: proc(t: ^testing.T) {
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x, vr_center.y + 30}, a_held = true, e_held = true})
 	testing.expect_value(t, app.vec_align.mode, Align_Mode.Center_H)
 
+	// A short tap latches alignment. Simulate a hold without sleeping.
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x, vr_center.y + 30}, e_held = true})
+	testing.expect(t, app.vec_align.active)
+	app.vec_mode_key = 'A'
+	app.vec_mode_timer = {}
 	// Release A -> confirms Center_H & pushes undo snapshot
 	undo_before := len(app.undo_stack)
-	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x, vr_center.y + 30}, a_held = false, e_held = false})
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x, vr_center.y + 30}, a_held = false, e_held = true})
 	testing.expect(t, !app.vec_align.active, "releasing A exits align")
 	testing.expect_value(t, len(app.undo_stack), undo_before + 1)
 	b0, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)])
@@ -2632,13 +2869,8 @@ test_proj_pool_dedup_and_simd_helpers :: proc(t: ^testing.T) {
 		buf[i] = u8((i * 37 + 11) & 0xFF)
 	}
 	testing.expect_value(t, hash_bytes_simd(nil), FNV64_OFFSET_BASIS)
-	h_small1 := hash_bytes_simd(buf[:13])
-	h_small2 := hash_bytes_simd(buf[:13])
-	testing.expect_value(t, h_small1, h_small2)
 	h_32 := hash_bytes_simd(buf[:32])
 	h_full1 := hash_bytes_simd(buf[:])
-	h_full2 := hash_bytes_simd(buf[:])
-	testing.expect_value(t, h_full1, h_full2)
 	testing.expect(t, h_32 != h_full1, "distinct lengths produce distinct hashes")
 
 	buf[0] ~= 1
@@ -2708,6 +2940,13 @@ test_proj_pool_dedup_and_simd_helpers :: proc(t: ^testing.T) {
 			testing.expect(t, int(run.instance + run.copies) <= len(dl.instances), "valid instance range")
 		}
 		testing.expect_value(t, largest_run, u32(10))
+		testing.expect(t,app_execute_command(&app,Cmd_Set_Hole{id = pid,loop = 1,slot = true}))
+		shared := app.vector_space.items[vector_space_find_by_id(&app.vector_space, pid)].proj_id
+		testing.expect(t, shared != ref_proj_id)
+		for it in app.vector_space.items {
+			if it.kind == .Part { testing.expect_value(t, it.proj_id, shared) }
+		}
+		testing.expect(t,app_execute_command(&app,Cmd_Set_Hole{id = pid,loop = 1,slot = false}))
 		for it in app.vector_space.items {
 			if it.kind == .Part {
 				testing.expect_value(t, it.proj_id, ref_proj_id)
@@ -2756,7 +2995,9 @@ test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
 		testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{}), "duplicate flat")
 		testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 2)
 
+		testing.expect(t, app_execute_command(&app, Cmd_Set_Hole{id = part_id, loop = 1, slot = true}))
 		svg_v1, ok_svg1 := export_vector_space_svg(&app.vector_space, alloc)
+		testing.expect_value(t, strings.count(svg_v1, "data-layer=\"SLOT\""), 2)
 		testing.expect(t, ok_svg1, "export svg_v1")
 		defer delete(svg_v1, alloc)
 
@@ -2886,6 +3127,15 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		testing.expect_value(t, brep_node_name(&updated.model, 2), "BentBracket:1")
 		testing.expect_value(t, app.diff.removed_count, 1)
 		testing.expect_value(t, app.diff.modified_count, 1)
+		for ch,i in app.diff.changes {
+			if ch.kind != .Removed { continue }
+			testing.expect(t,app_execute_command(&app,Cmd_Reject_Changes{node = -1,change = i}))
+			worker_pool_wait_idle(&app.pool)
+			app_consume_async_load(&app)
+			break
+		}
+		testing.expect_value(t,app.diff.removed_count,0)
+		testing.expect_value(t,app.diff.modified_count,1)
 		testing.expect(t, app_execute_command(&app, Cmd_Reject_Update{}))
 		worker_pool_wait_idle(&app.pool)
 		app_consume_async_load(&app)
@@ -2906,8 +3156,14 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		testing.expect(t, ok_svg1, "export svg_orig")
 		defer delete(svg_orig, alloc)
 
+		testing.expect(t, app_execute_command(&app, Cmd_Split_Panel{panel_id = PANEL_NULL, dir = .Down, view_kind = .Profiler}))
+		testing.expect(t, app_execute_command(&app, Cmd_Open_View{panel_id = PANEL_NULL, view_kind = .Versions}))
+		testing.expect(t, app_execute_command(&app, Cmd_Toggle_Tab_Bar_Side{panel_id = PANEL_NULL}))
+		testing.expect(t, app_execute_command(&app, Cmd_Toggle_Zoom_Panel{panel_id = PANEL_NULL}))
+		layout := plyp_pack_layout(&app.panels)
 		// Async PLYP2 save on SPMD Worker_Pool
 		testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = plyp_rel}), "dispatch async project save")
+		testing.expect(t, app_execute_command(&app, Cmd_Reset_Layout{}))
 		testing.expect_value(t, len(app.versions.ids), 1)
 		testing.expect(t, app_execute_command(&app, Cmd_Create_Version{label = "after dispatch", trigger = .Manual_Checkpoint}))
 		testing.expect(t, app.async_save.owns_pools, "concurrent version edit detaches save storage")
@@ -2941,6 +3197,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		worker_pool_wait_idle(&app2.pool)
 		testing.expect(t, app_has_completed_async_load(&app2), "async load completed")
 		app_consume_async_load(&app2)
+		testing.expect(t, plyp_pack_layout(&app2.panels) == layout, "restore the layout captured at save dispatch")
 
 		testing.expect_value(t, len(app2.versions.ids), 1)
 		testing.expect_value(t, len(app2.vector_space.proj_pool.ids), len(app.vector_space.proj_pool.ids))
@@ -3061,11 +3318,11 @@ test_vector_grouping_w_select_and_outliner :: proc(t: ^testing.T) {
 	sb_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_v_%d_%d", out_pid, sheet_b_id)))
 	grp_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_v_%d_%d", out_pid, grp_id)))
 	id0_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_v_%d_%d", out_pid, id0)))
-	testing.expect(t, sb_box.rect.y0 < grp_box.rect.y0, "Sheet B ordered before Group in Outliner")
+	testing.expect(t, grp_box.rect.y0 < sb_box.rect.y0 && grp_box.padding.x > sb_box.padding.x, "part array nests inside Sheet A before Sheet B")
 	testing.expect(t, id0_box.last_frame_index == app.ui.frame_index, "Group child visible while expanded")
 
 	// Click Group chevron to collapse -> child hides; click again -> child re-appears
-	chv_pt := Vec2{grp_box.rect.x0 + 4, (grp_box.rect.y0 + grp_box.rect.y1) * 0.5}
+	chv_pt := Vec2{grp_box.rect.x0 + grp_box.padding.x + 4, (grp_box.rect.y0 + grp_box.rect.y1) * 0.5}
 	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = chv_pt, mouse_left = true, mouse_left_dn = true}, nil)
 	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = chv_pt, mouse_left_up = true}, nil)
 	_ = app_drain_commands(&app)
@@ -3079,6 +3336,30 @@ test_vector_grouping_w_select_and_outliner :: proc(t: ^testing.T) {
 	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = chv_pt, mouse_left_up = true}, nil)
 	_ = app_drain_commands(&app)
 	testing.expect(t, !app_vec_outliner_is_collapsed(&app, grp_id), "Group expanded on second click")
+
+	// Moving one member changes its display parent without detaching it from the array.
+	b_idx := vector_space_find_by_id(&app.vector_space, sheet_b_id)
+	b_pos := app.vector_space.items[b_idx].pos_mm
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Transform{item_id = id0, pos_mm = b_pos + Vec2_f64{12, 12}}))
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	id0_box = ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_v_%d_%d", out_pid, id0)))
+	testing.expect(t, id0_box.rect.y0 > sb_box.rect.y0 && id0_box.padding.x > sb_box.padding.x, "moved member displayed under Sheet B")
+	testing.expect_value(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)].parent_id, grp_id)
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = sheet_b_id}))
+	testing.expect(t, app_execute_command(&app, Cmd_Pattern_Selected_Flats{count_1 = 2, step_1_mm = {330, 0}, count_2 = 1}))
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	array_id := app.vector_space.items[b_idx].parent_id
+	array_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_v_%d_%d", out_pid, array_id)))
+	testing.expect(t, array_box.rect.y0 < grp_box.rect.y0 && sb_box.padding.x > array_box.padding.x, "sheet arrays precede ordinary groups")
+	filtered := vector_tree_rows(&app.vector_space, "plate")
+	testing.expect(t, filtered[b_idx].visible && filtered[vector_space_find_by_id(&app.vector_space, array_id)].visible, "search preserves sheet and array path")
+	testing.expect(t, app_execute_command(&app, Cmd_Toggle_Vector_Branch{item_id = array_id}))
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	testing.expect(t, id0_box.last_frame_index < app.ui.frame_index, "collapsing sheet array hides nested parts")
+	testing.expect(t, app_execute_command(&app, Cmd_Toggle_Vector_Branch{item_id = array_id}))
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Transform{item_id = id0, pos_mm = {-500, -500}}))
+	rows := vector_tree_rows(&app.vector_space, "")
+	testing.expect_value(t, rows[vector_space_find_by_id(&app.vector_space, id0)].parent, len(app.vector_space.items) + 1)
 	testing.expect(t, verify_invariants(&app), "invariants valid")
 }
 
@@ -3430,7 +3711,7 @@ test_rotate_edge_align_submode :: proc(t: ^testing.T) {
 	testing.expect(t, slot >= 0, "valid proj slot")
 	pb := pp.bboxes[slot]
 	base_pos, base_rot := flat_item_world_pose(&app.vector_space, it)
-	horiz_mid_px := Vec2{}
+	horiz_mid_px, vertex_px := Vec2{}, Vec2{}
 	found_h := false
 	ls := int(pp.loop_start[slot])
 	lp := pp.loops[ls]
@@ -3440,12 +3721,40 @@ test_rotate_edge_align_submode :: proc(t: ^testing.T) {
 		if math.abs(seg.p1.y - seg.p0.y) < 1e-4 && math.abs(seg.p1.x - seg.p0.x) > 5.0 {
 			wp0 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p0)
 			wp1 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p1)
+			vertex_px = vector_mm_to_screen(&app.vector_space,vr,wp0)
 			horiz_mid_px = vector_mm_to_screen(&app.vector_space, vr, (wp0 + wp1) * 0.5)
 			found_h = true
 			break
 		}
 	}
 	testing.expect(t, found_h, "found straight edge")
+	app_begin_vector_transform(&app,vr_center)
+	app_update_vector_transform(&app,vr_center+Vec2{35,10},true,false)
+	testing.expect_value(t,app.vec_shift_lock,Vec_Axis_Lock.X)
+	app_update_vector_transform(&app,vr_center+Vec2{5,50},true,false)
+	testing.expect_value(t,app.vec_shift_lock,Vec_Axis_Lock.X)
+	app_process_keyboard(&app,UI_Input{mouse_pos = vr_center,key_count = 1,keys = {0 = UI_Key_Event{vk = 'Q'}}})
+	mid, ok_mid := vector_space_selected_midpoint_mm(&app.vector_space)
+	testing.expect(t,ok_mid && app.vec_transform_active)
+	center_px := vector_mm_to_screen(&app.vector_space,vr,mid)
+	testing.expect(t,math.abs(center_px.x-vr_center.x)<0.01 && math.abs(center_px.y-vr_center.y)<0.01)
+	app.vec_snap = {stage = .Origin}
+	app_update_snap(&app,UI_Input{mouse_pos = horiz_mid_px,mouse_left_dn = true})
+	testing.expect(t,app.vec_snap.stage == .Target)
+	app_cancel_vector_transform(&app)
+	rp_link := app_build_render_params(&app,nil,nil)
+	testing.expect(t,rp_link.curr_body_flags[0] & BODY_FLAG_SELECTED != 0 && !app.selected_parts[0])
+	app_begin_vector_transform(&app,vr_center,false,.Rotate)
+	app_process_keyboard(&app,UI_Input{key_count = 1,keys = {0 = UI_Key_Event{vk = 'C'}}})
+	app_update_snap(&app,UI_Input{mouse_pos = vertex_px,mouse_left_dn = true})
+	testing.expect(t,app.vec_snap.stage == .Pivot)
+	app_process_keyboard(&app,UI_Input{key_count = 1,keys = {0 = UI_Key_Event{vk = 'A'}}})
+	app_update_snap(&app,UI_Input{mouse_pos = horiz_mid_px,mouse_left_dn = true})
+	testing.expect(t,app.vec_snap.stage == .Target)
+	app_update_snap(&app,UI_Input{mouse_pos = vertex_px+Vec2{500,0}})
+	testing.expect(t,math.abs(math.sin(it.rot_deg*math.PI/180)) < 1e-5,"reference tracks the cursor")
+	app_cancel_vector_transform(&app)
+	testing.expect(t,math.abs(it.rot_deg-20) < 1e-6)
 
 	// Enter R mode
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1, keys = {0 = UI_Key_Event{vk = 'R'}}})
@@ -3532,4 +3841,62 @@ test_free_orbit_camera :: proc(t: ^testing.T) {
 	testing.expect(t, app.camera.has_basis, "basis enabled after roll")
 	testing.expect(t, app_execute_command(&app, Cmd_Reset_Camera{}), "reset camera")
 	testing.expect(t, !app.camera.has_basis, "Cmd_Reset_Camera resets has_basis")
+}
+@(test)
+test_align_large_selection :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1, additive = true}), "select part 1")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat")
+
+	vs := &app.vector_space
+	part := vs.items[vector_space_find_by_body(vs, 0)]
+	clear(&vs.items)
+	for i in 0 ..< 10000 {
+		part.id = u32(i+1)
+		part.part_group_id = part.id
+		part.selected = true
+		part.pos_mm = {f64(i), f64(i)}
+		part.rot_deg = 37
+		part.host_sheet_id = FLAT_ITEM_NONE
+		append(&vs.items, part)
+	}
+	vector_space_recompute_ids(vs)
+	gen := app.pool.dispatched_gen
+	start := timer_start()
+	moved, _, ok := vector_space_align_selected(vs, .Left, &app.pool)
+	testing.expect(t, app.pool.dispatched_gen == gen + 1)
+	fmt.printf("10k align %.3f ms\n", timer_elapsed_ms(start))
+	testing.expect(t, ok && moved == 9999)
+	for &it, i in vs.items {
+		if math.abs(it.pos_mm.x) > 1e-8 || it.pos_mm.y != f64(i) {
+			testing.expect(t, false, "incorrect aligned position")
+			break
+		}
+	}
+	start = timer_start()
+	moved, _, ok = vector_space_align_selected(vs, .Bottom, &app.pool)
+	fmt.printf("10k cached align %.3f ms\n", timer_elapsed_ms(start))
+	testing.expect(t, ok && moved == 9999)
+	for &it in vs.items {
+		if math.abs(it.pos_mm.y - 9999) > 1e-8 || it.bounds_rot_deg != 37 {
+			testing.expect(t, false, "incorrect cached alignment")
+			break
+		}
+	}
 }

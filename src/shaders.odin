@@ -58,6 +58,12 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 	UI_Quad_GPU q = g_quads[iid];
 	float2 t = CORNERS[vid];
 	float2 px = lerp(q.rect.xy, q.rect.zw, t);
+	if ((q.flags_border & 64u) != 0u) {
+		// Cubic endpoints and controls. Bound the preview by their convex hull.
+		float2 lo = min(min(q.rect.xy, q.rect.zw), min(q.uv_rect.xy, q.uv_rect.zw));
+		float2 hi = max(max(q.rect.xy, q.rect.zw), max(q.uv_rect.xy, q.uv_rect.zw));
+		px = lerp(lo - 2, hi + 2, t);
+	}
 
 	float2 ndc;
 	ndc.x = (px.x / max(viewport_size.x, 1.0)) * 2.0 - 1.0;
@@ -223,6 +229,28 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 			discard;
 		}
 		return col;
+	}
+
+	if ((i.flags & 112u) != 0u) {
+		float d = 1e6;
+		if ((i.flags & 16u) != 0u) {
+			d = sd_seg(i.px_pos, i.uv_rect.xy, i.uv_rect.zw);
+		} else if ((i.flags & 32u) != 0u) {
+			float2 v = i.px_pos - i.uv_rect.xy;
+			d = abs(length(v) - i.corner_radius);
+			if (d > 1.3) discard;
+			float angle = atan2(v.y, v.x) - i.uv_rect.z;
+			if (frac(angle / 6.28318531) * 6.28318531 > i.uv_rect.w) discard;
+		} else {
+			float2 prev = i.rect.xy;
+			[loop] for (int k = 1; k <= 24; ++k) {
+				float t = k / 24.0, s = 1.0 - t;
+				float2 p = s*s*s*i.rect.xy + 3*s*t*(s*i.uv_rect.xy + t*i.uv_rect.zw) + t*t*t*i.rect.zw;
+				d = min(d, sd_seg(i.px_pos, prev, p));
+				prev = p;
+			}
+		}
+		return float4(i.color.rgb, i.color.a * saturate(1.25 - d));
 	}
 
 	if ((i.flags & 4u) != 0u) {
@@ -539,6 +567,10 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 `
 
 SSAO_SHADER_HLSL :: `
+float4 clear_vector() : SV_TARGET {
+	return float4(0.035, 0.035, 0.040, 1.0);
+}
+
 cbuffer SSAO_Globals : register(b0) {
 	float4 vp_rect;      // x0, y0, w, h
 	float  z_near;
@@ -686,7 +718,13 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 VECTOR_2D_SHADER_HLSL :: `
 cbuffer UI_Globals : register(b0) {
 	float2 viewport_size;
-	float2 _pad;
+	float2 pan;
+	float2 pivot;
+	float2 delta;
+	float2 rotation;
+	float2 spacing;
+	uint hover;
+	float zoom_delta;
 };
 
 struct VS_In {
@@ -695,6 +733,7 @@ struct VS_In {
 	float  dash_dist : TEXCOORD0;
 	uint   dash_mode : TEXCOORD1;
 	float4 transform : TEXCOORD2;
+	uint2 info : TEXCOORD3;
 };
 
 struct VS_Out {
@@ -717,15 +756,50 @@ float4 unpack_rgba8(uint c) {
 VS_Out vs_main(VS_In i) {
 	VS_Out o;
 	float2 ndc;
-	float2 p = i.pos * i.transform.z + float2(-i.pos.y, i.pos.x) * i.transform.w + i.transform.xy;
+	float2 local = i.pos * i.transform.z + float2(-i.pos.y, i.pos.x) * i.transform.w;
+	float2 center = i.transform.xy;
+	if (i.info.x & 1u) {
+		local *= 1.0 + zoom_delta;
+		center = center * (1.0 + zoom_delta) + pan;
+	}
+	if (i.info.x & 2u) {
+		float2 d = center - pivot;
+		center = pivot + d * rotation.x + float2(-d.y,d.x) * rotation.y + d * spacing + delta;
+		local = local * rotation.x + float2(-local.y,local.x) * rotation.y;
+	}
+	// Array cell coordinates share the transform constants with G/R/S.
+	if (i.info.x & 4u) {
+		center += float((i.info.x >> 8u) & 255u) * pivot + float(i.info.x >> 16u) * delta;
+	}
+	float2 p = local + center;
 	ndc.x = (p.x / max(viewport_size.x, 1.0)) * 2.0 - 1.0;
 	ndc.y = 1.0 - (p.y / max(viewport_size.y, 1.0)) * 2.0;
 	o.pos = float4(ndc, 0.0, 1.0);
 	o.px_pos = p;
-	o.color = unpack_rgba8(i.color);
+	o.color = (i.info.y != 0 && i.info.y == hover) ? float4(248,248,252,255)/255.0 : unpack_rgba8(i.color);
 	o.dash_dist = i.dash_dist;
 	o.dash_mode = i.dash_mode;
 	return o;
+}
+
+// A batch preserves painter order. Each instance covers a block of line pairs
+// from the same packed 20-byte vertex stream used by the ordinary path.
+Buffer<uint> line_words : register(t0);
+VS_Out vs_batch(float4 pose : TEXCOORD2, uint2 info : TEXCOORD3, uint2 span : TEXCOORD4, uint vertex : SV_VertexID) {
+	if (vertex >= span.y) {
+		VS_Out empty = (VS_Out)0;
+		empty.pos = float4(-2,-2,0,1);
+		return empty;
+	}
+	uint offset = (span.x + vertex) * 5;
+	VS_In v;
+	v.pos = asfloat(uint2(line_words[offset],line_words[offset+1]));
+	v.color = line_words[offset+2];
+	v.dash_dist = asfloat(line_words[offset+3]);
+	v.dash_mode = line_words[offset+4];
+	v.transform = pose;
+	v.info = info;
+	return vs_main(v);
 }
 
 float4 ps_main(VS_Out i) : SV_TARGET {

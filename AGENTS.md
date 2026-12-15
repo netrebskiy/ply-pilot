@@ -188,7 +188,7 @@ Run `build.bat` from the repository root. It stops at the first failing step:
 2. **Unit Tests** (with leak detection):
    `odin test src -collection:ext=./ext -vet`
 
-3–11. **Headless Command & Visual Verification**, one run per script:
+3–12. **Headless Command & Visual Verification**, one run per script:
    `build\app.exe --headless tests\scripts\<script>.cmd --dump-state build\<state>.json --out-dir build\out`
 
    | Step | Script | State dump |
@@ -202,8 +202,9 @@ Run `build.bat` from the repository root. It stops at the first failing step:
    | 9 | `save_undo.cmd` | `build\state_save_undo.json` |
    | 10 | `diff_resolve_views.cmd` | `build\state_diff_resolve.json` |
    | 11 | `versioning.cmd` | `build\state_versioning.json` |
+   | 12 | `overlay.cmd` | `build\state_overlay.json` |
 
-12. **Native C++ Fusion 360 Add-In** (`fusion_exporter\build_addin.bat`, MSVC via `vswhere`/`vcvars64`):
+13. **Native C++ Fusion 360 Add-In** (`fusion_exporter\build_addin.bat`, MSVC via `vswhere`/`vcvars64`):
     * Builds and runs the BRP0 C++17 unit tests: `cl /std:c++17 /W3 /WX ... test_brp0.cpp` -> `build\test_brp0.exe`.
     * Builds `fusion_exporter\PlyPilotExporter.dll` against the Fusion C++ SDK in `%APPDATA%\Autodesk\Autodesk Fusion 360\API\CPP`. Skipped with a warning when the SDK is not installed.
 
