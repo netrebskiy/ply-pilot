@@ -106,11 +106,6 @@ fnv64a_str :: proc(s: string, seed: u64 = FNV64_OFFSET_BASIS) -> u64 {
 	return fnv64a_bytes(transmute([]u8)s, seed)
 }
 
-fnv64a_u64 :: proc(v: u64, seed: u64 = FNV64_OFFSET_BASIS) -> u64 {
-	bytes := transmute([8]u8)v
-	return fnv64a_bytes(bytes[:], seed)
-}
-
 // --- SIMD Hashing & Array Primitives ---
 
 hash_bytes_simd :: proc(data: []u8, seed: u64 = FNV64_OFFSET_BASIS) -> u64 {
@@ -502,45 +497,6 @@ mat4_identity :: proc() -> Mat4 {
 	}
 }
 
-mat4_look_at_rh :: proc(eye, target, up: Vec3) -> Mat4 {
-	f := normalize32(target - eye)
-	s := normalize32(cross32(f, up))
-	u := cross32(s, f)
-
-	m := mat4_identity()
-	m[0, 0] = s.x
-	m[0, 1] = s.y
-	m[0, 2] = s.z
-	m[0, 3] = -dot32(s, eye)
-
-	m[1, 0] = u.x
-	m[1, 1] = u.y
-	m[1, 2] = u.z
-	m[1, 3] = -dot32(u, eye)
-
-	m[2, 0] = -f.x
-	m[2, 1] = -f.y
-	m[2, 2] = -f.z
-	m[2, 3] = dot32(f, eye)
-
-	m[3, 0] = 0
-	m[3, 1] = 0
-	m[3, 2] = 0
-	m[3, 3] = 1
-	return m
-}
-
-mat4_perspective_rh_zo :: proc(fov_y_rad, aspect, z_near, z_far: f32) -> Mat4 {
-	f := 1.0 / math.tan(fov_y_rad * 0.5)
-	m: Mat4
-	m[0, 0] = f / max(aspect, 1e-4)
-	m[1, 1] = f
-	m[2, 2] = z_far / (z_near - z_far)
-	m[2, 3] = (z_far * z_near) / (z_near - z_far)
-	m[3, 2] = -1.0
-	return m
-}
-
 mat4_ortho_rh_zo :: proc(left, right, bottom, top, z_near, z_far: f32) -> Mat4 {
 	m: Mat4
 	rl := max(right - left, 1e-4)
@@ -664,13 +620,6 @@ camera_free_orbit :: proc(cam: ^Orbit_Camera, dyaw, dpitch: f32, droll: f32 = 0)
 	cam.has_basis = true
 	cam.yaw += dyaw
 	cam.pitch += dpitch
-}
-
-camera_eye_pos :: proc(cam: Orbit_Camera) -> Vec3 {
-	_, _, fwd := camera_basis(cam)
-	// Place orthographic camera far enough back that geometry is never clipped by near plane
-	standoff := max(f32(1500.0), cam.distance * 6.0)
-	return cam.target - fwd * standoff
 }
 
 camera_view_proj :: proc(cam: Orbit_Camera, aspect: f32) -> (view_proj: Mat4, eye: Vec3, z_near: f32, z_far: f32) {

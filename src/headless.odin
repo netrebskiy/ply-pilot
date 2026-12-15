@@ -295,7 +295,7 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 
 	hidden_cnt := 0
 	if snap != nil {
-		for bi in 0 ..< min(len(snap.model.bodies), MAX_SELECTED_PARTS) {
+		for bi in 0 ..< len(snap.model.bodies) {
 			if app_is_body_hidden_in_design(app, u32(bi)) { hidden_cnt += 1 }
 		}
 	}
@@ -904,6 +904,19 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 	case "reset_layout":
 		return app_execute_command(app, Cmd_Reset_Layout{})
 
+	case "font_delta":
+		if len(toks) != 2 { return false }
+		delta, ok := strconv.parse_f32(toks[1])
+		return ok && app_execute_command(app, Cmd_Set_Font_Size{delta_px = delta})
+
+	case "vector_view":
+		if len(toks) != 4 { return false }
+		x, x_ok := strconv.parse_f32(toks[1])
+		y, y_ok := strconv.parse_f32(toks[2])
+		wheel, wheel_ok := strconv.parse_f32(toks[3])
+		if !x_ok || !y_ok || !wheel_ok { return false }
+		return app_execute_command(app, Cmd_Pan_Zoom_Vector{dpan_px = {x, y}, wheel_delta = wheel})
+
 	case "camera":
 		if len(toks) < 4 {
 			log_msg(.Error, "Line %d: camera requires <yaw_deg> <pitch_deg> <distance>", line_num)
@@ -938,7 +951,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 				h = u32(ph)
 			}
 		}
-		return app_execute_command(app, Cmd_Render_PNG{out_path = toks[1], width = w, height = h})
+		return app_execute_command(app, Cmd_Render_PNG{out_path = toks[1], width = w, height = h, golden = len(toks) > 4 ? toks[4] : ""})
 
 	case "undo":
 		return app_execute_command(app, Cmd_Undo{})

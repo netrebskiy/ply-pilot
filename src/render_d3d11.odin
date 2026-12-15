@@ -2,6 +2,7 @@ package main
 
 import "core:c"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:sys/windows"
 import d3d11 "vendor:directx/d3d11"
@@ -20,7 +21,6 @@ BODY_FLAG_HIDDEN      :: u32(1 << 7)
 BODY_FLAG_DIFF_ACTIVE :: u32(1 << 8)
 BODY_FLAG_WARN        :: u32(1 << 9)
 
-MAX_BODY_FLAGS :: 1024
 VEC2D_MAX_VERTS :: 524288
 MSAA_SAMPLE_COUNT :: u32(4)
 
@@ -34,7 +34,6 @@ Scene_Globals_CB :: struct #align(16) {
 	diff_active:   u32,
 	_pad0:         u32,
 	_pad1:         u32,
-	body_flags:    [MAX_BODY_FLAGS / 4][4]u32,
 }
 
 UI_Globals_CB :: struct #align(16) {
@@ -62,12 +61,22 @@ Vector_2D_Vertex :: struct {
 	dash_mode: u32,
 }
 
+Vector_Run :: struct {
+	first, count, instance, copies: u32,
+}
+
 Vector_2D_Draw_List :: struct {
+	pattern_active: bool,
+	uses: []u32,
+	meshes: map[[6]u32][2]u32,
+	instances: [dynamic][4]f32,
+	runs: [dynamic]Vector_Run,
+	raw_start: int,
 	verts: []Vector_2D_Vertex,
 	count: int,
 }
 
-#assert(size_of(Scene_Globals_CB) == 4208)
+#assert(size_of(Scene_Globals_CB) == 112)
 #assert(size_of(UI_Globals_CB) == 16)
 #assert(size_of(SSAO_Globals_CB) == 32)
 #assert(size_of(Outline_Globals_CB) == 32)
@@ -85,8 +94,8 @@ Render_Scene_Params :: struct {
 	hovered_face:      u32,
 	diff_active:       bool,
 	diff_mode:         Diff_Mode,
-	curr_body_flags:   [MAX_BODY_FLAGS]u32,
-	prev_body_flags:   [MAX_BODY_FLAGS]u32,
+	curr_body_flags:   []u32,
+	prev_body_flags:   []u32,
 	draw_curr_3d:      bool,
 	draw_prev_ghost:   bool,
 	prev_solid_mode:   bool,
@@ -95,7 +104,17 @@ Render_Scene_Params :: struct {
 	ui_draw_list:      ^UI_Draw_List,
 }
 
+Pick_Key :: struct {
+	generation, visibility: u64,
+	camera: Orbit_Camera,
+	rect: Rect,
+	x, y: i32,
+}
+
 D3D11_Renderer :: struct {
+	pick_key: Pick_Key,
+	pick_pending, pick_valid: bool,
+	pick_id: u32,
 	initialized:           bool,
 	headless:              bool,
 	width:                 u32,
@@ -151,6 +170,8 @@ D3D11_Renderer :: struct {
 	vec2d_ps:              ^d3d11.IPixelShader,
 	vec2d_layout:          ^d3d11.IInputLayout,
 	vec2d_vb:              ^d3d11.IBuffer,
+	vec2d_instances:       ^d3d11.IBuffer,
+	instance_capacity:     int,
 
 	// 3D B-Rep Pipelines
 	mesh_vs:               ^d3d11.IVertexShader,
@@ -162,6 +183,9 @@ D3D11_Renderer :: struct {
 	edge_ps:               ^d3d11.IPixelShader,
 	edge_layout:           ^d3d11.IInputLayout,
 	scene_cb:              ^d3d11.IBuffer,
+	flags_buf:             ^d3d11.IBuffer,
+	flags_srv:             ^d3d11.IShaderResourceView,
+	flags_capacity:        int,
 
 	// Fixed-function states
 	rs_mesh_biased:        ^d3d11.IRasterizerState,
@@ -197,6 +221,12 @@ safe_release :: proc(com: ^^$T) {
 		com^^->Release()
 		com^ = nil
 	}
+}
+
+vec2d_flush_raw :: proc(dl: ^Vector_2D_Draw_List) {
+	if dl.count == dl.raw_start { return }
+	append(&dl.runs, Vector_Run{u32(dl.raw_start), u32(dl.count - dl.raw_start), 0, 1})
+	dl.raw_start = dl.count
 }
 
 vec2d_push_line :: proc(dl: ^Vector_2D_Draw_List, p0, p1: Vec2, color: u32, dash_mode: u32 = 0, start_dist: f32 = 0) -> f32 {
@@ -249,6 +279,7 @@ render_release_size_targets :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.pick_dsv)
 	safe_release(&r.pick_depth_tex)
 	safe_release(&r.pick_rtv)
+	r.pick_pending, r.pick_valid = false, false
 	safe_release(&r.pick_tex)
 }
 
@@ -441,11 +472,12 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	if !ok_v2vs { return false }
 	defer v2_vs_blob->Release()
 	if r.device->CreateVertexShader(v2_vs_blob->GetBufferPointer(), v2_vs_blob->GetBufferSize(), nil, &r.vec2d_vs) < 0 { return false }
-	v2_elems := [4]d3d11.INPUT_ELEMENT_DESC{
+	v2_elems := [5]d3d11.INPUT_ELEMENT_DESC{
 		{SemanticName = "POSITION", Format = .R32G32_FLOAT, AlignedByteOffset = 0, InputSlotClass = .VERTEX_DATA},
 		{SemanticName = "COLOR", SemanticIndex = 0, Format = .R32_UINT, AlignedByteOffset = 8, InputSlotClass = .VERTEX_DATA},
 		{SemanticName = "TEXCOORD", SemanticIndex = 0, Format = .R32_FLOAT, AlignedByteOffset = 12, InputSlotClass = .VERTEX_DATA},
 		{SemanticName = "TEXCOORD", SemanticIndex = 1, Format = .R32_UINT, AlignedByteOffset = 16, InputSlotClass = .VERTEX_DATA},
+		{SemanticName = "TEXCOORD", SemanticIndex = 2, Format = .R32G32B32A32_FLOAT, InputSlot = 1, InputSlotClass = .INSTANCE_DATA, InstanceDataStepRate = 1},
 	}
 	if r.device->CreateInputLayout(&v2_elems[0], u32(len(v2_elems)), v2_vs_blob->GetBufferPointer(), v2_vs_blob->GetBufferSize(), &r.vec2d_layout) < 0 { return false }
 	v2_ps_blob, ok_v2ps := compile_hlsl(VECTOR_2D_SHADER_HLSL, "ps_main", "ps_5_0")
@@ -726,6 +758,8 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.rs_mesh_ghost)
 	safe_release(&r.rs_mesh_biased)
 
+	safe_release(&r.flags_srv)
+	safe_release(&r.flags_buf)
 	safe_release(&r.scene_cb)
 	safe_release(&r.edge_ps)
 	safe_release(&r.edge_vs)
@@ -736,6 +770,7 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.mesh_vs)
 	safe_release(&r.mesh_layout)
 
+	safe_release(&r.vec2d_instances)
 	safe_release(&r.vec2d_vb)
 	safe_release(&r.vec2d_layout)
 	safe_release(&r.vec2d_ps)
@@ -852,6 +887,36 @@ render_upload_brep_buffers :: proc(
 	out_gen^ = snap.generation
 }
 
+render_upload_body_flags :: proc(r: ^D3D11_Renderer, flags: []u32) {
+	srv: ^d3d11.IShaderResourceView
+	defer r.ctx->PSSetShaderResources(3, 1, &srv)
+	if len(flags) == 0 { return }
+	if len(flags) > r.flags_capacity {
+		desc := d3d11.BUFFER_DESC{
+			ByteWidth = u32(len(flags) * size_of(u32)), Usage = .DYNAMIC,
+			BindFlags = {.SHADER_RESOURCE}, CPUAccessFlags = {.WRITE},
+			MiscFlags = {.BUFFER_STRUCTURED}, StructureByteStride = size_of(u32),
+		}
+		buf: ^d3d11.IBuffer
+		if r.device->CreateBuffer(&desc, nil, &buf) < 0 { return }
+		view := d3d11.SHADER_RESOURCE_VIEW_DESC{Format = .UNKNOWN, ViewDimension = .BUFFER}
+		view.Buffer.NumElements = u32(len(flags))
+		if r.device->CreateShaderResourceView(buf, &view, &srv) < 0 {
+			safe_release(&buf)
+			return
+		}
+		safe_release(&r.flags_srv)
+		safe_release(&r.flags_buf)
+		r.flags_buf, r.flags_srv, r.flags_capacity = buf, srv, len(flags)
+	}
+	mapped: d3d11.MAPPED_SUBRESOURCE
+	if r.ctx->Map(r.flags_buf, 0, .WRITE_DISCARD, {}, &mapped) >= 0 {
+		mem.copy(mapped.pData, raw_data(flags), len(flags) * size_of(u32))
+		r.ctx->Unmap(r.flags_buf, 0)
+		srv = r.flags_srv
+	}
+}
+
 render_update_scene_cb :: proc(
 	r: ^D3D11_Renderer,
 	cam: Orbit_Camera,
@@ -860,10 +925,11 @@ render_update_scene_cb :: proc(
 	hovered_face: u32,
 	ghost_mode: u32,
 	diff_active: bool,
-	body_flags: ^[MAX_BODY_FLAGS]u32,
+	body_flags: []u32,
 ) -> (z_near: f32, z_far: f32) {
 	vp, eye, zn, zf := camera_view_proj(cam, aspect)
 	mapped: d3d11.MAPPED_SUBRESOURCE
+	render_upload_body_flags(r, body_flags)
 	if r.ctx->Map(r.scene_cb, 0, .WRITE_DISCARD, {}, &mapped) >= 0 {
 		cb := cast(^Scene_Globals_CB)mapped.pData
 		cb^ = Scene_Globals_CB{
@@ -874,16 +940,6 @@ render_update_scene_cb :: proc(
 			hovered_face  = hovered_face,
 			ghost_pass    = ghost_mode,
 			diff_active   = diff_active ? 1 : 0,
-		}
-		if body_flags != nil {
-			for i in 0 ..< MAX_BODY_FLAGS / 4 {
-				cb.body_flags[i] = {
-					body_flags[i * 4 + 0],
-					body_flags[i * 4 + 1],
-					body_flags[i * 4 + 2],
-					body_flags[i * 4 + 3],
-				}
-			}
 		}
 		r.ctx->Unmap(r.scene_cb, 0)
 	}
@@ -982,7 +1038,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 				rtvs := [2]^d3d11.IRenderTargetView{r.msaa_rtv, r.msaa_sel_mask_rtv}
 				r.ctx->OMSetRenderTargets(2, &rtvs[0], r.msaa_dsv)
 			}
-			zn, zf = render_update_scene_cb(r, p.cam, vw / vh, p.selected_face, p.hovered_face, 0, p.diff_active, &p.curr_body_flags)
+			zn, zf = render_update_scene_cb(r, p.cam, vw / vh, p.selected_face, p.hovered_face, 0, p.diff_active, p.curr_body_flags)
 			r.ctx->OMSetDepthStencilState(r.ds_3d, 0)
 			r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
 			render_draw_brep_meshes(r, r.mesh_vb, r.mesh_ib, r.mesh_index_count, false)
@@ -1068,7 +1124,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		// Git-diff previous snapshot ghost / old-only pass
 		if p.draw_prev_ghost && p.prev_snap != nil && (r.prev_mesh_index_count > 0 || r.prev_edge_vert_count > 0) {
 			ghost := !p.prev_solid_mode
-			_, _ = render_update_scene_cb(r, p.cam, vw / vh, max(u32), max(u32), ghost ? 1 : 0, p.diff_active, &p.prev_body_flags)
+			_, _ = render_update_scene_cb(r, p.cam, vw / vh, max(u32), max(u32), ghost ? 1 : 0, p.diff_active, p.prev_body_flags)
 			if ghost {
 				r.ctx->OMSetDepthStencilState(r.ds_3d_ro, 0)
 				r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
@@ -1112,19 +1168,40 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			right  = i32(clamp_f32(p.vector_rect.x1, 0, f32(r.width))),
 			bottom = i32(clamp_f32(p.vector_rect.y1, 0, f32(r.height))),
 		}
-		stride := u32(size_of(Vector_2D_Vertex))
-		offset := u32(0)
+		dl := p.vec2d_list
+		strides := [2]u32{size_of(Vector_2D_Vertex), size_of([4]f32)}
+		offsets: [2]u32
+		if len(dl.instances) > r.instance_capacity {
+			capacity := max(256, len(dl.instances) * 2)
+			desc := d3d11.BUFFER_DESC{
+				ByteWidth = u32(capacity * size_of([4]f32)), Usage = .DYNAMIC,
+				BindFlags = {.VERTEX_BUFFER}, CPUAccessFlags = {.WRITE},
+			}
+			buf: ^d3d11.IBuffer
+			if r.device->CreateBuffer(&desc, nil, &buf) >= 0 {
+				safe_release(&r.vec2d_instances)
+				r.vec2d_instances = buf
+				r.instance_capacity = capacity
+			}
+		}
+		buffers := [2]^d3d11.IBuffer{r.vec2d_vb, r.vec2d_instances}
 		r.ctx->RSSetState(r.rs_vec2d_scissor)
 		r.ctx->RSSetScissorRects(1, &sc)
 		r.ctx->OMSetDepthStencilState(r.ds_ui, 0)
 		r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
 		r.ctx->IASetInputLayout(r.vec2d_layout)
 		r.ctx->IASetPrimitiveTopology(.LINELIST)
-		r.ctx->IASetVertexBuffers(0, 1, &r.vec2d_vb, &stride, &offset)
+		r.ctx->IASetVertexBuffers(0, 2, &buffers[0], &strides[0], &offsets[0])
 		r.ctx->VSSetShader(r.vec2d_vs, nil, 0)
 		r.ctx->PSSetShader(r.vec2d_ps, nil, 0)
 		r.ctx->VSSetConstantBuffers(0, 1, &r.ui_cb)
-		r.ctx->Draw(u32(v_count), 0)
+		if len(dl.instances) <= r.instance_capacity && r.ctx->Map(r.vec2d_instances, 0, .WRITE_DISCARD, {}, &mapped_v2) >= 0 {
+			mem.copy(mapped_v2.pData, raw_data(dl.instances), len(dl.instances) * size_of([4]f32))
+			r.ctx->Unmap(r.vec2d_instances, 0)
+			for run in dl.runs {
+				r.ctx->DrawInstanced(run.count, run.copies, run.first, run.instance)
+			}
+		}
 	}
 
 	// Resolve 4x MSAA scene -> final 1x RGBA8 target before crisp pixel-snapped UI pass
@@ -1182,7 +1259,8 @@ render_pick_face :: proc(
 	vp_rect: Rect,
 	px: i32,
 	py: i32,
-	body_flags: ^[MAX_BODY_FLAGS]u32 = nil,
+	body_flags: []u32 = nil,
+	hover: bool = false,
 ) -> (face_id: u32, hit: bool) {
 	if !r.initialized || snap == nil || r.mesh_index_count == 0 {
 		return max(u32), false
@@ -1190,6 +1268,14 @@ render_pick_face :: proc(
 	if px < 0 || py < 0 || u32(px) >= r.width || u32(py) >= r.height {
 		return max(u32), false
 	}
+
+	key := Pick_Key{snap.generation, hash_bytes_simd(transmute([]u8)body_flags), cam, vp_rect, px, py}
+	if r.pick_key == key {
+		if r.pick_valid { return r.pick_id, r.pick_id != max(u32) }
+		if r.pick_pending { return render_read_pick(r, hover) }
+	}
+	r.pick_key = key
+	r.pick_valid = false
 
 	render_upload_brep_buffers(
 		r, snap, &r.uploaded_gen,
@@ -1238,20 +1324,27 @@ render_pick_face :: proc(
 	}
 	r.ctx->CopySubresourceRegion(r.pick_staging, 0, 0, 0, 0, r.pick_tex, 0, &box)
 
+	r.pick_pending = true
+	if hover { return max(u32), false }
+	return render_read_pick(r, false)
+}
+
+render_read_pick :: proc(r: ^D3D11_Renderer, hover: bool) -> (u32, bool) {
 	mapped: d3d11.MAPPED_SUBRESOURCE
-	if r.ctx->Map(r.pick_staging, 0, .READ, {}, &mapped) < 0 {
+	flags: d3d11.MAP_FLAGS
+	if hover { flags = {.DO_NOT_WAIT} }
+	if r.ctx->Map(r.pick_staging, 0, .READ, flags, &mapped) < 0 {
 		return max(u32), false
 	}
 	raw_id := (cast(^u32)mapped.pData)^
 	r.ctx->Unmap(r.pick_staging, 0)
-
-	if raw_id == 0 {
-		return max(u32), false
-	}
-	return raw_id - 1, true
+	r.pick_pending = false
+	r.pick_valid = true
+	r.pick_id = raw_id == 0 ? max(u32) : raw_id - 1
+	return r.pick_id, raw_id != 0
 }
 
-render_save_png :: proc(r: ^D3D11_Renderer, path: string) -> bool {
+render_save_png :: proc(r: ^D3D11_Renderer, path, golden: string) -> bool {
 	if !r.initialized || r.color_tex == nil {
 		return false
 	}
@@ -1277,5 +1370,30 @@ render_save_png :: proc(r: ^D3D11_Renderer, path: string) -> bool {
 
 	cpath := strings.clone_to_cstring(path, context.temp_allocator)
 	res := stbi.write_png(cpath, c.int(r.width), c.int(r.height), 4, mapped.pData, c.int(mapped.RowPitch))
-	return res != 0
+	if res == 0 { return false }
+	if len(golden) == 0 { return true }
+	data, err := os.read_entire_file(golden, context.temp_allocator)
+	if err != nil || len(data) == 0 { return false }
+	w, h, channels: c.int
+	expected := stbi.load_from_memory(raw_data(data), c.int(len(data)), &w, &h, &channels, 4)
+	if expected == nil { return false }
+	defer stbi.image_free(expected)
+	if w != c.int(r.width) || h != c.int(r.height) { return false }
+	actual := cast([^]u8)mapped.pData
+	changed := 0
+	for y in 0 ..< int(h) {
+		for x in 0 ..< int(w) {
+			for channel in 0 ..< 3 {
+				a := int(actual[y*int(mapped.RowPitch) + x*4 + channel])
+				b := int(expected[(y*int(w) + x)*4 + channel])
+				if abs(a-b) > 20 { changed += 1; break }
+			}
+		}
+	}
+	// Allow small rasterization differences between adapters.
+	if changed > int(w)*int(h)/500 {
+		log_msg(.Error, "%s differs from %s at %d pixels", path, golden, changed)
+		return false
+	}
+	return true
 }

@@ -1,0 +1,1410 @@
+package main
+
+import "core:math"
+import "core:strconv"
+import "core:strings"
+
+// --- Unified Reusable Palette Catalog (Command Palette + Add Tab Palette) ---
+
+app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_allocator) -> []Palette_Item {
+	items := make([dynamic]Palette_Item, 0, 40, allocator)
+	target := (app.palette.target_panel == PANEL_NULL) ? app.panels.focused : app.palette.target_panel
+
+	if app.palette.kind == .Add_Tab {
+		for kind in View_Kind {
+			append(&items, Palette_Item{
+				title = view_kind_title(kind),
+				badge = "+",
+				cmd   = Cmd_Open_View{panel_id = target, view_kind = kind},
+			})
+		}
+		return items[:]
+	}
+
+	append(&items,
+		Palette_Item{"Undo", "Ctrl+Z", Cmd_Undo{}},
+		Palette_Item{"Redo", "Ctrl+Y", Cmd_Redo{}},
+		Palette_Item{"Save Project (.plyp)", "Ctrl+S", Cmd_Save_Project{}},
+		Palette_Item{"Save Project As... (.plyp)", "Ctrl+Shift+S", Cmd_Save_Project{force_dialog = true}},
+		Palette_Item{"Open Project... (.plyp)", "Ctrl+O", Cmd_Load_Project{}},
+		Palette_Item{"Create Version Checkpoint", "", Cmd_Create_Version{label = "Checkpoint", trigger = .Manual_Checkpoint}},
+		Palette_Item{"New Tab", "Ctrl+T", Cmd_Open_Palette{kind = .Add_Tab, target_panel = target}},
+		Palette_Item{"Send Flat (Selected Parts -> Vector Space)", "F", Cmd_Send_Flat{}},
+		Palette_Item{"Select Flat Face", "", Cmd_Begin_Flat_Face_Select{}},
+		Palette_Item{"Flip Front/Back Side (Selected Flat)", "", Cmd_Flip_Flat_Side{item_id = FLAT_ITEM_NONE}},
+		Palette_Item{"Duplicate Selected Items", "Shift+D", Cmd_Duplicate_Selected_Flats{ephemeral = false}},
+		Palette_Item{"Align Selected: Left", "A", Cmd_Align_Selected_Flats{mode = .Left}},
+		Palette_Item{"Align Selected: Right", "A", Cmd_Align_Selected_Flats{mode = .Right}},
+		Palette_Item{"Align Selected: Top", "A", Cmd_Align_Selected_Flats{mode = .Top}},
+		Palette_Item{"Align Selected: Bottom", "A", Cmd_Align_Selected_Flats{mode = .Bottom}},
+		Palette_Item{"Align Selected: Center Horizontally", "A+E", Cmd_Align_Selected_Flats{mode = .Center_H}},
+		Palette_Item{"Align Selected: Center Vertically", "A+E", Cmd_Align_Selected_Flats{mode = .Center_V}},
+		Palette_Item{"Add Label to Selected Item", "L", Cmd_Add_Label{parent_id = FLAT_ITEM_NONE, text_height_mm = 8.0, anchor = .Free, ephemeral = false}},
+		Palette_Item{"Add Sheet (12x12\")", "", Cmd_Add_Sheet{size_mm = {DEFAULT_SHEET_MM, DEFAULT_SHEET_MM}}},
+		Palette_Item{"Delete Selected Vector Items", "Del", Cmd_Delete_Selected_Flats{}},
+		Palette_Item{"Select All Parts", "", Cmd_Select_All_Parts{}},
+		Palette_Item{"Deselect All", "Esc", Cmd_Clear_Selection{}},
+		Palette_Item{"Export Vector Space SVG", "", Cmd_Export_SVG{face_id = max(u32), out_path = "vector_sheet.svg"}},
+		Palette_Item{"Export Vector Space DXF", "", Cmd_Export_DXF{face_id = max(u32), out_path = "vector_sheet.dxf"}},
+		Palette_Item{"Reload / Toggle Revision", "", Cmd_Reload_Model{}},
+		Palette_Item{"Diff Mode: Overlay", "", Cmd_Set_Diff_Mode{mode = .Overlay}},
+		Palette_Item{"Diff Mode: New Only", "", Cmd_Set_Diff_Mode{mode = .New_Only}},
+		Palette_Item{"Diff Mode: Old Only", "", Cmd_Set_Diff_Mode{mode = .Old_Only}},
+		Palette_Item{"Diff Mode: Changes Only", "", Cmd_Set_Diff_Mode{mode = .Changes_Only}},
+		Palette_Item{"Hide / Show Selected Parts", "Y", Cmd_Toggle_Hide_Selected{}},
+		Palette_Item{"Isolate Selection", "ve", Cmd_Isolate_Selection{}},
+		Palette_Item{"Show All", "va", Cmd_Show_All{}},
+		Palette_Item{"Isolate Laid (Show Flat Only)", "vd", Cmd_Isolate_Laid{}},
+		Palette_Item{"Isolate Unlaid", "vf", Cmd_Isolate_Unlaid{}},
+		Palette_Item{"Outliner: Collapse All Child Nodes", "", Cmd_Collapse_All_Child_Nodes{node_idx = max(u32)}},
+		Palette_Item{"Next Diff Conflict", "F7", Cmd_Next_Diff_Change{unresolved_only = true}},
+		Palette_Item{"Previous Diff Conflict", "Shift+F7", Cmd_Prev_Diff_Change{unresolved_only = true}},
+		Palette_Item{"Resolve Diff: Accept Active", "", Cmd_Resolve_Diff_Accept{change_idx = -1}},
+		Palette_Item{"Resolve Diff: Keep Old Vector", "", Cmd_Resolve_Diff_Keep_Old{change_idx = -1}},
+		Palette_Item{"Resolve Diff: Delete Vector", "", Cmd_Resolve_Diff_Delete_Vector{change_idx = -1}},
+		Palette_Item{"Resolve Diff: Re-link Missing Part", "", Cmd_Begin_Relink_Picker{change_idx = -1, pick_3d = false}},
+		Palette_Item{"Sync Updated Flats", "", Cmd_Sync_Updated_Flats{}},
+		Palette_Item{"Accept Diff Baseline", "", Cmd_Accept_Diff{}},
+		Palette_Item{"Open View: Design Space", "+", Cmd_Open_View{panel_id = target, view_kind = .Design_Space}},
+		Palette_Item{"Open View: Vector Space", "+", Cmd_Open_View{panel_id = target, view_kind = .Vector_Space}},
+		Palette_Item{"Open View: Outliner", "+", Cmd_Open_View{panel_id = target, view_kind = .Outliner}},
+		Palette_Item{"Open View: Inspector", "+", Cmd_Open_View{panel_id = target, view_kind = .Inspector}},
+		Palette_Item{"Open View: Diff Solver", "+", Cmd_Open_View{panel_id = target, view_kind = .Diff_Inspector}},
+		Palette_Item{"Open View: Export Log", "+", Cmd_Open_View{panel_id = target, view_kind = .Export_Log}},
+		Palette_Item{"Open View: Versions", "+", Cmd_Open_View{panel_id = target, view_kind = .Versions}},
+		Palette_Item{"Toggle Tab Bar Top/Bottom", "", Cmd_Toggle_Tab_Bar_Side{panel_id = target}},
+		Palette_Item{"Search Active Pane", "Ctrl+F", Cmd_Toggle_Pane_Search{panel_id = target}},
+		Palette_Item{"Toggle Maximize Pane", "Ctrl+Shift+F", Cmd_Toggle_Zoom_Panel{panel_id = target}},
+		Palette_Item{"Close Active Tab", "Ctrl+W", Cmd_Close_Tab{panel_id = target, tab_idx = -1}},
+		Palette_Item{"Reset Layout (4-Pane Default)", "", Cmd_Reset_Layout{}},
+		Palette_Item{"Frame Selection", "Shift+F", Cmd_Frame_Selection{}},
+		Palette_Item{"Reset 3D Camera", "", Cmd_Reset_Camera{}},
+		Palette_Item{"Increase UI Font Size", "Ctrl+=", Cmd_Set_Font_Size{delta_px = 1.0}},
+		Palette_Item{"Decrease UI Font Size", "Ctrl+-", Cmd_Set_Font_Size{delta_px = -1.0}},
+	)
+	return items[:]
+}
+
+fuzzy_match_ci :: proc(haystack, needle: string) -> bool {
+	if len(needle) == 0 { return true }
+	lh := strings.to_lower(haystack, context.temp_allocator)
+	ln := strings.to_lower(needle, context.temp_allocator)
+	return strings.contains(lh, ln)
+}
+
+parse_length_mm :: proc(s: string) -> (mm: f64, ok: bool) {
+	t := strings.trim_space(s)
+	if len(t) == 0 { return 0, false }
+	mult := f64(1.0)
+	if strings.has_suffix(t, "\"") {
+		mult = 25.4
+		t = strings.trim_space(t[:len(t) - 1])
+	} else {
+		low := strings.to_lower(t, context.temp_allocator)
+		if strings.has_suffix(low, "in") {
+			mult = 25.4
+			t = strings.trim_space(t[:len(t) - 2])
+		} else if strings.has_suffix(low, "mm") {
+			t = strings.trim_space(t[:len(t) - 2])
+		}
+	}
+	v, ok_v := strconv.parse_f64(t)
+	if !ok_v { return 0, false }
+	return v * mult, true
+}
+
+// --- Keyboard Router & Unified Vector Transform (Move + Alt Rotate + Ctrl+D / L Ephemeral Cancel) ---
+
+app_vector_rect_or_default :: proc(app: ^App_State) -> Rect {
+	return app.ui.has_vector_rect ? app.ui.vector_rect : Rect{0, 0, 1000, 600}
+}
+
+app_vector_pane_active :: proc(app: ^App_State, mouse_pos: Vec2) -> bool {
+	if app.ui.has_vector_rect && rect_contains(app.ui.vector_rect, mouse_pos) { return true }
+	if panel_is_leaf(&app.panels, app.panels.focused) {
+		fn := &app.panels.nodes[app.panels.focused]
+		if fn.tab_count > 0 && fn.tabs[fn.selected_tab].kind == .Vector_Space { return true }
+	}
+	return false
+}
+
+app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: bool = false, mode: Vec_Transform_Mode = .Move) {
+	count := app_compute_transform_participants(&app.vector_space)
+	if count == 0 || (mode == .Spacing && count < 2) {
+		return
+	}
+	vr := app_vector_rect_or_default(app)
+	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+	pivot := Vec2_f64{}
+	if mode == .Rotate || mode == .Spacing {
+		ok: bool
+		pivot, ok = vector_space_selected_midpoint_mm(&app.vector_space)
+		if !ok { return }
+	}
+	for &it in app.vector_space.items {
+		if it.in_transform {
+			it.tx_origin_mm = it.pos_mm
+			it.tx_origin_deg = it.rot_deg
+			it.sub_origin_mm = it.pos_mm
+			it.sub_origin_deg = it.rot_deg
+		}
+	}
+	app.vec_transform_active = true
+	app.vec_transform_mode = mode
+	app.vec_transform_rotating = (mode == .Rotate)
+	app.vec_transform_standalone_rot = (mode == .Rotate)
+	app.vec_axis_lock = .None
+	app.vec_transform_ephemeral = ephemeral
+	app.vec_transform_start_mm = cur_mm
+	app.vec_rot_accum_rad = 0
+	app.vec_rot_snapped_deg = 0
+	app.vec_rot_angle_init = false
+	app.vec_rot_align = Vec_Rot_Align_State{}
+	app.vec_spacing_scale = 1.0
+	app.vec_spacing_start_dist = 0
+	if mode == .Rotate {
+		app.vec_rot_pivot_mm = pivot
+		d := cur_mm - pivot
+		if math.hypot(d.x, d.y) > 1e-3 {
+			app.vec_rot_prev_angle = math.atan2(d.y, d.x)
+			app.vec_rot_angle_init = true
+		}
+	} else if mode == .Spacing {
+		app.vec_rot_pivot_mm = pivot
+		d := cur_mm - pivot
+		app.vec_spacing_start_dist = math.hypot(d.x, d.y)
+	}
+}
+
+app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos: Vec2) {
+	if !app.vec_transform_active || app.vec_transform_rotating == want_rotating { return }
+	if !want_rotating && app.vec_rot_align.active {
+		app_end_rot_edge_align(app)
+	}
+	for &it in app.vector_space.items {
+		if it.in_transform {
+			it.sub_origin_mm = it.pos_mm
+			it.sub_origin_deg = it.rot_deg
+		}
+	}
+	vr := app_vector_rect_or_default(app)
+	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+	app.vec_axis_lock = .None
+
+	if want_rotating {
+		pivot, ok := vector_space_selected_midpoint_mm(&app.vector_space)
+		if !ok { return }
+		app.vec_transform_mode = .Rotate
+		app.vec_transform_rotating = true
+		app.vec_rot_pivot_mm = pivot
+		d := cur_mm - pivot
+		if math.hypot(d.x, d.y) > 1e-3 {
+			app.vec_rot_prev_angle = math.atan2(d.y, d.x)
+			app.vec_rot_angle_init = true
+		} else {
+			app.vec_rot_prev_angle = 0
+			app.vec_rot_angle_init = false
+		}
+		app.vec_rot_accum_rad = 0
+		app.vec_rot_snapped_deg = 0
+	} else {
+		app.vec_transform_mode = .Move
+		app.vec_transform_rotating = false
+		app.vec_transform_start_mm = cur_mm
+	}
+}
+
+app_apply_vector_rotation_delta :: proc(app: ^App_State, applied_deg: f64) {
+	app.vec_rot_snapped_deg = applied_deg
+	for &it in app.vector_space.items {
+		if !it.in_transform { continue }
+		if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
+			p_pos, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
+			p_center := p_pos + flat_item_local_size_mm(&app.vector_space, &app.vector_space.items[pidx]) * 0.5
+			base_wc := p_center + rotate_vec2_cw_deg(it.sub_origin_mm, p_rot)
+			rot_wc := app.vec_rot_pivot_mm + rotate_vec2_cw_deg(base_wc - app.vec_rot_pivot_mm, applied_deg)
+			it.pos_mm = rotate_vec2_cw_deg(rot_wc - p_center, -p_rot)
+			it.rot_deg = normalize_deg_180(it.sub_origin_deg + applied_deg)
+		} else {
+			flat_apply_rotation_around_pivot(&app.vector_space, &it, it.sub_origin_mm, it.sub_origin_deg, app.vec_rot_pivot_mm, applied_deg)
+		}
+	}
+	vector_space_recompute_ids(&app.vector_space)
+}
+
+app_begin_rot_edge_align :: proc(app: ^App_State) {
+	if !app.vec_transform_active || app.vec_transform_mode != .Rotate { return }
+	for &it in app.vector_space.items {
+		if it.in_transform {
+			it.sub_origin_mm = it.pos_mm
+			it.sub_origin_deg = it.rot_deg
+		}
+	}
+	app.vec_rot_accum_rad = 0
+	app.vec_rot_angle_init = false
+	app.vec_rot_snapped_deg = 0
+	app.vec_rot_align = Vec_Rot_Align_State{active = true}
+	app.vec_align.suppressed_until_up = true
+}
+
+app_update_rot_edge_align :: proc(app: ^App_State, mouse_pos: Vec2) {
+	if !app.vec_transform_active || app.vec_transform_mode != .Rotate || !app.vec_rot_align.active { return }
+	vr := app_vector_rect_or_default(app)
+	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+	hit_tol_mm := f64(14.0 / max(app.vector_space.zoom, 0.01))
+
+	pp := &app.vector_space.proj_pool
+	best_dist := hit_tol_mm + 1.0
+	best_p0, best_p1: Vec2_f64
+	found := false
+
+	for &it in app.vector_space.items {
+		if !it.in_transform || it.kind != .Part { continue }
+		slot := proj_pool_slot(pp, it.proj_id)
+		if slot < 0 { continue }
+		pb := pp.bboxes[slot]
+		base_pos, base_rot := flat_item_world_pose(&app.vector_space, &it)
+		ls := int(pp.loop_start[slot])
+		lc := int(pp.loop_count[slot])
+		for li in 0 ..< lc {
+			lp := pp.loops[ls + li]
+			ss := int(lp.seg_start)
+			for si in 0 ..< int(lp.seg_count) {
+				seg := pp.segs[ss + si]
+				if Proj_Seg_Kind(seg.kind) != .Line { continue }
+				p0 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p0)
+				p1 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p1)
+				if math.hypot(p1.x - p0.x, p1.y - p0.y) < 1e-3 { continue }
+				d := point_to_segment_dist2d(cur_mm, p0, p1)
+				if d <= hit_tol_mm && d < best_dist {
+					best_dist = d
+					best_p0 = p0
+					best_p1 = p1
+					found = true
+				}
+			}
+		}
+	}
+
+	if found {
+		dv := best_p1 - best_p0
+		ang_deg := math.atan2(dv.y, dv.x) * (180.0 / math.PI)
+		quad := int(math.round(ang_deg / 90.0))
+		target_deg := f64(quad) * 90.0
+		delta_deg := normalize_deg_180(target_deg - ang_deg)
+		app.vec_rot_align.has_edge = true
+		app.vec_rot_align.target_horiz = (quad % 2 == 0)
+		app.vec_rot_align.delta_deg = delta_deg
+		app.vec_rot_align.orig_p0_mm = best_p0
+		app.vec_rot_align.orig_p1_mm = best_p1
+		app.vec_rot_align.edge_p0_mm = app.vec_rot_pivot_mm + rotate_vec2_cw_deg(best_p0 - app.vec_rot_pivot_mm, delta_deg)
+		app.vec_rot_align.edge_p1_mm = app.vec_rot_pivot_mm + rotate_vec2_cw_deg(best_p1 - app.vec_rot_pivot_mm, delta_deg)
+	} else {
+		app.vec_rot_align.has_edge = false
+		app.vec_rot_align.delta_deg = 0
+	}
+}
+
+app_end_rot_edge_align :: proc(app: ^App_State) {
+	if !app.vec_rot_align.active { return }
+	if app.vec_rot_align.has_edge {
+		app_apply_vector_rotation_delta(app, app.vec_rot_align.delta_deg)
+	}
+	for &it in app.vector_space.items {
+		if it.in_transform {
+			it.sub_origin_mm = it.pos_mm
+			it.sub_origin_deg = it.rot_deg
+		}
+	}
+	app.vec_rot_accum_rad = 0
+	app.vec_rot_angle_init = false
+	app.vec_rot_snapped_deg = 0
+	app.vec_rot_align = Vec_Rot_Align_State{}
+}
+
+app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held: bool, freeze_rot_angle: bool) {
+	if !app.vec_transform_active { return }
+	vr := app_vector_rect_or_default(app)
+	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+
+	switch app.vec_transform_mode {
+	case .Rotate:
+		d := cur_mm - app.vec_rot_pivot_mm
+		if math.hypot(d.x, d.y) > 1e-3 {
+			ang := math.atan2(d.y, d.x)
+			if !app.vec_rot_angle_init || freeze_rot_angle {
+				app.vec_rot_prev_angle = ang
+				app.vec_rot_angle_init = true
+			} else {
+				step := ang - app.vec_rot_prev_angle
+				if step > math.PI  { step -= 2.0 * math.PI }
+				if step < -math.PI { step += 2.0 * math.PI }
+				app.vec_rot_accum_rad += step
+				app.vec_rot_prev_angle = ang
+			}
+		}
+		raw_deg := app.vec_rot_accum_rad * (180.0 / math.PI)
+		inc :: f64(15.0)
+		applied_deg := shift_held ? raw_deg : (math.round(raw_deg / inc) * inc)
+		app_apply_vector_rotation_delta(app, applied_deg)
+		return
+	case .Move:
+		delta_mm := cur_mm - app.vec_transform_start_mm
+		if app.vec_axis_lock == .X { delta_mm.y = 0 }
+		if app.vec_axis_lock == .Y { delta_mm.x = 0 }
+		for &it in app.vector_space.items {
+			if !it.in_transform { continue }
+			if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
+				_, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
+				it.pos_mm = it.sub_origin_mm + rotate_vec2_cw_deg(delta_mm, -p_rot)
+			} else {
+				it.pos_mm = it.sub_origin_mm + delta_mm
+			}
+		}
+	case .Spacing:
+		scale := f64(1.0)
+		if app.vec_spacing_start_dist > 1.0 {
+			cur_dist := math.hypot(cur_mm.x - app.vec_rot_pivot_mm.x, cur_mm.y - app.vec_rot_pivot_mm.y)
+			scale = cur_dist / app.vec_spacing_start_dist
+		} else {
+			scale = max(0.0, 1.0 + (cur_mm.x - app.vec_transform_start_mm.x) / 100.0)
+		}
+		app.vec_spacing_scale = scale
+		for &it in app.vector_space.items {
+			if !it.in_transform { continue }
+			if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
+				p_pos, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
+				p_center := p_pos + flat_item_local_size_mm(&app.vector_space, &app.vector_space.items[pidx]) * 0.5
+				base_wc := p_center + rotate_vec2_cw_deg(it.sub_origin_mm, p_rot)
+				offset := (base_wc - app.vec_rot_pivot_mm) * (scale - 1.0)
+				if app.vec_axis_lock == .X { offset.y = 0 }
+				if app.vec_axis_lock == .Y { offset.x = 0 }
+				it.pos_mm = it.sub_origin_mm + rotate_vec2_cw_deg(offset, -p_rot)
+			} else {
+				base_wc := it.sub_origin_mm + flat_item_local_size_mm(&app.vector_space, &it) * 0.5
+				offset := (base_wc - app.vec_rot_pivot_mm) * (scale - 1.0)
+				if app.vec_axis_lock == .X { offset.y = 0 }
+				if app.vec_axis_lock == .Y { offset.x = 0 }
+				it.pos_mm = it.sub_origin_mm + offset
+			}
+		}
+	}
+	vector_space_recompute_ids(&app.vector_space)
+}
+
+app_confirm_vector_transform :: proc(app: ^App_State) {
+	if !app.vec_transform_active { return }
+	if app.vec_rot_align.active {
+		app_end_rot_edge_align(app)
+	}
+	for &it in app.vector_space.items {
+		it.in_transform = false
+		it.ephemeral = false
+		it.prev_selected = false
+	}
+	app.vec_transform_active = false
+	app.vec_transform_rotating = false
+	app.vec_transform_standalone_rot = false
+	app.vec_transform_mode = .Move
+	app.vec_axis_lock = .None
+	app.vec_transform_ephemeral = false
+	app.vec_rot_align = Vec_Rot_Align_State{}
+	vector_space_recompute_ids(&app.vector_space)
+	app_push_undo_snapshot(app)
+	app_set_status(app, "Confirmed transform")
+}
+
+app_cancel_vector_transform :: proc(app: ^App_State) {
+	if !app.vec_transform_active { return }
+	if app.vec_transform_ephemeral {
+		for i := len(app.vector_space.items) - 1; i >= 0; i -= 1 {
+			if app.vector_space.items[i].ephemeral {
+				flat_item_destroy(&app.vector_space.items[i], app.vector_space.allocator)
+				ordered_remove(&app.vector_space.items, i)
+			}
+		}
+		app.vector_space.selected_item = FLAT_ITEM_NONE
+		for &it in app.vector_space.items {
+			it.selected = it.prev_selected
+			it.prev_selected = false
+			it.in_transform = false
+			it.ephemeral = false
+			if it.selected {
+				app.vector_space.selected_item = it.id
+			}
+		}
+		app_set_status(app, "Cancelled")
+	} else {
+		for &it in app.vector_space.items {
+			if it.in_transform {
+				it.pos_mm = it.tx_origin_mm
+				it.rot_deg = it.tx_origin_deg
+				it.label_anchor = it.tx_origin_anchor
+			}
+			it.in_transform = false
+		}
+	}
+	app.vec_transform_active = false
+	app.vec_transform_rotating = false
+	app.vec_transform_standalone_rot = false
+	app.vec_transform_mode = .Move
+	app.vec_axis_lock = .None
+	app.vec_transform_ephemeral = false
+	app.vec_rot_align = Vec_Rot_Align_State{}
+	vector_space_recompute_ids(&app.vector_space)
+}
+
+ALIGN_DEADZONE_PX :: f32(12.0)
+
+align_mode_label :: proc(m: Align_Mode) -> string {
+	switch m {
+	case .None:     return "None"
+	case .Left:     return "Left"
+	case .Right:    return "Right"
+	case .Top:      return "Top"
+	case .Bottom:   return "Bottom"
+	case .Center_H: return "Center Horizontally"
+	case .Center_V: return "Center Vertically"
+	}
+	return "None"
+}
+
+app_restore_vector_align_origins :: proc(app: ^App_State) {
+	for &it in app.vector_space.items {
+		it.pos_mm = it.tx_origin_mm
+		it.rot_deg = it.tx_origin_deg
+		it.label_anchor = it.tx_origin_anchor
+	}
+	vector_space_recompute_ids(&app.vector_space)
+}
+
+app_begin_vector_align :: proc(app: ^App_State, mouse_pos: Vec2, center_mode: bool) {
+	_, ref_b, ok := vector_space_align_target_info(&app.vector_space)
+	if !ok {
+		app_set_status(app, "Align: select 2+ items or a Part/Label inside a parent/Sheet")
+		return
+	}
+	for &it in app.vector_space.items {
+		it.tx_origin_mm = it.pos_mm
+		it.tx_origin_deg = it.rot_deg
+		it.tx_origin_anchor = it.label_anchor
+	}
+	vr := app_vector_rect_or_default(app)
+	app.vec_lmb_down = false
+	app.design_lmb_down = false
+	app.vec_align = Vec_Align_State{
+		active       = true,
+		center_mode  = center_mode,
+		mode         = .None,
+		start_px     = mouse_pos,
+		start_mm     = vector_screen_to_mm(&app.vector_space, vr, mouse_pos),
+		ref_bbox_mm  = ref_b,
+		has_ref_bbox = true,
+	}
+}
+
+app_update_vector_align :: proc(app: ^App_State, mouse_pos: Vec2, center_mode: bool) {
+	if !app.vec_align.active { return }
+	d_px := mouse_pos - app.vec_align.start_px
+	new_mode := Align_Mode.None
+	if math.hypot(f64(d_px.x), f64(d_px.y)) >= f64(ALIGN_DEADZONE_PX) {
+		if math.abs(d_px.x) >= math.abs(d_px.y) {
+			if center_mode {
+				new_mode = .Center_V
+			} else {
+				new_mode = (d_px.x < 0) ? .Left : .Right
+			}
+		} else {
+			if center_mode {
+				new_mode = .Center_H
+			} else {
+				new_mode = (d_px.y < 0) ? .Top : .Bottom
+			}
+		}
+	}
+	if new_mode != app.vec_align.mode || center_mode != app.vec_align.center_mode {
+		app_restore_vector_align_origins(app)
+		app.vec_align.center_mode = center_mode
+		app.vec_align.mode = new_mode
+		if new_mode != .None {
+			moved, ref_b, ok := vector_space_align_selected(&app.vector_space, new_mode)
+			app.vec_align.moved_any = ok && moved > 0
+			if ok {
+				app.vec_align.ref_bbox_mm = ref_b
+				app.vec_align.has_ref_bbox = true
+			}
+		} else {
+			app.vec_align.moved_any = false
+		}
+	}
+}
+
+app_confirm_vector_align :: proc(app: ^App_State, suppress_until_up: bool) {
+	if !app.vec_align.active { return }
+	if app.vec_align.mode != .None && app.vec_align.moved_any {
+		mode := app.vec_align.mode
+		vector_space_recompute_ids(&app.vector_space)
+		app_push_undo_snapshot(app)
+		app_set_status(app, "Aligned %s", align_mode_label(mode))
+	} else {
+		app_restore_vector_align_origins(app)
+	}
+	app.vec_align = Vec_Align_State{suppressed_until_up = suppress_until_up}
+}
+
+app_cancel_vector_align :: proc(app: ^App_State, suppress_until_up: bool) {
+	if !app.vec_align.active { return }
+	app_restore_vector_align_origins(app)
+	app.vec_align = Vec_Align_State{suppressed_until_up = suppress_until_up}
+	app_set_status(app, "Align cancelled")
+}
+
+pattern_axis_extent_mm :: proc(bbox: BBox2_f64, unit_dir: Vec2_f64) -> f64 {
+	w := max(f64(0.0), bbox.max.x - bbox.min.x)
+	h := max(f64(0.0), bbox.max.y - bbox.min.y)
+	return w * math.abs(unit_dir.x) + h * math.abs(unit_dir.y)
+}
+
+pattern_max_count_for_axis :: proc(app: ^App_State, other_count: int) -> int {
+	oc := max(other_count, 1)
+	max_c := min(PATTERN_MAX_AXIS_COUNT, PATTERN_MAX_TOTAL_CELLS / oc)
+	include, any_sel := vector_space_collect_include_mask(&app.vector_space, context.temp_allocator)
+	if !any_sel { return 1 }
+
+	sheet_cnt := 0
+	for it, i in app.vector_space.items {
+		if include[i] && it.kind == .Sheet { sheet_cnt += 1 }
+	}
+	if sheet_cnt > 0 {
+		used_cnt := 0
+		for it in app.vector_space.items {
+			if it.kind == .Sheet && int(it.sheet_rank) < MAX_SHEET_COUNT { used_cnt += 1 }
+		}
+		free_cnt := max(0, MAX_SHEET_COUNT - used_cnt)
+		max_cells := 1 + free_cnt / sheet_cnt
+		max_c = min(max_c, max_cells / oc)
+	}
+	return max(1, max_c)
+}
+
+app_pattern_recalc_axis_step :: proc(app: ^App_State, axis: u8) {
+	p := &app.vec_pattern
+	if axis == 0 {
+		ext := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_1)
+		if p.has_typed_1 {
+			step_mag := p.distribute_mode \
+				? (p.typed_val_1_mm / f64(max(p.count_1 - 1, 1))) \
+				: (ext + p.typed_val_1_mm)
+			p.step_1_mm = p.dir_1 * step_mag
+			p.gap_1_mm = step_mag - ext
+		} else {
+			p.gap_1_mm = math.hypot(p.step_1_mm.x, p.step_1_mm.y) - ext
+		}
+	} else {
+		ext := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_2)
+		if p.has_typed_2 {
+			step_mag := p.distribute_mode \
+				? (p.typed_val_2_mm / f64(max(p.count_2 - 1, 1))) \
+				: (ext + p.typed_val_2_mm)
+			p.step_2_mm = p.dir_2 * step_mag
+			p.gap_2_mm = step_mag - ext
+		} else {
+			p.gap_2_mm = math.hypot(p.step_2_mm.x, p.step_2_mm.y) - ext
+		}
+	}
+}
+
+app_begin_vector_pattern :: proc(app: ^App_State, mouse_pos: Vec2) {
+	include, any_sel := vector_space_collect_include_mask(&app.vector_space, context.temp_allocator)
+	if !any_sel {
+		app_set_status(app, "Pattern: select item(s) in Vector Space first")
+		return
+	}
+	if pattern_max_count_for_axis(app, 1) < 2 {
+		app_set_status(app, "Pattern failed: sheet limit reached")
+		return
+	}
+	base_bbox: BBox2_f64
+	init := false
+	for &it, i in app.vector_space.items {
+		if !include[i] { continue }
+		if fb, has := flat_item_world_bbox_mm(&app.vector_space, &it); has {
+			bbox2_expand_point(&base_bbox, fb.min, &init)
+			bbox2_expand_point(&base_bbox, fb.max, &init)
+		}
+	}
+	if !init { return }
+
+	vr := app_vector_rect_or_default(app)
+	start_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+	ext1 := pattern_axis_extent_mm(base_bbox, {1, 0})
+	ext2 := pattern_axis_extent_mm(base_bbox, {0, 1})
+	app.vec_lmb_down = false
+	app.design_lmb_down = false
+	app.vec_pattern = Vec_Pattern_State{
+		active         = true,
+		rectangular    = false,
+		active_axis    = 0,
+		axis_start_mm  = start_mm,
+		base_bbox_mm   = base_bbox,
+		base_center_mm = (base_bbox.min + base_bbox.max) * 0.5,
+		count_1        = 2,
+		dir_1          = {1, 0},
+		gap_1_mm       = 5.0,
+		step_1_mm      = {ext1 + 5.0, 0},
+		count_2        = 1,
+		dir_2          = {0, 1},
+		gap_2_mm       = 5.0,
+		step_2_mm      = {0, ext2 + 5.0},
+	}
+}
+
+app_update_vector_pattern :: proc(app: ^App_State, mouse_pos: Vec2, alt_held: bool) {
+	if !app.vec_pattern.active { return }
+	p := &app.vec_pattern
+	vr := app_vector_rect_or_default(app)
+	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+	raw := cur_mm - p.axis_start_mm
+	zoom := max(f64(app.vector_space.zoom), 0.01)
+	dist_px := math.hypot(raw.x, raw.y) * zoom
+
+	if p.active_axis == 0 {
+		dir := p.dir_1
+		step_mag := math.hypot(p.step_1_mm.x, p.step_1_mm.y)
+		if dist_px >= 6.0 {
+			if alt_held {
+				ang := math.atan2(raw.y, raw.x)
+				step_rad := 15.0 * (math.PI / 180.0)
+				snapped := math.round(ang / step_rad) * step_rad
+				dir = {math.cos(snapped), math.sin(snapped)}
+				p.dir_1_locked = true
+			} else if !p.dir_1_locked {
+				if math.abs(raw.x) >= math.abs(raw.y) {
+					dir = {(raw.x >= 0) ? 1.0 : -1.0, 0.0}
+				} else {
+					dir = {0.0, (raw.y >= 0) ? 1.0 : -1.0}
+				}
+			}
+			ext := pattern_axis_extent_mm(p.base_bbox_mm, dir)
+			if !p.has_typed_1 {
+				mag_mm := max(0.0, raw.x * dir.x + raw.y * dir.y)
+				if p.distribute_mode {
+					step_mag = mag_mm / f64(max(p.count_1 - 1, 1))
+				} else {
+					step_mag = mag_mm
+					if math.abs(step_mag - ext) * zoom <= 6.0 {
+						step_mag = ext
+					}
+				}
+			}
+		}
+		p.dir_1 = dir
+		if p.has_typed_1 {
+			app_pattern_recalc_axis_step(app, 0)
+		} else {
+			ext := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_1)
+			p.step_1_mm = p.dir_1 * step_mag
+			p.gap_1_mm = step_mag - ext
+		}
+		if !p.dir_2_locked {
+			perp := Vec2_f64{-p.dir_1.y, p.dir_1.x}
+			if p.dir_2.x * perp.x + p.dir_2.y * perp.y < 0 {
+				perp = -perp
+			}
+			p.dir_2 = perp
+			if p.rectangular {
+				sm2 := math.hypot(p.step_2_mm.x, p.step_2_mm.y)
+				p.step_2_mm = p.dir_2 * sm2
+				p.gap_2_mm = sm2 - pattern_axis_extent_mm(p.base_bbox_mm, p.dir_2)
+			}
+		}
+	} else {
+		dir := p.dir_2
+		step_mag := math.hypot(p.step_2_mm.x, p.step_2_mm.y)
+		if alt_held && dist_px >= 6.0 {
+			ang := math.atan2(raw.y, raw.x)
+			step_rad := 15.0 * (math.PI / 180.0)
+			snapped := math.round(ang / step_rad) * step_rad
+			dir = {math.cos(snapped), math.sin(snapped)}
+			p.dir_2_locked = true
+			ext := pattern_axis_extent_mm(p.base_bbox_mm, dir)
+			if !p.has_typed_2 {
+				mag_mm := max(0.0, raw.x * dir.x + raw.y * dir.y)
+				if p.distribute_mode {
+					step_mag = mag_mm / f64(max(p.count_2 - 1, 1))
+				} else {
+					step_mag = mag_mm
+					if math.abs(step_mag - ext) * zoom <= 6.0 {
+						step_mag = ext
+					}
+				}
+			}
+		} else if p.dir_2_locked {
+			if dist_px >= 6.0 && !p.has_typed_2 {
+				ext := pattern_axis_extent_mm(p.base_bbox_mm, dir)
+				mag_mm := max(0.0, raw.x * dir.x + raw.y * dir.y)
+				if p.distribute_mode {
+					step_mag = mag_mm / f64(max(p.count_2 - 1, 1))
+				} else {
+					step_mag = mag_mm
+					if math.abs(step_mag - ext) * zoom <= 6.0 {
+						step_mag = ext
+					}
+				}
+			}
+		} else {
+			perp := Vec2_f64{-p.dir_1.y, p.dir_1.x}
+			proj := raw.x * perp.x + raw.y * perp.y
+			if math.abs(proj) * zoom >= 6.0 {
+				dir = (proj >= 0) ? perp : -perp
+				ext := pattern_axis_extent_mm(p.base_bbox_mm, dir)
+				if !p.has_typed_2 {
+					mag_mm := math.abs(proj)
+					if p.distribute_mode {
+						step_mag = mag_mm / f64(max(p.count_2 - 1, 1))
+					} else {
+						step_mag = mag_mm
+						if math.abs(step_mag - ext) * zoom <= 6.0 {
+							step_mag = ext
+						}
+					}
+				}
+			}
+		}
+		p.dir_2 = dir
+		if p.has_typed_2 {
+			app_pattern_recalc_axis_step(app, 1)
+		} else {
+			ext := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_2)
+			p.step_2_mm = p.dir_2 * step_mag
+			p.gap_2_mm = step_mag - ext
+		}
+	}
+}
+
+app_pattern_enter_or_toggle_rect :: proc(app: ^App_State, mouse_pos: Vec2) {
+	if !app.vec_pattern.active { return }
+	p := &app.vec_pattern
+	vr := app_vector_rect_or_default(app)
+	if !p.rectangular {
+		if pattern_max_count_for_axis(app, p.count_1) < 2 {
+			app_set_status(app, "Rectangular pattern unavailable (count/sheet limit)")
+			return
+		}
+		p.rectangular = true
+		p.active_axis = 1
+		p.count_2 = 2
+		p.dir_2 = Vec2_f64{-p.dir_1.y, p.dir_1.x}
+		p.dir_2_locked = false
+		ext2 := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_2)
+		p.gap_2_mm = 5.0
+		p.step_2_mm = p.dir_2 * (ext2 + 5.0)
+		p.has_typed_2 = false
+		p.typed_val_2_mm = 0
+	} else {
+		p.active_axis = (p.active_axis == 0) ? 1 : 0
+	}
+	p.axis_start_mm = vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
+	p.num_len = 0
+	p.num_is_count = false
+}
+
+app_pattern_adjust_count :: proc(app: ^App_State, delta: int) {
+	if !app.vec_pattern.active || delta == 0 { return }
+	p := &app.vec_pattern
+	if p.active_axis == 0 {
+		mx := pattern_max_count_for_axis(app, max(p.count_2, 1))
+		p.count_1 = clamp(p.count_1 + delta, 2, max(mx, 2))
+		app_pattern_recalc_axis_step(app, 0)
+	} else {
+		mx := pattern_max_count_for_axis(app, max(p.count_1, 1))
+		p.count_2 = clamp(p.count_2 + delta, 1, max(mx, 1))
+		if p.count_2 == 1 {
+			p.rectangular = false
+			p.active_axis = 0
+			p.has_typed_2 = false
+		} else {
+			app_pattern_recalc_axis_step(app, 1)
+		}
+	}
+}
+
+app_pattern_toggle_distribute :: proc(app: ^App_State) {
+	if !app.vec_pattern.active { return }
+	p := &app.vec_pattern
+	was_dist := p.distribute_mode
+	p.distribute_mode = !was_dist
+	if p.has_typed_1 {
+		ext1 := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_1)
+		if p.distribute_mode {
+			p.typed_val_1_mm = (ext1 + p.typed_val_1_mm) * f64(max(p.count_1 - 1, 1))
+		} else {
+			p.typed_val_1_mm = (p.typed_val_1_mm / f64(max(p.count_1 - 1, 1))) - ext1
+		}
+		app_pattern_recalc_axis_step(app, 0)
+	}
+	if p.has_typed_2 {
+		ext2 := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_2)
+		if p.distribute_mode {
+			p.typed_val_2_mm = (ext2 + p.typed_val_2_mm) * f64(max(p.count_2 - 1, 1))
+		} else {
+			p.typed_val_2_mm = (p.typed_val_2_mm / f64(max(p.count_2 - 1, 1))) - ext2
+		}
+		app_pattern_recalc_axis_step(app, 1)
+	}
+}
+
+app_pattern_apply_typed_buffer :: proc(app: ^App_State) {
+	if !app.vec_pattern.active { return }
+	p := &app.vec_pattern
+	if p.num_len == 0 {
+		if p.active_axis == 0 {
+			p.has_typed_1 = false
+		} else {
+			p.has_typed_2 = false
+		}
+		return
+	}
+	txt := string(p.num_buf[:p.num_len])
+	if p.num_is_count {
+		if n, ok := strconv.parse_int(strings.trim_space(txt)); ok && n >= 1 {
+			if p.active_axis == 0 {
+				mx := pattern_max_count_for_axis(app, max(p.count_2, 1))
+				p.count_1 = clamp(n, 2, max(mx, 2))
+				app_pattern_recalc_axis_step(app, 0)
+			} else {
+				mx := pattern_max_count_for_axis(app, max(p.count_1, 1))
+				p.count_2 = clamp(n, 1, max(mx, 1))
+				if p.count_2 == 1 {
+					p.rectangular = false
+					p.active_axis = 0
+				} else {
+					app_pattern_recalc_axis_step(app, 1)
+				}
+			}
+		}
+		return
+	}
+	if mm, ok := parse_length_mm(txt); ok {
+		if p.active_axis == 0 {
+			p.has_typed_1 = true
+			p.typed_val_1_mm = mm
+			app_pattern_recalc_axis_step(app, 0)
+		} else {
+			p.has_typed_2 = true
+			p.typed_val_2_mm = mm
+			app_pattern_recalc_axis_step(app, 1)
+		}
+	}
+}
+
+app_confirm_vector_pattern :: proc(app: ^App_State) {
+	if !app.vec_pattern.active { return }
+	c1 := app.vec_pattern.count_1
+	s1 := app.vec_pattern.step_1_mm
+	c2 := app.vec_pattern.rectangular ? app.vec_pattern.count_2 : 1
+	s2 := app.vec_pattern.rectangular ? app.vec_pattern.step_2_mm : Vec2_f64{0, 0}
+	app.vec_pattern = Vec_Pattern_State{}
+	_ = app_execute_command(app, Cmd_Pattern_Selected_Flats{
+		count_1   = c1,
+		step_1_mm = s1,
+		count_2   = c2,
+		step_2_mm = s2,
+	})
+}
+
+app_cancel_vector_pattern :: proc(app: ^App_State) {
+	if !app.vec_pattern.active { return }
+	app.vec_pattern = Vec_Pattern_State{}
+	app_set_status(app, "Pattern cancelled")
+}
+
+app_inspector_begin_edit :: proc(app: ^App_State, field: Inspector_Field, item_id: u32, initial: string) {
+	app.inspector_edit.field = field
+	app.inspector_edit.item_id = item_id
+	ui_text_input_set(&app.inspector_edit.input, initial)
+	app.inspector_edit.input.mark = 0
+	app.inspector_edit.input.cursor = app.inspector_edit.input.len
+}
+
+app_inspector_commit_edit :: proc(app: ^App_State) {
+	ed := &app.inspector_edit
+	if ed.field == .None { return }
+	defer { ed.field = .None }
+
+	idx := vector_space_find_by_id(&app.vector_space, ed.item_id)
+	if idx < 0 { return }
+	it := &app.vector_space.items[idx]
+	txt := ui_text_input_str(&ed.input)
+
+	switch ed.field {
+	case .None:
+	case .Pos_X:
+		if v, ok := parse_length_mm(txt); ok {
+			_ = app_execute_command(app, Cmd_Set_Flat_Transform{item_id = it.id, pos_mm = {v, it.pos_mm.y}, rot_deg = it.rot_deg})
+		}
+	case .Pos_Y:
+		if v, ok := parse_length_mm(txt); ok {
+			_ = app_execute_command(app, Cmd_Set_Flat_Transform{item_id = it.id, pos_mm = {it.pos_mm.x, v}, rot_deg = it.rot_deg})
+		}
+	case .Rot_Deg:
+		if v, ok := strconv.parse_f64(strings.trim_space(txt)); ok {
+			_ = app_execute_command(app, Cmd_Set_Flat_Transform{item_id = it.id, pos_mm = it.pos_mm, rot_deg = v})
+		}
+	case .Sheet_W:
+		if v, ok := parse_length_mm(txt); ok {
+			_ = app_execute_command(app, Cmd_Resize_Sheet{item_id = it.id, size_mm = {v, it.size_mm.y}})
+		}
+	case .Sheet_H:
+		if v, ok := parse_length_mm(txt); ok {
+			_ = app_execute_command(app, Cmd_Resize_Sheet{item_id = it.id, size_mm = {it.size_mm.x, v}})
+		}
+	case .Sheet_ID:
+		if r, ok := sheet_str_to_rank(txt); ok {
+			_ = app_execute_command(app, Cmd_Set_Sheet_Rank{item_id = it.id, rank = r})
+		}
+	case .Label_Height:
+		if v, ok := parse_length_mm(txt); ok {
+			_ = app_execute_command(app, Cmd_Set_Label_Height{item_id = it.id, text_height_mm = v})
+		}
+	case .Label_Parent:
+		t := strings.trim_space(txt)
+		if t == "-" || t == "none" || t == "NONE" {
+			_ = app_execute_command(app, Cmd_Set_Flat_Parent{item_id = it.id, parent_id = FLAT_ITEM_NONE})
+		} else if pid_num, ok_n := strconv.parse_int(t); ok_n && pid_num >= 0 {
+			_ = app_execute_command(app, Cmd_Set_Flat_Parent{item_id = it.id, parent_id = u32(pid_num)})
+		} else {
+			for &cand in app.vector_space.items {
+				if cand.id != it.id && cand.kind != .Label && flat_item_computed_id(&cand) == t {
+					_ = app_execute_command(app, Cmd_Set_Flat_Parent{item_id = it.id, parent_id = cand.id})
+					break
+				}
+			}
+		}
+	}
+}
+
+app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
+	focused_node: ^Panel_Node = panel_is_leaf(&app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
+
+	for ki in 0 ..< input.key_count {
+		ev := input.keys[ki]
+
+		// 1. Unified Palette captures input when open (reuses shared UI_Text_Input schema)
+		if app.palette.kind != .None {
+			if ev.vk == VK_ESCAPE {
+				app_push_command(app, Cmd_Open_Palette{kind = .None})
+			} else if ev.vk == VK_UP {
+				app.palette.sel_idx = max(0, app.palette.sel_idx - 1)
+			} else if ev.vk == VK_DOWN {
+				app.palette.sel_idx += 1
+			} else if ev.vk == VK_RETURN {
+				items := app_build_palette_items(app)
+				q := ui_text_input_str(&app.palette.input)
+				matched_idx := 0
+				for item in items {
+					if fuzzy_match_ci(item.title, q) {
+						if matched_idx == app.palette.sel_idx {
+							if ev.ctrl {
+								if open_cmd, is_open := item.cmd.(Cmd_Open_View); is_open {
+									app_push_command(app, Cmd_Begin_KB_Insert{
+										view_kind    = open_cmd.view_kind,
+										target_panel = open_cmd.panel_id,
+									})
+									break
+								}
+							}
+							app_push_command(app, item.cmd)
+							app_push_command(app, Cmd_Open_Palette{kind = .None})
+							break
+						}
+						matched_idx += 1
+					}
+				}
+			} else {
+				_, changed := ui_text_input_handle_key(&app.palette.input, ev)
+				if changed {
+					app.palette.sel_idx = 0
+				}
+			}
+			continue
+		}
+
+		// 1b. Non-lay-flattable confirmation prompt captures Enter / Esc when active
+		if app.flat_prompt.active {
+			if ev.vk == VK_RETURN && app.flat_prompt.valid_count > 0 {
+				app_push_command(app, Cmd_Send_Flat{skip_non_flat = true})
+			} else if ev.vk == VK_ESCAPE || ev.vk == VK_SPACE {
+				app_push_command(app, Cmd_Dismiss_Flat_Prompt{})
+			}
+			continue
+		}
+
+		// 1c. Keyboard-based pane insertion mode (triggered via Ctrl+Enter in palette: hjkl or arrow keys)
+		if app.kb_insert.active {
+			if ev.vk != 0 {
+				target := app.kb_insert.target_panel
+				vk := app.kb_insert.view_kind
+				switch ev.vk {
+				case 'H', VK_LEFT:
+					app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Left, view_kind = vk})
+					app.kb_insert.active = false
+				case 'J', VK_DOWN:
+					app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Down, view_kind = vk})
+					app.kb_insert.active = false
+				case 'K', VK_UP:
+					app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Up, view_kind = vk})
+					app.kb_insert.active = false
+				case 'L', VK_RIGHT:
+					app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Right, view_kind = vk})
+					app.kb_insert.active = false
+				case VK_RETURN:
+					app_push_command(app, Cmd_Open_View{panel_id = target, view_kind = vk})
+					app.kb_insert.active = false
+				case VK_ESCAPE, VK_SPACE:
+					app.kb_insert.active = false
+					app_set_status(app, "Cancelled pane insert")
+				}
+			}
+			continue
+		}
+
+		// 2. Per-pane Ctrl+F search captures text input + Up/Down arrow navigation (reuses shared UI_Text_Input schema)
+		if focused_node != nil && focused_node.search_open {
+			vk := (focused_node.tab_count > 0) ? focused_node.tabs[focused_node.selected_tab].kind : View_Kind.Design_Space
+			if ev.ctrl && ev.vk == 'F' {
+				if ev.shift {
+					app_push_command(app, Cmd_Toggle_Zoom_Panel{panel_id = app.panels.focused})
+				} else {
+					app_push_command(app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
+				}
+				continue
+			}
+			if ev.vk == VK_ESCAPE {
+				app_push_command(app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
+				continue
+			}
+			if ev.vk == VK_UP || ev.vk == VK_DOWN {
+				q := ui_text_input_str(&focused_node.search_input)
+				mcnt := app_pane_search_match_count(app, vk, q)
+				if mcnt > 0 {
+					delta := (ev.vk == VK_DOWN) ? 1 : -1
+					focused_node.search_sel_idx = (focused_node.search_sel_idx + delta + mcnt) % mcnt
+					app_pane_search_activate(app, vk, q, focused_node.search_sel_idx, false)
+				}
+				continue
+			}
+			if ev.vk == VK_RETURN {
+				q := ui_text_input_str(&focused_node.search_input)
+				mcnt := app_pane_search_match_count(app, vk, q)
+				if mcnt > 0 {
+					idx := clamp(focused_node.search_sel_idx, 0, mcnt - 1)
+					app_pane_search_activate(app, vk, q, idx, true, ev.ctrl)
+				}
+				continue
+			}
+			if consumed, changed := ui_text_input_handle_key(&focused_node.search_input, ev); consumed {
+				if changed {
+					focused_node.search_sel_idx = 0
+				}
+				continue
+			}
+			// Never let non-Ctrl/non-Alt keys leak from an input textbox into global hotkeys
+			if !ev.ctrl && !ev.alt {
+				continue
+			}
+		}
+
+		// 2a. Inspector inline edit field captures keys when active
+		if app.inspector_edit.field != .None {
+			if ev.vk == VK_ESCAPE {
+				app.inspector_edit.field = .None
+				continue
+			}
+			if ev.vk == VK_RETURN {
+				app_inspector_commit_edit(app)
+				continue
+			}
+			if consumed, _ := ui_text_input_handle_key(&app.inspector_edit.input, ev); consumed {
+				continue
+			}
+			if !ev.ctrl && !ev.alt {
+				continue
+			}
+		}
+
+		// 2a1. Pattern Mode ('T') direct numeric / count rune typing (before vk == 0 skip)
+		if app.vec_pattern.active && ev.char_rune != 0 && !ev.ctrl && !ev.alt {
+			r := ev.char_rune
+			p := &app.vec_pattern
+			if r == 'x' || r == 'X' || r == '*' {
+				p.num_is_count = true
+				p.num_len = 0
+				continue
+			}
+			is_num_ch := (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '"' || r == 'i' || r == 'n' || r == 'm'
+			if is_num_ch {
+				if p.num_len < len(p.num_buf) {
+					p.num_buf[p.num_len] = u8(r)
+					p.num_len += 1
+					app_pattern_apply_typed_buffer(app)
+				}
+				continue
+			}
+		}
+
+		if ev.vk == 0 { continue }
+
+		// 2a2. Visual mode chord ('v' -> 'e'/'a'/'f'/'d')
+		if app.visual_mode {
+			if ev.vk == 0x10 || ev.vk == 0x11 || ev.vk == 0x12 { continue } // ignore standalone Shift/Ctrl/Alt
+			app.visual_mode = false
+			switch ev.vk {
+			case 'E':
+				app_push_command(app, Cmd_Isolate_Selection{})
+			case 'A':
+				app_push_command(app, Cmd_Show_All{})
+			case 'F':
+				app_push_command(app, Cmd_Isolate_Unlaid{})
+			case 'D':
+				app_push_command(app, Cmd_Isolate_Laid{})
+			case VK_ESCAPE, VK_SPACE:
+				app_set_status(app, "Visual mode cancelled")
+			}
+			continue
+		}
+
+		// 2b. Blender-style Vector Transform Mode keys (G=Move + Hold R=Rotate, R=Rotate, S=Spacing, X/Y=Axis Lock, Enter=Confirm, Esc/Space=Cancel)
+		if app.vec_transform_active {
+			switch ev.vk {
+			case VK_RETURN:
+				app_confirm_vector_transform(app)
+			case VK_ESCAPE, VK_SPACE:
+				app_cancel_vector_transform(app)
+			case 'X':
+				if !ev.ctrl && !ev.alt && app.vec_transform_mode != .Rotate {
+					app.vec_axis_lock = (app.vec_axis_lock == .X) ? .None : .X
+				}
+			case 'Y':
+				if !ev.ctrl && !ev.alt && app.vec_transform_mode != .Rotate {
+					app.vec_axis_lock = (app.vec_axis_lock == .Y) ? .None : .Y
+				}
+			}
+			continue
+		}
+
+		// 2c. Hold-'A' Align Mode keys (Enter = Confirm, Esc/Space = Cancel; swallow repeat keys)
+		if app.vec_align.active {
+			switch ev.vk {
+			case VK_RETURN:
+				app_confirm_vector_align(app, true)
+			case VK_ESCAPE, VK_SPACE:
+				app_cancel_vector_align(app, true)
+			}
+			continue
+		}
+
+		// 2d. 'T' Pattern Mode keys (T/Tab = 1D<->2D / toggle axis, D = Step/Distribute, Up/Down/+ = count, Enter = Confirm, Esc/Space = Cancel)
+		if app.vec_pattern.active {
+			switch ev.vk {
+			case VK_RETURN:
+				app_confirm_vector_pattern(app)
+			case VK_ESCAPE, VK_SPACE:
+				app_cancel_vector_pattern(app)
+			case VK_TAB:
+				if ev.shift && app.vec_pattern.rectangular {
+					app.vec_pattern.rectangular = false
+					app.vec_pattern.active_axis = 0
+					app.vec_pattern.count_2 = 1
+					app.vec_pattern.has_typed_2 = false
+					app.vec_pattern.num_len = 0
+					app.vec_pattern.num_is_count = false
+				} else {
+					app_pattern_enter_or_toggle_rect(app, input.mouse_pos)
+				}
+			case 'T':
+				if !ev.ctrl && !ev.alt {
+					app_pattern_enter_or_toggle_rect(app, input.mouse_pos)
+				}
+			case 'D':
+				if !ev.ctrl && !ev.alt {
+					app_pattern_toggle_distribute(app)
+				}
+			case VK_UP, VK_OEM_PLUS:
+				app_pattern_adjust_count(app, 1)
+			case VK_DOWN:
+				app_pattern_adjust_count(app, -1)
+			case VK_BACK:
+				p := &app.vec_pattern
+				if p.num_len > 0 {
+					p.num_len -= 1
+					app_pattern_apply_typed_buffer(app)
+				} else if p.num_is_count {
+					p.num_is_count = false
+				}
+			}
+			continue
+		}
+
+		// 3. Global & Pane Shortcuts (Space = Command Palette, F = Send Flat, Esc = Deselect)
+		if ev.ctrl && ev.alt {
+			switch ev.vk {
+			case VK_LEFT:  app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Left})
+			case VK_RIGHT: app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Right})
+			case VK_UP:    app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Up})
+			case VK_DOWN:  app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Down})
+			}
+			continue
+		}
+
+		if ev.ctrl {
+			switch ev.vk {
+			case 'Z':
+				if ev.shift {
+					app_push_command(app, Cmd_Redo{})
+				} else {
+					app_push_command(app, Cmd_Undo{})
+				}
+			case 'Y':
+				app_push_command(app, Cmd_Redo{})
+			case 'S':
+				app_push_command(app, Cmd_Save_Project{force_dialog = ev.shift})
+			case 'O':
+				app_push_command(app, Cmd_Load_Project{})
+			case 'T':
+				app_push_command(app, Cmd_Open_Palette{kind = .Add_Tab, target_panel = app.panels.focused})
+			case 'F':
+				if ev.shift {
+					app_push_command(app, Cmd_Toggle_Zoom_Panel{panel_id = app.panels.focused})
+				} else {
+					app_push_command(app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
+				}
+			case VK_OEM_COMMA:
+				app_push_command(app, Cmd_Focus_Panel_Cycle{delta = ev.shift ? -1 : 1})
+			case VK_TAB:
+				if focused_node != nil && focused_node.tab_count > 1 {
+					nxt := (focused_node.selected_tab + (ev.shift ? -1 : 1) + focused_node.tab_count) % focused_node.tab_count
+					app_push_command(app, Cmd_Select_Tab{panel_id = app.panels.focused, tab_idx = nxt})
+				}
+			case 'W':
+				app_push_command(app, Cmd_Close_Tab{panel_id = app.panels.focused, tab_idx = -1})
+			case VK_OEM_PLUS:
+				app_push_command(app, Cmd_Set_Font_Size{delta_px = 1.0})
+			case VK_OEM_MINUS:
+				app_push_command(app, Cmd_Set_Font_Size{delta_px = -1.0})
+			}
+			continue
+		}
+
+		switch ev.vk {
+		case 'D':
+			if ev.shift && !ev.alt {
+				if (app_vector_pane_active(app, input.mouse_pos) || vector_space_selected_count(&app.vector_space) > 0) &&
+					vector_space_selected_count(&app.vector_space) > 0 {
+					if app_execute_command(app, Cmd_Duplicate_Selected_Flats{ephemeral = true}) {
+						app_begin_vector_transform(app, input.mouse_pos, true)
+					}
+				}
+			}
+		case 'S':
+			if app_vector_pane_active(app, input.mouse_pos) && vector_space_selected_count(&app.vector_space) >= 2 {
+				app_begin_vector_transform(app, input.mouse_pos, false, .Spacing)
+			}
+		case 'F':
+			if ev.shift {
+				app_push_command(app, Cmd_Frame_Selection{})
+			} else {
+				app_push_command(app, Cmd_Send_Flat{})
+			}
+		case 'Y':
+			app_push_command(app, Cmd_Toggle_Hide_Selected{})
+		case 'V':
+			app.visual_mode = true
+			app_set_status(app, "Visual mode: e=Isolate Selection | a=Show All | f=Isolate Unlaid | d=Isolate Laid")
+		case 'R':
+			if input.w_held {
+				in_design := app.ui.has_design_rect && rect_contains(app.ui.design_rect, input.mouse_pos) && !app.ui.mouse_over_ui
+				in_vec := app.ui.has_vector_rect && rect_contains(app.ui.vector_rect, input.mouse_pos) && !app.ui.mouse_over_ui
+				if (app.w_select.active && app.w_select.in_vector) || (in_vec && !in_design) {
+					app_push_command(app, Cmd_Enter_Radius_Select{in_vector = true})
+				} else if in_design || app.w_select.active {
+					app_push_command(app, Cmd_Enter_Radius_Select{})
+				}
+			} else if app_vector_pane_active(app, input.mouse_pos) {
+				app_begin_vector_transform(app, input.mouse_pos, false, .Rotate)
+			}
+		case 'L':
+			if app_vector_pane_active(app, input.mouse_pos) {
+				pid := app.vector_space.selected_item
+				if pid == FLAT_ITEM_NONE {
+					for &it in app.vector_space.items {
+						if it.selected { pid = it.id; break }
+					}
+				}
+				if pid == FLAT_ITEM_NONE { pid = app.vector_space.hovered_item }
+				if pid != FLAT_ITEM_NONE {
+					if app_execute_command(app, Cmd_Add_Label{parent_id = pid, text_height_mm = 8.0, anchor = .Free, ephemeral = true}) {
+						app_begin_vector_transform(app, input.mouse_pos, true)
+					}
+				}
+			}
+		case VK_DELETE, VK_BACK:
+			if app_vector_pane_active(app, input.mouse_pos) && vector_space_selected_count(&app.vector_space) > 0 {
+				app_push_command(app, Cmd_Delete_Selected_Flats{})
+			}
+		case VK_SPACE:
+			if app.vec_transform_active {
+				app_cancel_vector_transform(app)
+			} else if app.vec_align.active {
+				app_cancel_vector_align(app, true)
+			} else if app.vec_pattern.active {
+				app_cancel_vector_pattern(app)
+			} else {
+				app_push_command(app, Cmd_Open_Palette{kind = .Command, target_panel = app.panels.focused})
+			}
+		case VK_F7:
+			app_push_command(app, ev.shift ? Command(Cmd_Prev_Diff_Change{unresolved_only = true}) : Command(Cmd_Next_Diff_Change{unresolved_only = true}))
+		case 'G':
+			if app_vector_pane_active(app, input.mouse_pos) {
+				app_begin_vector_transform(app, input.mouse_pos, false)
+			}
+		case 'T':
+			if app_vector_pane_active(app, input.mouse_pos) {
+				app_begin_vector_pattern(app, input.mouse_pos)
+			}
+		case VK_RETURN:
+			if app.flat_face_select_active {
+				app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = false})
+			}
+		case VK_ESCAPE:
+			app.visual_mode = false
+			app.w_select = W_Select_State{}
+			if app.diff.relink_active {
+				app_push_command(app, Cmd_Cancel_Relink_Picker{})
+			} else if app.flat_face_select_active {
+				app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = true})
+			} else if app.vec_transform_active {
+				app_cancel_vector_transform(app)
+			} else if app.vec_align.active {
+				app_cancel_vector_align(app, true)
+			} else if app.vec_pattern.active {
+				app_cancel_vector_pattern(app)
+			} else if app.ui.drag_tab.active {
+				app.ui.drag_tab.active = false
+			} else {
+				closed_search := false
+				for i in 0 ..< PANEL_POOL_MAX {
+					if app.panels.nodes[i].alive && app.panels.nodes[i].search_open {
+						app.panels.nodes[i].search_open = false
+						ui_text_input_clear(&app.panels.nodes[i].search_input)
+						app.panels.nodes[i].search_sel_idx = 0
+						closed_search = true
+					}
+				}
+				if !closed_search {
+					app_push_command(app, Cmd_Clear_Selection{})
+				}
+			}
+		}
+	}
+}

@@ -618,19 +618,16 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 
 	// Present Frame 1 immediately (empty panes), then load CLI project or latest valid project
 	win32_pump_frame(&win)
-	startup_last_path := ""
-	defer if len(startup_last_path) > 0 { delete(startup_last_path, app.allocator) }
 	if len(initial_project_path) > 0 {
 		app_push_command(&app, Cmd_Load_Project{path = initial_project_path})
-	} else if last_path, ok_last := app_load_last_project_path(app.allocator); ok_last {
-		startup_last_path = last_path
-		app_push_command(&app, Cmd_Load_Project{path = startup_last_path})
+	} else {
+		_ = app_dispatch_async_load(&app, .Project, "")
 	}
 
 	// Idle-friendly main loop: 0.0% idle CPU via WaitMessage()
 	msg: windows.MSG
 	for win.running {
-		active := app.async_load.in_flight || app.async_save.in_flight || worker_pool_active_job(&app.pool) != .None
+		active := app_is_loading(&app) || app.flat_job.snap != nil
 		has_pending_ingest := ingest_server_has_pending(&app.server)
 		has_async_ready := app_has_completed_async_load(&app) || app_has_completed_async_save(&app)
 		should_sleep := !app.ui.animating && !app.needs_redraw && !active && !win.needs_redraw && !has_pending_ingest && !has_async_ready && len(app.cmd_queue) == 0

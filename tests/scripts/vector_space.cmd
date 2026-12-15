@@ -8,6 +8,11 @@ load_sample cabinet_v1
 select_part 0
 select_part 2 add
 send_flat
+# New parts arrive outside sheets. Move them onto A explicitly.
+select_flat 3
+translate_flats -310.8 12
+select_flat 4
+translate_flats -320.8 12
 
 # 2. Duplicate Sheet A (id=1) -> creates blank Sheet B (id=5) + Label B (id=6) cleanly beside Sheet A at x=328.8
 select_flat 1
@@ -35,5 +40,6 @@ toggle_outliner_section vector
 # 5. Export single-file multi-color SVG + DXF and render 4-pane workspace PNG
 export_sheet_svg vector_space_v2.svg
 export_sheet_dxf vector_space_v2.dxf
-camera 38 30 340
+camera 38 30 540
+vector_view 0 0 -5
 render_png vector_space_4pane.png 1440 820

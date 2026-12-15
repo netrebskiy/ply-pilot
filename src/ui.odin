@@ -53,13 +53,6 @@ UI_Cursor_Kind :: enum u8 {
 	IBeam,
 }
 
-UI_Focus_Kind :: enum u8 {
-	Null,
-	Off,
-	On,
-	Root,
-}
-
 UI_Theme_Tag :: enum u8 {
 	Default,
 	Root,
@@ -395,22 +388,7 @@ UI_State :: struct {
 
 	// Scoped context stacks
 	parent_stack:       UI_Stack(^UI_Box),
-	axis_stack:         UI_Stack(UI_Axis),
-	pref_w_stack:       UI_Stack(UI_Size),
-	pref_h_stack:       UI_Stack(UI_Size),
-	min_w_stack:        UI_Stack(f32),
-	min_h_stack:        UI_Stack(f32),
-	flags_stack:        UI_Stack(UI_Box_Flags),
-	omit_flags_stack:   UI_Stack(UI_Box_Flags),
-	focus_hot_stack:    UI_Stack(UI_Focus_Kind),
-	focus_active_stack: UI_Stack(UI_Focus_Kind),
-	bg_stack:           UI_Stack(u32),
-	border_stack:       UI_Stack(u32),
-	text_stack:         UI_Stack(u32),
-	corner_stack:       UI_Stack(f32),
 	cursor_stack:       UI_Stack(UI_Cursor_Kind),
-	tag_stack:          UI_Stack(UI_Theme_Tag),
-	transparency_stack: UI_Stack(f32),
 
 	frame_index:        u64,
 	elapsed_sec:        f64,
@@ -603,80 +581,10 @@ ui_push_parent :: proc(ui: ^UI_State, box: ^UI_Box) { ui_stack_push(&ui.parent_s
 ui_pop_parent :: proc(ui: ^UI_State) { ui_stack_pop(&ui.parent_stack) }
 ui_current_parent :: proc(ui: ^UI_State) -> ^UI_Box { return ui_stack_top(&ui.parent_stack, nil) }
 
-ui_push_axis :: proc(ui: ^UI_State, v: UI_Axis) { ui_stack_push(&ui.axis_stack, v) }
-ui_pop_axis :: proc(ui: ^UI_State) { ui_stack_pop(&ui.axis_stack) }
-ui_set_next_axis :: proc(ui: ^UI_State, v: UI_Axis) { ui_stack_set_next(&ui.axis_stack, v) }
-
-ui_push_pref_w :: proc(ui: ^UI_State, v: UI_Size) { ui_stack_push(&ui.pref_w_stack, v) }
-ui_pop_pref_w :: proc(ui: ^UI_State) { ui_stack_pop(&ui.pref_w_stack) }
-ui_set_next_pref_w :: proc(ui: ^UI_State, v: UI_Size) { ui_stack_set_next(&ui.pref_w_stack, v) }
-
-ui_push_pref_h :: proc(ui: ^UI_State, v: UI_Size) { ui_stack_push(&ui.pref_h_stack, v) }
-ui_pop_pref_h :: proc(ui: ^UI_State) { ui_stack_pop(&ui.pref_h_stack) }
-ui_set_next_pref_h :: proc(ui: ^UI_State, v: UI_Size) { ui_stack_set_next(&ui.pref_h_stack, v) }
-
-ui_push_min_w :: proc(ui: ^UI_State, v: f32) { ui_stack_push(&ui.min_w_stack, v) }
-ui_pop_min_w :: proc(ui: ^UI_State) { ui_stack_pop(&ui.min_w_stack) }
-ui_set_next_min_w :: proc(ui: ^UI_State, v: f32) { ui_stack_set_next(&ui.min_w_stack, v) }
-
-ui_push_min_h :: proc(ui: ^UI_State, v: f32) { ui_stack_push(&ui.min_h_stack, v) }
-ui_pop_min_h :: proc(ui: ^UI_State) { ui_stack_pop(&ui.min_h_stack) }
-ui_set_next_min_h :: proc(ui: ^UI_State, v: f32) { ui_stack_set_next(&ui.min_h_stack, v) }
-
-ui_push_flags :: proc(ui: ^UI_State, v: UI_Box_Flags) { ui_stack_push(&ui.flags_stack, v) }
-ui_pop_flags :: proc(ui: ^UI_State) { ui_stack_pop(&ui.flags_stack) }
-ui_set_next_flags :: proc(ui: ^UI_State, v: UI_Box_Flags) { ui_stack_set_next(&ui.flags_stack, v) }
-
-ui_push_focus_active :: proc(ui: ^UI_State, v: UI_Focus_Kind) { ui_stack_push(&ui.focus_active_stack, v) }
-ui_pop_focus_active :: proc(ui: ^UI_State) { ui_stack_pop(&ui.focus_active_stack) }
-ui_is_focus_active :: proc(ui: ^UI_State) -> bool {
-	k := ui_stack_top(&ui.focus_active_stack, .On)
-	return k == .On || k == .Root
-}
-
-ui_push_bg :: proc(ui: ^UI_State, v: u32) { ui_stack_push(&ui.bg_stack, v) }
-ui_pop_bg :: proc(ui: ^UI_State) { ui_stack_pop(&ui.bg_stack) }
-ui_set_next_bg :: proc(ui: ^UI_State, v: u32) { ui_stack_set_next(&ui.bg_stack, v) }
-
-ui_push_border :: proc(ui: ^UI_State, v: u32) { ui_stack_push(&ui.border_stack, v) }
-ui_pop_border :: proc(ui: ^UI_State) { ui_stack_pop(&ui.border_stack) }
-ui_set_next_border :: proc(ui: ^UI_State, v: u32) { ui_stack_set_next(&ui.border_stack, v) }
-
-ui_push_text_color :: proc(ui: ^UI_State, v: u32) { ui_stack_push(&ui.text_stack, v) }
-ui_pop_text_color :: proc(ui: ^UI_State) { ui_stack_pop(&ui.text_stack) }
-ui_set_next_text_color :: proc(ui: ^UI_State, v: u32) { ui_stack_set_next(&ui.text_stack, v) }
-
-ui_push_corner :: proc(ui: ^UI_State, v: f32) { ui_stack_push(&ui.corner_stack, v) }
-ui_pop_corner :: proc(ui: ^UI_State) { ui_stack_pop(&ui.corner_stack) }
-ui_set_next_corner :: proc(ui: ^UI_State, v: f32) { ui_stack_set_next(&ui.corner_stack, v) }
-
 ui_set_next_cursor :: proc(ui: ^UI_State, v: UI_Cursor_Kind) { ui_stack_set_next(&ui.cursor_stack, v) }
 
-ui_push_tag :: proc(ui: ^UI_State, v: UI_Theme_Tag) { ui_stack_push(&ui.tag_stack, v) }
-ui_pop_tag :: proc(ui: ^UI_State) { ui_stack_pop(&ui.tag_stack) }
-ui_set_next_tag :: proc(ui: ^UI_State, v: UI_Theme_Tag) { ui_stack_set_next(&ui.tag_stack, v) }
-
-ui_push_transparency :: proc(ui: ^UI_State, v: f32) { ui_stack_push(&ui.transparency_stack, v) }
-ui_pop_transparency :: proc(ui: ^UI_State) { ui_stack_pop(&ui.transparency_stack) }
-ui_set_next_transparency :: proc(ui: ^UI_State, v: f32) { ui_stack_set_next(&ui.transparency_stack, v) }
-
 ui_auto_pop_all :: proc(ui: ^UI_State) {
-	ui_stack_auto_pop(&ui.axis_stack)
-	ui_stack_auto_pop(&ui.pref_w_stack)
-	ui_stack_auto_pop(&ui.pref_h_stack)
-	ui_stack_auto_pop(&ui.min_w_stack)
-	ui_stack_auto_pop(&ui.min_h_stack)
-	ui_stack_auto_pop(&ui.flags_stack)
-	ui_stack_auto_pop(&ui.omit_flags_stack)
-	ui_stack_auto_pop(&ui.focus_hot_stack)
-	ui_stack_auto_pop(&ui.focus_active_stack)
-	ui_stack_auto_pop(&ui.bg_stack)
-	ui_stack_auto_pop(&ui.border_stack)
-	ui_stack_auto_pop(&ui.text_stack)
-	ui_stack_auto_pop(&ui.corner_stack)
 	ui_stack_auto_pop(&ui.cursor_stack)
-	ui_stack_auto_pop(&ui.tag_stack)
-	ui_stack_auto_pop(&ui.transparency_stack)
 }
 
 // --- Font Baking (stb_truetype with zero-fail fallback, supports dynamic zoom re-bake) ---
@@ -908,22 +816,7 @@ ui_begin_frame :: proc(ui: ^UI_State, input: UI_Input) {
 
 	// Reset stacks
 	ui.parent_stack.depth = 0
-	ui.axis_stack.depth = 0
-	ui.pref_w_stack.depth = 0
-	ui.pref_h_stack.depth = 0
-	ui.min_w_stack.depth = 0
-	ui.min_h_stack.depth = 0
-	ui.flags_stack.depth = 0
-	ui.omit_flags_stack.depth = 0
-	ui.focus_hot_stack.depth = 0
-	ui.focus_active_stack.depth = 0
-	ui.bg_stack.depth = 0
-	ui.border_stack.depth = 0
-	ui.text_stack.depth = 0
-	ui.corner_stack.depth = 0
 	ui.cursor_stack.depth = 0
-	ui.tag_stack.depth = 0
-	ui.transparency_stack.depth = 0
 
 	ui.draw_list = UI_Draw_List{
 		quads = make([]UI_Quad, UI_MAX_QUADS, arena_allocator(&ui.frame_arena)),
@@ -957,37 +850,27 @@ ui_make_box :: proc(ui: ^UI_State, spec: string, flags: UI_Box_Flags) -> ^UI_Box
 	box.child_count = 0
 	box.last_frame_index = ui.frame_index
 
-	stack_flags := ui_stack_top(&ui.flags_stack, UI_Box_Flags{})
-	omit_flags := ui_stack_top(&ui.omit_flags_stack, UI_Box_Flags{})
-	box.flags = (flags | stack_flags) - omit_flags
+	box.flags = flags
 	box.label = strings.clone(display, arena_allocator(&ui.frame_arena))
-	box.pref_size = {
-		ui_stack_top(&ui.pref_w_stack, UI_Size{}),
-		ui_stack_top(&ui.pref_h_stack, UI_Size{}),
-	}
-	box.min_size = {
-		ui_stack_top(&ui.min_w_stack, 0),
-		ui_stack_top(&ui.min_h_stack, 0),
-	}
+	box.pref_size = {}
+	box.min_size = {}
 	box.fixed_pos = {0, 0}
-	box.child_layout_axis = ui_stack_top(&ui.axis_stack, UI_Axis.X)
+	box.child_layout_axis = UI_Axis.X
 	box.padding = {0, 0}
 	box.gap = 0
 
-	tag := ui_stack_top(&ui.tag_stack, UI_Theme_Tag.Default)
-	default_bg := (tag != .Default) ? ui_theme_color(ui, tag) : 0
-	box.bg_color = ui_stack_top(&ui.bg_stack, default_bg)
+	box.bg_color = 0
 	box.hot_bg_color = 0
 	box.active_bg_color = 0
-	box.border_color = ui_stack_top(&ui.border_stack, ui_theme_color(ui, .Border))
-	box.text_color = ui_stack_top(&ui.text_stack, ui_theme_color(ui, .Text))
-	box.corner_radius = ui_stack_top(&ui.corner_stack, 0)
+	box.border_color = ui_theme_color(ui, .Border)
+	box.text_color = ui_theme_color(ui, .Text)
+	box.corner_radius = 0
 	box.border_px = 0
 	box.text_align_center = false
 	box.icon = .None
 	box.icon_size = 0
 	box.hover_cursor = ui_stack_top(&ui.cursor_stack, UI_Cursor_Kind.Arrow)
-	box.transparency = ui_stack_top(&ui.transparency_stack, 0)
+	box.transparency = 0
 	box.squish = 0
 
 	parent := ui_current_parent(ui)
@@ -2381,18 +2264,6 @@ panel_target_rect :: proc(pt: ^Panel_Tree, root_rect: Rect, root_id, panel_id: u
 		cur_rect = panel_target_rect_child(pt, cur_rect, par_id, node_id)
 	}
 	return rect_round(cur_rect)
-}
-
-panel_is_descendant_of :: proc(pt: ^Panel_Tree, node_id, anc_id: u32) -> bool {
-	if !panel_is_valid(pt, anc_id) {
-		return false
-	}
-	for p := node_id; panel_is_valid(pt, p); p = pt.nodes[p].parent {
-		if p == anc_id {
-			return true
-		}
-	}
-	return false
 }
 
 panel_add_tab :: proc(pt: ^Panel_Tree, leaf_id: u32, tab: Panel_Tab, select: bool = true) -> bool {

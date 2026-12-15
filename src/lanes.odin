@@ -127,12 +127,6 @@ lane_sync_u64 :: proc(val: ^u64, src_lane: int) {
 	sync.barrier_wait(&ctx.pool.barrier)
 }
 
-lane_sync_ptr :: proc(ptr: ^rawptr, src_lane: int) {
-	v := u64(uintptr(ptr^))
-	lane_sync_u64(&v, src_lane)
-	ptr^ = rawptr(uintptr(v))
-}
-
 // Batched progress update (callers should batch every 64+ items to avoid atomic contention).
 lane_progress_add :: proc(delta: u64) {
 	ctx := lane_ctx()
@@ -269,12 +263,6 @@ worker_pool_destroy :: proc(pool: ^Worker_Pool) {
 
 worker_pool_active_job :: proc(pool: ^Worker_Pool) -> Job_Kind {
 	return Job_Kind(intrinsics.atomic_load_explicit(&pool.active_job, .Acquire))
-}
-
-worker_pool_progress :: proc(pool: ^Worker_Pool) -> (done: u64, total: u64) {
-	done = intrinsics.atomic_load_explicit(&pool.progress_done, .Relaxed)
-	total = intrinsics.atomic_load_explicit(&pool.progress_total, .Relaxed)
-	return done, total
 }
 
 worker_pool_dispatch :: proc(pool: ^Worker_Pool, req: Job_Request) -> bool {

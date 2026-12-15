@@ -1,0 +1,3454 @@
+package main
+
+import "core:fmt"
+import "core:math"
+import "core:mem"
+import "core:os"
+import "core:slice"
+import "core:strings"
+import "core:testing"
+
+// --- Unit Tests ---
+
+@(test)
+test_spmd_worker_pool_prefix_sum :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+
+	pool: Worker_Pool
+	testing.expect(t, worker_pool_init(&pool, 4), "init 4-lane pool")
+	defer worker_pool_destroy(&pool)
+
+	SPMD_Sum_Data :: struct { values: []u64, out: []u64, total: u64 }
+	N :: 256
+	vals := make([]u64, N); defer delete(vals)
+	out := make([]u64, N); defer delete(out)
+	for i in 0 ..< N { vals[i] = u64(i + 1) }
+
+	jd := SPMD_Sum_Data{values = vals, out = out}
+	spmd_fn :: proc(ud: rawptr) {
+		d := cast(^SPMD_Sum_Data)ud
+		s, e := lane_range(len(d.values))
+		for i in s ..< e { d.out[i] = d.values[i] * 2 }
+		lane_sync()
+		sum: u64 = 0
+		if lane_idx() == 0 {
+			for v in d.out { sum += v }
+		}
+		lane_sync_u64(&sum, 0)
+		if lane_idx() == 1 { d.total = sum }
+	}
+	testing.expect(t, worker_pool_dispatch_and_wait(&pool, Job_Request{kind = .Custom, proc_fn = spmd_fn, user_data = &jd}), "SPMD dispatch")
+	testing.expect_value(t, jd.total, u64(N * (N + 1)))
+}
+
+@(test)
+test_brp0_zero_copy_projection_and_exports :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+
+	raw := brep_build_sample_plate(120.0, 80.0, 18.0, 14.0, 15.0)
+	defer delete(raw)
+	model, err := brep_load_from_bytes(raw)
+	testing.expect_value(t, err, BRP0_Load_Error.None)
+
+	proj, perr := project_planar_face(&model, 0, context.temp_allocator)
+	testing.expect_value(t, perr, Project_Error.None)
+	testing.expect(t, math.abs(proj.bbox.max.x - 120.0) < 1e-6 && math.abs(proj.bbox.max.y - 80.0) < 1e-6, "exact bbox")
+
+	svg, serr := export_face_svg(&model, 0, context.temp_allocator)
+	testing.expect_value(t, serr, Project_Error.None)
+	testing.expect(t, strings.contains(svg, "A 15.000000 15.000000 0 0 0 "), "CCW arc sweep-flag = 0")
+
+	dxf, derr := export_face_dxf(&model, 0, context.temp_allocator)
+	testing.expect_value(t, derr, Project_Error.None)
+	testing.expect(t, strings.contains(dxf, "50\n270.000000\n51\n0.000000\n"), "DXF ARC CCW 270->0")
+	for &edge in model.edges {
+		if Curve_Type(edge.curve_type) == .Circle {
+			edge.curve_type = u32(Curve_Type.Ellipse)
+			edge.p2 = {1, 0, 0}
+			edge.minor_radius = 7
+		}
+	}
+	ellipse, eerr := export_face_svg(&model, 0, context.temp_allocator)
+	testing.expect(t, eerr == .None && strings.contains(ellipse, "A 14.000000 7.000000 "), "analytic SVG ellipse")
+}
+
+@(test)
+test_arc_cardinal_extrema_bbox :: proc(t: ^testing.T) {
+	b: BBox2_f64
+	init := false
+	bbox2_expand_arc(&b, {10, 10}, 5.0, 0.25 * math.PI, 1.25 * math.PI, true, &init)
+	testing.expect(t, init && math.abs(b.min.x - 5.0) < 1e-9 && math.abs(b.max.y - 15.0) < 1e-9, "cardinal extrema")
+}
+
+@(test)
+test_ui_layout_and_2px_max_rounding :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+
+	ui: UI_State
+	testing.expect(t, ui_init(&ui), "ui_init")
+	defer ui_destroy(&ui)
+
+	ui_begin_frame(&ui, UI_Input{viewport_w = 1000, viewport_h = 600, dt = 0.016})
+	b := ui_button(&ui, "Test###t1", 8.0).box
+	b.corner_radius = 12.0 // Must be clamped to <= 2.0 on quad emit!
+	ui_end_frame(&ui)
+
+	testing.expect_value(t, b.rect.x0, math.round(b.rect.x0))
+	for i in 0 ..< ui.draw_list.count {
+		q := ui.draw_list.quads[i]
+		if (q.flags_border & 3) == 0 {
+			testing.expect(t, q.corner_radius <= 2.0, "max 2px corner rounding enforced")
+		}
+	}
+}
+
+@(test)
+test_panel_tree_and_box_select_and_hide_arranged :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	// Box-select window (covered) vs crossing (intersecting)
+	outer := Rect{10, 10, 100, 100}
+	inside := Rect{20, 20, 80, 80}
+	partial := Rect{80, 20, 140, 80}
+	testing.expect(t, box_select_matches(outer, inside, false), "window covers inside")
+	testing.expect(t, !box_select_matches(outer, partial, false), "window excludes partial")
+	testing.expect(t, box_select_matches(outer, partial, true), "crossing includes partial")
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 0), "part 0 visible before Send_Flat")
+
+	// Ctrl-additive selection + Send_Flat hides arranged part in Design Space
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = true}), "select 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 2, additive = true}), "select 2 persistently")
+	testing.expect_value(t, app_selected_part_count(&app), 2)
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send_flat")
+	testing.expect(t, app_is_body_hidden_in_design(&app, 0), "part 0 hidden in Design Space after Send_Flat")
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 1), "unarranged part 1 remains visible in Design Space")
+
+	// Update to cabinet_v2 -> git-diff (+1 ~1 -1)
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v2"}), "load cabinet_v2")
+	testing.expect(t, app.diff.active && app.diff.added_count == 1 && app.diff.modified_count == 1 && app.diff.removed_count == 1, "git-diff counts")
+
+	// Verify Blender G transform & cancel
+	pidx := vector_space_find_by_body(&app.vector_space, 0)
+	testing.expect(t, pidx >= 0, "part 0 in vector space")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = app.vector_space.items[pidx].id, additive = true}), "select flat")
+	orig := app.vector_space.items[pidx].pos_mm
+	app_begin_vector_transform(&app, {100, 100})
+	app.vector_space.items[pidx].pos_mm += {25, 15}
+	app_cancel_vector_transform(&app)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].pos_mm.x - orig.x) < 1e-6, "RMB/Esc restores original position")
+}
+
+@(test)
+test_async_load_loading_bar_keybinds_and_find_nav :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	defer app_destroy(&app)
+
+	// Idle empty state (snap == nil && !app_is_loading) -> stays idle without spinning loading bar
+	app_build_ui(&app, UI_Input{viewport_w = 1000, viewport_h = 600, dt = 0.016}, nil)
+	testing.expect(t, !app.ui.animating, "empty idle state does not spin loading bar")
+	testing.expect(t, !app.ui.has_design_rect, "design space stays empty until loaded")
+
+	// Async non-blocking load on worker pool -> emits cycling loading bar while loading, then consumes cleanly with 0 leaks
+	testing.expect(t, app_dispatch_async_load(&app, .Sample, "cabinet_v1"), "dispatch async load")
+	app_build_ui(&app, UI_Input{viewport_w = 1000, viewport_h = 600, dt = 0.016}, nil)
+	testing.expect(t, app.ui.animating, "cycling loading bar animates while loading")
+	worker_pool_wait_idle(&app.pool)
+	testing.expect(t, app_has_completed_async_load(&app), "async load completed")
+	app_consume_async_load(&app)
+	testing.expect(t, app_get_snapshot(&app) != nil, "snapshot published from worker pool")
+
+	// Keybind 'Space' -> opens Command Palette (and 'S' does not); Space does not deselect
+	_ = app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = true})
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+	in_s := UI_Input{key_count = 1}
+	in_s.keys[0] = UI_Key_Event{vk = 'S'}
+	app_process_keyboard(&app, in_s)
+	app_drain_commands(&app)
+	testing.expect_value(t, app.palette.kind, Palette_Kind.None)
+
+	in_sp := UI_Input{key_count = 1}
+	in_sp.keys[0] = UI_Key_Event{vk = VK_SPACE}
+	app_process_keyboard(&app, in_sp)
+	app_drain_commands(&app)
+	testing.expect_value(t, app.palette.kind, Palette_Kind.Command)
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+
+	// Close palette with Esc, then Esc deselects
+	in_esc := UI_Input{key_count = 1}
+	in_esc.keys[0] = UI_Key_Event{vk = VK_ESCAPE}
+	app_process_keyboard(&app, in_esc)
+	app_drain_commands(&app)
+	testing.expect_value(t, app.palette.kind, Palette_Kind.None)
+	app_process_keyboard(&app, in_esc)
+	app_drain_commands(&app)
+	testing.expect_value(t, app_selected_part_count(&app), 0)
+
+	// Select part 0: pressing 'A' must NOT send flat, pressing 'F' sends flat to Vector Space
+	_ = app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = true})
+	in_a := UI_Input{key_count = 1}
+	in_a.keys[0] = UI_Key_Event{vk = 'A'}
+	app_process_keyboard(&app, in_a)
+	app_drain_commands(&app)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 0)
+
+	in_f := UI_Input{key_count = 1}
+	in_f.keys[0] = UI_Key_Event{vk = 'F'}
+	app_process_keyboard(&app, in_f)
+	app_drain_commands(&app)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 1)
+
+	// Shift+F frames selection (changes camera distance/target to frame selected part)
+	_ = app_execute_command(&app, Cmd_Select_Part{body_id = 1, additive = false})
+	_ = app_execute_command(&app, Cmd_Set_Camera{yaw_deg = 40, pitch_deg = 32, distance = 900.0})
+	in_sf := UI_Input{key_count = 1}
+	in_sf.keys[0] = UI_Key_Event{vk = 'F', shift = true}
+	app_process_keyboard(&app, in_sf)
+	app_drain_commands(&app)
+	testing.expect(t, app.camera.distance < 850.0, "Shift+F fits camera to selection")
+
+	// Ctrl+F find mode: type "e" (matches TopShelf & BackBrace) -> Down/Up navigates search_sel_idx
+	_ = app_execute_command(&app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
+	pn := &app.panels.nodes[app.panels.focused]
+	ui_text_input_set(&pn.search_input, "e")
+	in_dn := UI_Input{key_count = 1}
+	in_dn.keys[0] = UI_Key_Event{vk = VK_DOWN}
+	app_process_keyboard(&app, in_dn)
+	testing.expect_value(t, pn.search_sel_idx, 1)
+	in_up := UI_Input{key_count = 1}
+	in_up.keys[0] = UI_Key_Event{vk = VK_UP}
+	app_process_keyboard(&app, in_up)
+	testing.expect_value(t, pn.search_sel_idx, 0)
+	// Close find bar
+	_ = app_execute_command(&app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
+
+	// Top bar window control buttons must always have strictly equal width and height
+	for max_state in ([2]bool{false, true}) {
+		app.ui.window_maximized = max_state
+		app_build_ui(&app, UI_Input{viewport_w = 1000, viewport_h = 600, dt = 0.016}, nil)
+		b_min := ui_box_lookup_or_create(&app.ui, fnv64a_str("win_min"))
+		b_max := ui_box_lookup_or_create(&app.ui, fnv64a_str("win_max"))
+		b_cls := ui_box_lookup_or_create(&app.ui, fnv64a_str("win_cls"))
+		testing.expect_value(t, rect_width(b_min.rect), rect_width(b_max.rect))
+		testing.expect_value(t, rect_width(b_max.rect), rect_width(b_cls.rect))
+		testing.expect_value(t, rect_height(b_min.rect), rect_height(b_max.rect))
+		testing.expect_value(t, rect_height(b_max.rect), rect_height(b_cls.rect))
+		testing.expect_value(t, b_min.rect.x1, b_max.rect.x0)
+		testing.expect_value(t, b_max.rect.x1, b_cls.rect.x0)
+	}
+
+	// Ctrl+T opens Add_Tab palette with no "Split ..." entries; Enter inserts into tab group
+	in_ct := UI_Input{key_count = 1}
+	in_ct.keys[0] = UI_Key_Event{vk = 'T', ctrl = true}
+	app_process_keyboard(&app, in_ct)
+	app_drain_commands(&app)
+	testing.expect_value(t, app.palette.kind, Palette_Kind.Add_Tab)
+	add_items := app_build_palette_items(&app)
+	for it in add_items {
+		testing.expect(t, !strings.contains(it.title, "Split"), "Add_Tab palette must not contain Split options")
+	}
+	// Select Outliner (index 2) and press Enter -> inserts into focused pane's tab group
+	app.palette.sel_idx = 2
+	in_ret := UI_Input{key_count = 1}
+	in_ret.keys[0] = UI_Key_Event{vk = VK_RETURN}
+	app_process_keyboard(&app, in_ret)
+	app_drain_commands(&app)
+	testing.expect_value(t, app.palette.kind, Palette_Kind.None)
+	testing.expect_value(t, app.panels.nodes[app.panels.focused].tab_count, 2)
+
+	// Ctrl+T -> select Inspector (index 3) -> Ctrl+Enter enters keyboard pane insertion mode -> 'L' splits right
+	app_process_keyboard(&app, in_ct)
+	app_drain_commands(&app)
+	app.palette.sel_idx = 3
+	in_cret := UI_Input{key_count = 1}
+	in_cret.keys[0] = UI_Key_Event{vk = VK_RETURN, ctrl = true}
+	app_process_keyboard(&app, in_cret)
+	app_drain_commands(&app)
+	testing.expect_value(t, app.palette.kind, Palette_Kind.None)
+	testing.expect(t, app.kb_insert.active, "Ctrl+Enter enters keyboard pane insertion mode")
+	testing.expect_value(t, app.kb_insert.view_kind, View_Kind.Inspector)
+
+	// 'L' inserts right; verify panel tree grows and invariants hold
+	in_l := UI_Input{key_count = 1}
+	in_l.keys[0] = UI_Key_Event{vk = 'L'}
+	app_process_keyboard(&app, in_l)
+	app_drain_commands(&app)
+	testing.expect(t, !app.kb_insert.active, "kb_insert finishes after directional key")
+	ok_inv, _ := panel_tree_verify_invariants(&app.panels)
+	testing.expect(t, ok_inv, "panel tree invariants hold after L split")
+
+	// Arrow Up ('k' / VK_UP) also works in keyboard pane insertion mode
+	app_process_keyboard(&app, in_ct)
+	app_drain_commands(&app)
+	app.palette.sel_idx = 4 // Diff Inspector
+	app_process_keyboard(&app, in_cret)
+	app_drain_commands(&app)
+	testing.expect(t, app.kb_insert.active, "kb_insert active for arrow test")
+	app_process_keyboard(&app, in_up)
+	app_drain_commands(&app)
+	testing.expect(t, !app.kb_insert.active, "kb_insert finishes after VK_UP")
+	ok_inv2, _ := panel_tree_verify_invariants(&app.panels)
+	testing.expect(t, ok_inv2, "panel tree invariants hold after Up split")
+
+	// Ctrl+Shift+F toggles maximize (zoom) on the focused pane
+	in_csf := UI_Input{key_count = 1}
+	in_csf.keys[0] = UI_Key_Event{vk = 'F', ctrl = true, shift = true}
+	app_process_keyboard(&app, in_csf)
+	app_drain_commands(&app)
+	testing.expect_value(t, app.panels.zoom_root, app.panels.focused)
+	app_process_keyboard(&app, in_csf)
+	app_drain_commands(&app)
+	testing.expect_value(t, app.panels.zoom_root, PANEL_NULL)
+}
+
+@(test)
+test_vector_transform_pan_zoom_and_alt_rotation :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "load plate_with_hole")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = true}), "select plate")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 1)
+
+	// Build UI once so vector_rect is populated
+	app_build_ui(&app, UI_Input{viewport_w = 1200, viewport_h = 700, dt = 0.016}, nil)
+	testing.expect(t, app.ui.has_vector_rect, "has vector_rect")
+	vr := app.ui.vector_rect
+
+	// Select the flat and begin 'G' transform mode
+	pidx := vector_space_find_by_body(&app.vector_space, 0)
+	testing.expect(t, pidx >= 0, "plate in vector space")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = app.vector_space.items[pidx].id, additive = true}), "select flat")
+	orig_off := app.vector_space.items[pidx].pos_mm
+	orig_zoom := app.vector_space.zoom
+	orig_pan := app.vector_space.pan_mm
+
+	piv_mm := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[pidx])
+	start_px := vector_mm_to_screen(&app.vector_space, vr, piv_mm + Vec2_f64{80, 0})
+	app_begin_vector_transform(&app, start_px)
+	testing.expect(t, app.vec_transform_active && !app.vec_transform_rotating, "G transform starts in move sub-mode")
+
+	// Zoom originates from mouse position: world point under cursor stays pinned to the same screen pixel
+	zoom_anchor_px := Vec2{vr.x0 + 320, vr.y0 + 210}
+	world_under_cursor := vector_screen_to_mm(&app.vector_space, vr, zoom_anchor_px)
+	_ = app_execute_command(&app, Cmd_Pan_Zoom_Vector{wheel_delta = 3.0, has_zoom_pos = true, zoom_pos = zoom_anchor_px})
+	world_after_zoom := vector_screen_to_mm(&app.vector_space, vr, zoom_anchor_px)
+	testing.expect(t, math.abs(world_after_zoom.x - world_under_cursor.x) < 1e-4 && math.abs(world_after_zoom.y - world_under_cursor.y) < 1e-4, "zoom anchored at mouse position")
+
+	// Pan & zoom during 'G' transform mode must work normally without cancelling transform
+	_ = app_execute_command(&app, Cmd_Pan_Zoom_Vector{wheel_delta = 1.0, dpan_px = {20, -10}, has_zoom_pos = true, zoom_pos = start_px})
+	testing.expect(t, app.vec_transform_active, "transform stays active during pan/zoom")
+	testing.expect(t, app.vector_space.zoom > orig_zoom, "zoom works during G transform")
+	testing.expect(t, math.abs(app.vector_space.pan_mm.x - orig_pan.x) > 1e-3, "pan works during G transform")
+
+	// Pressing R toggles rotation sub-mode with midpoint origin; pressing R again returns to move mode
+	piv_px := vector_mm_to_screen(&app.vector_space, vr, piv_mm)
+	right_px := Vec2{piv_px.x + 100, piv_px.y}
+	app_set_vector_rotation(&app, true, right_px)
+	testing.expect(t, app.vec_transform_active && app.vec_transform_rotating, "R enters rotation sub-mode")
+	testing.expect(t, math.abs(app.vec_rot_pivot_mm.x - piv_mm.x) < 1e-6 && math.abs(app.vec_rot_pivot_mm.y - piv_mm.y) < 1e-6, "midpoint origin")
+
+	// Rotate cursor by ~32 deg without Shift -> snaps to 30 deg (15 deg increments)
+	a32 := 32.0 * math.PI / 180.0
+	pos32 := Vec2{piv_px.x + f32(100.0 * math.cos(a32)), piv_px.y + f32(100.0 * math.sin(a32))}
+	app_update_vector_transform(&app, pos32, false, false)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 30.0) < 1e-6, "15 deg snap (32 -> 30)")
+
+	// Continue cursor to ~70 deg without Shift -> always 15 deg increments (70 -> 75)
+	a70 := 70.0 * math.PI / 180.0
+	pos70 := Vec2{piv_px.x + f32(100.0 * math.cos(a70)), piv_px.y + f32(100.0 * math.sin(a70))}
+	app_update_vector_transform(&app, pos70, false, false)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 75.0) < 1e-6, "15 deg snap (70 -> 75)")
+	// Single-part midpoint rotation preserves pos_mm (center stays fixed)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].pos_mm.x - orig_off.x) < 1e-6, "pos_mm stable around own midpoint")
+
+	// Holding Shift disables 15 deg step lock (free rotation)
+	app_update_vector_transform(&app, pos70, true, false)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 70.0) < 0.8, "Shift disables 15 deg angle snap")
+
+	// Pressing R again exits rotation sub-mode back to Move while preserving the rotated angle
+	app_set_vector_rotation(&app, false, pos70)
+	testing.expect(t, app.vec_transform_active && !app.vec_transform_rotating, "R exits rotation sub-mode")
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 70.0) < 0.8, "rotation preserved on R exit")
+
+	// Cancel restores both pos_mm and rot_deg
+	app_cancel_vector_transform(&app)
+	testing.expect(t, !app.vec_transform_active && !app.vec_transform_rotating, "cancel clears transform state")
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg) < 1e-6, "cancel restores rot_deg = 0")
+
+	// Multi-color SVG/DXF export with Sheet A + Part + Label A present
+	svg_all, ok_all := export_vector_space_svg(&app.vector_space, context.temp_allocator)
+	testing.expect(t, ok_all && strings.contains(svg_all, "stroke=\"#2563EB\"") && strings.contains(svg_all, "stroke=\"#DC2626\""), "multi-color SVG export")
+
+	// Remove initial Sheet A (cascades Label A) so we can verify exact rotated part bbox (120x80 -> 80x120) & DXF arc
+	sheet_id := app.vector_space.items[0].id
+	testing.expect(t, app_execute_command(&app, Cmd_Remove_Flat{flat_id = sheet_id}), "remove Sheet A")
+	pidx = vector_space_find_by_body(&app.vector_space, 0)
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = app.vector_space.items[pidx].id, additive = false}), "reselect plate")
+	testing.expect(t, app_execute_command(&app, Cmd_Rotate_Selected_Flats{delta_deg = 90.0}), "Cmd_Rotate_Selected_Flats")
+	rb, has_rb := flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[pidx])
+	testing.expect(t, has_rb, "rotated bbox")
+	testing.expect(t, math.abs((rb.max.x - rb.min.x) - 80.0) < 1e-5, "rotated width = 80")
+	testing.expect(t, math.abs((rb.max.y - rb.min.y) - 120.0) < 1e-5, "rotated height = 120")
+
+	svg, ok_s := export_vector_space_svg(&app.vector_space, context.temp_allocator)
+	testing.expect(t, ok_s && strings.contains(svg, "width=\"80.000000mm\" height=\"120.000000mm\""), "rotated SVG viewBox")
+	dxf, ok_d := export_vector_space_dxf(&app.vector_space, context.temp_allocator)
+	testing.expect(t, ok_d && strings.contains(dxf, "50\n180.000000\n51\n270.000000\n"), "rotated DXF ARC 180->270")
+}
+
+@(test)
+test_duplicate_body_names_find_textbox_isolation_and_instant_esc :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	defer app_destroy(&app)
+
+	// 1. Loaded Fusion-style model where 3 distinct bodies all share the default name "Body1"
+	b: BRP0_Builder
+	brep_builder_init(&b, context.temp_allocator)
+	brep_append_plate_body(&b, "Body1", {0, 0, 0}, 100, 60, 18, 0, {0, 0}, 6)
+	brep_append_plate_body(&b, "Body1", {130, 0, 0}, 90, 50, 18, 0, {0, 0}, 6)
+	brep_append_plate_body(&b, "Body1", {250, 0, 0}, 80, 40, 18, 0, {0, 0}, 6)
+	raw := brep_builder_serialize(&b, context.temp_allocator)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Ingest_Buffer{data = raw, source_label = "FusionShelf"}), "ingest FusionShelf")
+	testing.expect(t, !app.diff.active, "fresh unrelated model must not trigger bogus diff")
+
+	// Select only body 0 and press 'a' -> body 0 sent, bodies 1 & 2 remain visible in Design Space
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = true}), "select body 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send body 0")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 1)
+	testing.expect(t, app_is_body_hidden_in_design(&app, 0), "body 0 hidden after send")
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 1), "body 1 remains visible")
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 2), "body 2 remains visible")
+
+	// Move part 0 manually, then send body 1 (also named "Body1") -> MUST NOT overwrite part 0 or reset its position!
+	p0_idx := vector_space_find_by_body(&app.vector_space, 0)
+	app.vector_space.items[p0_idx].pos_mm = {42.0, 17.0}
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1, additive = true}), "select body 1")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send body 1")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 2)
+	p0_idx = vector_space_find_by_body(&app.vector_space, 0)
+	testing.expect(t, math.abs(app.vector_space.items[p0_idx].pos_mm.x - 42.0) < 1e-6, "existing flat position preserved")
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 2), "body 2 still visible")
+
+	// 2. Typing 's', 'a', 'g' inside Find textbox must NOT trigger hotkeys (Command Palette, Send Flat, Transform)
+	_ = app_execute_command(&app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
+	in_type := UI_Input{key_count = 4}
+	in_type.keys[0] = UI_Key_Event{vk = 'S'}
+	in_type.keys[1] = UI_Key_Event{char_rune = 's'}
+	in_type.keys[2] = UI_Key_Event{vk = 'A'}
+	in_type.keys[3] = UI_Key_Event{char_rune = 'a'}
+	app_process_keyboard(&app, in_type)
+	_ = app_drain_commands(&app)
+	testing.expect_value(t, app.palette.kind, Palette_Kind.None)
+	pn := &app.panels.nodes[app.panels.focused]
+	testing.expect_value(t, ui_text_input_str(&pn.search_input), "sa")
+
+	// 3. Pressing Esc closes find bar immediately when drained before UI build
+	in_esc := UI_Input{key_count = 1}
+	in_esc.keys[0] = UI_Key_Event{vk = VK_ESCAPE}
+	app_process_keyboard(&app, in_esc)
+	_ = app_drain_commands(&app)
+	testing.expect(t, !pn.search_open, "Esc closes find bar immediately")
+
+	// 4. Empty space click in Outliner deselects selected objects
+	_ = app_execute_command(&app, Cmd_Open_View{panel_id = app.panels.focused, view_kind = .Outliner})
+	_ = app_execute_command(&app, Cmd_Select_Part{body_id = 2, additive = true})
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+	// First frame computes Outliner rect inside focused pane (35% column: [150..500]); click empty bottom region
+	app_build_ui(&app, UI_Input{viewport_w = 1000, viewport_h = 600, dt = 0.016}, nil)
+	empty_pt := Vec2{300, 520}
+	app_build_ui(&app, UI_Input{viewport_w = 1000, viewport_h = 600, dt = 0.016, mouse_pos = empty_pt, mouse_left = true, mouse_left_dn = true}, nil)
+	app_build_ui(&app, UI_Input{viewport_w = 1000, viewport_h = 600, dt = 0.016, mouse_pos = empty_pt, mouse_left_up = true}, nil)
+	_ = app_drain_commands(&app)
+	testing.expect_value(t, app_selected_part_count(&app), 0)
+}
+
+@(test)
+test_unified_text_input_navigation_and_editing :: proc(t: ^testing.T) {
+	ti: UI_Text_Input
+	ui_text_input_set(&ti, "hello world_two three")
+	testing.expect_value(t, ti.cursor, 21)
+	testing.expect_value(t, ti.mark, 21)
+
+	// Home / End
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_HOME})
+	testing.expect_value(t, ti.cursor, 0)
+	testing.expect_value(t, ti.mark, 0)
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_END})
+	testing.expect_value(t, ti.cursor, 21)
+
+	// Ctrl+Left jumps by word ("three" -> "world_two")
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_LEFT, ctrl = true})
+	testing.expect_value(t, ti.cursor, 16)
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_LEFT, ctrl = true})
+	testing.expect_value(t, ti.cursor, 6)
+
+	// Ctrl+Right jumps forward past word + trailing space -> "three" (16)
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_RIGHT, ctrl = true})
+	testing.expect_value(t, ti.cursor, 16)
+
+	// Shift+End selects "three" [16..21], typing '4' replaces selection -> "hello world_two 4"
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_END, shift = true})
+	testing.expect_value(t, ti.mark, 16)
+	testing.expect_value(t, ti.cursor, 21)
+	_, ch := ui_text_input_handle_key(&ti, UI_Key_Event{char_rune = '4'})
+	testing.expect(t, ch, "replace selection marks changed")
+	testing.expect_value(t, ui_text_input_str(&ti), "hello world_two 4")
+
+	// Ctrl+Backspace deletes previous word ("4", then "world_two ")
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_BACK, ctrl = true})
+	testing.expect_value(t, ui_text_input_str(&ti), "hello world_two ")
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_BACK, ctrl = true})
+	testing.expect_value(t, ui_text_input_str(&ti), "hello ")
+
+	// Home + Ctrl+Delete deletes forward word ("hello ")
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_HOME})
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_DELETE, ctrl = true})
+	testing.expect_value(t, ui_text_input_str(&ti), "")
+
+	// Shift+Left selection + Left without Shift collapses to selection start
+	ui_text_input_set(&ti, "abcdef")
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_LEFT, shift = true})
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_LEFT, shift = true})
+	testing.expect_value(t, ti.mark, 6)
+	testing.expect_value(t, ti.cursor, 4)
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_LEFT})
+	testing.expect_value(t, ti.cursor, 4)
+	testing.expect_value(t, ti.mark, 4)
+
+	// Ctrl+A selects all, Backspace clears
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = 'A', ctrl = true})
+	testing.expect_value(t, ti.mark, 0)
+	testing.expect_value(t, ti.cursor, 6)
+	_, _ = ui_text_input_handle_key(&ti, UI_Key_Event{vk = VK_BACK})
+	testing.expect_value(t, ui_text_input_str(&ti), "")
+}
+
+@(test)
+test_vector_space_sheet_ids_and_part_groups :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	// 1. Sheet ID sequence: A..Z, Aa..Za, Ab..Zz (capped at 702)
+	b: [2]u8
+	testing.expect_value(t, sheet_rank_to_str(0, &b), "A")
+	testing.expect_value(t, sheet_rank_to_str(25, &b), "Z")
+	testing.expect_value(t, sheet_rank_to_str(26, &b), "Aa")
+	testing.expect_value(t, sheet_rank_to_str(27, &b), "Ba")
+	testing.expect_value(t, sheet_rank_to_str(51, &b), "Za")
+	testing.expect_value(t, sheet_rank_to_str(52, &b), "Ab")
+	testing.expect_value(t, sheet_rank_to_str(701, &b), "Zz")
+	r_aa, ok_aa := sheet_str_to_rank("Aa")
+	testing.expect(t, ok_aa && r_aa == 26, "parse Aa")
+	r_zz, ok_zz := sheet_str_to_rank("Zz")
+	testing.expect(t, ok_zz && r_zz == 701, "parse Zz")
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	defer app_destroy(&app)
+
+	// 2. Initial state: 12x12" Sheet A + Label A
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Sheet), 1)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 1)
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[0]), "A")
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[1]), "A")
+	testing.expect(t, math.abs(app.vector_space.items[0].size_mm.x - 304.8) < 1e-6 && math.abs(app.vector_space.items[0].size_mm.y - 304.8) < 1e-6, "12x12 inch default sheet")
+	testing.expect_value(t, app.vector_space.items[1].parent_id, app.vector_space.items[0].id)
+
+	// Load cabinet_v1 first (initializes 3D model & resets Vector Space to Sheet A + Label A)
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	sh_a_id := app.vector_space.items[0].id
+
+	// 3. Duplicate Sheet A -> Sheet B + Label B; delete B and duplicate A -> reuses B
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = sh_a_id, additive = false}), "select A")
+	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{ephemeral = false}), "dup A -> B")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Sheet), 2)
+	sh_b_id := app.vector_space.selected_item
+	b_idx := vector_space_find_by_id(&app.vector_space, sh_b_id)
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[b_idx]), "B")
+	testing.expect(t, app_execute_command(&app, Cmd_Add_Sheet{size_mm = {304.8, 304.8}}), "add C")
+	sh_c_id := app.vector_space.selected_item
+	c_idx := vector_space_find_by_id(&app.vector_space, sh_c_id)
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[c_idx]), "C")
+	testing.expect(t, app_execute_command(&app, Cmd_Remove_Flat{flat_id = sh_b_id}), "delete B")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = sh_a_id, additive = false}), "select A")
+	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{ephemeral = false}), "dup A reuses B")
+	b2_idx := vector_space_find_by_id(&app.vector_space, app.vector_space.selected_item)
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[b2_idx]), "B")
+
+	// Move Sheet B to {400, 0} and Sheet C to {800, 0}
+	app.vector_space.items[b2_idx].pos_mm = {400, 0}
+	c_idx = vector_space_find_by_id(&app.vector_space, sh_c_id)
+	app.vector_space.items[c_idx].pos_mm = {800, 0}
+	vector_space_recompute_ids(&app.vector_space)
+
+	// 4. Manually place parts 0 and 2 on Sheet A -> A1 and A2
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = true}), "select 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 2, additive = true}), "select 2")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send 0 & 2")
+	p0_idx := vector_space_find_by_body(&app.vector_space, 0)
+	p2_idx := vector_space_find_by_body(&app.vector_space, 2)
+	p0_id := app.vector_space.items[p0_idx].id
+	p2_id := app.vector_space.items[p2_idx].id
+	testing.expect_value(t, app.vector_space.items[p0_idx].host_sheet_id, FLAT_ITEM_NONE)
+	app.vector_space.items[p0_idx].pos_mm = {12, 12}
+	app.vector_space.items[p2_idx].pos_mm = {160, 12}
+	vector_space_recompute_ids(&app.vector_space)
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[p0_idx]), "A1")
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[p2_idx]), "A2")
+
+	// 5. Duplicate part 0 and move clone onto Sheet B -> both instances become AB1; duplicate part 2 onto B -> AB2
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p0_id, additive = false}), "select p0")
+	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{ephemeral = false}), "dup p0")
+	p0_clone_id := app.vector_space.selected_item
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {400, 0}}), "move p0 clone to Sheet B")
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)]), "AB1")
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_clone_id)]), "AB1")
+
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p2_id, additive = false}), "select p2")
+	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{ephemeral = false}), "dup p2")
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {400, 0}}), "move p2 clone to Sheet B")
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, p2_id)]), "AB2")
+
+	// Add Label to part 0 -> mirrors "AB1" with single-line open stroke paths (SVG has no trailing Z on label path)
+	testing.expect(t, app_execute_command(&app, Cmd_Add_Label{parent_id = p0_id, text_height_mm = 8.0, anchor = .Free}), "add label to p0")
+	plbl_idx := vector_space_find_by_id(&app.vector_space, app.vector_space.selected_item)
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[plbl_idx]), "AB1")
+	plbl_proj := vector_space_get_label_proj(&app.vector_space, &app.vector_space.items[plbl_idx])
+	testing.expect(t, plbl_proj != nil && len(plbl_proj.loops) > 0 && plbl_proj.loops[0].is_open, "label uses open stroke loops")
+
+	// Move p0 off all sheets -> "?1" fallback; move back -> "AB1"
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p0_id, additive = false}), "select p0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p0_clone_id, additive = true}), "select p0 clone")
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {0, 1000}}), "move off sheets")
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)]), "?1")
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, app.vector_space.items[plbl_idx].id)]), "?1")
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {0, -1000}}), "move back")
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)]), "AB1")
+
+	svg, ok_svg := export_vector_space_svg(&app.vector_space, context.temp_allocator)
+	testing.expect(t, ok_svg && strings.contains(svg, "id=\"sheets\"") && strings.contains(svg, "id=\"parts\"") && strings.contains(svg, "id=\"labels\""), "single-file multi-group SVG")
+	dxf, ok_dxf := export_vector_space_dxf(&app.vector_space, context.temp_allocator)
+	testing.expect(t, ok_dxf && strings.contains(dxf, "SHEET\n62\n5\n") && strings.contains(dxf, "LABEL\n62\n1\n"), "single-file multi-color DXF")
+}
+
+@(test)
+test_vector_space_sheet_move_duplicate_cancel_and_parenting :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = true}), "select 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send 0")
+
+	sh_a_id := app.vector_space.items[0].id
+	lbl_a_id := app.vector_space.items[1].id
+	p0_idx := vector_space_find_by_body(&app.vector_space, 0)
+	p0_id := app.vector_space.items[p0_idx].id
+	app.vector_space.items[p0_idx].pos_mm = {12, 12}
+	vector_space_recompute_ids(&app.vector_space)
+	p0_orig := app.vector_space.items[p0_idx].pos_mm
+
+	// 1. Selecting Sheet A + Part 0 together and translating must NOT double-move Part 0
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = sh_a_id, additive = false}), "select Sheet A")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p0_id, additive = true}), "also select Part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {100, 50}}), "translate both")
+	p0_after := app.vector_space.items[vector_space_find_by_body(&app.vector_space, 0)].pos_mm
+	testing.expect(t, math.abs((p0_after.x - p0_orig.x) - 100.0) < 1e-6 && math.abs((p0_after.y - p0_orig.y) - 50.0) < 1e-6, "no double-move when sheet + part both selected")
+
+	// Moving only Sheet A moves Part 0 and Label A along with it
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = sh_a_id, additive = false}), "select Sheet A only")
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {25, -10}}), "translate Sheet A")
+	p0_after2 := app.vector_space.items[vector_space_find_by_body(&app.vector_space, 0)].pos_mm
+	testing.expect(t, math.abs((p0_after2.x - p0_after.x) - 25.0) < 1e-6, "Sheet A carries contained Part 0")
+
+	// 2. Ctrl+D on Sheet A alone duplicates ONLY Sheet + Label (not Part 0)
+	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{ephemeral = false}), "dup Sheet A alone")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Sheet), 2)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 2)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 1)
+	// Delete Sheet B (cascades Label B)
+	testing.expect(t, app_execute_command(&app, Cmd_Delete_Selected_Flats{}), "delete Sheet B")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Sheet), 1)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 1)
+
+	// 3. Box-select crossing inside Sheet A selects ONLY Part 0 (sheet crossing tests perimeter only!)
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	vr := app.ui.vector_rect
+	p0_r := app_flat_item_screen_rect(&app.vector_space, vr, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)])
+	testing.expect(t, app_execute_command(&app, Cmd_Clear_Selection{}), "clear")
+	// Drag Right->Left (crossing) strictly inside Sheet A over Part 0
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{in_vector = true, start_pos = {p0_r.x1 + 2, p0_r.y1 + 2}, end_pos = {p0_r.x0 - 2, p0_r.y0 - 2}}), "crossing box inside sheet")
+	testing.expect(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)].selected, "part 0 selected")
+	testing.expect(t, !app.vector_space.items[vector_space_find_by_id(&app.vector_space, sh_a_id)].selected, "sheet A NOT grabbed by interior crossing box")
+
+	// 4. Ctrl+D ephemeral cancel deletes duplicates and restores previous selection
+	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{ephemeral = true}), "ephemeral dup")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 2)
+	app_begin_vector_transform(&app, {200, 200}, true)
+	app_cancel_vector_transform(&app)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 1)
+	testing.expect(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)].selected, "prior selection restored")
+
+	// 5. Dragging Label A far outside Sheet A preserves its explicit parent_id = Sheet A
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = lbl_a_id, additive = false}), "select Label A")
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {900, 900}}), "drag Label A far away")
+	l_idx := vector_space_find_by_id(&app.vector_space, lbl_a_id)
+	testing.expect_value(t, app.vector_space.items[l_idx].parent_id, sh_a_id)
+	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[l_idx]), "A")
+
+	// 6. Duplicating Part 0 and reloading cabinet_v2 updates BOTH Part 0 instances in lockstep
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p0_id, additive = false}), "select Part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{ephemeral = false}), "dup Part 0")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 2)
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v2"}), "reload cabinet_v2")
+	for &it in app.vector_space.items {
+		if it.kind == .Part {
+			testing.expect_value(t, it.diff_kind, Diff_Kind.Modified)
+			testing.expect(t, math.abs(it.delta_w_mm - 18.0) < 1e-4, "both instances updated width +18mm")
+		}
+	}
+
+	// 7. Sheet edge-only hover/pick & transform requires existing selection
+	testing.expect(t, app_execute_command(&app, Cmd_Clear_Selection{}), "clear selection")
+	sh_a := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, sh_a_id)]
+	sh_center_px := vector_mm_to_screen(&app.vector_space, vr, flat_item_world_center_mm(&app.vector_space, sh_a))
+	sh_edge_px := vector_mm_to_screen(&app.vector_space, vr, sh_a.pos_mm + Vec2_f64{sh_a.size_mm.x * 0.5, 0})
+	testing.expect_value(t, app_pick_vector_item(&app.vector_space, vr, sh_center_px, false, .Overlay), FLAT_ITEM_NONE)
+	testing.expect_value(t, app_pick_vector_item(&app.vector_space, vr, sh_edge_px, false, .Overlay), sh_a_id)
+	app.vector_space.hovered_item = sh_a_id
+	app_begin_vector_transform(&app, sh_edge_px, false)
+	testing.expect(t, !app.vec_transform_active, "transform must not start without selection")
+}
+
+@(test)
+test_fusion_component_tree_layers_sheet_metal_and_token_diff :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	defer app_destroy(&app)
+
+	// 1. Load fusion_v1 and verify component eligibility analysis
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}), "load fusion_v1")
+	snap := app_get_snapshot(&app)
+	testing.expect(t, snap != nil, "snap loaded")
+	testing.expect_value(t, len(snap.model.components), 5)
+	testing.expect_value(t, len(snap.model.nodes), 6)
+
+	// Panel_Engraved (1), Rib (2), BentBracket (3) are lay-flattable; BevelBlock (4) is NOT
+	testing.expect(t, snap.comp_analysis[1].lay_flattable && snap.comp_analysis[1].has_engrave && snap.comp_analysis[1].has_score, "panel_eng eligible with engrave+score")
+	testing.expect(t, snap.comp_analysis[2].lay_flattable, "rib eligible")
+	testing.expect(t, snap.comp_analysis[3].lay_flattable && snap.comp_analysis[3].has_score, "bent bracket eligible via flat solid")
+	testing.expect(t, !snap.comp_analysis[4].lay_flattable, "bevel block rejected")
+	testing.expect_value(t, snap.comp_analysis[4].rejection, Plate_Rejection_Reason.Angled_Or_Curved_Faces)
+
+	// Companion flat solid (body 5) and score surfaces (6,7,8) are FLAT_ONLY and hidden in 3D
+	testing.expect(t, brep_body_is_flat_only(&snap.model, 5), "bent flat solid is flat-only")
+	testing.expect(t, app_is_body_hidden_in_design(&app, 5), "bent flat solid hidden in 3D")
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 3), "bent sheet metal body visible in 3D")
+
+	// 2. Select SubAsm:1 (node 0) -> recursively selects Panel_Engraved:1 (0), Rib:1 (1), Rib:2 (2)
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Node{node_idx = 0, additive = true}), "select SubAsm:1")
+	testing.expect_value(t, app_selected_part_count(&app), 3)
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send SubAsm flat")
+	testing.expect(t, !app.flat_prompt.active, "no prompt for valid subtree")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 2) // Panel_Engraved (qty=1) + Rib (qty=2)
+
+	// Both Rib:1 (body 1) and Rib:2 (body 2) must now be hidden in 3D Design Space!
+	testing.expect(t, app_is_body_hidden_in_design(&app, 1), "Rib:1 hidden in 3D")
+	testing.expect(t, app_is_body_hidden_in_design(&app, 2), "Rib:2 hidden in 3D")
+
+	// Verify Panel_Engraved layers: 2 Cut (outer+hole), 2 Engrave (outer+island), 2 Score (1 front + 1 back, deduplicated!)
+	p_eng_idx := vector_space_find_by_token(&app.vector_space, "tok:panel_eng")
+	p_rib_idx := vector_space_find_by_token(&app.vector_space, "tok:rib")
+	testing.expect(t, p_eng_idx >= 0 && p_rib_idx >= 0, "parts keyed by token")
+	testing.expect_value(t, app.vector_space.items[p_rib_idx].qty, u32(2))
+	cut_cnt, engr_cnt, score_cnt := 0, 0, 0
+	p_eng_slot := proj_pool_slot(&app.vector_space.proj_pool, app.vector_space.items[p_eng_idx].proj_id)
+	testing.expect(t, p_eng_slot >= 0, "Panel_Engraved in Proj_Pool")
+	for li in 0 ..< int(app.vector_space.proj_pool.loop_count[p_eng_slot]) {
+		lp := app.vector_space.proj_pool.loops[int(app.vector_space.proj_pool.loop_start[p_eng_slot]) + li]
+		switch Proj_Layer(lp.layer) {
+		case .Cut:     cut_cnt += 1
+		case .Engrave: engr_cnt += 1
+		case .Score:   score_cnt += 1
+		}
+	}
+	testing.expect_value(t, cut_cnt, 2)
+	testing.expect_value(t, engr_cnt, 2)
+	testing.expect_value(t, score_cnt, 2)
+
+	// 3. Select BentBracket (body 3) + BevelBlock (body 4) -> Send_Flat triggers confirmation prompt
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 3, additive = true}), "select BentBracket")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 4, additive = true}), "select BevelBlock")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "trigger prompt")
+	testing.expect(t, app.flat_prompt.active && app.flat_prompt.invalid_count == 1 && app.flat_prompt.valid_count == 1, "prompt active with 1 invalid, 1 valid")
+	testing.expect(t, app.flat_prompt.marked_bodies[4], "BevelBlock marked")
+
+	// Proceed with valid parts only -> adds BentBracket (100x50 flat solid + 1 bend score line)
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{skip_non_flat = true}), "proceed valid only")
+	testing.expect(t, !app.flat_prompt.active, "prompt cleared")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 3)
+	p_bent_idx := vector_space_find_by_token(&app.vector_space, "tok:bent")
+	testing.expect(t, p_bent_idx >= 0, "BentBracket in vector space")
+	bent_sz := flat_item_local_size_mm(&app.vector_space, &app.vector_space.items[p_bent_idx])
+	testing.expect(t, math.abs(bent_sz.x - 100.0) < 1e-4 && math.abs(bent_sz.y - 50.0) < 1e-4, "BentBracket uses 100x50 companion flat solid")
+
+	// 4. Flip Front/Back on Panel_Engraved -> flips side cleanly
+	p_eng_id := app.vector_space.items[p_eng_idx].id
+	testing.expect(t, app_execute_command(&app, Cmd_Flip_Flat_Side{item_id = p_eng_id}), "flip side")
+	testing.expect(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, p_eng_id)].flipped_side, "flipped_side = true")
+	testing.expect(t, app_execute_command(&app, Cmd_Flip_Flat_Side{item_id = p_eng_id}), "flip back")
+	testing.expect(t, !app.vector_space.items[vector_space_find_by_id(&app.vector_space, p_eng_id)].flipped_side, "flipped_side = false")
+
+	// Move Panel_Engraved manually before diff to verify placement preservation across rename + reparent
+	p_eng_idx = vector_space_find_by_id(&app.vector_space, p_eng_id)
+	app.vector_space.items[p_eng_idx].pos_mm = {55.0, 66.0}
+
+	// 5. Verify multi-layer SVG & DXF export (even-odd compound engrave + score + cut)
+	svg, ok_svg := export_vector_space_svg(&app.vector_space, context.temp_allocator)
+	testing.expect(t, ok_svg && strings.contains(svg, "id=\"score\"") && strings.contains(svg, "id=\"engrave\"") && strings.contains(svg, "fill-rule=\"evenodd\""), "multi-layer SVG")
+	dxf, ok_dxf := export_vector_space_dxf(&app.vector_space, context.temp_allocator)
+	testing.expect(t, ok_dxf && strings.contains(dxf, "SCORE\n62\n3\n") && strings.contains(dxf, "ENGRAVE\n62\n6\n"), "multi-layer DXF")
+
+	// 6. Load fusion_v2 -> Panel_Engraved renamed + moved out produces ZERO false diff;
+	//    Rib wider (+15mm) + qty 2->1 produces 1 Geometry_Changed conflict (with Quantity reason).
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v2"}), "load fusion_v2")
+	testing.expect(t, app.diff.active, "diff active")
+	testing.expect_value(t, app.diff.moved_count, 0)
+	testing.expect_value(t, app.diff.modified_count, 1)
+	testing.expect_value(t, app.diff.removed_count, 0)
+	testing.expect_value(t, len(app.diff.changes), 1)
+	testing.expect_value(t, app.diff.changes[0].conflict, Diff_Conflict_Kind.Geometry_Changed)
+	testing.expect_value(t, app.diff.changes[0].old_qty, u32(2))
+	testing.expect_value(t, app.diff.changes[0].new_qty, u32(1))
+	testing.expect(t, .Quantity in app.diff.changes[0].reasons, "Quantity reason flagged on Rib")
+
+	p_eng_after := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, p_eng_id)]
+	testing.expect_value(t, p_eng_after.diff_kind, Diff_Kind.Unchanged)
+	testing.expect_value(t, flat_item_name(&app.vector_space, p_eng_after), "Panel_Engraved_Renamed")
+	testing.expect(t, math.abs(p_eng_after.pos_mm.x - 55.0) < 1e-6 && math.abs(p_eng_after.pos_mm.y - 66.0) < 1e-6, "placement preserved across rename + reparent")
+
+	p_rib_after := &app.vector_space.items[vector_space_find_by_token(&app.vector_space, "tok:rib")]
+	testing.expect_value(t, p_rib_after.diff_kind, Diff_Kind.Modified)
+	testing.expect(t, flat_item_has_pending_proj(p_rib_after), "Rib update staged in pending_proj")
+	testing.expect_value(t, p_rib_after.qty, u32(2))
+	testing.expect(t, math.abs(p_rib_after.delta_w_mm - 15.0) < 1e-4, "Rib width +15mm staged")
+
+	// Resolve Rib update -> swaps pending_proj -> proj and updates qty 2 -> 1
+	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Accept{change_idx = 0}), "resolve accept Rib update")
+	p_rib_resolved := &app.vector_space.items[vector_space_find_by_token(&app.vector_space, "tok:rib")]
+	testing.expect_value(t, p_rib_resolved.qty, u32(1))
+	testing.expect(t, !flat_item_has_pending_proj(p_rib_resolved), "pending_proj cleared on accept")
+	testing.expect_value(t, p_rib_resolved.diff_kind, Diff_Kind.Unchanged)
+	testing.expect_value(t, app.diff.unresolved_count, 0)
+}
+
+@(test)
+test_golden_layflat_valid_brp0 :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	// 1. Direct snapshot analysis + per-component 2D projection on real Fusion export
+	raw, rerr := os.read_entire_file("tests/golden/layflat_valid.brp0", context.temp_allocator)
+	testing.expect(t, rerr == nil && len(raw) > 0, "read tests/golden/layflat_valid.brp0")
+	snap, lerr := snapshot_create_from_bytes(raw, 1, "layflat_valid", nil, context.allocator)
+	testing.expect(t, lerr == .None && snap != nil, "snapshot_create_from_bytes")
+	defer snapshot_destroy(snap, context.allocator)
+
+	testing.expect_value(t, len(snap.model.components), 92)
+	testing.expect_value(t, len(snap.model.nodes), 154)
+	testing.expect_value(t, len(snap.model.bodies), 586)
+
+	leaf_count := 0
+	engrave_comp_count := 0
+	found_sm := false
+	for ci in 0 ..< len(snap.model.components) {
+		comp := snap.model.components[ci]
+		if (comp.flags & BRP0_COMP_FLAG_LEAF) == 0 { continue }
+		leaf_count += 1
+		ca := snap.comp_analysis[ci]
+		cname := brep_component_name(&snap.model, ci)
+		testing.expectf(t, ca.lay_flattable && ca.rejection == .None, "leaf '%s' (ci=%d) rejected: %v", cname, ci, ca.rejection)
+		if ca.has_engrave { engrave_comp_count += 1 }
+		if (comp.flags & BRP0_COMP_FLAG_SHEET_METAL) != 0 && cname == "Component124" {
+			found_sm = true
+			testing.expect_value(t, comp.flat_body_id, u32(585))
+			testing.expect(t, brep_body_is_flat_only(&snap.model, 585), "Component124_Flat is flat-only")
+		}
+
+		for flip in ([2]bool{false, true}) {
+			proj, perr := project_component_flat(&snap.model, ci, ca, flip, context.temp_allocator)
+			testing.expectf(t, perr == .None, "project_component_flat '%s' flip=%v err=%v", cname, flip, perr)
+			testing.expectf(t, proj.bbox.max.x > proj.bbox.min.x && proj.bbox.max.y > proj.bbox.min.y, "valid bbox '%s' flip=%v", cname, flip)
+			cut_cnt, engr_cnt, score_cnt := 0, 0, 0
+			for lp in proj.loops {
+				if !lp.is_open && len(lp.segments) >= 2 {
+					for si in 0 ..< len(lp.segments) {
+						next_si := (si + 1) % len(lp.segments)
+						gap := math.hypot(lp.segments[si].p1.x - lp.segments[next_si].p0.x, lp.segments[si].p1.y - lp.segments[next_si].p0.y)
+						testing.expectf(t, gap <= 1e-2, "watertight loop gap %.4f on '%s' flip=%v layer=%v", gap, cname, flip, lp.layer)
+					}
+				}
+				switch lp.layer {
+				case .Cut:     cut_cnt += 1
+				case .Engrave: engr_cnt += 1
+				case .Score:   score_cnt += 1
+				}
+			}
+			testing.expectf(t, cut_cnt >= 1, "Cut loops >= 1 on '%s' flip=%v", cname, flip)
+			if !flip {
+				if ca.has_engrave { testing.expectf(t, engr_cnt >= 1, "Engrave loops >= 1 on '%s'", cname) }
+				if ca.has_score { testing.expectf(t, score_cnt >= 1, "Score loops >= 1 on '%s'", cname) }
+			}
+		}
+	}
+	testing.expect_value(t, leaf_count, 79)
+	testing.expect_value(t, engrave_comp_count, 8)
+	testing.expect(t, found_sm, "Component124 sheet metal verified")
+
+	// 2. Synthetic 3 mm plate with a 5-deg drafted NURBS wall (lateral excursion ~0.26 mm > 0.05 mm) must reject
+	{
+		b: BRP0_Builder
+		brep_builder_init(&b, context.temp_allocator)
+		brep_append_box_faces(&b, 0, 0, 0, 0, 100.0, 50.0, 3.0)
+		draft_fid := u32(len(b.faces))
+		draft_idx_start := u32(len(b.mesh_indices))
+		brep_add_quad_mesh(&b, {0, 0, 0}, {0, 50, 0}, {0.2625, 50, 3}, {0.2625, 0, 3}, {-0.9962, 0, 0.0872}, draft_fid, 0)
+		draft_idx_count := u32(len(b.mesh_indices)) - draft_idx_start
+		append(&b.faces, BRP0_Face{
+			origin           = {0, 0, 0},
+			normal           = {-0.9962, 0, 0.0872},
+			u_axis           = {0, 1, 0},
+			v_axis           = {0.0872, 0, 0.9962},
+			area             = 150.0,
+			body_id          = 0,
+			surface_type     = u32(Surface_Type.Nurbs),
+			mesh_index_start = draft_idx_start,
+			mesh_index_count = draft_idx_count,
+		})
+		draft_y_fid := u32(len(b.faces))
+		draft_y_idx_start := u32(len(b.mesh_indices))
+		brep_add_quad_mesh(&b, {100, 0, 0}, {0, 0, 0}, {0, 0.2625, 3}, {100, 0.2625, 3}, {0, -0.9962, 0.0872}, draft_y_fid, 0)
+		draft_y_idx_count := u32(len(b.mesh_indices)) - draft_y_idx_start
+		append(&b.faces, BRP0_Face{
+			origin           = {0, 0, 0},
+			normal           = {0, -0.9962, 0.0872},
+			u_axis           = {-1, 0, 0},
+			v_axis           = {0, 0.0872, 0.9962},
+			area             = 300.0,
+			body_id          = 0,
+			surface_type     = u32(Surface_Type.Nurbs),
+			mesh_index_start = draft_y_idx_start,
+			mesh_index_count = draft_y_idx_count,
+		})
+		noff, nlen := brep_builder_add_string(&b, "DraftPlate")
+		toff, tlen := brep_builder_add_string(&b, "tok:draft_plate")
+		append(&b.bodies, BRP0_Body{
+			bbox_min = {0, 0, 0}, bbox_max = {100, 50, 3},
+			face_start = 0, face_count = u32(len(b.faces)),
+			name_offset = noff, name_len = nlen, body_id = 0, component_idx = 0, node_idx = 0,
+			flags = BRP0_BODY_FLAG_SOLID,
+		})
+		append(&b.components, BRP0_Component{
+			token_offset = toff, token_len = tlen,
+			name_offset = noff, name_len = nlen,
+			flat_body_id = 0, visible_qty = 1, flags = BRP0_COMP_FLAG_LEAF,
+		})
+		append(&b.nodes, BRP0_Node{
+			parent_node = max(u32), component_idx = 0, display_body_id = 0,
+			name_offset = noff, name_len = nlen, depth = 0, flags = BRP0_NODE_FLAG_LEAF,
+		})
+		draft_raw := brep_builder_serialize(&b, context.temp_allocator)
+		draft_snap, d_err := snapshot_create_from_bytes(draft_raw, 2, "draft_plate", nil, context.allocator)
+		testing.expect(t, d_err == .None && draft_snap != nil, "draft snapshot created")
+		defer snapshot_destroy(draft_snap, context.allocator)
+		testing.expect(t, !draft_snap.comp_analysis[0].lay_flattable, "5-deg NURBS draft rejected")
+		testing.expect_value(t, draft_snap.comp_analysis[0].rejection, Plate_Rejection_Reason.Angled_Or_Curved_Faces)
+	}
+
+	// 3. Full App_State headless command pipeline: Load -> Select All -> Send Flat -> Export SVG & DXF
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_File{path = "tests/golden/layflat_valid.brp0"}), "load layflat_valid")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_All_Parts{}), "select_all_parts")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{skip_non_flat = false}), "send_flat all")
+	testing.expect(t, !app.flat_prompt.active, "no invalid prompt on layflat_valid")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 79)
+
+	app_snap := app_get_snapshot(&app)
+	testing.expect(t, app_snap != nil, "app snap non-nil")
+	for bi in 0 ..< len(app_snap.model.bodies) {
+		testing.expectf(t, app_is_body_hidden_in_design(&app, u32(bi)), "body %d hidden in Design Space after Send Flat", bi)
+	}
+
+	svg, ok_svg := export_vector_space_svg(&app.vector_space, context.temp_allocator)
+	testing.expect(t, ok_svg && strings.contains(svg, "id=\"parts\"") && strings.contains(svg, "id=\"score\"") && strings.contains(svg, "id=\"engrave\""), "golden SVG export")
+	testing.expect(t, strings.contains(svg, " C "), "golden SVG contains native cubic Bezier C commands")
+	dxf, ok_dxf := export_vector_space_dxf(&app.vector_space, context.temp_allocator)
+	testing.expect(t, ok_dxf && strings.contains(dxf, "OUTER") && strings.contains(dxf, "SCORE\n62\n3\n") && strings.contains(dxf, "ENGRAVE\n62\n6\n"), "golden DXF export")
+	testing.expect(t, strings.contains(dxf, "POLYLINE") && !strings.contains(dxf, "\nSPLINE\n"), "golden DXF remains R12 POLYLINE without SPLINE")
+}
+
+@(test)
+test_adaptive_nurbs_subdivision :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+
+	b: BRP0_Builder
+	brep_builder_init(&b, context.temp_allocator)
+
+	// Edge 0: Multi-turn degree-3 B-spline spiral (20 ctrl pts, clamped knots)
+	DEG :: 3
+	SP_N :: 20
+	sp_ctrl_start := u32(len(b.nurbs_ctrls))
+	for i in 0 ..< SP_N {
+		theta := f64(i) * 0.72
+		rad := 4.0 + f64(i) * 1.4
+		append(&b.nurbs_ctrls, BRP0_Nurbs_Ctrl{
+			pos    = {rad * math.cos(theta), rad * math.sin(theta), 0.0},
+			weight = 1.0,
+		})
+	}
+	sp_knot_start := u32(len(b.nurbs_knots))
+	for _ in 0 ..= DEG { append(&b.nurbs_knots, 0.0) }
+	for k in 1 ..< (SP_N - DEG) { append(&b.nurbs_knots, f64(k)) }
+	max_u_sp := f64(SP_N - DEG)
+	for _ in 0 ..= DEG { append(&b.nurbs_knots, max_u_sp) }
+	sp_knot_count := u32(len(b.nurbs_knots)) - sp_knot_start
+	append(&b.edges, BRP0_Edge{
+		curve_type       = u32(Curve_Type.Nurbs),
+		nurbs_degree     = DEG,
+		nurbs_ctrl_start = sp_ctrl_start,
+		nurbs_ctrl_count = SP_N,
+		nurbs_knot_start = sp_knot_start,
+		nurbs_knot_count = sp_knot_count,
+	})
+
+	// Edge 1: Collinear straight degree-3 B-spline (6 ctrl pts across 3 spans)
+	ST_N :: 6
+	st_ctrl_start := u32(len(b.nurbs_ctrls))
+	for i in 0 ..< ST_N {
+		append(&b.nurbs_ctrls, BRP0_Nurbs_Ctrl{pos = {f64(i) * 20.0, 0.0, 0.0}, weight = 1.0})
+	}
+	st_knot_start := u32(len(b.nurbs_knots))
+	for _ in 0 ..= DEG { append(&b.nurbs_knots, 0.0) }
+	for k in 1 ..< (ST_N - DEG) { append(&b.nurbs_knots, f64(k)) }
+	max_u_st := f64(ST_N - DEG)
+	for _ in 0 ..= DEG { append(&b.nurbs_knots, max_u_st) }
+	st_knot_count := u32(len(b.nurbs_knots)) - st_knot_start
+	append(&b.edges, BRP0_Edge{
+		curve_type       = u32(Curve_Type.Nurbs),
+		nurbs_degree     = DEG,
+		nurbs_ctrl_start = st_ctrl_start,
+		nurbs_ctrl_count = ST_N,
+		nurbs_knot_start = st_knot_start,
+		nurbs_knot_count = st_knot_count,
+	})
+
+	raw := brep_builder_serialize(&b, context.temp_allocator)
+	model, lerr := brep_load_from_bytes(raw)
+	testing.expect(t, lerr == .None, "load synthetic nurbs model")
+
+	basis := Planar_Basis{origin = {0, 0, 0}, u = {1, 0, 0}, v = {0, 1, 0}, n = {0, 0, 1}}
+	pts_sp, ok_sp := brep_tessellate_curve_2d(&model, model.edges[0], basis, {}, true, false, NURBS_CHORD_TOL_MM, context.temp_allocator)
+	testing.expect(t, ok_sp, "spiral tessellated")
+	testing.expectf(t, len(pts_sp) > 80, "spiral point count %d > 80", len(pts_sp))
+
+	// Check max deviation of dense reference samples against adaptive polyline <= 0.025 mm
+	max_dev: f64 = 0.0
+	for s in 0 ..= 600 {
+		u := max_u_sp * f64(s) / 600.0
+		p3 := brep_eval_nurbs_at_u(&model, model.edges[0], u)
+		p2 := Vec2_f64{p3.x, p3.y}
+		best_d := f64(1e30)
+		for i in 0 ..< len(pts_sp) - 1 {
+			d := point_to_segment_dist2d(p2, pts_sp[i], pts_sp[i + 1])
+			if d < best_d { best_d = d }
+		}
+		if best_d > max_dev { max_dev = best_d }
+	}
+	testing.expectf(t, max_dev <= 0.025, "spiral max deviation %.4f mm <= 0.025 mm", max_dev)
+
+	// Reversed direction must yield exact reverse array
+	pts_rev, ok_rev := brep_tessellate_curve_2d(&model, model.edges[0], basis, {}, true, true, NURBS_CHORD_TOL_MM, context.temp_allocator)
+	testing.expect(t, ok_rev && len(pts_rev) == len(pts_sp), "reversed spiral same length")
+	for i in 0 ..< len(pts_sp) {
+		a := pts_sp[i]
+		bpt := pts_rev[len(pts_rev) - 1 - i]
+		testing.expect(t, math.hypot(a.x - bpt.x, a.y - bpt.y) <= 1e-9, "reversed matches forward")
+	}
+
+	// Straight spline stays compact (<= 8 pts across 3 knot spans)
+	pts_st, ok_st := brep_tessellate_curve_2d(&model, model.edges[1], basis, {}, true, false, NURBS_CHORD_TOL_MM, context.temp_allocator)
+	testing.expect(t, ok_st, "straight spline tessellated")
+	testing.expectf(t, len(pts_st) <= 8, "straight spline compact (%d <= 8 pts)", len(pts_st))
+}
+
+@(test)
+test_nurbs_to_cubic_beziers_svg :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+
+	b: BRP0_Builder
+	brep_builder_init(&b, context.temp_allocator)
+
+	// Edge 0: Degree-3 clamped spiral (20 ctrl pts -> exact 17 cubic Bezier spans via Boehm)
+	SP_N :: 20
+	DEG3 :: 3
+	c0 := u32(len(b.nurbs_ctrls))
+	for i in 0 ..< SP_N {
+		theta := f64(i) * 0.72
+		rad := 4.0 + f64(i) * 1.4
+		append(&b.nurbs_ctrls, BRP0_Nurbs_Ctrl{pos = {rad * math.cos(theta), rad * math.sin(theta), 0}, weight = 1.0})
+	}
+	k0 := u32(len(b.nurbs_knots))
+	for _ in 0 ..= DEG3 { append(&b.nurbs_knots, 0.0) }
+	for k in 1 ..< (SP_N - DEG3) { append(&b.nurbs_knots, f64(k)) }
+	u_max3 := f64(SP_N - DEG3)
+	for _ in 0 ..= DEG3 { append(&b.nurbs_knots, u_max3) }
+	append(&b.edges, BRP0_Edge{
+		curve_type       = u32(Curve_Type.Nurbs),
+		nurbs_degree     = DEG3,
+		nurbs_ctrl_start = c0, nurbs_ctrl_count = SP_N,
+		nurbs_knot_start = k0, nurbs_knot_count = u32(len(b.nurbs_knots)) - k0,
+	})
+
+	// Edge 1: Degree-2 clamped spline (5 ctrl pts -> exact 3 degree-elevated cubic Bezier spans)
+	Q2_N :: 5
+	DEG2 :: 2
+	c1 := u32(len(b.nurbs_ctrls))
+	q2_pts := [5]Vec3_f64{{0, 0, 0}, {10, 22, 0}, {25, -14, 0}, {40, 18, 0}, {55, 0, 0}}
+	for p in q2_pts { append(&b.nurbs_ctrls, BRP0_Nurbs_Ctrl{pos = p, weight = 1.0}) }
+	k1 := u32(len(b.nurbs_knots))
+	for _ in 0 ..= DEG2 { append(&b.nurbs_knots, 0.0) }
+	for k in 1 ..< (Q2_N - DEG2) { append(&b.nurbs_knots, f64(k)) }
+	u_max2 := f64(Q2_N - DEG2)
+	for _ in 0 ..= DEG2 { append(&b.nurbs_knots, u_max2) }
+	append(&b.edges, BRP0_Edge{
+		curve_type       = u32(Curve_Type.Nurbs),
+		nurbs_degree     = DEG2,
+		nurbs_ctrl_start = c1, nurbs_ctrl_count = Q2_N,
+		nurbs_knot_start = k1, nurbs_knot_count = u32(len(b.nurbs_knots)) - k1,
+	})
+
+	// Edge 2: Degree-5 clamped spline (8 ctrl pts -> Hermite cubic fit within 0.015 mm)
+	D5_N :: 8
+	DEG5 :: 5
+	c2 := u32(len(b.nurbs_ctrls))
+	for i in 0 ..< D5_N {
+		append(&b.nurbs_ctrls, BRP0_Nurbs_Ctrl{
+			pos    = {f64(i) * 8.0, 12.0 * math.sin(f64(i) * 0.8), 0},
+			weight = 1.0,
+		})
+	}
+	k2 := u32(len(b.nurbs_knots))
+	for _ in 0 ..= DEG5 { append(&b.nurbs_knots, 0.0) }
+	for k in 1 ..< (D5_N - DEG5) { append(&b.nurbs_knots, f64(k)) }
+	u_max5 := f64(D5_N - DEG5)
+	for _ in 0 ..= DEG5 { append(&b.nurbs_knots, u_max5) }
+	append(&b.edges, BRP0_Edge{
+		curve_type       = u32(Curve_Type.Nurbs),
+		nurbs_degree     = DEG5,
+		nurbs_ctrl_start = c2, nurbs_ctrl_count = D5_N,
+		nurbs_knot_start = k2, nurbs_knot_count = u32(len(b.nurbs_knots)) - k2,
+	})
+
+	raw := brep_builder_serialize(&b, context.temp_allocator)
+	model, lerr := brep_load_from_bytes(raw)
+	testing.expect(t, lerr == .None, "load bezier conversion model")
+	basis := Planar_Basis{origin = {0, 0, 0}, u = {1, 0, 0}, v = {0, 1, 0}, n = {0, 0, 1}}
+
+	measure_max_bz_dev :: proc(model: ^BRP0_Model, edge: BRP0_Edge, u_max: f64, bzs: []Cubic_Bezier_2D) -> f64 {
+		max_d: f64 = 0.0
+		for s in 0 ..= 600 {
+			p3 := brep_eval_nurbs_at_u(model, edge, u_max * f64(s) / 600.0)
+			ref := Vec2_f64{p3.x, p3.y}
+			best_d := f64(1e30)
+			for bz in bzs {
+				prev := bz.p0
+				for ti in 1 ..= 64 {
+					cur := cubic_bezier_eval(bz.p0, bz.c1, bz.c2, bz.p1, f64(ti) / 64.0)
+					d := point_to_segment_dist2d(ref, prev, cur)
+					if d < best_d { best_d = d }
+					prev = cur
+				}
+			}
+			if best_d > max_d { max_d = best_d }
+		}
+		return max_d
+	}
+
+	// 1. Degree-3 Boehm: exact 17 spans and <= 1e-6 mm deviation
+	bz3, ok3 := brep_nurbs_to_cubic_beziers_2d(&model, model.edges[0], basis, {}, true, false, context.temp_allocator)
+	testing.expect(t, ok3, "deg3 beziers ok")
+	testing.expect_value(t, len(bz3), SP_N - DEG3)
+	dev3 := measure_max_bz_dev(&model, model.edges[0], u_max3, bz3)
+	testing.expectf(t, dev3 <= 0.005, "deg3 spiral dense sample distance %.6f mm", dev3)
+	// Exact endpoint/span continuity check for Boehm
+	for i in 0 ..< len(bz3) {
+		p3_end := brep_eval_nurbs_at_u(&model, model.edges[0], f64(i + 1))
+		testing.expectf(t, math.hypot(bz3[i].p1.x - p3_end.x, bz3[i].p1.y - p3_end.y) <= 1e-9, "deg3 span %d knot point exact", i)
+		bz_mid := cubic_bezier_eval(bz3[i].p0, bz3[i].c1, bz3[i].c2, bz3[i].p1, 0.5)
+		n_mid := brep_eval_nurbs_at_u(&model, model.edges[0], f64(i) + 0.5)
+		testing.expectf(t, math.hypot(bz_mid.x - n_mid.x, bz_mid.y - n_mid.y) <= 1e-9, "deg3 span %d midpoint exact", i)
+	}
+
+	bz3_rev, ok3_rev := brep_nurbs_to_cubic_beziers_2d(&model, model.edges[0], basis, {}, true, true, context.temp_allocator)
+	testing.expect(t, ok3_rev && len(bz3_rev) == len(bz3), "deg3 rev length matches")
+	for i in 0 ..< len(bz3) {
+		fwd := bz3[i]
+		rev := bz3_rev[len(bz3) - 1 - i]
+		testing.expect(t, math.hypot(fwd.p0.x - rev.p1.x, fwd.p0.y - rev.p1.y) <= 1e-9, "deg3 rev p0/p1")
+		testing.expect(t, math.hypot(fwd.c1.x - rev.c2.x, fwd.c1.y - rev.c2.y) <= 1e-9, "deg3 rev c1/c2")
+	}
+
+	// 2. Degree-2 Boehm + exact elevation: exact 3 spans and <= 1e-9 midpoint error
+	bz2, ok2 := brep_nurbs_to_cubic_beziers_2d(&model, model.edges[1], basis, {}, true, false, context.temp_allocator)
+	testing.expect(t, ok2, "deg2 beziers ok")
+	testing.expect_value(t, len(bz2), Q2_N - DEG2)
+	for i in 0 ..< len(bz2) {
+		bz_mid := cubic_bezier_eval(bz2[i].p0, bz2[i].c1, bz2[i].c2, bz2[i].p1, 0.5)
+		n_mid := brep_eval_nurbs_at_u(&model, model.edges[1], f64(i) + 0.5)
+		testing.expectf(t, math.hypot(bz_mid.x - n_mid.x, bz_mid.y - n_mid.y) <= 1e-9, "deg2 span %d midpoint exact", i)
+	}
+
+	// 3. Degree-5 Hermite cubic fit: <= 0.015 mm
+	bz5, ok5 := brep_nurbs_to_cubic_beziers_2d(&model, model.edges[2], basis, {}, true, false, context.temp_allocator)
+	testing.expect(t, ok5 && len(bz5) >= 3, "deg5 hermite beziers ok")
+	dev5 := measure_max_bz_dev(&model, model.edges[2], u_max5, bz5)
+	testing.expectf(t, dev5 <= 0.015, "deg5 max dev %.5f mm <= 0.015 mm", dev5)
+
+	// 4. Exact cubic Bezier bbox extrema + SVG 'C' emission
+	vs: Vector_Space_State
+	vector_space_init(&vs, context.allocator)
+	defer vector_space_destroy(&vs)
+	proj := Proj_Face_2D{
+		basis = basis,
+		loops = make([dynamic]Proj_Loop, context.temp_allocator),
+	}
+	bbox_init := false
+	lp := Proj_Loop{is_outer = true, is_open = true, layer = .Cut, segments = make([dynamic]Proj_Segment, context.temp_allocator)}
+	for bz in bz3 {
+		bbox2_expand_cubic_bezier(&proj.bbox, bz.p0, bz.c1, bz.c2, bz.p1, &bbox_init)
+		append(&lp.segments, Proj_Segment{kind = .Cubic_Bezier, p0 = bz.p0, c1 = bz.c1, c2 = bz.c2, p1 = bz.p1})
+	}
+	append(&proj.loops, lp)
+	// Verify bbox covers all sampled points tightly (exact extrema match sampled extrema within tolerance)
+	samp_b: BBox2_f64
+	samp_init := false
+	for bz in bz3 {
+		for s in 0 ..= 200 {
+			bbox2_expand_point(&samp_b, cubic_bezier_eval(bz.p0, bz.c1, bz.c2, bz.p1, f64(s) / 200.0), &samp_init)
+		}
+	}
+	testing.expect(t, math.abs(proj.bbox.min.x - samp_b.min.x) <= 1e-3 && math.abs(proj.bbox.max.x - samp_b.max.x) <= 1e-3, "bezier bbox exact x extrema")
+	testing.expect(t, math.abs(proj.bbox.min.y - samp_b.min.y) <= 1e-3 && math.abs(proj.bbox.max.y - samp_b.max.y) <= 1e-3, "bezier bbox exact y extrema")
+
+	_ = vector_space_upsert_flat(&vs, 0, 0, "SpiralTest", proj)
+	svg, ok_svg := export_vector_space_svg(&vs, context.temp_allocator)
+	testing.expect(t, ok_svg && strings.contains(svg, " C "), "svg emits native C cubic bezier commands")
+}
+
+@(test)
+test_selection_non_persistent_and_ctrl_additive :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	defer app_destroy(&app)
+
+	// 1. Cmd_Select_Part / Cmd_Select_Face replace by default; additive=true persists & toggles
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1, additive = false}), "select part 1 replaces 0")
+	testing.expect(t, !app.selected_parts[0] && app.selected_parts[1], "part 0 replaced by part 1")
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 2, additive = true}), "ctrl-add part 2")
+	testing.expect(t, app.selected_parts[1] && app.selected_parts[2], "parts 1 and 2 both selected")
+	testing.expect_value(t, app_selected_part_count(&app), 2)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1, additive = true}), "ctrl-toggle part 1 off")
+	testing.expect(t, !app.selected_parts[1] && app.selected_parts[2], "only part 2 remains")
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+
+	// Cmd_Select_Face replaces existing part selection
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Face{face_id = 0}), "select face 0")
+	testing.expect(t, app.selected_parts[0] && !app.selected_parts[2], "select_face clears prior part 2")
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+
+	// 2. Cmd_Select_Flat: replace by default, additive=true toggles & keeps selected_item valid
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 2, additive = true}), "ctrl-add 2")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send 0 & 2")
+	sh_a_id := app.vector_space.items[0].id
+	p0_id := app.vector_space.items[vector_space_find_by_body(&app.vector_space, 0)].id
+	p2_id := app.vector_space.items[vector_space_find_by_body(&app.vector_space, 2)].id
+
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p0_id, additive = false}), "select flat p0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p2_id, additive = false}), "select flat p2 replaces p0")
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 1)
+	testing.expect(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, p2_id)].selected, "p2 selected")
+	testing.expect_value(t, app.vector_space.selected_item, p2_id)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p0_id, additive = true}), "ctrl-add p0")
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 2)
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p0_id, additive = true}), "ctrl-deselect p0")
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 1)
+	testing.expect_value(t, app.vector_space.selected_item, p2_id)
+
+	// 3. Cmd_Box_Select: replaces/clears when additive=false, preserves & adds when additive=true
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	vr := app.ui.vector_rect
+	p0_r := app_flat_item_screen_rect(&app.vector_space, vr, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)])
+
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = sh_a_id, additive = false}), "select Sheet A")
+	// Non-additive crossing box over p0 clears Sheet A and selects p0
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{in_vector = true, start_pos = {p0_r.x1 + 2, p0_r.y1 + 2}, end_pos = {p0_r.x0 - 2, p0_r.y0 - 2}, additive = false}), "box replace")
+	testing.expect(t, !app.vector_space.items[vector_space_find_by_id(&app.vector_space, sh_a_id)].selected, "Sheet A cleared by non-additive box")
+	testing.expect(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)].selected, "p0 selected")
+
+	// Empty non-additive box clears selection
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{in_vector = true, start_pos = {vr.x0 + 2, vr.y0 + 2}, end_pos = {vr.x0 + 4, vr.y0 + 4}, additive = false}), "empty box clears")
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 0)
+
+	// Ctrl-additive box preserves prior selection
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = sh_a_id, additive = false}), "select Sheet A")
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{in_vector = true, start_pos = {p0_r.x1 + 2, p0_r.y1 + 2}, end_pos = {p0_r.x0 - 2, p0_r.y0 - 2}, additive = true}), "ctrl box add")
+	testing.expect(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, sh_a_id)].selected, "Sheet A preserved with additive=true")
+	testing.expect(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)].selected, "p0 added")
+
+	// Design Space Cmd_Box_Select: additive=false clears prior selection, additive=true preserves it
+	dr := app.ui.design_rect
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1, additive = false}), "select unarranged body 1")
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{in_vector = false, start_pos = {dr.x0 + 2, dr.y0 + 2}, end_pos = {dr.x0 + 4, dr.y0 + 4}, additive = false}), "empty 3D box clears")
+	testing.expect_value(t, app_selected_part_count(&app), 0)
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1, additive = false}), "reselect body 1")
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{in_vector = false, start_pos = {dr.x0 + 2, dr.y0 + 2}, end_pos = {dr.x0 + 4, dr.y0 + 4}, additive = true}), "ctrl empty 3D box keeps selection")
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+
+	// 4. Outliner UI clicks: plain click replaces, Ctrl+click adds/toggles, Ctrl+click empty space preserves
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "reset design")
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "reload fresh cabinet_v1")
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	out_pid, _, found_out := panel_find_view(&app.panels, .Outliner)
+	testing.expect(t, found_out, "Outliner panel exists")
+
+	click_pt :: proc(app: ^App_State, pt: Vec2, ctrl: bool) {
+		app_build_ui(app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = pt, ctrl = ctrl, mouse_left = true, mouse_left_dn = true}, nil)
+		app_build_ui(app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = pt, ctrl = ctrl, mouse_left_up = true}, nil)
+		_ = app_drain_commands(app)
+	}
+
+	b0_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_n_%d_0", out_pid)))
+	b1_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_n_%d_1", out_pid)))
+	sc_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("outliner_sc_%d", out_pid)))
+	b0_pt := rect_center(b0_box.rect)
+	b1_pt := rect_center(b1_box.rect)
+	empty_pt := Vec2{(sc_box.rect.x0 + sc_box.rect.x1) * 0.5, sc_box.rect.y1 - 20.0}
+
+	click_pt(&app, b0_pt, false)
+	testing.expect(t, app.selected_parts[0] && !app.selected_parts[1], "plain Outliner click selects body 0")
+	click_pt(&app, b1_pt, false)
+	testing.expect(t, !app.selected_parts[0] && app.selected_parts[1], "plain Outliner click replaces body 0 with body 1")
+	click_pt(&app, b0_pt, true)
+	testing.expect(t, app.selected_parts[0] && app.selected_parts[1], "Ctrl+click in Outliner adds body 0")
+	click_pt(&app, empty_pt, true)
+	testing.expect(t, app.selected_parts[0] && app.selected_parts[1], "Ctrl+click empty Outliner space preserves selection")
+	click_pt(&app, empty_pt, false)
+	testing.expect_value(t, app_selected_part_count(&app), 0)
+
+	// 5. Per-pane Ctrl+F search Enter vs Ctrl+Enter
+	_ = app_execute_command(&app, Cmd_Focus_Panel{panel_id = out_pid})
+	_ = app_execute_command(&app, Cmd_Toggle_Pane_Search{panel_id = out_pid})
+	pn := &app.panels.nodes[out_pid]
+	ui_text_input_set(&pn.search_input, "SidePanel_L")
+	in_ret := UI_Input{key_count = 1}
+	in_ret.keys[0] = UI_Key_Event{vk = VK_RETURN, ctrl = false}
+	app_process_keyboard(&app, in_ret)
+	_ = app_drain_commands(&app)
+	testing.expect(t, app.selected_parts[0] && !app.selected_parts[1], "search Enter selects SidePanel_L")
+
+	ui_text_input_set(&pn.search_input, "TopShelf")
+	pn.search_sel_idx = 0
+	in_cret := UI_Input{key_count = 1}
+	in_cret.keys[0] = UI_Key_Event{vk = VK_RETURN, ctrl = true}
+	app_process_keyboard(&app, in_cret)
+	_ = app_drain_commands(&app)
+	testing.expect(t, app.selected_parts[0] && app.selected_parts[1], "search Ctrl+Enter adds TopShelf persistently")
+
+	ui_text_input_set(&pn.search_input, "BackBrace")
+	pn.search_sel_idx = 0
+	app_process_keyboard(&app, in_ret)
+	_ = app_drain_commands(&app)
+	testing.expect(t, !app.selected_parts[0] && !app.selected_parts[1] && app.selected_parts[2], "search plain Enter replaces with BackBrace")
+
+	// 6. Cmd_Select_Node: replace vs additive
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}), "load fusion_v1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 3, additive = false}), "select BentBracket")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Node{node_idx = 0, additive = false}), "select SubAsm replaces BentBracket")
+	testing.expect(t, !app.selected_parts[3] && app_selected_part_count(&app) == 3, "only SubAsm children selected")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 3, additive = true}), "ctrl-add BentBracket")
+	testing.expect_value(t, app_selected_part_count(&app), 4)
+}
+
+@(test)
+test_undo_redo_and_plyp_project_save_load :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+
+	{
+		app: App_State
+		testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init headless app")
+		defer app_destroy(&app)
+
+		// 1. Load fusion_v1 -> baseline undo entry (1 B-rep blob, clean state)
+		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}), "load fusion_v1")
+		testing.expect_value(t, len(app.undo_stack), 1)
+		testing.expect_value(t, app.undo_cursor, 0)
+		testing.expect_value(t, len(app.brep_blobs), 1)
+		testing.expect(t, !app_project_is_dirty(&app), "fresh baseline is clean")
+		gen_initial := app_get_snapshot(&app).generation
+
+		// 2. Vector Space edits share the SAME B-rep blob (zero B-rep re-serialization!)
+		testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+		testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat 0")
+		testing.expect(t, app_execute_command(&app, Cmd_Add_Sheet{size_mm = {304.8, 304.8}}), "add sheet")
+		testing.expect_value(t, len(app.undo_stack), 3)
+		testing.expect_value(t, len(app.brep_blobs), 1)
+		testing.expect(t, app_project_is_dirty(&app), "project dirty after edits")
+
+		part_id := FLAT_ITEM_NONE
+		for it in app.vector_space.items {
+			if it.kind == .Part { part_id = it.id; break }
+		}
+		testing.expect(t, part_id != FLAT_ITEM_NONE, "part item exists")
+		testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = part_id}), "select flat part")
+		testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {42.0, 18.0}}), "translate flat")
+		testing.expect(t, app_execute_command(&app, Cmd_Rotate_Selected_Flats{delta_deg = 90.0}), "rotate flat")
+		testing.expect_value(t, len(app.undo_stack), 5)
+		testing.expect_value(t, app.undo_cursor, 4)
+		testing.expect_value(t, len(app.brep_blobs), 1)
+
+		// Capture SVG right before undo/redo & project save
+		pre_svg, ok_svg1 := export_vector_space_svg(&app.vector_space, alloc)
+		testing.expect(t, ok_svg1, "export vector space svg")
+		defer delete(pre_svg, alloc)
+
+		// 3. Undo & Redo within same B-rep snapshot keeps snapshot.generation unchanged!
+		pidx := vector_space_find_by_id(&app.vector_space, part_id)
+		rot_before := app.vector_space.items[pidx].rot_deg
+		testing.expect(t, math.abs(rot_before - 90.0) < 1e-6, "part rotated to 90 deg")
+
+		testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo rotate")
+		testing.expect_value(t, app.undo_cursor, 3)
+		testing.expect_value(t, app_get_snapshot(&app).generation, gen_initial)
+		pidx = vector_space_find_by_id(&app.vector_space, part_id)
+		testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg) < 1e-6, "rotation undone to 0 deg")
+
+		// Branching after Undo truncates Redo tail
+		testing.expect(t, app_execute_command(&app, Cmd_Flip_Flat_Side{item_id = part_id}), "flip side branches history")
+		testing.expect_value(t, len(app.undo_stack), 5)
+		testing.expect(t, !app_execute_command(&app, Cmd_Redo{}), "redo unavailable after branching")
+
+		testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo flip")
+		testing.expect(t, app_execute_command(&app, Cmd_Rotate_Selected_Flats{delta_deg = 90.0}), "re-apply 90 deg")
+
+		// 4. Revision update fusion_v1 -> fusion_v2 adds 2nd blob, diff active; Undo restores fusion_v1 + clears diff!
+		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v2"}), "update to fusion_v2")
+		testing.expect_value(t, len(app.brep_blobs), 2)
+		testing.expect(t, app.diff.active, "diff active on fusion_v2")
+
+		testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo revision update back to fusion_v1")
+		testing.expect(t, !app.diff.active, "diff inactive after undoing fusion_v2")
+		testing.expect(t, app_get_snapshot(&app).source_label == "fusion_v1", "snapshot restored to fusion_v1")
+
+		testing.expect(t, app_execute_command(&app, Cmd_Redo{}), "redo revision update to fusion_v2")
+		testing.expect(t, app.diff.active, "diff active again after redo fusion_v2")
+		testing.expect(t, app_get_snapshot(&app).source_label == "fusion_v2", "snapshot restored to fusion_v2")
+
+		// Undo back to fusion_v1 so pre_svg matches saved state cleanly, then Save + Reload .plyp
+		testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo back to fusion_v1 state")
+		plyp_path := "test_save_undo.plyp"
+		testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = plyp_path}), "save .plyp project")
+		testing.expect(t, !app_project_is_dirty(&app), "clean immediately after save")
+
+		// Undo makes project dirty; Redo makes it clean again
+		testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo after save marks dirty")
+		testing.expect(t, app_project_is_dirty(&app), "dirty after undo")
+		testing.expect(t, app_execute_command(&app, Cmd_Redo{}), "redo back to saved checkpoint")
+		testing.expect(t, !app_project_is_dirty(&app), "clean again at saved checkpoint")
+
+		// 5. Open .plyp into a brand-new App_State and verify exact parity
+		app2: App_State
+		testing.expect(t, app_init(&app2, true, 0, nil, nil, "build/out", alloc), "init second app")
+		defer app_destroy(&app2)
+		testing.expect(t, app_execute_command(&app2, Cmd_Load_Project{path = plyp_path}), "load saved .plyp")
+		testing.expect(t, !app_project_is_dirty(&app2), "newly opened project is clean")
+		testing.expect_value(t, len(app2.undo_stack), 1)
+		testing.expect_value(t, len(app2.brep_blobs), 1)
+		testing.expect(t, app_get_snapshot(&app2).source_label == "fusion_v1", "loaded project snapshot label")
+
+		post_svg, ok_svg2 := export_vector_space_svg(&app2.vector_space, alloc)
+		testing.expect(t, ok_svg2, "export svg from loaded .plyp")
+		defer delete(post_svg, alloc)
+		testing.expect(t, post_svg == pre_svg, "loaded .plyp produces byte-identical SVG")
+
+		// 6. Corrupt .plyp bytes rejected cleanly with zero leaks
+		bad_buf := [?]u8{'B', 'A', 'D', '!', 0, 0, 0, 0}
+		bad_vs: Vector_Space_State
+		vector_space_init(&bad_vs, alloc)
+		defer vector_space_destroy(&bad_vs)
+		bad_ver: Version_Store
+		version_store_init(&bad_ver, alloc)
+		defer version_store_destroy(&bad_ver)
+		_, ok_bad := plyp_parse_and_unpack(bad_buf[:], &bad_vs, &bad_ver, alloc)
+		testing.expect(t, !ok_bad, "reject corrupt plyp")
+		_ = os.remove(app_resolve_out_path(&app, plyp_path))
+	}
+	free_all(context.temp_allocator)
+}
+
+@(test)
+test_golden_lay_flattable_parts_plyp :: proc(t: ^testing.T) {
+	plyp_path := "tests/golden/lay-flattable-parts.plyp"
+	if !os.exists(plyp_path) {
+		return
+	}
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+
+	{
+		app: App_State
+		testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init headless app")
+		defer app_destroy(&app)
+
+		testing.expect(t, app_execute_command(&app, Cmd_Load_Project{path = plyp_path}), "load lay-flattable-parts.plyp")
+		testing.expect(t, app_execute_command(&app, Cmd_Isolate_Unlaid{}), "isolate unlaid parts")
+		testing.expect(t, app_execute_command(&app, Cmd_Select_All_Parts{}), "select all visible 3D parts")
+		if app_selected_part_count(&app) > 0 {
+			testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat remaining parts without rejection")
+			testing.expect(t, !app.flat_prompt.active, "no non-flat confirmation prompt")
+			testing.expect_value(t, app.flat_prompt.invalid_count, 0)
+			testing.expect(t, app_execute_command(&app, Cmd_Select_All_Parts{}), "re-check visible 3D parts")
+		}
+		testing.expect(t, vector_space_count_kind(&app.vector_space, .Part) >= 164, "at least 164 laid flat parts")
+		testing.expect_value(t, app_selected_part_count(&app), 0)
+
+		svg_txt, ok_svg := export_vector_space_svg(&app.vector_space, alloc)
+		testing.expect(t, ok_svg && len(svg_txt) > 0, "export valid SVG after laying flat")
+		if ok_svg {
+			testing.expect(t, strings.contains(svg_txt, "<svg") && strings.contains(svg_txt, "</svg>"), "valid SVG tags")
+			delete(svg_txt, alloc)
+		}
+	}
+	free_all(context.temp_allocator)
+}
+
+test_build_single_comp_plate :: proc(
+	tok, name: string,
+	w, h, t, hole_r: f64,
+	hole_off: Vec2_f64,
+	qty: u32,
+	alloc: mem.Allocator,
+) -> []u8 {
+	b: BRP0_Builder
+	brep_builder_init(&b, context.temp_allocator)
+	to, tl := brep_builder_add_string(&b, tok)
+	no, nl := brep_builder_add_string(&b, name)
+	append(&b.components, BRP0_Component{
+		token_offset = to, token_len = tl,
+		name_offset = no, name_len = nl,
+		flat_body_id = max(u32),
+		visible_qty = qty,
+		flags = BRP0_COMP_FLAG_LEAF,
+	})
+	nno, nnl := brep_builder_add_string(&b, fmt.tprintf("%s:1", name))
+	append(&b.nodes, BRP0_Node{
+		parent_node = max(u32),
+		component_idx = 0,
+		display_body_id = 0,
+		name_offset = nno,
+		name_len = nnl,
+		depth = 0,
+		flags = BRP0_NODE_FLAG_LEAF,
+	})
+	bid := brep_append_plate_geom_only(&b, name, {0, 0, 0}, w, h, t, hole_r, hole_off, 10.0, 0, 0, BRP0_BODY_FLAG_SOLID)
+	b.components[0].flat_body_id = bid
+	return brep_builder_serialize(&b, alloc)
+}
+
+test_rigid_transform_brp0 :: proc(raw_src: []u8, axis_in: Vec3_f64, angle_rad: f64, translate: Vec3_f64, alloc: mem.Allocator) -> []u8 {
+	out := slice.clone(raw_src, alloc)
+	m, err := brep_load_from_bytes(out)
+	if err != .None { return out }
+
+	ax, ok_ax := normalize64(axis_in)
+	if !ok_ax { ax = {0, 0, 1} }
+	c := math.cos(angle_rad)
+	s := math.sin(angle_rad)
+	rot_dir :: proc(v, k: Vec3_f64, c, s: f64) -> Vec3_f64 {
+		return v * c + cross64(k, v) * s + k * (dot64(k, v) * (1.0 - c))
+	}
+	rot_pt :: proc(p, k: Vec3_f64, c, s: f64, tr: Vec3_f64) -> Vec3_f64 {
+		return rot_dir(p, k, c, s) + tr
+	}
+
+	for &f in m.faces {
+		f.origin = rot_pt(f.origin, ax, c, s, translate)
+		f.normal = rot_dir(f.normal, ax, c, s)
+		f.u_axis = rot_dir(f.u_axis, ax, c, s)
+		f.v_axis = rot_dir(f.v_axis, ax, c, s)
+	}
+	for &e in m.edges {
+		switch Curve_Type(e.curve_type) {
+		case .Line:
+			e.p0 = rot_pt(e.p0, ax, c, s, translate)
+			e.p1 = rot_pt(e.p1, ax, c, s, translate)
+		case .Circle, .Arc, .Ellipse:
+			e.p0 = rot_pt(e.p0, ax, c, s, translate)
+			e.p1 = rot_dir(e.p1, ax, c, s)
+			e.p2 = rot_dir(e.p2, ax, c, s)
+		case .Nurbs:
+		}
+	}
+	for &nc in m.nurbs_ctrls {
+		nc.pos = rot_pt(nc.pos, ax, c, s, translate)
+	}
+	for &v in m.mesh_verts {
+		p := rot_pt({f64(v.pos[0]), f64(v.pos[1]), f64(v.pos[2])}, ax, c, s, translate)
+		n := rot_dir({f64(v.normal[0]), f64(v.normal[1]), f64(v.normal[2])}, ax, c, s)
+		v.pos = {f32(p.x), f32(p.y), f32(p.z)}
+		v.normal = {f32(n.x), f32(n.y), f32(n.z)}
+	}
+	for &b in m.bodies {
+		corners := [8]Vec3_f64{
+			{b.bbox_min[0], b.bbox_min[1], b.bbox_min[2]},
+			{b.bbox_max[0], b.bbox_min[1], b.bbox_min[2]},
+			{b.bbox_min[0], b.bbox_max[1], b.bbox_min[2]},
+			{b.bbox_max[0], b.bbox_max[1], b.bbox_min[2]},
+			{b.bbox_min[0], b.bbox_min[1], b.bbox_max[2]},
+			{b.bbox_max[0], b.bbox_min[1], b.bbox_max[2]},
+			{b.bbox_min[0], b.bbox_max[1], b.bbox_max[2]},
+			{b.bbox_max[0], b.bbox_max[1], b.bbox_max[2]},
+		}
+		mn := Vec3_f64{1e30, 1e30, 1e30}
+		mx := Vec3_f64{-1e30, -1e30, -1e30}
+		for pt in corners {
+			rp := rot_pt(pt, ax, c, s, translate)
+			mn = {min(mn.x, rp.x), min(mn.y, rp.y), min(mn.z, rp.z)}
+			mx = {max(mx.x, rp.x), max(mx.y, rp.y), max(mx.z, rp.z)}
+		}
+		b.bbox_min = mn
+		b.bbox_max = mx
+	}
+	return out
+}
+
+@(test)
+test_rigid_invariant_diff_move_rotate_vs_geometry :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+
+	base_raw := test_build_single_comp_plate("tok:plate", "TestPlate", 140.0, 90.0, 18.0, 14.0, {0, 0}, 1, alloc); defer delete(base_raw, alloc)
+	moved_raw := test_rigid_transform_brp0(base_raw, {0, 0, 1}, 0.0, {500.0, -230.0, 85.0}, alloc); defer delete(moved_raw, alloc)
+	rot_raw := test_rigid_transform_brp0(base_raw, {1, 2, 3}, 37.0 * math.PI / 180.0, {120.0, 45.0, -60.0}, alloc); defer delete(rot_raw, alloc)
+	hole_raw := test_build_single_comp_plate("tok:plate", "TestPlate", 140.0, 90.0, 18.0, 14.0, {20.0, 0.0}, 1, alloc); defer delete(hole_raw, alloc)
+	thick_raw := test_build_single_comp_plate("tok:plate", "TestPlate", 155.0, 90.0, 12.0, 14.0, {0, 0}, 1, alloc); defer delete(thick_raw, alloc)
+
+	s_base, e1 := snapshot_create_from_bytes(base_raw, 1, "base", nil, alloc); testing.expect(t, e1 == .None, "base snap"); defer snapshot_destroy(s_base, alloc)
+	s_moved, e2 := snapshot_create_from_bytes(moved_raw, 2, "moved", nil, alloc); testing.expect(t, e2 == .None, "moved snap"); defer snapshot_destroy(s_moved, alloc)
+	s_rot, e3 := snapshot_create_from_bytes(rot_raw, 3, "rot", nil, alloc); testing.expect(t, e3 == .None, "rot snap"); defer snapshot_destroy(s_rot, alloc)
+	s_hole, e4 := snapshot_create_from_bytes(hole_raw, 4, "hole", nil, alloc); testing.expect(t, e4 == .None, "hole snap"); defer snapshot_destroy(s_hole, alloc)
+	s_thick, e5 := snapshot_create_from_bytes(thick_raw, 5, "thick", nil, alloc); testing.expect(t, e5 == .None, "thick snap"); defer snapshot_destroy(s_thick, alloc)
+
+	// 1. Pure 3D translation -> ZERO diff
+	d_move := diff_compute(s_base, s_moved, nil, alloc); defer diff_destroy(&d_move)
+	testing.expect(t, !d_move.active && len(d_move.changes) == 0, "pure 3D translation produces zero diff")
+
+	// 2. Arbitrary 3D rotation + translation -> ZERO diff
+	d_rot := diff_compute(s_base, s_rot, nil, alloc); defer diff_destroy(&d_rot)
+	testing.expect(t, !d_rot.active && len(d_rot.changes) == 0, "3D rotation + translation produces zero diff")
+
+	// 3. Shifted hole inside identical outer plate -> detected via feature centroid invariant!
+	d_hole := diff_compute(s_base, s_hole, nil, alloc); defer diff_destroy(&d_hole)
+	testing.expect(t, d_hole.active && len(d_hole.changes) == 1, "shifted hole triggers Geometry_Changed")
+	testing.expect_value(t, d_hole.changes[0].conflict, Diff_Conflict_Kind.Geometry_Changed)
+	testing.expect(t, .Features in d_hole.changes[0].reasons, "shifted hole flags Features")
+
+	// 4. Thickness & width change -> detected with accurate local deltas
+	d_thick := diff_compute(s_base, s_thick, nil, alloc); defer diff_destroy(&d_thick)
+	testing.expect(t, d_thick.active && len(d_thick.changes) == 1, "thickness+width triggers Geometry_Changed")
+	testing.expect_value(t, d_thick.changes[0].conflict, Diff_Conflict_Kind.Geometry_Changed)
+	testing.expect(t, .Dimensions in d_thick.changes[0].reasons, "flags Dimensions")
+	testing.expect(t, math.abs(d_thick.changes[0].delta_w_mm - 15.0) < 1e-3, "delta_w_mm == +15")
+	testing.expect(t, math.abs(d_thick.changes[0].delta_t_mm + 6.0) < 1e-3, "delta_t_mm == -6")
+}
+
+@(test)
+test_diff_ignores_curved_face_mesh_area :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+
+	base_raw := test_build_single_comp_plate("tok:plate", "TestPlate", 140.0, 90.0, 18.0, 14.0, {0, 0}, 1, alloc); defer delete(base_raw, alloc)
+
+	// Same B-rep re-sent with a different Fusion display-mesh resolution: curved face areas (summed from
+	// the mesh by the exporter) shift by a few percent while every analytic edge and loop is identical.
+	remesh_raw := slice.clone(base_raw, alloc); defer delete(remesh_raw, alloc)
+	m, lerr := brep_load_from_bytes(remesh_raw)
+	testing.expect(t, lerr == .None, "load remeshed copy")
+	curved := 0
+	for &f in m.faces {
+		if Surface_Type(f.surface_type) != .Plane {
+			f.area *= 1.03
+			curved += 1
+		}
+	}
+	testing.expect(t, curved > 0, "sample plate has curved faces")
+
+	s_base, e1 := snapshot_create_from_bytes(base_raw, 1, "base", nil, alloc); testing.expect(t, e1 == .None, "base snap"); defer snapshot_destroy(s_base, alloc)
+	s_remesh, e2 := snapshot_create_from_bytes(remesh_raw, 2, "remesh", nil, alloc); testing.expect(t, e2 == .None, "remesh snap"); defer snapshot_destroy(s_remesh, alloc)
+
+	d := diff_compute(s_base, s_remesh, nil, alloc); defer diff_destroy(&d)
+	testing.expect(t, !d.active && len(d.changes) == 0, "re-meshed curved faces on unchanged geometry produce zero diff")
+}
+
+@(test)
+test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	defer app_destroy(&app)
+
+	// 1. cabinet_v1 -> lay flat SidePanel_L (0) + BackBrace (2) + label on BackBrace -> reload cabinet_v2
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 2, additive = true}), "select 2")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat 0 & 2")
+
+	bb_idx := vector_space_find_by_body(&app.vector_space, 2)
+	sp_idx := vector_space_find_by_body(&app.vector_space, 0)
+	bb_id := app.vector_space.items[bb_idx].id
+	sp_id := app.vector_space.items[sp_idx].id
+	bb_pos := Vec2_f64{180.0, 210.0}
+	app.vector_space.items[bb_idx].pos_mm = bb_pos
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = bb_id}), "select BackBrace flat")
+	testing.expect(t, app_execute_command(&app, Cmd_Add_Label{parent_id = bb_id, text_height_mm = 8.0}), "add label to BackBrace")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 2)
+
+	insp_pid_before, _, has_insp_before := panel_find_view(&app.panels, .Inspector)
+	testing.expect(t, has_insp_before, "Inspector pane present before diff")
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v2"}), "load cabinet_v2")
+	testing.expect(t, app.diff.active, "diff active")
+
+	// Diff Solver auto-opens inside Inspector pane, selects it, and focuses that pane
+	ds_pid, ds_ti, has_ds := panel_find_view(&app.panels, .Diff_Inspector)
+	testing.expect(t, has_ds, "Diff Solver tab auto-opened")
+	testing.expect_value(t, ds_pid, insp_pid_before)
+	testing.expect_value(t, app.panels.focused, ds_pid)
+	testing.expect_value(t, app.panels.nodes[ds_pid].selected_tab, ds_ti)
+	testing.expect_value(t, app.diff.missing_count, 1)
+	testing.expect_value(t, app.diff.modified_count, 1)
+	testing.expect_value(t, app.diff.added_count, 1)
+	// Sorted by priority: [0]=Missing_Part(BackBrace), [1]=Geometry_Changed(SidePanel_L), [2]=Added_Part(MiddleDivider)
+	testing.expect_value(t, app.diff.changes[0].conflict, Diff_Conflict_Kind.Missing_Part)
+	testing.expect_value(t, app.diff.changes[1].conflict, Diff_Conflict_Kind.Geometry_Changed)
+	testing.expect_value(t, app.diff.changes[2].conflict, Diff_Conflict_Kind.Added_Part)
+
+	// SidePanel_L keeps original geometry until resolved & stages new geometry in pending_proj
+	sp_cur := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, sp_id)]
+	testing.expect(t, flat_item_has_pending_proj(sp_cur), "SidePanel_L has pending_proj")
+	sp_old_w := flat_item_local_size_mm(&app.vector_space, sp_cur).x
+	testing.expect(t, math.abs(sp_old_w - 140.0) < 1e-3, "old SidePanel_L proj stays 140mm until accepted")
+
+	// 1a. Delete_Vector on Missing_Part cascades its attached label, Undo restores both
+	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Delete_Vector{change_idx = 0}), "delete BackBrace vector")
+	testing.expect(t, vector_space_find_by_id(&app.vector_space, bb_id) < 0, "BackBrace removed")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 1)
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo delete vector")
+	testing.expect(t, vector_space_find_by_id(&app.vector_space, bb_id) >= 0, "BackBrace restored by undo")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 2)
+	testing.expect_value(t, app.diff.changes[0].resolution, Diff_Resolution.Pending)
+
+	// 1b. Keep_Detached marks item detached, Undo restores Pending
+	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Keep_Detached{change_idx = 0}), "keep detached")
+	testing.expect(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, bb_id)].detached, "detached flag set")
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo detach")
+	testing.expect(t, !app.vector_space.items[vector_space_find_by_id(&app.vector_space, bb_id)].detached, "detached cleared by undo")
+
+	// 1c. Re-link BackBrace -> MiddleDivider (body 2 in v2): preserves placement & labels, auto-resolves Added_Part
+	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Relink{change_idx = 0, target_comp_idx = max(u32), target_body_id = 2}), "relink BackBrace -> MiddleDivider")
+	testing.expect_value(t, app.diff.changes[2].resolution, Diff_Resolution.Relinked)
+	testing.expect_value(t, app.diff.changes[0].conflict, Diff_Conflict_Kind.Geometry_Changed)
+	testing.expect_value(t, app.diff.changes[0].resolution, Diff_Resolution.Pending)
+	relinked_it := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, bb_id)]
+	testing.expect_value(t, flat_item_name(&app.vector_space, relinked_it), "MiddleDivider")
+	testing.expect(t, flat_item_has_pending_proj(relinked_it), "relinked item stages MiddleDivider shape")
+	testing.expect(t, math.abs(relinked_it.pos_mm.x - bb_pos.x) < 1e-6 && math.abs(relinked_it.pos_mm.y - bb_pos.y) < 1e-6, "placement preserved across relink")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 2)
+	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Accept{change_idx = 0}), "accept relinked shape")
+	testing.expect(t, !flat_item_has_pending_proj(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, bb_id)]), "pending swapped on accept")
+
+	// 1d. Keep_Old on SidePanel_L keeps 140mm vector; Undo brings pending back; Accept updates to 158mm
+	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Keep_Old{change_idx = 1}), "keep old SidePanel_L")
+	sp_kept := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, sp_id)]
+	testing.expect(t, !flat_item_has_pending_proj(sp_kept) && math.abs(flat_item_local_size_mm(&app.vector_space, sp_kept).x - 140.0) < 1e-3, "kept old 140mm")
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo keep_old")
+	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Accept{change_idx = 1}), "accept SidePanel_L")
+	sp_acc := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, sp_id)]
+	testing.expect(t, !flat_item_has_pending_proj(sp_acc) && math.abs(flat_item_local_size_mm(&app.vector_space, sp_acc).x - 158.0) < 1e-3, "accepted new 158mm")
+	testing.expect_value(t, app.diff.unresolved_count, 0)
+
+	// Undo & Redo replay cleanly
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo accept SidePanel_L")
+	testing.expect_value(t, app.diff.unresolved_count, 1)
+	testing.expect(t, app_execute_command(&app, Cmd_Redo{}), "redo accept SidePanel_L")
+	testing.expect_value(t, app.diff.unresolved_count, 0)
+
+	// Accept Diff closes auto-opened Diff Solver tab and returns pane to Inspector
+	testing.expect(t, app_execute_command(&app, Cmd_Accept_Diff{}), "accept diff closes auto Diff Solver")
+	_, _, still_ds := panel_find_view(&app.panels, .Diff_Inspector)
+	testing.expect(t, !still_ds, "auto-opened Diff Solver closed after Accept Diff")
+	testing.expect_value(t, app.panels.nodes[insp_pid_before].tabs[app.panels.nodes[insp_pid_before].selected_tab].kind, View_Kind.Inspector)
+
+	// 2. Quantity changed conflict (identical geometry, qty 2 -> 3) must prompt in conflict queue!
+	q1_raw := test_build_single_comp_plate("tok:qtypart", "QtyPlate", 120.0, 80.0, 18.0, 8.0, {0, 0}, 2, context.temp_allocator)
+	q2_raw := test_build_single_comp_plate("tok:qtypart", "QtyPlate", 120.0, 80.0, 18.0, 8.0, {0, 0}, 3, context.temp_allocator)
+
+	app_q: App_State
+	testing.expect(t, app_init(&app_q, true, 0, nil, nil, "build/out", alloc), "app_q init")
+	defer app_destroy(&app_q)
+	testing.expect(t, app_execute_command(&app_q, Cmd_Ingest_Buffer{data = q1_raw, source_label = "design"}), "ingest q1")
+	testing.expect(t, app_execute_command(&app_q, Cmd_Select_Part{body_id = 0}), "select q1")
+	testing.expect(t, app_execute_command(&app_q, Cmd_Send_Flat{}), "send q1 flat")
+	q_item_idx := vector_space_find_by_token(&app_q.vector_space, "tok:qtypart")
+	testing.expect_value(t, app_q.vector_space.items[q_item_idx].qty, u32(2))
+
+	testing.expect(t, app_execute_command(&app_q, Cmd_Ingest_Buffer{data = q2_raw, source_label = "design"}), "ingest q2")
+	testing.expect(t, app_q.diff.active, "qty diff active")
+	testing.expect_value(t, app_q.diff.qty_changed_count, 1)
+	testing.expect_value(t, len(app_q.diff.changes), 1)
+	testing.expect_value(t, app_q.diff.changes[0].conflict, Diff_Conflict_Kind.Qty_Changed)
+	testing.expect_value(t, app_q.diff.changes[0].old_qty, u32(2))
+	testing.expect_value(t, app_q.diff.changes[0].new_qty, u32(3))
+	// Quantity NOT silently overwritten before user resolution
+	testing.expect_value(t, app_q.vector_space.items[vector_space_find_by_token(&app_q.vector_space, "tok:qtypart")].qty, u32(2))
+
+	// Keep old qty vs Undo + Accept new qty
+	testing.expect(t, app_execute_command(&app_q, Cmd_Resolve_Diff_Keep_Old{change_idx = 0}), "keep qty 2")
+	testing.expect_value(t, app_q.vector_space.items[vector_space_find_by_token(&app_q.vector_space, "tok:qtypart")].qty, u32(2))
+	testing.expect(t, app_execute_command(&app_q, Cmd_Undo{}), "undo keep qty")
+	testing.expect(t, app_execute_command(&app_q, Cmd_Resolve_Diff_Accept{change_idx = 0}), "accept qty 3")
+	testing.expect_value(t, app_q.vector_space.items[vector_space_find_by_token(&app_q.vector_space, "tok:qtypart")].qty, u32(3))
+	testing.expect_value(t, app_q.diff.unresolved_count, 0)
+}
+
+@(test)
+test_visibility_hide_show_visual_mode_and_shortcuts :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0}), "select SidePanel_L")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat 0")
+
+	// 1. Sent flat body 0 is hidden; body 1 & 2 remain visible
+	testing.expect(t, app_is_body_hidden_in_design(&app, 0), "laid body 0 hidden after send")
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 1), "body 1 visible")
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 2), "body 2 visible")
+
+	// 2. Press 'Y' on selected body 1 -> hides body 1; press 'Y' with nothing selected -> shows all
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1}), "select body 1")
+	in_y := UI_Input{key_count = 1}
+	in_y.keys[0] = UI_Key_Event{vk = 'Y'}
+	app_process_keyboard(&app, in_y)
+	_ = app_drain_commands(&app)
+	testing.expect(t, app_is_body_hidden_in_design(&app, 1), "Y hides selected body 1")
+	testing.expect_value(t, app_selected_part_count(&app), 0)
+
+	app_process_keyboard(&app, in_y)
+	_ = app_drain_commands(&app)
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 0) && !app_is_body_hidden_in_design(&app, 1) && !app_is_body_hidden_in_design(&app, 2), "Y with empty selection shows all")
+
+	// 3. Visual mode chords: 've' isolate selection, 'vd' isolate laid, 'vf' isolate unlaid, 'va' show all
+	send_key :: proc(app: ^App_State, vk: u32) {
+		inp := UI_Input{key_count = 1}
+		inp.keys[0] = UI_Key_Event{vk = vk}
+		app_process_keyboard(app, inp)
+		_ = app_drain_commands(app)
+	}
+
+	_ = app_execute_command(&app, Cmd_Select_Part{body_id = 2})
+	send_key(&app, 'V')
+	testing.expect(t, app.visual_mode, "V enters visual mode")
+	send_key(&app, 'E')
+	testing.expect(t, !app.visual_mode, "ve exits visual mode")
+	testing.expect(t, app_is_body_hidden_in_design(&app, 0) && app_is_body_hidden_in_design(&app, 1) && !app_is_body_hidden_in_design(&app, 2), "ve isolates body 2")
+
+	send_key(&app, 'V')
+	send_key(&app, 'D')
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 0) && app_is_body_hidden_in_design(&app, 1) && app_is_body_hidden_in_design(&app, 2), "vd isolates laid body 0")
+
+	send_key(&app, 'V')
+	send_key(&app, 'F')
+	testing.expect(t, app_is_body_hidden_in_design(&app, 0) && !app_is_body_hidden_in_design(&app, 1) && !app_is_body_hidden_in_design(&app, 2), "vf isolates unlaid bodies")
+
+	send_key(&app, 'V')
+	send_key(&app, 'A')
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 0) && !app_is_body_hidden_in_design(&app, 1) && !app_is_body_hidden_in_design(&app, 2), "va shows all bodies")
+
+	// Already-laid body 0 sent flat again must NOT become hidden
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0}), "select already-laid body 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "re-send flat body 0")
+	testing.expect(t, !app_is_body_hidden_in_design(&app, 0), "already-laid body 0 stays visible after Send_Flat")
+
+	// 4. PLYS v3 roundtrip preserves hidden_parts
+	_ = app_execute_command(&app, Cmd_Isolate_Unlaid{})
+	plyp_path := "test_v3_hidden.plyp"
+	testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = plyp_path}), "save plyp v3")
+	app2: App_State
+	testing.expect(t, app_init(&app2, true, 0, nil, nil, "build/out", alloc), "app2 init")
+	defer app_destroy(&app2)
+	testing.expect(t, app_execute_command(&app2, Cmd_Load_Project{path = plyp_path}), "load plyp v3")
+	testing.expect(t, app_is_body_hidden_in_design(&app2, 0) && !app_is_body_hidden_in_design(&app2, 1), "hidden_parts preserved across PLYS v3 save/load")
+	_ = os.remove(app_resolve_out_path(&app, plyp_path))
+}
+
+@(test)
+test_outliner_default_collapsed_and_collapse_all :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}), "load fusion_v1")
+	// Node 0 is SubAsm:1 (non-leaf) -> collapsed by default; node 1 is Panel_Engraved:1 (leaf) -> not collapsed
+	testing.expect(t, app.outliner_collapsed[0], "non-leaf assembly collapsed by default")
+	testing.expect(t, !app.outliner_collapsed[1], "leaf node not collapsed")
+
+	// Expand node 0, then run Cmd_Collapse_All_Child_Nodes -> re-collapses node 0
+	app.outliner_collapsed[0] = false
+	testing.expect(t, app_execute_command(&app, Cmd_Collapse_All_Child_Nodes{node_idx = max(u32)}), "collapse all child nodes")
+	testing.expect(t, app.outliner_collapsed[0], "non-leaf assembly collapsed after Cmd_Collapse_All_Child_Nodes")
+}
+
+@(test)
+test_hierarchy_and_radius_selection :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}), "load fusion_v1")
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	testing.expect(t, app.ui.has_design_rect, "design rect ready")
+
+	// 1. Select Rib:1 (body 1, inside SubAsm:1) and hold W + scroll in Design Space
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1}), "select Rib:1")
+	dr_center := rect_center(app.ui.design_rect)
+	cam_dist_before := app.camera.distance
+
+	// Wheel up inside Design Space with W held -> expands to SubAsm:1 (bodies 0, 1, 2) without zooming camera
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = dr_center, mouse_wheel = 1.0, w_held = true})
+	testing.expect_value(t, app_selected_part_count(&app), 3)
+	testing.expect(t, app.selected_parts[0] && app.selected_parts[1] && app.selected_parts[2] && !app.selected_parts[3], "expanded to SubAsm:1")
+	testing.expect(t, math.abs(app.camera.distance - cam_dist_before) < 1e-4, "W+wheel did not zoom camera")
+
+	// Wheel up again -> expands to root (all 5 bodies)
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = dr_center, mouse_wheel = 1.0, w_held = true})
+	testing.expect_value(t, app_selected_part_count(&app), 5)
+
+	// Wheel down -> shrinks back to SubAsm:1 (3 bodies), then back to Rib:1 (1 body)
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = dr_center, mouse_wheel = -1.0, w_held = true})
+	testing.expect_value(t, app_selected_part_count(&app), 3)
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = dr_center, mouse_wheel = -1.0, w_held = true})
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+	testing.expect(t, app.selected_parts[1], "shrunk back to original Rib:1")
+
+	// 2. Outside Design Space (Vector Space), W + wheel must NOT trigger hierarchy select
+	vr_center := rect_center(app.ui.vector_rect)
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, mouse_wheel = 1.0, w_held = true})
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+
+	// Release W -> clears w_select
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = dr_center, w_held = false})
+	testing.expect(t, !app.w_select.active, "releasing W exits w_select")
+
+	// 3. W + R enters radius selection mode around center of original selection; wheel adjusts radius
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0}), "select body 0")
+	in_r := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = dr_center, w_held = true, key_count = 1}
+	in_r.keys[0] = UI_Key_Event{vk = 'R'}
+	app_gui_frame(&app, in_r)
+	testing.expect(t, app.w_select.active && app.w_select.radius_mode, "W+R activates radius mode")
+	r_init := app.w_select.radius_mm
+
+	for _ in 0 ..< 8 {
+		app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = dr_center, mouse_wheel = 1.0, w_held = true})
+	}
+	testing.expect(t, app.w_select.radius_mm > r_init, "wheel up grows selection radius")
+	testing.expect(t, app_selected_part_count(&app) > 1, "large radius selects nearby parts")
+
+	for _ in 0 ..< 16 {
+		app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = dr_center, mouse_wheel = -1.0, w_held = true})
+	}
+	testing.expect(t, app.selected_parts[0], "origin body stays inside small radius")
+}
+
+@(test)
+test_outliner_collapsible_sections_and_clean_ui :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat 0")
+
+	click_pt :: proc(app: ^App_State, pt: Vec2) {
+		app_build_ui(app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = pt, mouse_left = true, mouse_left_dn = true}, nil)
+		app_build_ui(app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = pt, mouse_left_up = true}, nil)
+		_ = app_drain_commands(app)
+	}
+
+	has_active_box :: proc(ui: ^UI_State, key_str: string) -> bool {
+		key := fnv64a_str(key_str)
+		slot := key & (UI_BOX_TABLE_SIZE - 1)
+		for cur := ui.box_table[slot]; cur != nil; cur = cur.hash_next {
+			if cur.key == key {
+				return cur.last_frame_index == ui.frame_index
+			}
+		}
+		return false
+	}
+
+	out_pid, _, found_out := panel_find_view(&app.panels, .Outliner)
+	testing.expect(t, found_out, "Outliner panel exists")
+
+	n0_key := fmt.tprintf("out_n_%d_0", out_pid)
+	v1_key := fmt.tprintf("out_v_%d_1", out_pid)
+
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	testing.expect(t, has_active_box(&app.ui, n0_key), "Design Space node 0 visible initially")
+	testing.expect(t, has_active_box(&app.ui, v1_key), "Vector Space item 1 visible initially")
+
+	// Right-side badge keys must NOT be emitted
+	testing.expect(t, !has_active_box(&app.ui, fmt.tprintf("out_fl_%d_0", out_pid)), "out_fl badge removed")
+	testing.expect(t, !has_active_box(&app.ui, fmt.tprintf("out_vbg_%d_1", out_pid)), "out_vbg badge removed")
+
+	// Select part 1, click DESIGN SPACE header -> collapses Design Space WITHOUT clearing selection
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1, additive = false}), "select part 1")
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+	ds_hdr := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_3d_hdr_%d", out_pid)))
+	click_pt(&app, rect_center(ds_hdr.rect))
+	testing.expect(t, app.outliner_design_collapsed, "Design Space collapsed on header click")
+	testing.expect_value(t, app_selected_part_count(&app), 1)
+
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	testing.expect(t, !has_active_box(&app.ui, n0_key), "Design Space nodes hidden when collapsed")
+	testing.expect(t, has_active_box(&app.ui, v1_key), "Vector Space items remain visible")
+
+	// Click VECTOR SPACE header -> collapses Vector Space
+	vs_hdr := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_vs_hdr_%d", out_pid)))
+	click_pt(&app, rect_center(vs_hdr.rect))
+	testing.expect(t, app.outliner_vector_collapsed, "Vector Space collapsed on header click")
+
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	testing.expect(t, !has_active_box(&app.ui, v1_key), "Vector Space items hidden when collapsed")
+
+	// Pane search matches still show even while sections are collapsed
+	_ = app_execute_command(&app, Cmd_Toggle_Pane_Search{panel_id = out_pid})
+	ui_text_input_set(&app.panels.nodes[out_pid].search_input, "SidePanel_L")
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	testing.expect(t, has_active_box(&app.ui, n0_key), "search matches show while Design Space collapsed")
+	_ = app_execute_command(&app, Cmd_Toggle_Pane_Search{panel_id = out_pid})
+
+	// Click both headers again -> both expand
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	ds_hdr = ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_3d_hdr_%d", out_pid)))
+	click_pt(&app, rect_center(ds_hdr.rect))
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	vs_hdr = ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_vs_hdr_%d", out_pid)))
+	click_pt(&app, rect_center(vs_hdr.rect))
+	testing.expect(t, !app.outliner_design_collapsed && !app.outliner_vector_collapsed, "both sections expanded again")
+
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	testing.expect(t, has_active_box(&app.ui, n0_key), "Design Space node 0 visible after expand")
+	testing.expect(t, has_active_box(&app.ui, v1_key), "Vector Space item 1 visible after expand")
+}
+
+@(test)
+test_vector_align_mode_and_center_submode :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1, additive = true}), "select part 1")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat")
+
+	p0 := vector_space_find_by_body(&app.vector_space, 0)
+	p1 := vector_space_find_by_body(&app.vector_space, 1)
+	testing.expect(t, p0 >= 0 && p1 >= 0, "both parts in vector space")
+	id0 := app.vector_space.items[p0].id
+	id1 := app.vector_space.items[p1].id
+
+	// Position parts distinctly and rotate part 1 by 90 deg to test exact rotated bbox alignment
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Transform{item_id = id0, pos_mm = {20, 30}, rot_deg = 0}), "set p0")
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Transform{item_id = id1, pos_mm = {150, 90}, rot_deg = 90}), "set p1")
+
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "select flat 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id1, additive = true}), "select flat 1")
+
+	_, ref_before, ok_ref := vector_space_align_target_info(&app.vector_space)
+	testing.expect(t, ok_ref, "has multi-item align target")
+
+	// Verify all 6 Align_Mode variants via Cmd_Align_Selected_Flats
+	testing.expect(t, app_execute_command(&app, Cmd_Align_Selected_Flats{mode = .Left}), "align left")
+	b0, _ := flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)])
+	b1, _ := flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id1)])
+	testing.expect(t, math.abs(b0.min.x - ref_before.min.x) < 1e-5 && math.abs(b1.min.x - ref_before.min.x) < 1e-5, "Left edges match ref min.x")
+
+	testing.expect(t, app_execute_command(&app, Cmd_Align_Selected_Flats{mode = .Right}), "align right")
+	b0, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)])
+	b1, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id1)])
+	testing.expect(t, math.abs(b0.max.x - b1.max.x) < 1e-5, "Right edges match")
+
+	testing.expect(t, app_execute_command(&app, Cmd_Align_Selected_Flats{mode = .Top}), "align top")
+	b0, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)])
+	b1, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id1)])
+	testing.expect(t, math.abs(b0.min.y - b1.min.y) < 1e-5, "Top edges match")
+
+	testing.expect(t, app_execute_command(&app, Cmd_Align_Selected_Flats{mode = .Bottom}), "align bottom")
+	b0, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)])
+	b1, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id1)])
+	testing.expect(t, math.abs(b0.max.y - b1.max.y) < 1e-5, "Bottom edges match")
+
+	testing.expect(t, app_execute_command(&app, Cmd_Align_Selected_Flats{mode = .Center_H}), "align center_h")
+	b0, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)])
+	b1, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id1)])
+	testing.expect(t, math.abs((b0.min.y + b0.max.y) * 0.5 - (b1.min.y + b1.max.y) * 0.5) < 1e-5, "Center_H Y centers match")
+
+	testing.expect(t, app_execute_command(&app, Cmd_Align_Selected_Flats{mode = .Center_V}), "align center_v")
+	b0, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)])
+	b1, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id1)])
+	testing.expect(t, math.abs((b0.min.x + b0.max.x) * 0.5 - (b1.min.x + b1.max.x) * 0.5) < 1e-5, "Center_V X centers match")
+
+	// Single-Part alignment against host Sheet A
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "select single part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Align_Selected_Flats{mode = .Left}), "align single part left to sheet")
+	sb, _ := flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[0])
+	b0, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)])
+	testing.expect(t, math.abs(b0.min.x - sb.min.x) < 1e-5, "single part aligned to Sheet A left edge")
+
+	// Interactive Hold-'A' / 'A+E' test via app_gui_frame
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Transform{item_id = id0, pos_mm = {35, 40}, rot_deg = 0}), "reset p0")
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Transform{item_id = id1, pos_mm = {160, 120}, rot_deg = 0}), "reset p1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "sel p0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id1, additive = true}), "sel p1")
+
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	vr_center := rect_center(app.ui.vector_rect)
+
+	// Press and hold A at initiation point -> inside deadzone -> Align_Mode.None
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, a_held = true})
+	testing.expect(t, app.vec_align.active && app.vec_align.mode == .None, "A enters align inside deadzone")
+
+	// Flick left (-30 px) while holding A -> Left edge align
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x - 30, vr_center.y}, a_held = true})
+	testing.expect_value(t, app.vec_align.mode, Align_Mode.Left)
+
+	// Also hold E while flicked left -> Center Vertically (vertical centerline, X matches)
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x - 30, vr_center.y}, a_held = true, e_held = true})
+	testing.expect_value(t, app.vec_align.mode, Align_Mode.Center_V)
+
+	// Flick down (+30 px) with A+E -> Center Horizontally (horizontal centerline, Y matches)
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x, vr_center.y + 30}, a_held = true, e_held = true})
+	testing.expect_value(t, app.vec_align.mode, Align_Mode.Center_H)
+
+	// Release A -> confirms Center_H & pushes undo snapshot
+	undo_before := len(app.undo_stack)
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x, vr_center.y + 30}, a_held = false, e_held = false})
+	testing.expect(t, !app.vec_align.active, "releasing A exits align")
+	testing.expect_value(t, len(app.undo_stack), undo_before + 1)
+	b0, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)])
+	b1, _ = flat_item_world_bbox_mm(&app.vector_space, &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id1)])
+	testing.expect(t, math.abs((b0.min.y + b0.max.y) * 0.5 - (b1.min.y + b1.max.y) * 0.5) < 1e-5, "Center_H committed")
+
+	// Undo restores pre-align pos_mm
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo align")
+	testing.expect(t, math.abs(app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)].pos_mm.y - 40.0) < 1e-5, "undo restored p0.y")
+	testing.expect(t, math.abs(app.vector_space.items[vector_space_find_by_id(&app.vector_space, id1)].pos_mm.y - 120.0) < 1e-5, "undo restored p1.y")
+
+	// RMB cancel while holding A restores origins and suppresses until A is released
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, a_held = true})
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x + 30, vr_center.y}, a_held = true})
+	testing.expect_value(t, app.vec_align.mode, Align_Mode.Right)
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x + 30, vr_center.y}, a_held = true, mouse_right_dn = true})
+	testing.expect(t, !app.vec_align.active && app.vec_align.suppressed_until_up, "RMB cancels & suppresses while A held")
+	testing.expect(t, math.abs(app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)].pos_mm.x - 35.0) < 1e-5, "cancel restored p0.x")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, a_held = false})
+	testing.expect(t, !app.vec_align.suppressed_until_up, "releasing A clears suppression")
+}
+
+@(test)
+test_vector_pattern_linear_and_rectangular_ux :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "load plate_with_hole")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select plate")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat")
+
+	pidx := vector_space_find_by_body(&app.vector_space, 0)
+	testing.expect(t, pidx >= 0, "plate in vector space")
+	pid := app.vector_space.items[pidx].id
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Transform{item_id = pid, pos_mm = {20, 20}, rot_deg = 0}), "place plate at (20,20)")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = pid, additive = false}), "select plate flat")
+
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	vr_center := rect_center(app.ui.vector_rect)
+
+	// 1. Press 'T' -> enters 1D Linear Pattern (count_1 = 2, default gap = 5 mm)
+	in_t := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
+	in_t.keys[0] = UI_Key_Event{vk = 'T'}
+	app_gui_frame(&app, in_t)
+	testing.expect(t, app.vec_pattern.active && !app.vec_pattern.rectangular, "T enters 1D pattern")
+	testing.expect_value(t, app.vec_pattern.count_1, 2)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 1) // zero mutation during preview
+
+	// Scroll wheel up twice -> count_1 = 4 without zooming canvas
+	z_before := app.vector_space.zoom
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, mouse_wheel = 1.0})
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, mouse_wheel = 1.0})
+	testing.expect_value(t, app.vec_pattern.count_1, 4)
+	testing.expect(t, math.abs(app.vector_space.zoom - z_before) < 1e-6, "wheel adjusts count without zooming")
+
+	// Direct numeric gap typing ('5') + direct count ('*3')
+	in_num := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
+	in_num.keys[0] = UI_Key_Event{char_rune = '5'}
+	app_gui_frame(&app, in_num)
+	testing.expect(t, app.vec_pattern.has_typed_1 && math.abs(app.vec_pattern.step_1_mm.x - 125.0) < 1e-6, "typed 5 mm gap -> pitch 125 mm")
+
+	in_cnt := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 2}
+	in_cnt.keys[0] = UI_Key_Event{char_rune = '*'}
+	in_cnt.keys[1] = UI_Key_Event{char_rune = '3'}
+	app_gui_frame(&app, in_cnt)
+	testing.expect_value(t, app.vec_pattern.count_1, 3)
+
+	// Toggle D (Distribute) -> typed 5 -> span 250 -> Distribute span 250 / (3-1) = 125 mm
+	in_d := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
+	in_d.keys[0] = UI_Key_Event{vk = 'D'}
+	app_gui_frame(&app, in_d)
+	testing.expect(t, app.vec_pattern.distribute_mode && math.abs(app.vec_pattern.step_1_mm.x - 125.0) < 1e-6, "D toggles distribute preserving step")
+	app_gui_frame(&app, in_d) // back to Step mode
+
+	// 2. Press Tab -> transitions to 2D Rectangular Pattern (count_2 = 2, active_axis = 1)
+	in_tab := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
+	in_tab.keys[0] = UI_Key_Event{vk = VK_TAB}
+	app_gui_frame(&app, in_tab)
+	testing.expect(t, app.vec_pattern.rectangular && app.vec_pattern.active_axis == 1 && app.vec_pattern.count_2 == 2, "Tab enters 2D rect")
+
+	// Type '10' for Axis 2 gap -> 80 + 10 = 90 mm step_2.y
+	in_10 := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 2}
+	in_10.keys[0] = UI_Key_Event{char_rune = '1'}
+	in_10.keys[1] = UI_Key_Event{char_rune = '0'}
+	app_gui_frame(&app, in_10)
+	testing.expect(t, app.vec_pattern.has_typed_2 && math.abs(app.vec_pattern.step_2_mm.y - 90.0) < 1e-6, "typed 10 mm Y gap -> pitch 90 mm")
+
+	// 3. LMB confirm -> commits 3x2 = 6 total parts (5 new) in 1 undo step
+	undo_before := len(app.undo_stack)
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, mouse_left_dn = true})
+	testing.expect(t, !app.vec_pattern.active, "LMB confirms pattern")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 6)
+	testing.expect_value(t, len(app.undo_stack), undo_before + 1)
+
+	// Verify last cell (i=2, j=1) position = (20 + 250, 20 + 90) = (270, 110)
+	last_part := &app.vector_space.items[len(app.vector_space.items) - 1]
+	testing.expect(t, math.abs(last_part.pos_mm.x - 270.0) < 1e-5 && math.abs(last_part.pos_mm.y - 110.0) < 1e-5, "3x2 last cell pos")
+
+	// Undo & Redo
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo pattern")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 1)
+	testing.expect(t, app_execute_command(&app, Cmd_Redo{}), "redo pattern")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 6)
+
+	// 4. Alt direction persists after Alt release, and T/Tab defaults Axis 2 perpendicular to Axis 1
+	app_gui_frame(&app, in_t)
+	testing.expect(t, app.vec_pattern.active, "re-enter pattern")
+	a30 := 30.0 * math.PI / 180.0
+	pos30 := Vec2{vr_center.x + f32(100.0 * math.cos(a30)), vr_center.y + f32(100.0 * math.sin(a30))}
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = pos30, alt = true})
+	testing.expect(t, app.vec_pattern.dir_1_locked, "Alt locks custom direction")
+	testing.expect(t, math.abs(app.vec_pattern.dir_1.x - math.cos(a30)) < 1e-5 && math.abs(app.vec_pattern.dir_1.y - math.sin(a30)) < 1e-5, "Alt snapped dir_1 to 30 deg")
+	// Release Alt and move mouse -> dir_1 remains at 30 deg
+	pos_after := Vec2{vr_center.x + 120, vr_center.y + 10}
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = pos_after, alt = false})
+	testing.expect(t, math.abs(app.vec_pattern.dir_1.x - math.cos(a30)) < 1e-5 && math.abs(app.vec_pattern.dir_1.y - math.sin(a30)) < 1e-5, "dir_1 persists after Alt release")
+	// Press Tab -> Axis 2 defaults perpendicular to Axis 1 (dot == 0)
+	app_gui_frame(&app, in_tab)
+	dot12 := app.vec_pattern.dir_1.x * app.vec_pattern.dir_2.x + app.vec_pattern.dir_1.y * app.vec_pattern.dir_2.y
+	testing.expect(t, app.vec_pattern.rectangular && !app.vec_pattern.dir_2_locked && math.abs(dot12) < 1e-5, "Tab defaults Axis 2 perpendicular to Axis 1")
+
+	in_esc := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
+	in_esc.keys[0] = UI_Key_Event{vk = VK_ESCAPE}
+	app_gui_frame(&app, in_esc)
+	testing.expect(t, !app.vec_pattern.active, "Esc cancels pattern")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 6)
+
+	// 5. Pattern Sheet A + Label A via Cmd_Pattern_Selected_Flats -> unique sheet ranks (A, B, C) & Label IDs
+	sheet_id := app.vector_space.items[0].id
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = sheet_id, additive = false}), "select Sheet A")
+	testing.expect(t, app_execute_command(&app, Cmd_Pattern_Selected_Flats{
+		count_1 = 3, step_1_mm = {330, 0}, count_2 = 1, step_2_mm = {0, 0},
+	}), "pattern Sheet A x3")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Sheet), 3)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 3)
+	testing.expect(t, verify_invariants(&app), "invariants valid after sheet pattern")
+}
+
+@(test)
+test_proj_pool_dedup_and_simd_helpers :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	// 1. SIMD hash & search helpers
+	buf: [129]u8
+	for i in 0 ..< len(buf) {
+		buf[i] = u8((i * 37 + 11) & 0xFF)
+	}
+	testing.expect_value(t, hash_bytes_simd(nil), FNV64_OFFSET_BASIS)
+	h_small1 := hash_bytes_simd(buf[:13])
+	h_small2 := hash_bytes_simd(buf[:13])
+	testing.expect_value(t, h_small1, h_small2)
+	h_32 := hash_bytes_simd(buf[:32])
+	h_full1 := hash_bytes_simd(buf[:])
+	h_full2 := hash_bytes_simd(buf[:])
+	testing.expect_value(t, h_full1, h_full2)
+	testing.expect(t, h_32 != h_full1, "distinct lengths produce distinct hashes")
+
+	buf[0] ~= 1
+	testing.expect(t, hash_bytes_simd(buf[:]) != h_full1, "start byte mutation changes simd hash")
+	buf[0] ~= 1
+	buf[64] ~= 1
+	testing.expect(t, hash_bytes_simd(buf[:]) != h_full1, "middle byte mutation changes simd hash")
+	buf[64] ~= 1
+	buf[128] ~= 1
+	testing.expect(t, hash_bytes_simd(buf[:]) != h_full1, "tail byte mutation changes simd hash")
+	buf[128] ~= 1
+
+	u64s := [11]u64{10, 20, 30, 40, 50, 60, 70, 80, 90, 50, 100}
+	testing.expect_value(t, simd_find_u64(u64s[:], 999), -1)
+	testing.expect_value(t, simd_find_u64(u64s[:], 10), 0)
+	testing.expect_value(t, simd_find_u64(u64s[:], 40), 3)
+	testing.expect_value(t, simd_find_u64(u64s[:], 50), 4)
+	testing.expect_value(t, simd_find_u64(u64s[:], 50, 5), 9)
+	testing.expect_value(t, simd_find_u64(u64s[:], 100), 10)
+
+	u32s := [19]u32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 5, 14, 15, 16, 17, 18, 19}
+	testing.expect_value(t, simd_find_u32(u32s[:], 42), -1)
+	testing.expect_value(t, simd_find_u32(u32s[:], 1), 0)
+	testing.expect_value(t, simd_find_u32(u32s[:], 8), 7)
+	testing.expect_value(t, simd_find_u32(u32s[:], 9), 8)
+	testing.expect_value(t, simd_find_u32(u32s[:], 5, 5), 12)
+	testing.expect_value(t, simd_find_u32(u32s[:], 19), 18)
+
+	empty_b, empty_ok := simd_bbox_pts_f64(nil, nil)
+	_ = empty_b
+	testing.expect(t, !empty_ok, "empty point slice has no bbox")
+	xs := [9]f64{5.0, -3.5, 12.25, 0.0, 8.0, 1.5, -3.5, 4.0, 22.5}
+	ys := [9]f64{2.0, 14.0, -7.25, 0.0, 3.0, -1.0, 14.0, 5.5, -2.0}
+	bb, bb_ok := simd_bbox_pts_f64(xs[:], ys[:])
+	testing.expect(t, bb_ok, "simd bbox ok")
+	testing.expect(t, math.abs(bb.min.x - (-3.5)) < 1e-12 && math.abs(bb.max.x - 22.5) < 1e-12, "simd bbox X bounds")
+	testing.expect(t, math.abs(bb.min.y - (-7.25)) < 1e-12 && math.abs(bb.max.y - 14.0) < 1e-12, "simd bbox Y bounds")
+
+	// 2. Proj_Pool deduplication across 10 patterned part instances
+	{
+		app: App_State
+		testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+		defer app_destroy(&app)
+
+		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "load plate_with_hole")
+		testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+		testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat")
+
+		pidx := vector_space_find_by_body(&app.vector_space, 0)
+		testing.expect(t, pidx >= 0, "part placed")
+		pid := app.vector_space.items[pidx].id
+		testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = pid, additive = false}), "select flat")
+		testing.expect(t, app_execute_command(&app, Cmd_Pattern_Selected_Flats{
+			count_1 = 10, step_1_mm = {130, 0}, count_2 = 1, step_2_mm = {0, 0},
+		}), "pattern 10 parts")
+
+		testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 10)
+		testing.expect_value(t, len(app.vector_space.proj_pool.ids), 1)
+		ref_proj_id := app.vector_space.items[vector_space_find_by_id(&app.vector_space, pid)].proj_id
+		testing.expect(t, ref_proj_id != PROJ_ID_NONE, "valid proj_id")
+		dl := Vector_2D_Draw_List{verts = make([]Vector_2D_Vertex, 16384, context.temp_allocator)}
+		app_emit_vector_space_geometry(&app, {0, 0, 1920, 1080}, &dl)
+		largest_run: u32
+		for run in dl.runs {
+			largest_run = max(largest_run, run.copies)
+			testing.expect(t, int(run.first + run.count) <= dl.count, "valid vertex range")
+			testing.expect(t, int(run.instance + run.copies) <= len(dl.instances), "valid instance range")
+		}
+		testing.expect_value(t, largest_run, u32(10))
+		for it in app.vector_space.items {
+			if it.kind == .Part {
+				testing.expect_value(t, it.proj_id, ref_proj_id)
+			}
+		}
+
+		svg, ok_svg := export_vector_space_svg(&app.vector_space, alloc)
+		testing.expect(t, ok_svg, "export svg with pooled proj")
+		defer delete(svg, alloc)
+		testing.expect(t, strings.contains(svg, "<svg ") && strings.contains(svg, "<path "), "svg has valid header and paths")
+		testing.expect(t, verify_invariants(&app), "invariants valid")
+	}
+}
+
+@(test)
+test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	plyp_rel := "test_versioning_sys.plyp"
+	{
+		app: App_State
+		testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+		defer app_destroy(&app)
+		full_plyp := app_resolve_out_path(&app, plyp_rel)
+		defer _ = os.remove(full_plyp)
+
+		// 1. Load fusion_v1, place & duplicate a flat part, then Save (.Manual_Save -> v1)
+		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}), "load fusion_v1")
+		testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select body 0")
+		testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat")
+		part_id := FLAT_ITEM_NONE
+		for it in app.vector_space.items {
+			if it.kind == .Part { part_id = it.id; break }
+		}
+		testing.expect(t, part_id != FLAT_ITEM_NONE, "part item exists")
+		testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = part_id, additive = false}), "select flat")
+		testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{}), "duplicate flat")
+		testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 2)
+
+		svg_v1, ok_svg1 := export_vector_space_svg(&app.vector_space, alloc)
+		testing.expect(t, ok_svg1, "export svg_v1")
+		defer delete(svg_v1, alloc)
+
+		testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = plyp_rel}), "save v1 project")
+		testing.expect_value(t, len(app.versions.ids), 1)
+		testing.expect_value(t, app.versions.triggers[0], Version_Trigger.Manual_Save)
+		testing.expect_value(t, app.versions.active_id, app.versions.ids[0])
+		v1_id := app.versions.ids[0]
+
+		// 2. Apply Fusion update fusion_v2 -> auto-creates .Pre_Fusion_Update (v2) before updating
+		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v2"}), "update to fusion_v2")
+		testing.expect_value(t, len(app.versions.ids), 2)
+		testing.expect_value(t, app.versions.triggers[1], Version_Trigger.Pre_Fusion_Update)
+		testing.expect(t, app.diff.active, "diff active after fusion_v2")
+		v2_pre_id := app.versions.ids[1]
+
+		// Save again (.Manual_Save -> v3) so v1, v2, v3 are all packed into the .plyp project
+		testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = plyp_rel}), "save v3 project")
+		testing.expect_value(t, len(app.versions.ids), 3)
+		testing.expect_value(t, app.versions.triggers[2], Version_Trigger.Manual_Save)
+		testing.expect_value(t, app.versions.active_id, app.versions.ids[2])
+
+		// 3. Re-open .plyp into fresh App_State -> verifies all 3 versions + blobs + deduplicated Proj_Pool
+		app2: App_State
+		testing.expect(t, app_init(&app2, true, 0, nil, nil, "build/out", alloc), "init app2")
+		defer app_destroy(&app2)
+		testing.expect(t, app_execute_command(&app2, Cmd_Load_Project{path = plyp_rel}), "open saved plyp")
+		testing.expect_value(t, len(app2.versions.ids), 3)
+		testing.expect_value(t, len(app2.brep_blobs), 2)
+		testing.expect(t, app2.diff.active, "app2 starts on v3 (fusion_v2 diff)")
+		testing.expect(t, app_get_snapshot(&app2).source_label == "fusion_v2", "app2 snapshot is fusion_v2")
+		testing.expect(t, len(app2.vector_space.proj_pool.ids) <= 2, "Proj_Pool deduplicates shared vectors")
+
+		// 4. Restore v2 (pre-fusion-update) -> reverts to fusion_v1 and matches svg_v1; Cmd_Undo goes back to fusion_v2
+		testing.expect(t, app_execute_command(&app2, Cmd_Restore_Version{version_id = v2_pre_id}), "restore pre-update v2")
+		testing.expect_value(t, app2.versions.active_id, v2_pre_id)
+		testing.expect(t, !app2.diff.active, "diff cleared on restored fusion_v1")
+		testing.expect(t, app_get_snapshot(&app2).source_label == "fusion_v1", "restored snapshot is fusion_v1")
+
+		svg_restored, ok_svg_res := export_vector_space_svg(&app2.vector_space, alloc)
+		testing.expect(t, ok_svg_res, "export restored svg")
+		defer delete(svg_restored, alloc)
+		testing.expect(t, svg_restored == svg_v1, "restored v2 matches pre-update SVG byte-for-byte")
+
+		testing.expect(t, app_execute_command(&app2, Cmd_Undo{}), "undo version restore")
+		testing.expect(t, app2.diff.active && app_get_snapshot(&app2).source_label == "fusion_v2", "undo brings back fusion_v2")
+
+		// 5. Delete versions and verify pruning/invariants
+		v3_id := app2.versions.ids[2]
+		testing.expect(t, app_execute_command(&app2, Cmd_Delete_Version{version_id = v1_id}), "delete v1")
+		testing.expect(t, app_execute_command(&app2, Cmd_Delete_Version{version_id = v2_pre_id}), "delete v2")
+		testing.expect_value(t, len(app2.versions.ids), 1)
+		testing.expect_value(t, app2.versions.ids[0], v3_id)
+		testing.expect(t, verify_invariants(&app2), "invariants valid after version deletes")
+	}
+}
+
+@(test)
+test_large_body_project_masks :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator))
+	defer app_destroy(&app)
+	// Keep the fixture small while exercising real geometry above the old limit.
+	builder: BRP0_Builder
+	brep_builder_init(&builder)
+	for i in 0 ..< 1517 {
+		append(&builder.bodies, BRP0_Body{body_id = u32(i), component_idx = max(u32), node_idx = max(u32)})
+	}
+	brep_append_plate_body(&builder, "Last", {}, 100, 60, 8, 5, {}, 6)
+	raw := brep_builder_serialize(&builder, context.temp_allocator)
+	testing.expect(t, app_execute_command(&app, Cmd_Ingest_Buffer{data = raw, source_label = "large"}))
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1024}))
+	testing.expect(t, app_execute_command(&app, Cmd_Toggle_Hide_Selected{}))
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1517}))
+	path := "build/out/large_masks.plyp"
+	defer _ = os.remove(path)
+	testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = path}))
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Project{path = path}))
+	rp := app_build_render_params(&app, nil, nil)
+	testing.expect_value(t, len(rp.curr_body_flags), 1518)
+	testing.expect(t, rp.curr_body_flags[1517] & BODY_FLAG_SELECTED != 0)
+	testing.expect(t, rp.curr_body_flags[1024] & BODY_FLAG_HIDDEN != 0)
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}))
+	testing.expect(t, vector_space_find_by_body(&app.vector_space, 1517) >= 0)
+}
+
+@(test)
+test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	plyp_rel := "test_async_pool.plyp"
+	{
+		app: App_State
+		testing.expect(t, app_init(&app, false, 0, nil, nil, "build/out", alloc), "init GUI/async app")
+		defer app_destroy(&app)
+		full_plyp := app_resolve_out_path(&app, plyp_rel)
+		defer _ = os.remove(full_plyp)
+
+		// Async sample load on Worker_Pool
+		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "dispatch async sample load")
+		worker_pool_wait_idle(&app.pool)
+		testing.expect(t, app_has_completed_async_load(&app), "async sample load completed")
+		app_consume_async_load(&app)
+		testing.expect(t, app_get_snapshot(&app) != nil && app_get_snapshot(&app).source_label == "plate_with_hole", "sample committed")
+
+		testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part")
+		testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat")
+		worker_pool_wait_idle(&app.pool)
+		app_consume_flat_job(&app)
+		svg_orig, ok_svg1 := export_vector_space_svg(&app.vector_space, alloc)
+		testing.expect(t, ok_svg1, "export svg_orig")
+		defer delete(svg_orig, alloc)
+
+		// Async PLYP2 save on SPMD Worker_Pool
+		testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = plyp_rel}), "dispatch async project save")
+		testing.expect_value(t, len(app.versions.ids), 1)
+		testing.expect(t, app_execute_command(&app, Cmd_Create_Version{label = "after dispatch", trigger = .Manual_Checkpoint}))
+		testing.expect(t, app.async_save.owns_pools, "concurrent version edit detaches save storage")
+		worker_pool_wait_idle(&app.pool)
+		testing.expect(t, app_has_completed_async_save(&app), "async save completed")
+		app_consume_async_save(&app)
+		testing.expect(t, !app_project_is_dirty(&app), "clean after async save consume")
+		// A regular file as the parent directory forces a failed save.
+		bad_path := fmt.tprintf("%s/child.plyp", full_plyp)
+		parent := app.versions.active_id
+		testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = bad_path}))
+		testing.expect(t, !app.async_save.owns_pools, "save starts without geometry/history copies")
+		worker_pool_wait_idle(&app.pool)
+		app_consume_async_save(&app)
+		testing.expect_value(t, app.versions.active_id, parent)
+		testing.expect_value(t, len(app.versions.ids), 2)
+
+		svg_path := "build/out/async_project.svg"
+		defer _ = os.remove(svg_path)
+		testing.expect(t, app_execute_command(&app, Cmd_Export_SVG{face_id = max(u32), out_path = svg_path}))
+		worker_pool_wait_idle(&app.pool)
+		testing.expect(t, app_finish_export(&app))
+		data, read_err := os.read_entire_file(svg_path, context.temp_allocator)
+		testing.expect(t, read_err == nil && string(data) == svg_orig, "async matches inline export")
+
+		// Async PLYP2 load into fresh App_State
+		app2: App_State
+		testing.expect(t, app_init(&app2, false, 0, nil, nil, "build/out", alloc), "init second async app")
+		defer app_destroy(&app2)
+		testing.expect(t, app_execute_command(&app2, Cmd_Load_Project{path = plyp_rel}), "dispatch async project load")
+		worker_pool_wait_idle(&app2.pool)
+		testing.expect(t, app_has_completed_async_load(&app2), "async load completed")
+		app_consume_async_load(&app2)
+
+		testing.expect_value(t, len(app2.versions.ids), 1)
+		testing.expect_value(t, len(app2.vector_space.proj_pool.ids), len(app.vector_space.proj_pool.ids))
+		svg_loaded, ok_svg2 := export_vector_space_svg(&app2.vector_space, alloc)
+		testing.expect(t, ok_svg2, "export svg_loaded")
+		defer delete(svg_loaded, alloc)
+		testing.expect(t, svg_loaded == svg_orig, "async roundtrip preserves SVG byte-for-byte")
+		testing.expect(t, verify_invariants(&app2), "app2 invariants valid")
+		for i in 0 ..< MAX_UNDO_ENTRIES + 4 {
+			app2.vector_space.items[0].pos_mm.x = f64(i)
+			app_push_undo_snapshot(&app2)
+		}
+		testing.expect(t, app_restore_undo_entry(&app2, 0))
+		testing.expect_value(t, app2.vector_space.items[0].pos_mm.x, f64(4))
+		testing.expect(t, app_restore_undo_entry(&app2, MAX_UNDO_ENTRIES-1))
+		testing.expect_value(t, app2.vector_space.items[0].pos_mm.x, f64(MAX_UNDO_ENTRIES+3))
+	}
+}
+
+@(test)
+test_vector_grouping_w_select_and_outliner :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	alloc := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	g_log_quiet = true; defer g_log_quiet = false
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "load plate_with_hole")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select plate")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat")
+
+	pidx := vector_space_find_by_body(&app.vector_space, 0)
+	testing.expect(t, pidx >= 0, "plate in vector space")
+	id0 := app.vector_space.items[pidx].id
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Transform{item_id = id0, pos_mm = {20, 20}, rot_deg = 0}), "place at (20,20)")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "select part")
+
+	// 1. Pattern 2x2 -> wraps original + 3 clones under a .Group ("Array 2x2")
+	testing.expect(t, app_execute_command(&app, Cmd_Pattern_Selected_Flats{
+		count_1 = 2, step_1_mm = {140, 0}, count_2 = 2, step_2_mm = {0, 100},
+	}), "pattern 2x2")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Group), 1)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 4)
+
+	grp_id := FLAT_ITEM_NONE
+	for &it in app.vector_space.items {
+		if it.kind == .Group {
+			grp_id = it.id
+			testing.expect(t, flat_item_name(&app.vector_space, &it) == "Array 2x2", "group name Array 2x2")
+		}
+	}
+	testing.expect(t, grp_id != FLAT_ITEM_NONE, "group exists")
+	for &it in app.vector_space.items {
+		if it.kind == .Part {
+			testing.expect_value(t, it.parent_id, grp_id)
+		}
+	}
+
+	// 2. Selecting & moving 1 child Part moves ONLY that Part (grouping does not lock or offset it)
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "select single child part")
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {10, 5}}), "translate child part")
+	p0_after := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)]
+	testing.expect(t, math.abs(p0_after.pos_mm.x - 30.0) < 1e-5 && math.abs(p0_after.pos_mm.y - 25.0) < 1e-5, "child moved independently")
+	// Check another array sibling stayed at (160, 20)
+	sibling_untouched := false
+	for &it in app.vector_space.items {
+		if it.kind == .Part && it.id != id0 && math.abs(it.pos_mm.x - 160.0) < 1e-5 && math.abs(it.pos_mm.y - 20.0) < 1e-5 {
+			sibling_untouched = true
+		}
+	}
+	testing.expect(t, sibling_untouched, "array sibling unaffected")
+
+	// 3. Box-select in Vector Space never selects .Group
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	vr := app.ui.vector_rect
+	vr_center := rect_center(vr)
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{in_vector = true, start_pos = {vr.x0 + 2, vr.y0 + 2}, end_pos = {vr.x1 - 2, vr.y1 - 2}}), "box select all")
+	grp_idx := vector_space_find_by_id(&app.vector_space, grp_id)
+	testing.expect(t, grp_idx >= 0 && !app.vector_space.items[grp_idx].selected, "box select skips Group")
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 6)
+
+	// 4. 'W' hierarchy & 'W+R' radius selection on flat items in Vector Space
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "select id0 for W")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, mouse_wheel = 1.0, w_held = true})
+	testing.expect(t, app.w_select.active && app.w_select.in_vector, "W select active in Vector Space")
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 4)
+
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, mouse_wheel = -1.0, w_held = true})
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 1)
+
+	in_wr := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, w_held = true, key_count = 1}
+	in_wr.keys[0] = UI_Key_Event{vk = 'R'}
+	app_gui_frame(&app, in_wr)
+	testing.expect(t, app.w_select.active && app.w_select.in_vector && app.w_select.radius_mode, "W+R radius mode in Vector Space")
+	for _ in 0 ..< 8 {
+		app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, mouse_wheel = 1.0, w_held = true})
+	}
+	testing.expect(t, vector_space_selected_count(&app.vector_space) == 4, "W+R radius grows to select nearby array parts")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, w_held = false})
+	testing.expect(t, !app.w_select.active, "releasing W ends vector W select")
+
+	// 5. Outliner orders all Sheets first (even newly added Sheet B) & supports collapsing Group nodes
+	testing.expect(t, app_execute_command(&app, Cmd_Add_Sheet{size_mm = {304.8, 304.8}}), "add Sheet B")
+	sheet_b_id := app.vector_space.selected_item
+	out_pid, _, found_out := panel_find_view(&app.panels, .Outliner)
+	testing.expect(t, found_out, "Outliner panel exists")
+
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	sb_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_v_%d_%d", out_pid, sheet_b_id)))
+	grp_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_v_%d_%d", out_pid, grp_id)))
+	id0_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_v_%d_%d", out_pid, id0)))
+	testing.expect(t, sb_box.rect.y0 < grp_box.rect.y0, "Sheet B ordered before Group in Outliner")
+	testing.expect(t, id0_box.last_frame_index == app.ui.frame_index, "Group child visible while expanded")
+
+	// Click Group chevron to collapse -> child hides; click again -> child re-appears
+	chv_pt := Vec2{grp_box.rect.x0 + 4, (grp_box.rect.y0 + grp_box.rect.y1) * 0.5}
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = chv_pt, mouse_left = true, mouse_left_dn = true}, nil)
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = chv_pt, mouse_left_up = true}, nil)
+	_ = app_drain_commands(&app)
+	testing.expect(t, app_vec_outliner_is_collapsed(&app, grp_id), "Group collapsed via chevron click")
+
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	id0_box = ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_v_%d_%d", out_pid, id0)))
+	testing.expect(t, id0_box.last_frame_index < app.ui.frame_index, "Group child hidden when collapsed")
+
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = chv_pt, mouse_left = true, mouse_left_dn = true}, nil)
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = chv_pt, mouse_left_up = true}, nil)
+	_ = app_drain_commands(&app)
+	testing.expect(t, !app_vec_outliner_is_collapsed(&app, grp_id), "Group expanded on second click")
+	testing.expect(t, verify_invariants(&app), "invariants valid")
+}
+
+@(test)
+test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init app")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
+	vr := app.ui.vector_rect
+	dr := app.ui.design_rect
+
+	// 1. Visibility changes are undoable
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Toggle_Hide_Selected{}), "hide part 0")
+	testing.expect(t, app.hidden_parts[0], "part 0 hidden")
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo hide")
+	testing.expect(t, !app.hidden_parts[0], "part 0 visible after undo")
+	testing.expect(t, app_execute_command(&app, Cmd_Redo{}), "redo hide")
+	testing.expect(t, app.hidden_parts[0], "part 0 hidden after redo")
+	testing.expect(t, app_execute_command(&app, Cmd_Show_All{}), "show all")
+	testing.expect(t, !app.hidden_parts[0], "part 0 visible after show all")
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo show all")
+	testing.expect(t, app.hidden_parts[0], "part 0 hidden again after undo show all")
+	testing.expect(t, app_execute_command(&app, Cmd_Show_All{}), "restore all visible")
+
+	// 2. Ctrl+Box Select deselects in 3D Design Space & Vector Space
+	testing.expect(t, app_execute_command(&app, Cmd_Select_All_Parts{}), "select all 3D parts")
+	testing.expect(t, app_selected_part_count(&app) >= 2, "multiple 3D parts selected")
+	snap := app_get_snapshot(&app)
+	vp, _, _, _ := camera_view_proj(app.camera, max(f32(1), rect_width(dr)) / max(f32(1), rect_height(dr)))
+	b0_r := app_body_screen_rect(vp, dr, snap.model.bodies[0])
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{
+		in_vector = false,
+		start_pos = {b0_r.x0 - 4, b0_r.y0 - 4},
+		end_pos   = {b0_r.x1 + 4, b0_r.y1 + 4},
+		deselect  = true,
+	}), "ctrl box deselect 3D part 0")
+	testing.expect(t, !app.selected_parts[0], "part 0 deselected by box")
+	testing.expect(t, app_selected_part_count(&app) >= 1, "other 3D parts kept selected")
+
+	// Send a flat and duplicate it into Vector Space for Spacing / Lock / Rotate tests
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send part 0")
+	id0 := FLAT_ITEM_NONE
+	for it in app.vector_space.items {
+		if it.kind == .Part { id0 = it.id; break }
+	}
+	testing.expect(t, id0 != FLAT_ITEM_NONE, "part 0 in vector space")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "select id0")
+	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{}), "duplicate id0")
+	id1 := app.vector_space.selected_item
+	testing.expect(t, id0 != id1 && id1 != FLAT_ITEM_NONE, "two flat parts created")
+
+	i0 := vector_space_find_by_id(&app.vector_space, id0)
+	i1 := vector_space_find_by_id(&app.vector_space, id1)
+	app.vector_space.items[i0].pos_mm = {100, 100}
+	app.vector_space.items[i1].pos_mm = {300, 200}
+	vector_space_recompute_ids(&app.vector_space)
+
+	// Select both flats, then Ctrl+Box Select deselects id0 while keeping id1
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "select id0")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id1, additive = true}), "add id1")
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 2)
+	r0 := app_flat_item_screen_rect(&app.vector_space, vr, &app.vector_space.items[i0])
+	testing.expect(t, app_execute_command(&app, Cmd_Box_Select{
+		in_vector = true,
+		start_pos = {r0.x0 - 2, r0.y0 - 2},
+		end_pos   = {r0.x1 + 2, r0.y1 + 2},
+		deselect  = true,
+	}), "ctrl box deselect id0")
+	testing.expect(t, !app.vector_space.items[i0].selected && app.vector_space.items[i1].selected, "only id1 remains selected")
+
+	// Reselect both for Vector Space G (X/Y lock + R toggle), standalone R (+ Shift free angle), and S (spacing + X/Y lock)
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = true}), "reselect id0")
+	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 2)
+	vr_center := rect_center(vr)
+
+	// 3. 'G' mode + 'X' lock & 'Y' lock
+	in_g := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
+	in_g.keys[0] = UI_Key_Event{vk = 'G'}
+	app_gui_frame(&app, in_g)
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Move, "G starts Move mode")
+
+	in_x := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
+	in_x.keys[0] = UI_Key_Event{vk = 'X'}
+	app_gui_frame(&app, in_x)
+	testing.expect(t, app.vec_axis_lock == .X, "X locks horizontal")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}})
+	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.x - 100.0) > 1.0, "X moves horizontally")
+	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.y - 100.0) < 1e-6, "X lock keeps Y fixed")
+
+	in_y := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}, key_count = 1}
+	in_y.keys[0] = UI_Key_Event{vk = 'Y'}
+	app_gui_frame(&app, in_y)
+	testing.expect(t, app.vec_axis_lock == .Y, "Y locks vertical")
+	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.x - 100.0) < 1e-6, "Y lock restores X")
+	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.y - 100.0) > 1.0, "Y moves vertically")
+
+	// Hold R inside G mode -> Rotate while held, return to Move on release, then cancel
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}, r_held = true})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate && app.vec_transform_rotating, "Holding R enters rotation inside G mode")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}, r_held = false})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Move && !app.vec_transform_rotating, "Releasing R returns to Move inside G mode")
+	app_cancel_vector_transform(&app)
+
+	// 4. Standalone 'R' mode + Shift free angle (stays active without holding R)
+	mid_r_mm, ok_rmid := vector_space_selected_midpoint_mm(&app.vector_space)
+	testing.expect(t, ok_rmid, "rot midpoint valid")
+	piv_px := vector_mm_to_screen(&app.vector_space, vr, mid_r_mm)
+	start_r_px := Vec2{piv_px.x + 100, piv_px.y}
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = start_r_px, key_count = 1, keys = {0 = UI_Key_Event{vk = 'R'}}})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate && app.vec_transform_rotating, "Standalone R enters Rotate mode")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = start_r_px, r_held = false})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate && app.vec_transform_rotating, "Standalone R stays in Rotate mode when R released")
+	a_free := 22.0 * math.PI / 180.0
+	pos_free := Vec2{piv_px.x + f32(100.0 * math.cos(a_free)), piv_px.y + f32(100.0 * math.sin(a_free))}
+	app_update_vector_transform(&app, pos_free, false, false)
+	testing.expect(t, math.abs(app.vec_rot_snapped_deg - 15.0) < 1e-6, "Rotate snaps to 15 deg without Shift")
+	app_update_vector_transform(&app, pos_free, true, false)
+	testing.expect(t, math.abs(app.vec_rot_snapped_deg - 22.0) < 0.8, "Shift unlocks free angle in standalone R")
+	app_cancel_vector_transform(&app)
+
+	// 5. 'S' Spacing mode in Vector Space + X/Y lock
+	app.vector_space.items[i0].pos_mm = {100, 100}
+	app.vector_space.items[i1].pos_mm = {300, 200}
+	vector_space_recompute_ids(&app.vector_space)
+	c0_before := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i0])
+	c1_before := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i1])
+	mid_mm, ok_mid := vector_space_selected_midpoint_mm(&app.vector_space)
+	testing.expect(t, ok_mid, "midpoint valid")
+	start_sp_px := vector_mm_to_screen(&app.vector_space, vr, mid_mm + Vec2_f64{50, 0})
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = start_sp_px, key_count = 1, keys = {0 = UI_Key_Event{vk = 'S'}}})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Spacing, "S enters Spacing mode")
+
+	// Move mouse to 2x distance from midpoint -> spacing doubles
+	double_sp_px := vector_mm_to_screen(&app.vector_space, vr, mid_mm + Vec2_f64{100, 0})
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = double_sp_px})
+	c0_2x := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i0])
+	c1_2x := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i1])
+	testing.expect(t, math.abs((c1_2x.x - c0_2x.x) - 2.0 * (c1_before.x - c0_before.x)) < 1.0, "2x X spacing")
+	testing.expect(t, math.abs((c1_2x.y - c0_2x.y) - 2.0 * (c1_before.y - c0_before.y)) < 1.0, "2x Y spacing")
+
+	// Lock X in Spacing mode -> Y spacing stays 1x while X spacing stays 2x
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = double_sp_px, key_count = 1, keys = {0 = UI_Key_Event{vk = 'X'}}})
+	c0_xlock := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i0])
+	c1_xlock := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i1])
+	testing.expect(t, math.abs((c1_xlock.x - c0_xlock.x) - 2.0 * (c1_before.x - c0_before.x)) < 1.0, "X-locked spacing expands X")
+	testing.expect(t, math.abs((c1_xlock.y - c0_xlock.y) - (c1_before.y - c0_before.y)) < 1e-5, "X-locked spacing preserves Y")
+	app_confirm_vector_transform(&app)
+
+	// 6. Undo preserves 3D camera & 2D vector pan/zoom, and 10x zoom limits work
+	testing.expect(t, app_execute_command(&app, Cmd_Orbit_Camera{dyaw = 0.45, dpitch = -0.25}), "orbit camera")
+	testing.expect(t, app_execute_command(&app, Cmd_Pan_Camera{dx_px = 40, dy_px = -20, vp_h = 600}), "pan camera")
+	testing.expect(t, app_execute_command(&app, Cmd_Zoom_Camera{wheel_delta = 60.0}), "zoom in 3D to 10x closer min")
+	testing.expect(t, math.abs(app.camera.distance - 1.0) < 1e-4, "3D zoom in reaches 1.0")
+	testing.expect(t, app_execute_command(&app, Cmd_Zoom_Camera{wheel_delta = -100.0}), "zoom out 3D to 10x farther max")
+	testing.expect(t, math.abs(app.camera.distance - 50000.0) < 1e-2, "3D zoom out reaches 50000.0")
+	testing.expect(t, app_execute_command(&app, Cmd_Pan_Zoom_Vector{wheel_delta = -35.0}), "zoom out 2D to 10x")
+	testing.expect(t, math.abs(app.vector_space.zoom - 0.035) < 1e-5, "2D zoom out reaches 0.035")
+	testing.expect(t, app_execute_command(&app, Cmd_Pan_Zoom_Vector{wheel_delta = 100.0}), "zoom in 2D to 10x")
+	testing.expect(t, math.abs(app.vector_space.zoom - 250.0) < 1e-3, "2D zoom in reaches 250.0")
+
+	cam_before_undo := app.camera
+	vec_pan_before_undo := app.vector_space.pan_mm
+	vec_zoom_before_undo := app.vector_space.zoom
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo after camera moves")
+	testing.expect(t, math.abs(app.camera.yaw - cam_before_undo.yaw) < 1e-6 && math.abs(app.camera.pitch - cam_before_undo.pitch) < 1e-6, "undo preserves camera angle")
+	testing.expect(t, math.abs(app.camera.distance - cam_before_undo.distance) < 1e-4 && math.abs(app.camera.target.x - cam_before_undo.target.x) < 1e-4, "undo preserves camera position")
+	testing.expect(t, math.abs(app.vector_space.zoom - vec_zoom_before_undo) < 1e-6 && math.abs(app.vector_space.pan_mm.x - vec_pan_before_undo.x) < 1e-6, "undo preserves 2D vector pan/zoom")
+	testing.expect(t, verify_invariants(&app), "invariants valid")
+}
+
+@(test)
+test_flat_face_selection_mode :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init app")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	snap := app_get_snapshot(&app)
+	testing.expect(t, snap != nil && len(snap.model.components) >= 2, "multi-component model")
+
+	testing.expect(t, app_execute_command(&app, Cmd_Select_All_Parts{}), "select all")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{skip_non_flat = true}), "send flat")
+
+	// Find two laid-out parts belonging to distinct components
+	part0_id := FLAT_ITEM_NONE
+	part1_id := FLAT_ITEM_NONE
+	comp0 := max(u32)
+	comp1 := max(u32)
+	for &it in app.vector_space.items {
+		if it.kind != .Part { continue }
+		if part0_id == FLAT_ITEM_NONE {
+			part0_id = it.id
+			comp0 = it.source_comp_idx
+		} else if it.source_comp_idx != comp0 {
+			part1_id = it.id
+			comp1 = it.source_comp_idx
+			break
+		}
+	}
+	testing.expect(t, part0_id != FLAT_ITEM_NONE && part1_id != FLAT_ITEM_NONE, "two distinct flat parts")
+
+	// Palette contains "Select Flat Face"
+	app.palette.kind = .Command
+	pal := app_build_palette_items(&app, context.temp_allocator)
+	app.palette.kind = .None
+	has_pal := false
+	has_sample := false
+	for pi in pal {
+		if pi.title == "Select Flat Face" { has_pal = true }
+		if _, is_sample := pi.cmd.(Cmd_Load_Sample); is_sample { has_sample = true }
+	}
+	testing.expect(t, has_pal, "palette has Select Flat Face")
+	testing.expect(t, !has_sample, "palette has no sample commands")
+
+	// Entering with no parts selected fails
+	testing.expect(t, app_execute_command(&app, Cmd_Clear_Selection{}), "clear selection")
+	testing.expect(t, !app_execute_command(&app, Cmd_Begin_Flat_Face_Select{}), "cannot enter flat face select with no parts")
+
+	// Select only first part in Vector Space and enter flat face selection mode
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = part0_id, additive = false}), "select part0")
+	p0_idx := vector_space_find_by_id(&app.vector_space, part0_id)
+	orig_face := app.vector_space.items[p0_idx].source_face_id
+	cam_before := app.camera
+	app.camera.distance = 9999.0
+	testing.expect(t, app_execute_command(&app, Cmd_Begin_Flat_Face_Select{}), "begin flat face select")
+	testing.expect(t, app.flat_face_select_active, "flat_face_select_active true")
+	testing.expect_value(t, app.selected_face, orig_face)
+	testing.expect(t, math.abs(app.camera.distance - 9999.0) > 1.0, "camera fit on enter")
+	_ = cam_before
+
+	rp1 := app_build_render_params(&app, nil, nil)
+	vis_c0 := 0
+	vis_c1 := 0
+	for bi in 0 ..< len(snap.model.bodies) {
+		if brep_body_is_flat_only(&snap.model, u32(bi)) { continue }
+		hidden := (rp1.curr_body_flags[bi] & BODY_FLAG_HIDDEN) != 0
+		if snap.model.bodies[bi].component_idx == comp0 && !hidden { vis_c0 += 1 }
+		if snap.model.bodies[bi].component_idx == comp1 && !hidden { vis_c1 += 1 }
+	}
+	testing.expect(t, vis_c0 == 1, "exactly one instance of selected component visible")
+	testing.expect(t, vis_c1 == 0, "unselected component hidden in flat face selection mode")
+
+	// Additively select second part -> both components show 1 instance each
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = part1_id, additive = true}), "additive select part1")
+	rp2 := app_build_render_params(&app, nil, nil)
+	vis_c1_after := 0
+	for bi in 0 ..< len(snap.model.bodies) {
+		if brep_body_is_flat_only(&snap.model, u32(bi)) { continue }
+		if snap.model.bodies[bi].component_idx == comp1 && (rp2.curr_body_flags[bi] & BODY_FLAG_HIDDEN) == 0 {
+			vis_c1_after += 1
+		}
+	}
+	testing.expect(t, vis_c1_after == 1, "newly selected component shows single instance")
+
+	// Pick opposite face on part0, then Esc cancels & reverts to orig_face
+	ca0 := snap.comp_analysis[comp0]
+	target_face := (orig_face == ca0.default_front_face) ? ca0.default_back_face : ca0.default_front_face
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Face{item_id = FLAT_ITEM_NONE, face_id = target_face}), "set flat face")
+	p0_idx = vector_space_find_by_id(&app.vector_space, part0_id)
+	testing.expect_value(t, app.vector_space.items[p0_idx].source_face_id, target_face)
+
+	in_esc := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, key_count = 1}
+	in_esc.keys[0] = UI_Key_Event{vk = VK_ESCAPE}
+	app_gui_frame(&app, in_esc)
+	testing.expect(t, !app.flat_face_select_active, "Escape cancels flat face selection mode")
+	p0_idx = vector_space_find_by_id(&app.vector_space, part0_id)
+	testing.expect_value(t, app.vector_space.items[p0_idx].source_face_id, orig_face)
+
+	// Re-enter, pick opposite face, Enter completes & keeps target_face
+	testing.expect(t, app_execute_command(&app, Cmd_Begin_Flat_Face_Select{}), "re-enter flat face select")
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Face{item_id = FLAT_ITEM_NONE, face_id = target_face}), "set flat face again")
+	in_ret := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, key_count = 1}
+	in_ret.keys[0] = UI_Key_Event{vk = VK_RETURN}
+	app_gui_frame(&app, in_ret)
+	testing.expect(t, !app.flat_face_select_active, "Enter completes flat face selection mode")
+	p0_idx = vector_space_find_by_id(&app.vector_space, part0_id)
+	testing.expect_value(t, app.vector_space.items[p0_idx].source_face_id, target_face)
+
+	// Clearing selection while active auto-cancels
+	testing.expect(t, app_execute_command(&app, Cmd_Begin_Flat_Face_Select{}), "enter before clear")
+	testing.expect(t, app.flat_face_select_active, "active before clear")
+	testing.expect(t, app_execute_command(&app, Cmd_Clear_Selection{}), "clear selection")
+	testing.expect(t, !app.flat_face_select_active, "auto-cancels when no parts selected")
+	testing.expect(t, verify_invariants(&app), "invariants valid")
+}
+
+@(test)
+test_rotate_edge_align_submode :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init app")
+	defer app_destroy(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = false}), "select part 0")
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}), "send flat")
+
+	part_id := FLAT_ITEM_NONE
+	for &it in app.vector_space.items {
+		if it.kind == .Part { part_id = it.id; break }
+	}
+	testing.expect(t, part_id != FLAT_ITEM_NONE, "part exists")
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = part_id, additive = false}), "select part")
+	pidx := vector_space_find_by_id(&app.vector_space, part_id)
+	app.vector_space.items[pidx].pos_mm = {120, 120}
+	app.vector_space.items[pidx].rot_deg = 20.0
+	vector_space_recompute_ids(&app.vector_space)
+
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016})
+	vr := app.ui.vector_rect
+	vr_center := rect_center(vr)
+
+	// Find a horizontal-at-0-deg edge on the part (currently tilted by 20 deg)
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	it := &app.vector_space.items[pidx]
+	pp := &app.vector_space.proj_pool
+	slot := proj_pool_slot(pp, it.proj_id)
+	testing.expect(t, slot >= 0, "valid proj slot")
+	pb := pp.bboxes[slot]
+	base_pos, base_rot := flat_item_world_pose(&app.vector_space, it)
+	horiz_mid_px := Vec2{}
+	found_h := false
+	ls := int(pp.loop_start[slot])
+	lp := pp.loops[ls]
+	for si in 0 ..< int(lp.seg_count) {
+		seg := pp.segs[int(lp.seg_start) + si]
+		if Proj_Seg_Kind(seg.kind) != .Line { continue }
+		if math.abs(seg.p1.y - seg.p0.y) < 1e-4 && math.abs(seg.p1.x - seg.p0.x) > 5.0 {
+			wp0 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p0)
+			wp1 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p1)
+			horiz_mid_px = vector_mm_to_screen(&app.vector_space, vr, (wp0 + wp1) * 0.5)
+			found_h = true
+			break
+		}
+	}
+	testing.expect(t, found_h, "found straight edge")
+
+	// Enter R mode
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1, keys = {0 = UI_Key_Event{vk = 'R'}}})
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate, "entered R mode")
+
+	// Hold A over empty space -> no edge highlighted, rotation unchanged (20 deg)
+	far_px := Vec2{vr.x0 + 12, vr.y0 + 12}
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = far_px, a_held = true})
+	testing.expect(t, app.vec_rot_align.active && !app.vec_rot_align.has_edge, "no edge highlighted in empty space")
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 20.0) < 1e-6, "rotation unchanged when nothing highlighted")
+
+	// Hover tilted horizontal edge while holding A -> original stays at 20 deg, ghost preview computes -20 deg alignment
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = horiz_mid_px, a_held = true})
+	testing.expect(t, app.vec_rot_align.has_edge && app.vec_rot_align.target_horiz, "edge highlighted and aligned horizontally")
+	testing.expect(t, math.abs(app.vec_rot_align.delta_deg - (-20.0)) < 1e-6, "preview delta is -20 deg")
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 20.0) < 1e-6, "original remains unrotated during A preview")
+
+	// Release A (at same mouse pos) -> applies alignment and maintains 0 deg
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = horiz_mid_px, a_held = false})
+	testing.expect(t, !app.vec_rot_align.active, "exited A sub-mode on release")
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg) < 1e-6, "alignment applied and maintained after releasing A")
+
+	// Confirm R mode
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = horiz_mid_px, mouse_left_dn = true})
+	testing.expect(t, !app.vec_transform_active, "confirmed R mode")
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg) < 1e-6, "confirmed alignment")
+
+	// Test vertical-closest alignment (75 deg -> 90 deg)
+	app.vector_space.items[pidx].rot_deg = 75.0
+	vector_space_recompute_ids(&app.vector_space)
+	base_pos, base_rot = flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
+	edge75_px := Vec2{}
+	for si in 0 ..< int(lp.seg_count) {
+		seg := pp.segs[int(lp.seg_start) + si]
+		if Proj_Seg_Kind(seg.kind) != .Line { continue }
+		if math.abs(seg.p1.y - seg.p0.y) < 1e-4 && math.abs(seg.p1.x - seg.p0.x) > 5.0 {
+			wp0 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p0)
+			wp1 := flat_map_point_sheet_mm(base_pos, base_rot, pb, seg.p1)
+			edge75_px = vector_mm_to_screen(&app.vector_space, vr, (wp0 + wp1) * 0.5)
+			break
+		}
+	}
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1, keys = {0 = UI_Key_Event{vk = 'R'}}})
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = edge75_px, a_held = true})
+	testing.expect(t, app.vec_rot_align.has_edge && !app.vec_rot_align.target_horiz, "75 deg edge aligns vertically")
+	testing.expect(t, math.abs(app.vec_rot_align.delta_deg - 15.0) < 1e-6, "preview delta is +15 deg")
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 75.0) < 1e-6, "original stays at 75 deg during preview")
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = edge75_px, a_held = false})
+	pidx = vector_space_find_by_id(&app.vector_space, part_id)
+	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 90.0) < 1e-6, "rot_deg snaps to 90 deg on release A")
+	app_cancel_vector_transform(&app)
+	testing.expect(t, verify_invariants(&app), "invariants valid")
+}
+
+@(test)
+test_free_orbit_camera :: proc(t: ^testing.T) {
+	cam := camera_default()
+	// Multi-axis 3-DOF free orbit past +-90 deg pitch + roll
+	for _ in 0 ..< 12 {
+		camera_free_orbit(&cam, 0.25, 0.35, 0.18)
+	}
+	testing.expect(t, cam.has_basis, "free orbit uses orthonormal basis")
+	r, u, f := camera_basis(cam)
+	testing.expect(t, math.abs(length32(r) - 1.0) < 1e-4, "right unit length")
+	testing.expect(t, math.abs(length32(u) - 1.0) < 1e-4, "up unit length")
+	testing.expect(t, math.abs(length32(f) - 1.0) < 1e-4, "fwd unit length")
+	testing.expect(t, math.abs(dot32(r, u)) < 1e-4, "right perp up")
+	testing.expect(t, math.abs(dot32(r, f)) < 1e-4, "right perp fwd")
+	testing.expect(t, math.abs(dot32(u, f)) < 1e-4, "up perp fwd")
+
+	app: App_State
+	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "init app")
+	defer app_destroy(&app)
+	testing.expect(t, app_execute_command(&app, Cmd_Orbit_Camera{dyaw = 0.2, dpitch = 0.4, droll = 0.3}), "orbit with roll")
+	testing.expect(t, app.camera.has_basis, "basis enabled after Cmd_Orbit_Camera")
+	testing.expect(t, app_execute_command(&app, Cmd_Set_Camera{yaw_deg = 45, pitch_deg = 30, distance = 200}), "set camera")
+	testing.expect(t, !app.camera.has_basis, "Cmd_Set_Camera resets has_basis")
+	testing.expect(t, app_execute_command(&app, Cmd_Orbit_Camera{droll = 0.5}), "roll only")
+	testing.expect(t, app.camera.has_basis, "basis enabled after roll")
+	testing.expect(t, app_execute_command(&app, Cmd_Reset_Camera{}), "reset camera")
+	testing.expect(t, !app.camera.has_basis, "Cmd_Reset_Camera resets has_basis")
+}

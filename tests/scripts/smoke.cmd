@@ -18,5 +18,9 @@ export_svg 0 face_0.svg
 export_dxf 0 face_0.dxf
 
 # 5. Position camera and render offscreen D3D11 PNG
-camera 40 32 230
-render_png preview.png 800 600
+camera 40 32 400
+vector_view 0 0 -5
+render_png preview.png 800 600 tests/golden/preview.png
+font_delta 3
+render_png preview_large.png 1920 1080 tests/golden/preview_large.png
+font_delta -3

@@ -303,20 +303,9 @@ cbuffer Scene_Globals : register(b0) {
 	uint     diff_active;
 	uint     _pad0;
 	uint     _pad1;
-	uint4    body_flags[256]; // up to 1024 bodies: bit0=sel, bit1=hov, bit2=sent, bit3=add, bit4=mod, bit5=rem, bit6=muted, bit7=hidden, bit8=active_hunk, bit9=warn
 };
-
-uint get_body_flag(uint body_id) {
-	if (body_id >= 1024u) {
-		return 0u;
-	}
-	uint4 v = body_flags[body_id >> 2u];
-	uint lane = body_id & 3u;
-	if (lane == 0u) return v.x;
-	if (lane == 1u) return v.y;
-	if (lane == 2u) return v.z;
-	return v.w;
-}
+StructuredBuffer<uint> body_flags : register(t3);
+uint get_body_flag(uint body_id) { return body_flags[body_id]; }
 
 struct VS_In {
 	float3 pos     : POSITION;
@@ -444,20 +433,9 @@ cbuffer Scene_Globals : register(b0) {
 	uint     diff_active;
 	uint     _pad0;
 	uint     _pad1;
-	uint4    body_flags[256];
 };
-
-uint get_body_flag_pick(uint body_id) {
-	if (body_id >= 1024u) {
-		return 0u;
-	}
-	uint4 v = body_flags[body_id >> 2u];
-	uint lane = body_id & 3u;
-	if (lane == 0u) return v.x;
-	if (lane == 1u) return v.y;
-	if (lane == 2u) return v.z;
-	return v.w;
-}
+StructuredBuffer<uint> body_flags : register(t3);
+uint get_body_flag_pick(uint body_id) { return body_flags[body_id]; }
 
 struct VS_In {
 	float3 pos     : POSITION;
@@ -499,20 +477,9 @@ cbuffer Scene_Globals : register(b0) {
 	uint     diff_active;
 	uint     _pad0;
 	uint     _pad1;
-	uint4    body_flags[256];
 };
-
-uint get_body_flag(uint body_id) {
-	if (body_id >= 1024u) {
-		return 0u;
-	}
-	uint4 v = body_flags[body_id >> 2u];
-	uint lane = body_id & 3u;
-	if (lane == 0u) return v.x;
-	if (lane == 1u) return v.y;
-	if (lane == 2u) return v.z;
-	return v.w;
-}
+StructuredBuffer<uint> body_flags : register(t3);
+uint get_body_flag(uint body_id) { return body_flags[body_id]; }
 
 struct VS_In {
 	float3 pos     : POSITION;
@@ -531,7 +498,7 @@ VS_Out vs_main(VS_In i) {
 	VS_Out o;
 	o.pos = mul(view_proj, float4(i.pos, 1.0));
 	o.face_id = i.face_id;
-	o.body_id = (i.flags >> 16u) & 0xFFFFu;
+	o.body_id = i.flags;
 	return o;
 }
 
@@ -727,6 +694,7 @@ struct VS_In {
 	uint   color     : COLOR0;
 	float  dash_dist : TEXCOORD0;
 	uint   dash_mode : TEXCOORD1;
+	float4 transform : TEXCOORD2;
 };
 
 struct VS_Out {
@@ -749,10 +717,11 @@ float4 unpack_rgba8(uint c) {
 VS_Out vs_main(VS_In i) {
 	VS_Out o;
 	float2 ndc;
-	ndc.x = (i.pos.x / max(viewport_size.x, 1.0)) * 2.0 - 1.0;
-	ndc.y = 1.0 - (i.pos.y / max(viewport_size.y, 1.0)) * 2.0;
+	float2 p = i.pos * i.transform.z + float2(-i.pos.y, i.pos.x) * i.transform.w + i.transform.xy;
+	ndc.x = (p.x / max(viewport_size.x, 1.0)) * 2.0 - 1.0;
+	ndc.y = 1.0 - (p.y / max(viewport_size.y, 1.0)) * 2.0;
 	o.pos = float4(ndc, 0.0, 1.0);
-	o.px_pos = i.pos;
+	o.px_pos = p;
 	o.color = unpack_rgba8(i.color);
 	o.dash_dist = i.dash_dist;
 	o.dash_mode = i.dash_mode;
