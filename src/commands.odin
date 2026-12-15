@@ -5,9 +5,28 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
+app_update_checkpoint :: proc(app: ^App_State) -> u32 {
+	if app.prev_snapshot == nil || app.prev_blob_id == 0 { return 0 }
+	for i := len(app.versions.ids) - 1; i >= 0; i -= 1 {
+		if app.versions.triggers[i] == .Pre_Fusion_Update && app.versions.curr_blob_ids[i] == app.prev_blob_id {
+			return app.versions.ids[i]
+		}
+	}
+	return 0
+}
+
 // --- Command Execution ---
 
 app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
+	// The merge worker borrows the current snapshot until it publishes its result.
+	if app.async_load.branch_base != nil || app.pending_update != nil {
+		#partial switch _ in cmd {
+		case Cmd_Undo, Cmd_Redo, Cmd_Restore_Version, Cmd_Reject_Update, Cmd_Load_Project,
+		     Cmd_Load_Sample, Cmd_Load_File, Cmd_Reload_Model, Cmd_Offset_Thickness, Cmd_Ingest_Buffer:
+			app_set_status(app, "Finish the pending branch update first")
+			return false
+		}
+	}
 	// Save borrows immutable arrays. Detach only when an overlapping edit can change them.
 	if app.async_save.in_flight && !app.async_save.owns_pools {
 		#partial switch _ in cmd {
@@ -19,7 +38,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			app.async_save.owns_pools = true
 		}
 	}
-	if app.flat_job.snap != nil || app.export_job.path != "" {
+	if app.flat_job.snap != nil || app.export_job.in_flight {
 		#partial switch _ in cmd {
 		case Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera, Cmd_Pan_Zoom_Vector,
 		     Cmd_Reset_Camera, Cmd_Frame_Selection, Cmd_Set_Camera, Cmd_Set_Font_Size,
@@ -112,20 +131,23 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return app_execute_command(app, Cmd_Load_Sample{name = next_sample})
 
 	case Cmd_Ingest_Buffer:
-		app.next_gen += 1
-		snap, err := snapshot_create_from_bytes(c.data, app.next_gen, c.source_label, &app.pool, app.allocator)
+		snap, err := snapshot_alloc_raw_only(c.data, app.next_gen + 1, c.source_label, app.allocator)
 		if err != .None {
 			app_set_status(app, "Ingest failed: %v", err)
 			return false
 		}
-		is_update := app_is_same_design_update(app_get_snapshot(app), snap)
-		app_publish_snapshot(app, snap, is_update, is_update)
-		if !is_update { camera_fit_bbox(&app.camera, snap.model.bbox) }
-		app_clear_part_selection(app)
-		app.hovered_face = max(u32)
-		app.hovered_body = max(u32)
-		app_set_status(app, "Ingested '%s' (%d parts)", c.source_label, len(snap.model.bodies))
-		return true
+		return app_ingest_snapshot(app, snap, fusion_update_target(app_get_snapshot(app), snap))
+
+	case Cmd_Target_Update:
+		incoming := app.pending_update
+		if incoming == nil || app_is_loading(app) || c.node_idx < FUSION_CHOOSE_TARGET || c.node_idx >= len(app_get_snapshot(app).model.nodes) { return false }
+		app.pending_update = nil
+		if c.node_idx == FUSION_CHOOSE_TARGET {
+			snapshot_destroy(incoming, app.allocator)
+			app_set_status(app, "Cancelled incoming update")
+			return true
+		}
+		return app_ingest_snapshot(app, incoming, c.node_idx)
 
 	case Cmd_Save_BRP0:
 		snap := app_get_snapshot(app)
@@ -757,9 +779,11 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Export_SVG:
-		return app_start_export(app, c.face_id, c.out_path, true)
+		return app_start_export(app, c.face_id, c.out_path, true, c.selection_only)
 	case Cmd_Export_DXF:
-		return app_start_export(app, c.face_id, c.out_path, false)
+		return app_start_export(app, c.face_id, c.out_path, false, c.selection_only)
+	case Cmd_Copy_SVG:
+		return app_start_export(app, max(u32), "", true, c.selection_only, true)
 
 	case Cmd_Set_Diff_Mode:
 		app.diff.mode = c.mode
@@ -836,7 +860,16 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_set_status(app, "Synced parts (%d)", vector_space_count_kind(&app.vector_space, .Part))
 		return true
 
+	case Cmd_Reject_Update:
+		id := app_update_checkpoint(app)
+		if id == 0 {
+			app_set_status(app, "No matching pre-update checkpoint")
+			return false
+		}
+		return app_restore_version(app, Cmd_Restore_Version{version_id = id})
+
 	case Cmd_Accept_Diff:
+		app.prev_blob_id = 0
 		if app.prev_snapshot != nil {
 			snapshot_destroy(app.prev_snapshot, app.allocator)
 			app.prev_snapshot = nil

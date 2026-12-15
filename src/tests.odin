@@ -757,13 +757,31 @@ test_vector_space_sheet_move_duplicate_cancel_and_parenting :: proc(t: ^testing.
 	p0_after2 := app.vector_space.items[vector_space_find_by_body(&app.vector_space, 0)].pos_mm
 	testing.expect(t, math.abs((p0_after2.x - p0_after.x) - 25.0) < 1e-6, "Sheet A carries contained Part 0")
 
-	// 2. Ctrl+D on Sheet A alone duplicates ONLY Sheet + Label (not Part 0)
+	// Overlapping Shift+D preview must leave the original part on A.
+	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{ephemeral = true}))
+	app_begin_vector_transform(&app, {200, 200}, true)
+	for it in app.vector_space.items {
+		if it.kind == .Part { testing.expect_value(t, it.in_transform, it.ephemeral) }
+	}
+	app_cancel_vector_transform(&app)
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 1)
 	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{ephemeral = false}), "dup Sheet A alone")
 	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Sheet), 2)
 	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 2)
-	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 1)
-	// Delete Sheet B (cascades Label B)
-	testing.expect(t, app_execute_command(&app, Cmd_Delete_Selected_Flats{}), "delete Sheet B")
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 2)
+	for it in app.vector_space.items {
+		if it.kind != .Part { continue }
+		host := it.id == p0_id ? sh_a_id : app.vector_space.selected_item
+		testing.expect_value(t, it.host_sheet_id, host)
+		sh := app.vector_space.items[vector_space_find_by_id(&app.vector_space, host)]
+		testing.expect(t, math.abs(it.pos_mm.x - sh.pos_mm.x - (p0_after2.x - app.vector_space.items[0].pos_mm.x)) < 1e-6)
+	}
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
+	testing.expect(t, app_execute_command(&app, Cmd_Redo{}))
+	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 2)
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
+	// Restore original selection
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = sh_a_id}))
 	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Sheet), 1)
 	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 1)
 
@@ -1704,6 +1722,7 @@ test_build_single_comp_plate :: proc(
 	hole_off: Vec2_f64,
 	qty: u32,
 	alloc: mem.Allocator,
+	with_assembly := false,
 ) -> []u8 {
 	b: BRP0_Builder
 	brep_builder_init(&b, context.temp_allocator)
@@ -1728,6 +1747,17 @@ test_build_single_comp_plate :: proc(
 	})
 	bid := brep_append_plate_geom_only(&b, name, {0, 0, 0}, w, h, t, hole_r, hole_off, 10.0, 0, 0, BRP0_BODY_FLAG_SOLID)
 	b.components[0].flat_body_id = bid
+	if with_assembly {
+		at, al := brep_builder_add_string(&b, "tok:subasm")
+		an, nl_asm := brep_builder_add_string(&b, "SubAsm")
+		append(&b.components, BRP0_Component{token_offset = at, token_len = al, name_offset = an, name_len = nl_asm, visible_qty = 1, flat_body_id = max(u32)})
+		child := b.nodes[0]
+		child.parent_node = 0
+		child.depth = 1
+		b.nodes[0] = BRP0_Node{component_idx = 1, parent_node = max(u32), display_body_id = max(u32), name_offset = an, name_len = nl_asm}
+		append(&b.nodes, child)
+		b.bodies[bid].node_idx = 1
+	}
 	return brep_builder_serialize(&b, alloc)
 }
 
@@ -1988,6 +2018,32 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 	testing.expect(t, !still_ds, "auto-opened Diff Solver closed after Accept Diff")
 	testing.expect_value(t, app.panels.nodes[insp_pid_before].tabs[app.panels.nodes[insp_pid_before].selected_tab].kind, View_Kind.Inspector)
 
+	// A visible-only Fusion export must replace only the matching occurrence.
+	partial: App_State
+	testing.expect(t, app_init(&partial, true, 0, nil, nil, "build/out", alloc))
+	defer app_destroy(&partial)
+	testing.expect(t, app_execute_command(&partial, Cmd_Load_Sample{name = "fusion_v1"}))
+	patch := test_build_single_comp_plate("tok:panel_eng", "Panel_Engraved", 160, 90, 18, 10, {0, 0}, 1, context.temp_allocator)
+	testing.expect(t, app_execute_command(&partial, Cmd_Ingest_Buffer{data = patch, source_label = "fusion_v1"}))
+	merged := app_get_snapshot(&partial)
+	testing.expect_value(t, len(merged.model.nodes), 6)
+	testing.expect_value(t, partial.diff.removed_count, 0)
+	testing.expect_value(t, partial.diff.modified_count, 1)
+	testing.expect_value(t, brep_node_name(&merged.model, 4), "BentBracket:1")
+	testing.expect(t, app_execute_command(&partial, Cmd_Reject_Update{}))
+	testing.expect_value(t, len(app_get_snapshot(&partial).model.nodes), 6)
+	testing.expect(t, !partial.diff.active)
+
+	unknown := test_build_single_comp_plate("tok:new", "New", 120, 90, 18, 0, {0, 0}, 1, context.temp_allocator)
+	testing.expect(t, app_execute_command(&partial, Cmd_Ingest_Buffer{data = unknown, source_label = "fusion_v1"}))
+	testing.expect(t, partial.pending_update != nil)
+	testing.expect(t, app_execute_command(&partial, Cmd_Target_Update{node_idx = -2}))
+	testing.expect(t, app_execute_command(&partial, Cmd_Ingest_Buffer{data = unknown, source_label = "fusion_v1"}))
+	testing.expect(t, app_execute_command(&partial, Cmd_Target_Update{node_idx = 1}))
+	testing.expect_value(t, brep_node_name(&app_get_snapshot(&partial).model, 1), "New:1")
+	testing.expect(t, app_execute_command(&partial, Cmd_Reject_Update{}))
+	testing.expect_value(t, len(app_get_snapshot(&partial).model.nodes), 6)
+
 	// 2. Quantity changed conflict (identical geometry, qty 2 -> 3) must prompt in conflict queue!
 	q1_raw := test_build_single_comp_plate("tok:qtypart", "QtyPlate", 120.0, 80.0, 18.0, 8.0, {0, 0}, 2, context.temp_allocator)
 	q2_raw := test_build_single_comp_plate("tok:qtypart", "QtyPlate", 120.0, 80.0, 18.0, 8.0, {0, 0}, 3, context.temp_allocator)
@@ -2000,6 +2056,13 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 	testing.expect(t, app_execute_command(&app_q, Cmd_Send_Flat{}), "send q1 flat")
 	q_item_idx := vector_space_find_by_token(&app_q.vector_space, "tok:qtypart")
 	testing.expect_value(t, app_q.vector_space.items[q_item_idx].qty, u32(2))
+
+	rotated_token := test_build_single_comp_plate("tok:replacement", "QtyPlate", 120.0, 80.0, 18.0, 8.0, {0, 0}, 2, context.temp_allocator)
+	testing.expect(t, app_execute_command(&app_q, Cmd_Ingest_Buffer{data = rotated_token, source_label = "design"}))
+	testing.expect_value(t, len(app_q.diff.changes), 0)
+	testing.expect_value(t, vector_space_find_by_token(&app_q.vector_space, "tok:replacement"), q_item_idx)
+	testing.expect(t, app_execute_command(&app_q, Cmd_Reject_Update{}))
+	testing.expect_value(t, vector_space_find_by_token(&app_q.vector_space, "tok:qtypart"), q_item_idx)
 
 	testing.expect(t, app_execute_command(&app_q, Cmd_Ingest_Buffer{data = q2_raw, source_label = "design"}), "ingest q2")
 	testing.expect(t, app_q.diff.active, "qty diff active")
@@ -2809,6 +2872,24 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		defer app_destroy(&app)
 		full_plyp := app_resolve_out_path(&app, plyp_rel)
 		defer _ = os.remove(full_plyp)
+
+		// Replace an assembly in the worker, then reject it through the async restore path.
+		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}))
+		worker_pool_wait_idle(&app.pool)
+		app_consume_async_load(&app)
+		branch := test_build_single_comp_plate("tok:rib", "Rib", 125, 40, 12, 0, {0, 0}, 1, context.temp_allocator, true)
+		testing.expect(t, app_execute_command(&app, Cmd_Ingest_Buffer{data = branch, source_label = "fusion_v1"}))
+		worker_pool_wait_idle(&app.pool)
+		app_consume_async_load(&app)
+		updated := app_get_snapshot(&app)
+		testing.expect_value(t, len(updated.model.nodes), 4)
+		testing.expect_value(t, brep_node_name(&updated.model, 2), "BentBracket:1")
+		testing.expect_value(t, app.diff.removed_count, 1)
+		testing.expect_value(t, app.diff.modified_count, 1)
+		testing.expect(t, app_execute_command(&app, Cmd_Reject_Update{}))
+		worker_pool_wait_idle(&app.pool)
+		app_consume_async_load(&app)
+		testing.expect_value(t, len(app_get_snapshot(&app).model.nodes), 6)
 
 		// Async sample load on Worker_Pool
 		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "dispatch async sample load")

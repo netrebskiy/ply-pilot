@@ -291,29 +291,77 @@ http_post_brp0 :: proc(
 	return code, strings.clone(resp_str[sep + 4:], allocator), true
 }
 
+// Fusion sends visible occurrences, without a flag distinguishing a partial export.
+FUSION_WHOLE_DESIGN :: -1
+FUSION_CHOOSE_TARGET :: -2
+
+fusion_update_target :: proc(base, incoming: ^Render_Snapshot) -> int {
+	if base == nil || len(base.model.nodes) < 2 || len(incoming.model.nodes) == 0 { return FUSION_WHOLE_DESIGN }
+	old_roots, new_roots := 0, 0
+	for n in base.model.nodes {
+		if n.parent_node == max(u32) { old_roots += 1 }
+	}
+	for n in incoming.model.nodes {
+		if n.parent_node == max(u32) { new_roots += 1 }
+	}
+	if new_roots > 1 {
+		if new_roots < old_roots || (len(incoming.model.nodes) < len(base.model.nodes) && base.source_label != incoming.source_label) {
+			return FUSION_CHOOSE_TARGET
+		}
+		return FUSION_WHOLE_DESIGN
+	}
+	first := incoming.model.nodes[0]
+	tok := brep_component_token(&incoming.model, int(first.component_idx))
+	target := -1
+	for n, i in base.model.nodes {
+		if tok == "" || brep_component_token(&base.model, int(n.component_idx)) != tok { continue }
+		if target >= 0 { return FUSION_CHOOSE_TARGET }
+		target = i
+	}
+	if target == 0 && old_roots == 1 { return FUSION_WHOLE_DESIGN }
+	if target < 0 { return FUSION_CHOOSE_TARGET }
+	return target
+}
+
+app_ingest_snapshot :: proc(app: ^App_State, incoming: ^Render_Snapshot, target: int) -> bool {
+	base := app_get_snapshot(app)
+	if target == FUSION_CHOOSE_TARGET {
+		app.pending_update = incoming
+		app.outliner_design_collapsed = false
+		app_set_status(app, "Choose the branch to replace in the design tree")
+		return true
+	}
+	if !app.headless { return app_dispatch_async_load_snapshot(app, incoming, target) }
+	defer snapshot_destroy(incoming, app.allocator)
+	raw := incoming.model.raw
+	label := incoming.source_label
+	if target >= 0 {
+		raw = brep_replace_branch(&base.model, &incoming.model, target)
+		label = base.source_label
+		if len(raw) == 0 {
+			app_set_status(app, "Cannot isolate shared components. Send the full assembly.")
+			return false
+		}
+	}
+	app.next_gen += 1
+	snap, err := snapshot_create_from_bytes(raw, app.next_gen, label, &app.pool, app.allocator)
+	if err != .None { return false }
+	is_update := target >= 0 || app_is_same_design_update(base, snap)
+	app_publish_snapshot(app, snap, is_update, is_update)
+	if !is_update { camera_fit_bbox(&app.camera, snap.model.bbox) }
+	app_clear_part_selection(app)
+	app.hovered_face = max(u32)
+	app.hovered_body = max(u32)
+	app_set_status(app, "Ingested '%s' (%d parts)", label, len(snap.model.bodies))
+	return true
+}
+
 app_consume_server_ingest :: proc(app: ^App_State) {
-	if !app.headless && (app_is_loading(app) || app.flat_job.snap != nil) { return }
+	if app.pending_update != nil || app_is_loading(app) || app.flat_job.snap != nil { return }
 	if snap, ok := ingest_server_take_pending(&app.server); ok {
-		if !app.headless && !app.async_load.in_flight && worker_pool_active_job(&app.pool) == .None {
-			// Transfer pre-parsed snapshot directly to SPMD worker lanes (zero copy, zero double parse)
-			_ = app_dispatch_async_load_snapshot(app, snap)
-		} else {
+		target := fusion_update_target(app_get_snapshot(app), snap)
+		if app_ingest_snapshot(app, snap, target) && app.headless && target != FUSION_CHOOSE_TARGET {
 			app.command_count += 1
-			app.next_gen += 1
-			snap.generation = app.next_gen
-			pd := Snapshot_Prep_Job_Data{snap = snap}
-			if app.pool.lane_count > 1 && worker_pool_active_job(&app.pool) == .None {
-				worker_pool_dispatch_and_wait(&app.pool, Job_Request{kind = .Ingest_BRP0_Buf, proc_fn = spmd_prepare_snapshot_job, user_data = &pd})
-			} else {
-				lane_run_inline(spmd_prepare_snapshot_job, &pd)
-			}
-			is_update := app_is_same_design_update(app_get_snapshot(app), snap)
-			app_publish_snapshot(app, snap, is_update, is_update)
-			if !is_update { camera_fit_bbox(&app.camera, snap.model.bbox) }
-			app_clear_part_selection(app)
-			app.hovered_face = max(u32)
-			app.hovered_body = max(u32)
-			app_set_status(app, "Ingested '%s' (%d parts)", snap.source_label, len(snap.model.bodies))
 			app_record_undo_after_model_load(app)
 		}
 	}

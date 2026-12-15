@@ -726,19 +726,25 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return app_execute_command(app, Cmd_Export_DXF{face_id = u32(fid), out_path = toks[2]})
 
-	case "export_sheet_svg":
+	case "copy_sheet_svg", "copy_selection_svg":
+		if !app_execute_command(app, Cmd_Copy_SVG{selection_only = verb == "copy_selection_svg"}) { return false }
+		if len(toks) == 1 { return true }
+		expected, err := os.read_entire_file(app_resolve_out_path(app, toks[1]), context.temp_allocator)
+		return err == nil && string(expected) == app.headless_clipboard
+
+	case "export_sheet_svg", "export_selection_svg":
 		if len(toks) < 2 {
 			log_msg(.Error, "Line %d: export_sheet_svg requires <out_path>", line_num)
 			return false
 		}
-		return app_execute_command(app, Cmd_Export_SVG{face_id = max(u32), out_path = toks[1]})
+		return app_execute_command(app, Cmd_Export_SVG{face_id = max(u32), out_path = toks[1], selection_only = verb == "export_selection_svg"})
 
-	case "export_sheet_dxf":
+	case "export_sheet_dxf", "export_selection_dxf":
 		if len(toks) < 2 {
 			log_msg(.Error, "Line %d: export_sheet_dxf requires <out_path>", line_num)
 			return false
 		}
-		return app_execute_command(app, Cmd_Export_DXF{face_id = max(u32), out_path = toks[1]})
+		return app_execute_command(app, Cmd_Export_DXF{face_id = max(u32), out_path = toks[1], selection_only = verb == "export_selection_dxf"})
 
 	case "toggle_hide":
 		return app_execute_command(app, Cmd_Toggle_Hide_Selected{})
@@ -858,6 +864,12 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 	case "sync_flats":
 		return app_execute_command(app, Cmd_Sync_Updated_Flats{})
 
+	case "target_update":
+		if len(toks) != 2 { return false }
+		idx, ok := strconv.parse_int(toks[1])
+		return ok && app_execute_command(app, Cmd_Target_Update{node_idx = idx})
+	case "reject_update":
+		return app_execute_command(app, Cmd_Reject_Update{})
 	case "accept_diff":
 		return app_execute_command(app, Cmd_Accept_Diff{})
 

@@ -64,15 +64,18 @@ platform_wake_window :: proc(ctx: rawptr) {
 	}
 }
 
-platform_dialog_plyp :: proc(ctx: rawptr, is_save: bool, default_path: string, allocator := context.temp_allocator) -> (path: string, ok: bool) {
+platform_dialog_file :: proc(ctx: rawptr, is_save: bool, default_path: string, allocator := context.temp_allocator, ext := "plyp") -> (path: string, ok: bool) {
 	hwnd := windows.HWND(ctx)
-	filter := [?]u16{
-		'P','l','y','-','P','i','l','o','t',' ','P','r','o','j','e','c','t',' ','(','*','.','p','l','y','p',')', 0,
-		'*','.','p','l','y','p', 0,
-		'A','l','l',' ','F','i','l','e','s',' ','(','*','.','*',')', 0,
-		'*','.','*', 0,
-		0,
+	filter := "Ply-Pilot Project (*.plyp)\x00*.plyp\x00All Files (*.*)\x00*.*\x00\x00"
+	caption := is_save ? "Save Ply-Pilot Project" : "Open Ply-Pilot Project"
+	if ext == "svg" {
+		filter = "SVG (*.svg)\x00*.svg\x00\x00"
+		caption = "Export SVG"
+	} else if ext == "dxf" {
+		filter = "DXF (*.dxf)\x00*.dxf\x00\x00"
+		caption = "Export DXF"
 	}
+	wfilter := windows.utf8_to_utf16(filter, context.temp_allocator)
 	file_buf: [512]u16
 	if len(default_path) > 0 {
 		wdef := windows.utf8_to_utf16(default_path, context.temp_allocator)
@@ -83,12 +86,12 @@ platform_dialog_plyp :: proc(ctx: rawptr, is_save: bool, default_path: string, a
 		file_buf[n] = 0
 	}
 
-	def_ext := windows.utf8_to_wstring("plyp", context.temp_allocator)
-	title := windows.utf8_to_wstring(is_save ? "Save Ply-Pilot Project" : "Open Ply-Pilot Project", context.temp_allocator)
+	def_ext := windows.utf8_to_wstring(ext, context.temp_allocator)
+	title := windows.utf8_to_wstring(caption, context.temp_allocator)
 	ofn := windows.OPENFILENAMEW{
 		lStructSize = size_of(windows.OPENFILENAMEW),
 		hwndOwner   = hwnd,
-		lpstrFilter = cstring16(&filter[0]),
+		lpstrFilter = cstring16(&wfilter[0]),
 		lpstrFile   = &file_buf[0],
 		nMaxFile    = u32(len(file_buf)),
 		lpstrTitle  = title,
@@ -115,34 +118,35 @@ platform_dialog_plyp :: proc(ctx: rawptr, is_save: bool, default_path: string, a
 }
 
 platform_dialog_save_plyp :: proc(ctx: rawptr, default_path: string, allocator := context.temp_allocator) -> (string, bool) {
-	return platform_dialog_plyp(ctx, true, default_path, allocator)
+	return platform_dialog_file(ctx, true, default_path, allocator)
 }
 
 platform_dialog_open_plyp :: proc(ctx: rawptr, default_path: string, allocator := context.temp_allocator) -> (string, bool) {
-	return platform_dialog_plyp(ctx, false, default_path, allocator)
+	return platform_dialog_file(ctx, false, default_path, allocator)
 }
 
-platform_clipboard_set :: proc(text: string) {
-	if !windows.OpenClipboard(nil) { return }
+platform_clipboard_set :: proc(text: string) -> bool {
+	if g_win32_platform == nil || !windows.OpenClipboard(g_win32_platform.hwnd) { return false }
 	defer windows.CloseClipboard()
-	windows.EmptyClipboard()
 	w := windows.utf8_to_utf16(text, context.temp_allocator)
 	nbytes := windows.SIZE_T((len(w) + 1) * size_of(u16))
 	hmem := windows.GlobalAlloc(0x0002, nbytes) // GMEM_MOVEABLE
-	if hmem == nil { return }
+	if hmem == nil { return false }
 	dst := windows.GlobalLock(windows.HGLOBAL(hmem))
 	if dst == nil {
 		windows.GlobalFree(hmem)
-		return
+		return false
 	}
 	if len(w) > 0 {
 		mem.copy(dst, raw_data(w), len(w) * size_of(u16))
 	}
 	(cast([^]u16)dst)[len(w)] = 0
 	windows.GlobalUnlock(windows.HGLOBAL(hmem))
-	if windows.SetClipboardData(windows.CF_UNICODETEXT, windows.HANDLE(hmem)) == nil {
+	if !windows.EmptyClipboard() || windows.SetClipboardData(windows.CF_UNICODETEXT, windows.HANDLE(hmem)) == nil {
 		windows.GlobalFree(hmem)
+		return false
 	}
+	return true
 }
 
 platform_clipboard_get :: proc(allocator := context.temp_allocator) -> string {

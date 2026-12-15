@@ -557,6 +557,151 @@ brep_builder_add_string :: proc(b: ^BRP0_Builder, s: string) -> (offset: u32, le
 	return offset, length
 }
 
+// Copy only reachable geometry so repeated revisions never accumulate obsolete bodies.
+brep_copy_branch_body :: proc(b: ^BRP0_Builder, m: ^BRP0_Model, bi, ci, ni: u32, edges, verts: []u32) -> u32 {
+	body := m.bodies[bi]
+	body.body_id = u32(len(b.bodies))
+	body.component_idx = ci
+	body.node_idx = ni
+	body.name_offset, body.name_len = brep_builder_add_string(b, brep_body_name(m, int(bi)))
+	start := body.face_start
+	body.face_start = u32(len(b.faces))
+	append(&b.bodies, body)
+	for face in m.faces[start : start + body.face_count] {
+		f := face
+		f.body_id = body.body_id
+		f.loop_start = u32(len(b.loops))
+		f.mesh_index_start = u32(len(b.mesh_indices))
+		for lp in m.loops[face.loop_start : face.loop_start + face.loop_count] {
+			l := lp
+			l.face_id = u32(len(b.faces))
+			l.coedge_start = u32(len(b.coedges))
+			for co in m.coedges[lp.coedge_start : lp.coedge_start + lp.coedge_count] {
+				if edges[co.edge_id] == 0 {
+					e := m.edges[co.edge_id]
+					if e.curve_type == u32(Curve_Type.Nurbs) {
+						c, k := e.nurbs_ctrl_start, e.nurbs_knot_start
+						e.nurbs_ctrl_start = u32(len(b.nurbs_ctrls))
+						e.nurbs_knot_start = u32(len(b.nurbs_knots))
+						append(&b.nurbs_ctrls, ..m.nurbs_ctrls[c : c + e.nurbs_ctrl_count])
+						append(&b.nurbs_knots, ..m.nurbs_knots[k : k + e.nurbs_knot_count])
+					}
+					append(&b.edges, e)
+					edges[co.edge_id] = u32(len(b.edges))
+				}
+				ce := co
+				ce.loop_id = u32(len(b.loops))
+				ce.edge_id = edges[co.edge_id] - 1
+				append(&b.coedges, ce)
+			}
+			append(&b.loops, l)
+		}
+		for vi in m.mesh_indices[face.mesh_index_start : face.mesh_index_start + face.mesh_index_count] {
+			if verts[vi] == 0 {
+				v := m.mesh_verts[vi]
+				v.body_id = body.body_id
+				v.face_id = u32(len(b.faces))
+				append(&b.mesh_verts, v)
+				verts[vi] = u32(len(b.mesh_verts))
+			}
+			append(&b.mesh_indices, verts[vi] - 1)
+		}
+		append(&b.faces, f)
+	}
+	return body.body_id
+}
+
+// Fusion emits occurrences in preorder. Replace one contiguous subtree, retaining its parent.
+brep_replace_branch :: proc(base, incoming: ^BRP0_Model, node_idx: int) -> []u8 {
+	target := node_idx
+	if target < 0 || target >= len(base.nodes) || len(incoming.nodes) == 0 { return nil }
+	root := base.nodes[target]
+	end := target + 1
+	for end < len(base.nodes) && base.nodes[end].depth > root.depth { end += 1 }
+	// An unwrapped assembly export supplies the children of the chosen folder.
+	for n in incoming.nodes[1:] {
+		if n.parent_node != max(u32) { continue }
+		if (root.flags & BRP0_NODE_FLAG_LEAF) != 0 { return nil }
+		root.parent_node = u32(target)
+		root.depth += 1
+		target += 1
+		break
+	}
+	b: BRP0_Builder
+	brep_builder_init(&b)
+	resize(&b.nodes, len(base.nodes) - (end - target) + len(incoming.nodes))
+	a := context.temp_allocator
+	for m, source in ([2]^BRP0_Model{base, incoming}) {
+		node_map := make([]u32, len(m.nodes), a)
+		comp_map := make([]u32, len(m.components), a)
+		body_map := make([]u32, len(m.bodies), a)
+		edges := make([]u32, len(m.edges), a)
+		verts := make([]u32, len(m.mesh_verts), a)
+		for node, ni in m.nodes {
+			if source == 0 && ni >= target && ni < end { continue }
+			if node.component_idx == max(u32) { return nil }
+			ci := node.component_idx
+			if comp_map[ci] == 0 {
+				c := m.components[ci]
+				tok := brep_component_token(m, int(ci))
+				// A component shared across the boundary needs a full export to update every instance.
+				if source == 0 && brep_find_component_by_token(incoming, tok) >= 0 { return nil }
+				c.token_offset, c.token_len = brep_builder_add_string(&b, tok)
+				c.name_offset, c.name_len = brep_builder_add_string(&b, brep_component_name(m, int(ci)))
+				c.visible_qty = 0
+				append(&b.components, c)
+				comp_map[ci] = u32(len(b.components))
+			}
+			n := node
+			n.component_idx = comp_map[ci] - 1
+			b.components[n.component_idx].visible_qty += 1
+			n.name_offset, n.name_len = brep_builder_add_string(&b, brep_node_name(m, ni))
+			idx := ni
+			if source == 1 {
+				idx += target
+				n.depth += root.depth
+				n.parent_node = node.parent_node == max(u32) ? root.parent_node : node.parent_node + u32(target)
+			} else {
+				if ni >= end { idx += len(incoming.nodes) - (end - target) }
+				if node.parent_node != max(u32) {
+					if node_map[node.parent_node] == 0 { return nil }
+					n.parent_node = node_map[node.parent_node] - 1
+				}
+			}
+			node_map[ni] = u32(idx + 1)
+			if node.display_body_id != max(u32) {
+				n.display_body_id = brep_copy_branch_body(&b, m, node.display_body_id, n.component_idx, u32(idx), edges, verts)
+				body_map[node.display_body_id] = n.display_body_id + 1
+			}
+			b.nodes[idx] = n
+		}
+		for src, ci in m.components {
+			if comp_map[ci] == 0 { continue }
+			dest := comp_map[ci] - 1
+			c := &b.components[dest]
+			if src.flat_body_id != max(u32) {
+				if body_map[src.flat_body_id] != 0 {
+					c.flat_body_id = body_map[src.flat_body_id] - 1
+				} else if brep_body_is_flat_only(m, src.flat_body_id) {
+					c.flat_body_id = brep_copy_branch_body(&b, m, src.flat_body_id, dest, max(u32), edges, verts)
+				} else {
+					for n in b.nodes {
+						if n.name_len > 0 && n.component_idx == dest && n.display_body_id != max(u32) {
+							c.flat_body_id = n.display_body_id
+							break
+						}
+					}
+				}
+			}
+			c.score_body_start = u32(len(b.bodies))
+			for bi in src.score_body_start ..< src.score_body_start + src.score_body_count {
+				_ = brep_copy_branch_body(&b, m, bi, dest, max(u32), edges, verts)
+			}
+		}
+	}
+	return brep_builder_serialize(&b, a)
+}
+
 brep_builder_serialize :: proc(b: ^BRP0_Builder, allocator := context.allocator) -> []u8 {
 	cursor: u64 = align_up_u64(u64(size_of(BRP0_Header)), 8)
 

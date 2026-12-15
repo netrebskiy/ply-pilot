@@ -8,6 +8,9 @@ create_version Initial
 save_project versioning_test.plyp
 load_sample fusion_v2
 save_project versioning_test.plyp
+reject_update
+undo
+redo
 restore_version 3
 load_project versioning_test.plyp
 restore_version 3

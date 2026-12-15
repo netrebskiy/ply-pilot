@@ -14,18 +14,11 @@ translate_flats -310.8 12
 select_flat 4
 translate_flats -320.8 12
 
-# 2. Duplicate Sheet A (id=1) -> creates blank Sheet B (id=5) + Label B (id=6) cleanly beside Sheet A at x=328.8
+# Duplicate A with both parts and label. Verify history before export.
 select_flat 1
 duplicate_flats
-
-# 3. Duplicate Part 0 (id=3) and Part 2 (id=4) onto Sheet B -> both groups become AB1 and AB2
-select_flat 3
-duplicate_flats
-translate_flats 328.8 0
-
-select_flat 4
-duplicate_flats
-translate_flats 328.8 0
+undo
+redo
 
 # 4. Attach a single-line stroke label to Part 0 ("AB1") and select Part 0 for Inspector preview
 add_label 3 10.0
@@ -40,6 +33,10 @@ toggle_outliner_section vector
 # 5. Export single-file multi-color SVG + DXF and render 4-pane workspace PNG
 export_sheet_svg vector_space_v2.svg
 export_sheet_dxf vector_space_v2.dxf
+copy_sheet_svg vector_space_v2.svg
+export_selection_svg vector_selection.svg
+export_selection_dxf vector_selection.dxf
+copy_selection_svg vector_selection.svg
 camera 38 30 540
 vector_view 0 0 -5
 render_png vector_space_4pane.png 1440 820

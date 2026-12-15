@@ -389,6 +389,15 @@ app_build_view_contents :: proc(
 			app_push_command(app, Cmd_Toggle_Outliner_Section{section = .Design_Space})
 		}
 
+		if app.pending_update != nil {
+			_ = ui_label(ui, "Select branch to replace###branch_prompt", true, 1.25)
+			if ui_icon_button(ui, "Replace whole design###branch_full", .None, false, true, false).clicked {
+				app_push_command(app, Cmd_Target_Update{node_idx = FUSION_WHOLE_DESIGN})
+			}
+			if ui_icon_button(ui, "Cancel update###branch_cancel", .Minus, false, false, false).clicked {
+				app_push_command(app, Cmd_Target_Update{node_idx = FUSION_CHOOSE_TARGET})
+			}
+		}
 		if !app.outliner_design_collapsed || len(search_query) > 0 {
 			if snap != nil {
 				if len(snap.model.nodes) > 0 {
@@ -541,6 +550,8 @@ app_build_view_contents :: proc(
 							item_hit = true
 							if !is_leaf && ni < len(app.outliner_collapsed) && ui.input.mouse_pos.x < sig.box.rect.x0 + sig.box.padding[0] + ui.font_size * 1.35 {
 								app.outliner_collapsed[ni] = !app.outliner_collapsed[ni]
+							} else if app.pending_update != nil {
+								app_push_command(app, Cmd_Target_Update{node_idx = ni})
 							} else {
 								app_push_command(app, Cmd_Select_Node{node_idx = u32(ni), additive = ui.input.ctrl || ui.input.shift})
 							}
@@ -1215,6 +1226,11 @@ app_build_view_contents :: proc(
 							}
 						}
 					}
+				}
+			}
+			if app_update_checkpoint(app) != 0 {
+				if ui_icon_button(ui, fmt.tprintf("Reject Update###ds_reject_%d", panel_id), .Minus, false, true, false).clicked {
+					app_push_command(app, Cmd_Reject_Update{})
 				}
 			}
 			done_accent := (app.diff.unresolved_count == 0)

@@ -945,12 +945,22 @@ diff_compute :: proc(prev_snap, curr_snap: ^Render_Snapshot, vs: ^Vector_Space_S
 					}
 				}
 			}
-			if matched_pi < 0 {
+			if matched_pi < 0 && len(cname) > 0 {
+				// A name fallback must be unique and cannot consume a later exact token match.
 				for pi in 0 ..< len(pm.components) {
-					if !prev_leaf[pi] || prev_matched[pi] { continue }
-					if brep_component_name(pm, pi) == cname {
-						matched_pi = pi
+					if !prev_leaf[pi] || brep_component_name(pm, pi) != cname { continue }
+					if matched_pi >= 0 || prev_matched[pi] || brep_find_component_by_token(cm, brep_component_token(pm, pi)) >= 0 {
+						matched_pi = -1
 						break
+					}
+					matched_pi = pi
+				}
+				if matched_pi >= 0 {
+					for other in 0 ..< len(cm.components) {
+						if other != ci && curr_leaf[other] && brep_component_name(cm, other) == cname {
+							matched_pi = -1
+							break
+						}
 					}
 				}
 			}
@@ -991,7 +1001,10 @@ diff_compute :: proc(prev_snap, curr_snap: ^Render_Snapshot, vs: ^Vector_Space_S
 			p_bbox := (p_disp_bi >= 0) ? BBox_f64{min = pm.bodies[p_disp_bi].bbox_min, max = pm.bodies[p_disp_bi].bbox_max} : c_bbox
 			ptok := brep_component_token(pm, matched_pi)
 			pname := brep_component_name(pm, matched_pi)
-			pg_id, is_laid := find_laid_group(vs, len(ctok) > 0 ? ctok : ptok, pname, u32(matched_pi), (p_disp_bi >= 0) ? u32(p_disp_bi) : max(u32))
+			pg_id, is_laid := find_laid_group(vs, ptok, pname, u32(matched_pi), (p_disp_bi >= 0) ? u32(p_disp_bi) : max(u32))
+			if !is_laid && ctok != ptok && len(ctok) > 0 {
+				pg_id, is_laid = find_laid_group(vs, ctok, cname, u32(ci), u32(c_disp_bi))
+			}
 			if is_laid { mark_pg_matched(&matched_pgs, pg_id) }
 
 			// Map display bodies for ghost rendering

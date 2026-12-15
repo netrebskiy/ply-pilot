@@ -1373,7 +1373,7 @@ vector_space_recompute_ids :: proc(vs: ^Vector_Space_State) {
 		host_id := FLAT_ITEM_NONE
 		for si := len(vs.items) - 1; si >= 0; si -= 1 {
 			sh := &vs.items[si]
-			if sh.kind != .Sheet { continue }
+			if sh.kind != .Sheet || (sh.ephemeral && !it.ephemeral) { continue }
 			if sheet_contains_point_mm(vs, sh, center) {
 				host_id = sh.id
 				break
@@ -1883,6 +1883,17 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 
 	include, any_sel := vector_space_collect_include_mask(vs, context.temp_allocator)
 	if !any_sel { return 0, false }
+	// Hosted parts use spatial ownership. Labels use explicit parents.
+	for it, i in vs.items {
+		if it.kind != .Part || it.host_sheet_id == FLAT_ITEM_NONE { continue }
+		if si := vector_space_find_by_id(vs, it.host_sheet_id); si >= 0 && include[si] {
+			include[i] = true
+		}
+	}
+	for it, i in vs.items {
+		if it.kind != .Label || include[i] { continue }
+		if pi := vector_space_find_by_id(vs, it.parent_id); pi >= 0 { include[i] = include[pi] }
+	}
 
 	// Pre-check available sheet ranks before mutating anything
 	sheet_clone_cnt := 0
@@ -1934,8 +1945,16 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 		append(&clones, clone)
 	}
 
-	// Remap parent_id when the parent was also cloned
+	// Hosted parts store world coordinates, attached labels store local coordinates.
 	for &c in clones {
+		if c.kind == .Part && c.host_sheet_id != FLAT_ITEM_NONE {
+			for old, k in id_map_old {
+				if old != c.host_sheet_id { continue }
+				c.pos_mm += clones[k].pos_mm - vs.items[vector_space_find_by_id(vs, old)].pos_mm
+				c.host_sheet_id = clones[k].id
+				break
+			}
+		}
 		if c.parent_id != FLAT_ITEM_NONE {
 			for k in 0 ..< len(id_map_old) {
 				if id_map_old[k] == c.parent_id {
@@ -2332,6 +2351,17 @@ vector_space_apply_model_diff :: proc(vs: ^Vector_Space_State, curr_snap: ^Rende
 						break
 					}
 				}
+				if matched_comp < 0 && diff != nil && it.source_body_id != max(u32) {
+					for prev_id, bi in diff.curr_to_prev {
+						if prev_id != it.source_body_id { continue }
+						ci := int(cm.bodies[bi].component_idx)
+						if ci < len(used_comps) && !used_comps[ci] {
+							matched_comp = ci
+							used_comps[ci] = true
+							break
+						}
+					}
+				}
 				if matched_comp >= 0 {
 					for node in cm.nodes {
 						if node.component_idx == u32(matched_comp) && node.display_body_id != max(u32) {
@@ -2378,6 +2408,9 @@ vector_space_apply_model_diff :: proc(vs: ^Vector_Space_State, curr_snap: ^Rende
 		}
 		if matched_comp >= 0 {
 			it.source_comp_idx = u32(matched_comp)
+			if tok := brep_component_token(cm, matched_comp); tok != it_tok {
+				it.token_str_id = str_pool_intern(&vs.str_pool, tok)
+			}
 			new_cname := brep_component_name(cm, matched_comp)
 			if len(new_cname) > 0 && it_name != new_cname {
 				it.name_str_id = str_pool_intern(&vs.str_pool, new_cname)

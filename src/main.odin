@@ -99,8 +99,10 @@ Cmd_Box_Select :: struct {
 }
 
 Cmd_Offset_Thickness :: struct { face_id: u32, delta_mm: f64 }
-Cmd_Export_SVG :: struct { face_id: u32, out_path: string }
-Cmd_Export_DXF :: struct { face_id: u32, out_path: string }
+Cmd_Export_SVG :: struct { face_id: u32, out_path: string, selection_only: bool }
+Cmd_Export_DXF :: struct { face_id: u32, out_path: string, selection_only: bool }
+
+Cmd_Copy_SVG :: struct { selection_only: bool }
 
 Cmd_Set_Diff_Mode :: struct { mode: Diff_Mode }
 Cmd_Select_Diff_Change :: struct { index: int }
@@ -108,6 +110,8 @@ Cmd_Next_Diff_Change :: struct { unresolved_only: bool }
 Cmd_Prev_Diff_Change :: struct { unresolved_only: bool }
 Cmd_Sync_Updated_Flats :: struct {}
 Cmd_Accept_Diff :: struct {}
+Cmd_Reject_Update :: struct {}
+Cmd_Target_Update :: struct { node_idx: int }
 Cmd_Resolve_Diff_Accept :: struct { change_idx: int }
 Cmd_Resolve_Diff_Keep_Old :: struct { change_idx: int }
 Cmd_Resolve_Diff_Delete_Vector :: struct { change_idx: int }
@@ -204,12 +208,15 @@ Command :: union {
 	Cmd_Offset_Thickness,
 	Cmd_Export_SVG,
 	Cmd_Export_DXF,
+	Cmd_Copy_SVG,
 	Cmd_Set_Diff_Mode,
 	Cmd_Select_Diff_Change,
 	Cmd_Next_Diff_Change,
 	Cmd_Prev_Diff_Change,
 	Cmd_Sync_Updated_Flats,
 	Cmd_Accept_Diff,
+	Cmd_Reject_Update,
+	Cmd_Target_Update,
 	Cmd_Resolve_Diff_Accept,
 	Cmd_Resolve_Diff_Keep_Old,
 	Cmd_Resolve_Diff_Delete_Vector,
@@ -320,6 +327,8 @@ Async_Load_Kind :: enum u8 {
 }
 
 Async_Load_State :: struct {
+	branch_base:         ^Render_Snapshot,
+	branch_target:       int,
 	remember_path:       bool,
 	kind:                Async_Load_Kind,
 	in_flight:           bool,
@@ -353,6 +362,8 @@ Async_Load_State :: struct {
 }
 
 Export_Job :: struct {
+	in_flight, selection_only, clipboard: bool,
+	markup: string,
 	path: string,
 	face_id: u32,
 	svg, ok: bool,
@@ -458,6 +469,7 @@ App_State :: struct {
 
 	snapshot:             ^Render_Snapshot,
 	prev_snapshot:        ^Render_Snapshot,
+	pending_update:       ^Render_Snapshot,
 	diff:                 Model_Diff,
 	async_load:           Async_Load_State,
 	async_save:           Async_Save_State,
@@ -516,6 +528,7 @@ App_State :: struct {
 	vector_vertices:      []Vector_2D_Vertex,
 	last_status:          [256]u8,
 	last_status_len:      int,
+	headless_clipboard:   string,
 	last_export:          [256]u8,
 	last_export_len:      int,
 	log_entries:          [MAX_LOG_ENTRIES]Log_Entry,
@@ -1211,11 +1224,15 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 	switch c in cmd {
 	case Cmd_Load_Sample, Cmd_Load_File:
 		return app.headless
-	case Cmd_Ingest_Buffer, Cmd_Accept_Diff, Cmd_Sync_Updated_Flats, Cmd_Offset_Thickness,
+	case Cmd_Ingest_Buffer:
+		return app.headless && app.pending_update == nil
+	case Cmd_Accept_Diff, Cmd_Sync_Updated_Flats, Cmd_Offset_Thickness,
 	     Cmd_Resolve_Diff_Accept, Cmd_Resolve_Diff_Keep_Old, Cmd_Resolve_Diff_Delete_Vector,
 	     Cmd_Resolve_Diff_Keep_Detached, Cmd_Resolve_Diff_Relink, Cmd_Resolve_Diff_Send_Flat:
 		return true
-	case Cmd_Restore_Version:
+	case Cmd_Target_Update:
+		return app.headless && c.node_idx != FUSION_CHOOSE_TARGET
+	case Cmd_Restore_Version, Cmd_Reject_Update:
 		return app.headless
 	case Cmd_Send_Flat:
 		return !app.flat_prompt.active && app.flat_job.snap == nil
@@ -1232,7 +1249,7 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 	     Cmd_Show_All, Cmd_Isolate_Laid, Cmd_Isolate_Unlaid:
 		return true
 	case Cmd_Undo, Cmd_Redo, Cmd_Save_Project, Cmd_Load_Project, Cmd_Create_Version, Cmd_Delete_Version, Cmd_Reload_Model,
-	     Cmd_Save_BRP0, Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection,
+	     Cmd_Save_BRP0, Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Copy_SVG, Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection,
 	     Cmd_Select_All_Parts, Cmd_Select_Flat, Cmd_Box_Select,
 	     Cmd_Set_Diff_Mode, Cmd_Select_Diff_Change, Cmd_Next_Diff_Change, Cmd_Prev_Diff_Change,
 	     Cmd_Begin_Relink_Picker, Cmd_Cancel_Relink_Picker,
@@ -1371,11 +1388,13 @@ async_save_cleanup_unconsumed :: proc(st: ^Async_Save_State, alloc: mem.Allocato
 app_destroy :: proc(app: ^App_State) {
 	ingest_server_stop(&app.server)
 	worker_pool_destroy(&app.pool)
-	if app.export_job.path != "" { _ = app_finish_export(app) }
+	if app.export_job.in_flight { _ = app_finish_export(app) }
+	delete(app.headless_clipboard, app.allocator)
 	app_clear_flat_job(app)
 	async_load_cleanup_unconsumed(&app.async_load, app.allocator)
 	async_save_cleanup_unconsumed(&app.async_save, app.allocator)
 	render_destroy(&app.renderer)
+	snapshot_destroy(app.pending_update, app.allocator)
 	app_publish_snapshot(app, nil, false)
 	app_clear_undo_history(app)
 	delete(app.undo_stack)
@@ -1387,7 +1406,7 @@ app_destroy :: proc(app: ^App_State) {
 }
 
 app_is_loading :: proc(app: ^App_State) -> bool {
-	return app.export_job.path != "" || app.async_load.in_flight || app.async_save.in_flight || worker_pool_active_job(&app.pool) != .None
+	return app.export_job.in_flight || app.async_load.in_flight || app.async_save.in_flight || worker_pool_active_job(&app.pool) != .None
 }
 
 app_has_completed_async_load :: proc(app: ^App_State) -> bool {
@@ -2279,7 +2298,7 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 	frame_timer := timer_start()
 	app.needs_redraw = false
 
-	if app.export_job.path != "" && worker_pool_active_job(&app.pool) == .None { _ = app_finish_export(app) }
+	if app.export_job.in_flight && worker_pool_active_job(&app.pool) == .None { _ = app_finish_export(app) }
 	app_consume_flat_job(app)
 	app_consume_async_save(app)
 	app_consume_async_load(app)

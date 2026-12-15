@@ -103,7 +103,7 @@ app_register_brep_blob :: proc(app: ^App_State, raw: []u8, label: string) -> u32
 
 app_prune_unused_resources :: proc(app: ^App_State, compact_proj_always := false) {
 	// Never free blobs or compact pools while an async worker reads zero-copy blob slices
-	if app.async_save.in_flight || app.async_load.in_flight || app.export_job.path != "" {
+	if app.async_save.in_flight || app.async_load.in_flight || app.export_job.in_flight {
 		return
 	}
 
@@ -536,6 +536,12 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 		label := string(st.name_buf[:st.name_len])
 		switch st.kind {
 		case .Snapshot:
+			if st.branch_base != nil {
+				base, incoming := st.branch_base, st.result_snap
+				raw := brep_replace_branch(&base.model, &incoming.model, st.branch_target)
+				snapshot_destroy(incoming, st.allocator)
+				st.result_snap, st.result_err = snapshot_alloc_raw_only(raw, st.generation, base.source_label, st.allocator)
+			}
 			if st.result_snap != nil {
 				st.result_snap.generation = st.generation
 				st.result_err = .None
@@ -707,6 +713,20 @@ export_job_run :: proc(data: rawptr) {
 	job := cast(^Export_Job)data
 	result: string
 	if job.face_id == max(u32) {
+		// Resolve world poses before dropping unselected parents from the snapshot.
+		all := job.vs.items
+		defer job.vs.items = all
+		if job.selection_only {
+			selected := make([dynamic]Flat_Item, 0, vector_space_selected_count(&job.vs), context.temp_allocator)
+			for &it in all {
+				if !it.selected { continue }
+				item := it
+				item.pos_mm, item.rot_deg = flat_item_world_pose(&job.vs, &it)
+				item.parent_id = FLAT_ITEM_NONE
+				append(&selected, item)
+			}
+			job.vs.items = selected
+		}
 		ok: bool
 		if job.svg {
 			result, ok = export_vector_space_svg(&job.vs, context.temp_allocator)
@@ -723,13 +743,27 @@ export_job_run :: proc(data: rawptr) {
 		}
 		if err != .None { return }
 	}
-	job.ok = project_write_atomic(job.path, transmute([]u8)result) == nil
+	if job.clipboard {
+		job.markup = strings.clone(result, job.vs.items.allocator)
+		job.ok = true
+	} else {
+		job.ok = project_write_atomic(job.path, transmute([]u8)result) == nil
+	}
 }
 
 app_finish_export :: proc(app: ^App_State) -> bool {
 	job := &app.export_job
 	ok := job.ok
-	if ok {
+	if job.clipboard {
+		if ok && app.headless {
+			delete(app.headless_clipboard, app.allocator)
+			app.headless_clipboard = job.markup
+		} else if ok {
+			ok = platform_clipboard_set(job.markup)
+			delete(job.markup, app.allocator)
+		}
+		app_set_status(app, ok ? "Copied SVG" : "Copy SVG failed")
+	} else if ok {
 		app_set_last_export(app, job.path)
 		app_set_status(app, "Exported %s -> %s", job.svg ? "SVG" : "DXF", job.path)
 	} else {
@@ -744,12 +778,29 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 	return ok
 }
 
-app_start_export :: proc(app: ^App_State, face_id: u32, path: string, svg: bool) -> bool {
-	if app_is_loading(app) || len(path) == 0 { return false }
+app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, selection_only: bool, clipboard := false) -> bool {
+	if app_is_loading(app) { return false }
+	if selection_only && vector_space_selected_count(&app.vector_space) == 0 {
+		app_set_status(app, "Select vector items first")
+		return false
+	}
+	path := out_path
+	if !clipboard && path == "" {
+		if app.headless { return false }
+		ext := svg ? "svg" : "dxf"
+		name := selection_only ? "vector_selection" : "vector_sheet"
+		ok: bool
+		path, ok = platform_dialog_file(app.dialog_ctx, true, fmt.tprintf("%s.%s", name, ext), context.temp_allocator, ext)
+		if !ok {
+			app_set_status(app, "Export cancelled")
+			return false
+		}
+	}
 	snap := app_get_snapshot(app)
 	if face_id != max(u32) && snap == nil { return false }
 	job := &app.export_job
-	job^ = Export_Job{snap = snap, path = strings.clone(app_resolve_out_path(app, path), app.allocator), face_id = face_id, svg = svg}
+	job^ = Export_Job{in_flight = true, snap = snap, face_id = face_id, svg = svg, selection_only = selection_only, clipboard = clipboard}
+	if !clipboard { job.path = strings.clone(app_resolve_out_path(app, path), app.allocator) }
 	if face_id == max(u32) {
 		job.vs = app.vector_space
 		job.vs.items = make([dynamic]Flat_Item, len(app.vector_space.items), app.allocator)
@@ -762,7 +813,7 @@ app_start_export :: proc(app: ^App_State, face_id: u32, path: string, svg: bool)
 	} else {
 		kind := svg ? Job_Kind.Export_SVG : Job_Kind.Export_DXF
 		if worker_pool_dispatch(&app.pool, Job_Request{kind = kind, proc_fn = export_job_run, user_data = job}) {
-			app_set_status(app, "Exporting %s", path)
+			app_set_status(app, "%s", clipboard ? "Copying SVG" : fmt.tprintf("Exporting %s", path))
 			return true
 		}
 	}
@@ -851,7 +902,7 @@ app_consume_async_save :: proc(app: ^App_State) {
 	app.needs_redraw = true
 }
 
-app_dispatch_async_load_snapshot :: proc(app: ^App_State, snap: ^Render_Snapshot) -> bool {
+app_dispatch_async_load_snapshot :: proc(app: ^App_State, snap: ^Render_Snapshot, target: int) -> bool {
 	if snap == nil { return false }
 	if app_is_loading(app) {
 		snapshot_destroy(snap, app.allocator)
@@ -863,6 +914,8 @@ app_dispatch_async_load_snapshot :: proc(app: ^App_State, snap: ^Render_Snapshot
 	st := &app.async_load
 	st^ = Async_Load_State{
 		kind        = .Snapshot,
+		branch_target = target,
+		branch_base = target >= 0 ? app_get_snapshot(app) : nil,
 		in_flight   = true,
 		generation  = app.next_gen,
 		allocator   = app.allocator,
@@ -1099,9 +1152,14 @@ app_consume_async_load :: proc(app: ^App_State) {
 		return
 	}
 
+	branch := st.branch_base != nil
 	st.result_snap = nil
 	async_load_cleanup_unconsumed(st, app.allocator)
 
+	if branch && !ok {
+		app_set_status(app, "Branch update failed. Send the full assembly to update shared components.")
+		return
+	}
 	if !ok || snap == nil {
 		app_set_status(app, "Load failed '%s': %v", label, err)
 		return
