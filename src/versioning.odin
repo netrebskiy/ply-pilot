@@ -262,7 +262,7 @@ version_store_append :: proc(
 	new_id := vstore.next_version_id
 	label_id := str_pool_intern(&vs.str_pool, label)
 	start := u32(len(vstore.items.id))
-	count := u32(len(vs.items) + len(vs.overlays) + len(vs.art))
+	count := u32(len(vs.items))
 
 	m_copy := meta
 	h := hash_bytes_simd((^[size_of(Version_Meta)]u8)(&m_copy)[:])
@@ -316,8 +316,6 @@ version_store_append :: proc(
 
 version_store_extract_items :: proc(vstore: ^Version_Store, slot: int, vs: ^Vector_Space_State) {
 	clear(&vs.items)
-	clear(&vs.overlays)
-	clear(&vs.art)
 	if slot < 0 || slot >= len(vstore.ids) {
 		return
 	}
@@ -1006,7 +1004,8 @@ plyp_restore_layout :: proc(layout: ^PLYP_Layout, dest: ^Panel_Tree) -> bool {
 			tab_count = int(rec.count), selected_tab = int(rec.selected)}
 		for k in 0 ..< n.tab_count {
 			if rec.kinds[k] > u8(max(View_Kind)) { return false }
-			n.tabs[k] = {panel_next_view_id(&pt), View_Kind(rec.kinds[k])}
+			// Old Overlay tabs open in Arrange. Keep BOM at its original ID.
+			n.tabs[k] = {panel_next_view_id(&pt), rec.kinds[k] == 8 ? .Vector_Space : View_Kind(rec.kinds[k])}
 		}
 		if i > 0 { panel_link_child_back(&pt, rec.parent, rec.id) }
 	}
@@ -1443,11 +1442,12 @@ plyp_parse_and_unpack :: proc(
 			return {}, false
 		}
 		clear(&vs.items)
-		clear(&vs.overlays)
-		clear(&vs.art)
 		reserve(&vs.items, len(packed))
 		for p in packed {
-			if p.kind > PACKED_ART || (p.kind == PACKED_ART && (p.sheet_rank > 2 || !overlay_valid_line(p.pos_mm,p.size_mm))) || p.diff_kind > u8(Diff_Kind.Moved) || p.label_anchor > u8(Label_Anchor.Bottom_Right) {
+			alignment := p.label_anchor & TEXT_ALIGN_MASK
+			if !draw_record_valid(p) || p.diff_kind > u8(Diff_Kind.Moved) ||
+			   (p.label_anchor &~ TEXT_ALIGN_MASK) > u8(Label_Anchor.Bottom_Right) ||
+			   alignment > TEXT_RIGHT || (alignment != 0 && p.kind != u8(Flat_Item_Kind.Label)) {
 				delete(res.blobs)
 				return {}, false
 			}

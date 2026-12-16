@@ -43,7 +43,7 @@ if not exist "%FUSION_CPP%\include\Core\CoreAll.h" (
 echo [C++ 2/2] Building native Fusion 360 Add-In (PlyPilotExporter.dll)...
 cl /nologo /O2 /MD /EHsc /std:c++17 /LD /W3 /WX /DNDEBUG /DWIN32 /D_WINDOWS /D_USRDLL /DUNICODE /D_UNICODE ^
     /I"%FUSION_CPP%\include" "%SCRIPT_DIR%PlyPilotExporter.cpp" ^
-    /Fo:"%REPO_DIR%\build\PlyPilotExporter.obj" /Fe:"%SCRIPT_DIR%PlyPilotExporter.dll" ^
+    /Fo:"%REPO_DIR%\build\PlyPilotExporter.obj" /Fe:"%REPO_DIR%\build\PlyPilotExporter.dll" ^
     /link /LIBPATH:"%FUSION_CPP%\lib" core.lib fusion.lib ws2_32.lib ^
     /IMPLIB:"%REPO_DIR%\build\PlyPilotExporter.lib"
 if errorlevel 1 (
@@ -52,5 +52,16 @@ if errorlevel 1 (
 )
 
 del /q "%REPO_DIR%\build\PlyPilotExporter.obj" "%REPO_DIR%\build\PlyPilotExporter.lib" "%REPO_DIR%\build\PlyPilotExporter.exp" "%REPO_DIR%\build\test_brp0.obj" >nul 2>&1
-echo Built native add-in: %SCRIPT_DIR%PlyPilotExporter.dll
+echo Built native add-in: %REPO_DIR%\build\PlyPilotExporter.dll
+copy /y "%REPO_DIR%\build\PlyPilotExporter.dll" "%SCRIPT_DIR%PlyPilotExporter.dll" >nul
+if errorlevel 1 (
+    tasklist /m PlyPilotExporter.dll /fo csv /nh | findstr /i /c:"Fusion360.exe" >nul
+    if errorlevel 1 (
+        echo ERROR: Could not install PlyPilotExporter.dll.
+        exit /b 1
+    )
+    echo WARNING: Fusion 360 has the add-in loaded. Installation deferred. Stop the add-in and rerun fusion_exporter\build_addin.bat to install.
+) else (
+    echo Installed native add-in: %SCRIPT_DIR%PlyPilotExporter.dll
+)
 exit /b 0

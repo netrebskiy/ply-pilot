@@ -82,7 +82,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	if app.flat_job.snap != nil || app.export_job.in_flight {
 		#partial switch _ in cmd {
 		case Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera, Cmd_Pan_Zoom_Vector,
-		     Cmd_Reset_Camera, Cmd_Frame_Selection, Cmd_Set_Camera, Cmd_Set_Font_Size,
+		     Cmd_Reset_Camera, Cmd_Frame_Selection, Cmd_End_Eagle, Cmd_Set_Camera, Cmd_Set_Font_Size,
 		     Cmd_Resize_Split, Cmd_Toggle_Zoom_Panel, Cmd_Select_Tab, Cmd_Focus_Panel,
 		     Cmd_Toggle_Outliner_Section, Cmd_Toggle_Vector_Branch, Cmd_Toggle_Pane_Search, Cmd_Open_Palette, Cmd_Profiler:
 		case:
@@ -90,30 +90,18 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			return false
 		}
 	}
-	if app.overlay_pick.tasks != nil {
-		#partial switch _ in cmd {
-		case Cmd_Undo, Cmd_Redo, Cmd_Restore_Version, Cmd_Begin_Flat_Face_Select:
-			overlay_cancel_pick(app)
-		}
-	}
 	app.command_count += 1
 	ok := app_execute_command_inner(app, cmd)
 	if ok {
 		#partial switch _ in cmd {
-		case Cmd_Overlay_View, Cmd_Overlay_Tool, Cmd_Pan_Zoom_Vector, Cmd_Profiler, Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera,
-		     Cmd_Reset_Camera, Cmd_Set_Camera, Cmd_Focus_Panel, Cmd_Focus_Panel_Cycle, Cmd_Focus_Panel_Dir,
+		case Cmd_Pan_Zoom_Vector, Cmd_Profiler, Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera,
+		     Cmd_Reset_Camera, Cmd_End_Eagle, Cmd_Set_Camera, Cmd_Focus_Panel, Cmd_Focus_Panel_Cycle, Cmd_Focus_Panel_Dir,
 		     Cmd_Resize_Split, Cmd_Open_Palette, Cmd_Select_Tab, Cmd_Toggle_Zoom_Panel:
 			// No edit to the vector layer. Its cache key covers viewport changes.
 		case:
 			app.renderer.vectors_valid = false
 			app.vector_cache.inspector.valid = false
 			app.vector_cache.links_valid = false
-		}
-	}
-	if ok {
-		#partial switch _ in cmd {
-		case Cmd_Overlay_Line, Cmd_Overlay_Layer, Cmd_Overlay_Delete, Cmd_Remove_Overlay:
-			app.vector_space.art_dirty = true
 		}
 	}
 	if ok && !app.restoring_undo && app_command_should_record_undo(app, cmd) {
@@ -286,60 +274,8 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_set_status(app, "Selected %d part(s)", app_selected_part_count(app))
 		return true
 
-	case Cmd_Send_Overlay:
-		return overlay_send(app, c)
-	case Cmd_Overlay_Pick:
-		app.overlay_changed = false
-		if c.cancel { overlay_cancel_pick(app); return true }
-		return overlay_choose_face(app, c.face)
-	case Cmd_Select_Overlay:
-		app.overlay_view.inspect = true
-		return overlay_select(&app.vector_space, c.id, c.line, c.additive)
-	case Cmd_Overlay_View:
-		overlay_camera(app,c)
-		return true
-	case Cmd_Overlay_Tool:
-		app.overlay_view.inspect = true
-		app.overlay_view.mode = c.mode
-		app.overlay_view.start = c.start
-		if c.mode == .Prefix { app_set_status(app, "Q  /  W Line") }
-		if c.mode == .Line { app_set_status(app, "Line  /  Pick two points    Ctrl free    Esc exit") }
-		if c.mode == .Off { app_set_status(app, "Overlay") }
-		return true
-	case Cmd_Overlay_Line:
-		if !overlay_valid_line(c.a,c.b) { return false }
-		vs := &app.vector_space
-		_ = overlay_select(vs,0)
-		id := u32(1)
-		for l in vs.art { id = max(id,l.id+1) }
-		append(&vs.art, Overlay_Line{c.a,c.b,c.layer,id,true})
-		app.overlay_view.layer = c.layer
-		if app.overlay_view.mode == .End { app.overlay_view.mode = .Line }
-		return true
-	case Cmd_Overlay_Layer:
-		app.overlay_view.layer = c.layer
-		for &l in app.vector_space.art { if l.selected { l.layer = c.layer } }
-		return true
-	case Cmd_Overlay_Delete:
-		vs := &app.vector_space
-		changed := false
-		for i := len(vs.art)-1; i >= 0; i -= 1 {
-			if vs.art[i].selected { ordered_remove(&vs.art,i); changed = true }
-		}
-		for i := len(vs.overlays)-1; i >= 0; i -= 1 {
-			if vs.overlays[i].selected { ordered_remove(&vs.overlays,i); changed = true }
-		}
-		return changed
-	case Cmd_Remove_Overlay:
-		for it, i in app.vector_space.overlays {
-			if it.id == c.id {
-				overlay_cancel_pick(app)
-				ordered_remove(&app.vector_space.overlays, i)
-				app_set_status(app, "Removed Overlay entry #%d", c.id)
-				return true
-			}
-		}
-		return false
+	case Cmd_Draw:
+		return draw_execute(app,c)
 	case Cmd_Send_Flat:
 		return app_send_flat(app, c)
 
@@ -378,11 +314,17 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Preview_Spacing:
-		if app.vec_transform_active || vector_space_selected_count(&app.vector_space) < 2 { return false }
+		if app.vec_transform_active { return false }
 		app_begin_vector_transform(app, c.start_px, false, .Spacing)
 		if !app.vec_transform_active { return false }
 		app.vec_axis_lock = c.axis
 		if c.end_px != c.start_px { app_update_vector_transform(app, c.end_px, false, false) }
+		return true
+
+	case Cmd_Toggle_Spacing:
+		if !app.vec_transform_active || app.vec_transform_mode != .Spacing || app.scaling_text || app.draw.tool == .Nodes || path_scale_active(&app.vector_space) { return false }
+		if c.group { app.spacing_group = !app.spacing_group } else { app.spacing_equal = !app.spacing_equal }
+		app_prepare_spacing(app)
 		return true
 
 	case Cmd_Cancel_Spacing:
@@ -514,6 +456,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			}
 			app.w_select.radius_mode = true
 			cnt := app_apply_vector_radius_selection(app, app.w_select.vec_origin_mm, app.w_select.radius_mm)
+			app_frame_linked_parts(app)
 			app_set_status(app, "Radius select (%.1f mm): %d flat item(s)", app.w_select.radius_mm, cnt)
 			return true
 		}
@@ -541,6 +484,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app.w_select.vec_origin_mm = c.origin_2d_mm
 			app.w_select.radius_mm = r
 			cnt := app_apply_vector_radius_selection(app, c.origin_2d_mm, r)
+			app_frame_linked_parts(app)
 			app_set_status(app, "Radius select (%.1f mm): %d flat item(s)", r, cnt)
 			return true
 		}
@@ -712,6 +656,11 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		idx := vector_space_find_by_id(&app.vector_space, c.flat_id)
 		if idx < 0 { return false }
 		it := &app.vector_space.items[idx]
+		if it.kind == .Artwork {
+			n := 0
+			for other in app.vector_space.items[:idx] { if other.kind == .Artwork { n += 1 } }
+			return draw_execute(app,{action=.Select,index=n,additive=c.additive})
+		}
 		if !c.additive {
 			vector_space_clear_selection(&app.vector_space)
 			it.selected = true
@@ -732,9 +681,11 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if !it.selected || app.inspector_edit.item_id != it.id {
 			app.inspector_edit.field = .None
 		}
+		app_frame_linked_parts(app)
 		return true
 
 	case Cmd_Translate_Selected_Flats:
+		if app.draw.tool == .Nodes { return draw_execute(app,{action=.Transform,drag=c.delta_mm,scale=1}) }
 		if app_compute_transform_participants(&app.vector_space) == 0 { return true }
 		for &it in app.vector_space.items {
 			if !it.in_transform { continue }
@@ -749,6 +700,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Rotate_Selected_Flats:
+		if app.draw.tool == .Nodes {
+			_,b,ok := draw_node_bounds(&app.vector_space)
+			return ok && draw_execute(app,{action=.Transform,p=c.custom ? c.pivot : (b.min+b.max)*0.5,angle=c.delta_deg,scale=1})
+		}
 		if app_compute_transform_participants(&app.vector_space) == 0 { return true }
 		if pivot, ok := vector_space_selected_midpoint_mm(&app.vector_space); ok {
 			if c.custom { pivot = c.pivot }
@@ -824,10 +779,58 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_set_status(app, "Added Label #%d", lid)
 		return true
 
+	case Cmd_Open_Font_Menu:
+		vs := &app.vector_space
+		idx := vector_space_find_by_id(vs,vs.selected_item)
+		if idx < 0 || vs.items[idx].kind != .Label { return false }
+		catalog := &app.font_catalog
+		font_catalog_open(catalog,app.allocator,app.headless)
+		ui_text_input_set(&catalog.search,c.query)
+		catalog.cursor,catalog.reveal = 0,true
+		app.font_menu_item = vs.selected_item
+		return true
+
+	case Cmd_Format_Text:
+		if c.family != "" { app.font_menu_item = 0 }
+		vs := &app.vector_space
+		if len(c.content) > UI_TEXT_INPUT_CAP || (c.mask > 15 && c.mask != TEXT_ALIGN_MASK) ||
+		   (c.value & TEXT_ALIGN_MASK) > TEXT_RIGHT { return false }
+		found := false
+		for &it in vs.items {
+			if !it.selected || it.kind != .Label { continue }
+			if c.content != "" {
+				if flat_item_name(vs,&it) == "" { continue }
+				it.name_str_id = str_pool_intern(&vs.str_pool,c.content)
+			}
+			it.text_style = (it.text_style &~ c.mask) | (c.value & c.mask)
+			if c.family != "" {
+				it.text_style &~= TEXT_FONT_MASK
+				if idx := stroke_font_index(c.family); idx >= 0 {
+					it.token_str_id = STR_ID_NONE
+					it.text_style |= u8(idx)
+				} else {
+					it.token_str_id = str_pool_intern(&vs.str_pool,c.family)
+				}
+			}
+			found = true
+		}
+		if found {
+			if c.content != "" && app.inspector_edit.field == .Label_Text {
+				app.inspector_edit.field = .None
+			}
+			vector_space_recompute_ids(vs)
+		}
+		return found
+
 	case Cmd_Set_Label_Height:
 		idx := vector_space_find_by_id(&app.vector_space, c.item_id)
 		if idx < 0 || app.vector_space.items[idx].kind != .Label { return false }
-		app.vector_space.items[idx].text_height_mm = max(f64(1.0), c.text_height_mm)
+		it := &app.vector_space.items[idx]
+		height := max(f64(1.0),c.text_height_mm)
+		if c.centered && flat_item_geometric_parent_idx(&app.vector_space,it) < 0 {
+			it.pos_mm += flat_item_local_size_mm(&app.vector_space,it)*(0.5*(1-height/it.text_height_mm))
+		}
+		it.text_height_mm = height
 		vector_space_recompute_ids(&app.vector_space)
 		return true
 
@@ -924,6 +927,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Align_Selected_Flats:
+		if app.draw.tool == .Nodes {
+			_,b,ok := draw_node_bounds(&app.vector_space)
+			return ok && draw_execute(app,{action=.Transform,p=b.min,drag=b.max,align=c.mode})
+		}
 		moved, _, ok := vector_space_align_selected(&app.vector_space, c.mode, &app.pool)
 		if !ok {
 			app_set_status(app, "Align: select 2+ items or a Part/Label inside a parent/Sheet")
@@ -933,7 +940,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Pattern_Selected_Flats:
-		created, ok := vector_space_pattern_selected(&app.vector_space, c.count_1, c.step_1_mm, c.count_2, c.step_2_mm)
+		created, ok := vector_space_pattern_selected(&app.vector_space, c.count_1, c.step_1_mm, c.count_2, c.step_2_mm, c.alternate_flip)
 		if !ok {
 			app_set_status(app, "Pattern failed (select item(s), check count <= %d, or sheet limit)", PATTERN_MAX_TOTAL_CELLS)
 			return false
@@ -1040,6 +1047,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 
 	case Cmd_Edit_Selected:
 		vs := &app.vector_space
+		frames := path_frames(vs)
 		values := make([]f64, len(vs.items), context.temp_allocator)
 		expr := strings.to_lower(c.expression, context.temp_allocator)
 		// Validate the entire selection before changing any item.
@@ -1047,6 +1055,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		for &it, i in vs.items {
 			if !it.selected { continue }
 			old, compatible := inspector_number(&it, c.field)
+			if it.kind == .Artwork { old = path_number(frames[i],c.field) }
 			if !compatible { return false }
 			e := Number_Expr{expr, old}
 			v, ok := expr_value(&e, 0, 0)
@@ -1063,6 +1072,14 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		for &it, i in vs.items {
 			if !it.selected { continue }
 			v := values[i]
+			if it.kind == .Artwork {
+				frame := frames[i]
+				delta := v-path_number(frame,c.field)
+				if c.field == .Pos_X { it.pos_mm.x += delta }
+				if c.field == .Pos_Y { it.pos_mm.y += delta }
+				if c.field == .Rot_Deg { flat_apply_rotation_around_pivot(vs,&it,it.pos_mm,it.rot_deg,(frame.box.min+frame.box.max)*0.5,delta) }
+				continue
+			}
 			#partial switch c.field {
 			case .Pos_X: it.pos_mm.x = v
 			case .Pos_Y: it.pos_mm.y = v
@@ -1472,14 +1489,35 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if snap != nil { camera_fit_bbox(&app.camera, snap.model.bbox) }
 		return true
 
+	case Cmd_End_Eagle:
+		e := app.eagle
+		if !e.active { return true }
+		app.eagle = {}
+		if e.arrange {
+			vs, vr := &app.vector_space, app_vector_rect_or_default(app)
+			point := vector_screen_to_mm(vs, vr, c.cursor)
+			vs.zoom, vs.pan_mm = e.zoom, e.pan
+			if !c.cancel { vs.pan_mm += vector_screen_to_mm(vs, vr, c.cursor) - point }
+		} else if c.cancel {
+			app.camera = e.camera
+		} else {
+			dr := app.ui.design_rect
+			right, up, _ := camera_basis(e.camera)
+			scale := 2*(camera_ortho_half_height(app.camera)-camera_ortho_half_height(e.camera))/max(rect_height(dr), 1)
+			app.camera.distance = e.camera.distance
+			app.camera.target += (right*(c.cursor.x-(dr.x0+dr.x1)*0.5) - up*(c.cursor.y-(dr.y0+dr.y1)*0.5))*scale
+		}
+		return true
+
 	case Cmd_Frame_Selection:
+		if app.eagle.active { return true }
 		if c.arrange {
 			vs := &app.vector_space
 			bounds: BBox2_f64
 			found := false
 			rotated := make(map[[2]u64]BBox2_f64, context.temp_allocator)
 			for &it in vs.items {
-				if !it.selected { continue }
+				if c.eagle ? it.kind == .Group : !it.selected { continue }
 				if box, ok := flat_item_world_bbox_mm(vs, &it, &rotated); ok {
 					bbox2_expand_point(&bounds, box.min, &found)
 					bbox2_expand_point(&bounds, box.max, &found)
@@ -1491,13 +1529,27 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			if w <= 0 || h <= 0 { return true }
 			size := bounds.max - bounds.min
 			fit := min(f64(w)/max(size.x, 0.001), f64(h)/max(size.y, 0.001))
-			vs.zoom = clamp_f32(f32(fit * 0.88), 0.035, 250)
+			if c.eagle {
+				app.eagle = {active = true, arrange = true, pan = vs.pan_mm, zoom = vs.zoom}
+				vs.zoom = clamp_f32(f32(fit * 0.70), 0.01, vs.zoom)
+			} else {
+				vs.zoom = clamp_f32(f32(fit * 0.88), 0.035, 250)
+			}
 			center := Vec2{vr.x0 + w*0.5, vr.y0 + h*0.5}
 			vs.pan_mm += vector_screen_to_mm(vs, vr, center) - (bounds.min + bounds.max)*0.5
 			return true
 		}
 		snap := app_get_snapshot(app)
 		if snap == nil { return true }
+		if c.eagle {
+			dr := app.ui.design_rect
+			if rect_width(dr) <= 0 || rect_height(dr) <= 0 { return true }
+			app.eagle = {active = true, camera = app.camera}
+			camera_fit_bbox(&app.camera, snap.model.bbox)
+			aspect := rect_width(dr)/rect_height(dr)
+			app.camera.distance = max(app.eagle.camera.distance, app.camera.distance/(2.8*0.42*0.70*min(aspect, 1)))
+			return true
+		}
 		framed := false
 		b: BBox_f64
 		limit := len(snap.model.bodies)
@@ -1592,6 +1644,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		vec_dl = Vector_2D_Draw_List{verts = vec_buf}
 		app_build_ui(app, headless_in, &vec_dl)
 
+		if app.ui.font.unicode_dirty {
+			if !render_upload_font_atlas(&app.renderer,&app.ui.font) { return false }
+			app.ui.font.unicode_dirty = false
+		}
 		rp := app_build_render_params(app, &vec_dl, &app.ui.draw_list)
 		app.renderer.profile.ui_ms = timer_elapsed_ms(frame)
 		render_draw_frame(&app.renderer, &rp)
@@ -1768,10 +1824,9 @@ app_send_flat :: proc(app: ^App_State, c: Cmd_Send_Flat) -> bool {
 	return app_dispatch_projection(app, snap, tasks[:])
 }
 
-app_dispatch_projection :: proc(app: ^App_State, snap: ^Render_Snapshot, tasks: []Send_Flat_Task, overlay := false, relink: u32 = 0) -> bool {
+app_dispatch_projection :: proc(app: ^App_State, snap: ^Render_Snapshot, tasks: []Send_Flat_Task) -> bool {
 	if app_is_loading(app) || app.flat_job.snap != nil { return false }
 	jd := &app.flat_job
-	jd.overlay, jd.relink = overlay, relink
 	jd.snap = snap
 	jd.tasks = make([]Send_Flat_Task, len(tasks), app.allocator)
 	copy(jd.tasks, tasks)
@@ -1871,7 +1926,7 @@ app_hierarchy_select_step :: proc(app: ^App_State, c: Cmd_Hierarchy_Select_Step)
 			if !expanded {
 				// Expand to all matching base kinds (or all Parts) if not already all selected
 				any_kind := false
-				for k in 0 ..< 4 {
+				for k in 0 ..< len(app.w_select.vec_base_kinds) {
 					if app.w_select.vec_base_kinds[k] { any_kind = true; break }
 				}
 				all_sel := true
@@ -2083,13 +2138,51 @@ app_set_flat_face :: proc(app: ^App_State, c: Cmd_Set_Flat_Face) -> bool {
 	return true
 }
 
+app_frame_linked_parts :: proc(app: ^App_State) {
+	snap := app_get_snapshot(app)
+	if snap == nil { return }
+	model := &snap.model
+	linked := make([]bool, len(model.bodies), context.temp_allocator)
+	components := make([]bool, len(model.components), context.temp_allocator)
+	for &it in app.vector_space.items {
+		if it.kind != .Part || it.detached || it.diff_kind == .Removed { continue }
+		if !it.selected && !flat_item_has_selected_group_ancestor(&app.vector_space, &it) { continue }
+		if int(it.source_body_id) < len(linked) { linked[it.source_body_id] = true }
+		if int(it.source_comp_idx) < len(components) { components[it.source_comp_idx] = true }
+	}
+	bounds: BBox_f64
+	found := false
+	for &body, i in model.bodies {
+		ci := body.component_idx
+		if !linked[i] && !(int(ci) < len(components) && components[ci]) { continue }
+		b := BBox_f64{min = body.bbox_min, max = body.bbox_max}
+		bounds = found ? bbox_union(bounds, b) : b
+		found = true
+	}
+	if !found { return }
+
+	// Fit the projected box within the central 60% of the Design pane.
+	cam := &app.camera
+	cam.target = Vec3((bounds.min + bounds.max) * 0.5)
+	half := Vec3((bounds.max - bounds.min) * 0.5)
+	right, up, _ := camera_basis(cam^)
+	w, h: f32
+	for k in 0 ..< 3 {
+		w += math.abs(right[k]) * half[k]
+		h += math.abs(up[k]) * half[k]
+	}
+	dr := app.ui.design_rect
+	aspect := app.ui.has_design_rect ? max(rect_width(dr), 1) / max(rect_height(dr), 1) : f32(1)
+	cam.distance = max(f32(1), max(w / aspect, h) / (0.60 * 0.42))
+}
+
 app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 	sel_box := rect_from_points(c.start_pos, c.end_pos)
 	// Fusion style: Right->Left = crossing (intersecting); Left->Right = window (covered)
 	crossing := c.end_pos.x < c.start_pos.x
 	if c.in_vector {
 		if !app.ui.has_vector_rect { return true }
-		if !c.additive && !c.deselect {
+		if app.draw.tool != .Nodes && !c.additive && !c.deselect {
 			vector_space_clear_selection(&app.vector_space)
 			app.inspector_edit.field = .None
 		}
@@ -2098,11 +2191,20 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 			min = vector_screen_to_mm(&app.vector_space, vr, {sel_box.x0, sel_box.y0}),
 			max = vector_screen_to_mm(&app.vector_space, vr, {sel_box.x1, sel_box.y1}),
 		}
+		if app.draw.tool == .Nodes {
+			return draw_execute(app,{action=.Box,p=box.min,drag=box.max,additive=c.additive,subtract=c.deselect})
+		}
 		rotated := make(map[[2]u64]BBox2_f64, context.temp_allocator)
-		for &it in app.vector_space.items {
+		hits := make([]bool,len(app.vector_space.items),context.temp_allocator)
+		for piece in path_display(&app.vector_space) {
+			if piece.origin == piece.target && draw_box_hit(piece.curve,box,crossing) { hits[piece.source] = true }
+		}
+		for &it,i in app.vector_space.items {
 			if it.kind == .Group { continue }
 			matched := false
-			if it.kind == .Part {
+			if it.kind == .Artwork {
+				matched = hits[i]
+			} else if it.kind == .Part {
 				old, current := flat_visible_projections(&it, app.diff.active, app.diff.mode)
 				for id in ([2]u32{current, old}) {
 					if id == PROJ_ID_NONE { continue }
@@ -2142,6 +2244,11 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 				}
 			}
 		}
+		if draw_selected(&app.vector_space) {
+			art := draw_collect(&app.vector_space)
+			path_expand(art[:],!c.deselect)
+			draw_commit(&app.vector_space,art[:])
+		}
 		if c.deselect {
 			sel_still_valid := false
 			fallback_id := FLAT_ITEM_NONE
@@ -2155,6 +2262,7 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 			}
 		}
 		app_set_status(app, "Selected %d item(s)", vector_space_selected_count(&app.vector_space))
+		app_frame_linked_parts(app)
 	} else {
 		snap := app_get_snapshot(app)
 		if snap == nil || !app.ui.has_design_rect { return true }

@@ -7,12 +7,13 @@ import "core:mem"
 import "core:mem/virtual"
 import "core:os"
 import "core:strings"
+import "core:unicode/utf8"
 import stbtt "vendor:stb/truetype"
 
 UI_BOX_TABLE_SIZE :: 4096
 UI_MAX_QUADS :: 32768
 UI_FONT_ATLAS_W :: 512
-UI_FONT_ATLAS_H :: 512
+UI_FONT_ATLAS_H :: 1536
 UI_FONT_FIRST_CHAR :: 32
 UI_FONT_NUM_CHARS :: 96
 UI_STACK_MAX :: 64
@@ -132,6 +133,11 @@ UI_Icon :: enum u8 {
 	Diff          = 20,
 	Checkout      = 21,
 	Trash         = 22,
+	Bold          = 23,
+	Italic        = 24,
+	Align_Left    = 25,
+	Align_Center  = 26,
+	Align_Right   = 27,
 }
 
 UI_Box_Flags :: bit_set[UI_Box_Flag; u32]
@@ -169,10 +175,15 @@ UI_Font :: struct {
 	ascent:       f32,
 	line_height:  f32,
 	glyphs:       [UI_FONT_NUM_CHARS]UI_Glyph,
+	unicode_keys: [512]rune,
+	unicode_glyphs: [512]UI_Glyph,
+	unicode_count: int,
+	unicode_dirty: bool,
 }
 
 UI_Key_Event :: struct {
 	vk:        u32,
+	repeated:  bool,
 	char_rune: rune,
 	ctrl:      bool,
 	shift:     bool,
@@ -197,6 +208,7 @@ UI_Input :: struct {
 	shift:           bool,
 	alt:             bool,
 	w_held:          bool,
+	z_held, focus_lost: bool,
 	a_held:          bool,
 	e_held:          bool,
 	r_held:          bool,
@@ -296,7 +308,6 @@ View_Kind :: enum u8 {
 	Export_Log     = 5,
 	Versions       = 6,
 	Profiler       = 7,
-	Overlay        = 8,
 	BOM            = 9,
 }
 
@@ -319,8 +330,11 @@ Panel_Tab :: struct {
 
 UI_TEXT_INPUT_CAP :: 128
 
-// Unified reusable single-line text input state (cursor, selection mark, full standard navigation & editing)
+// Cursor and selection are UTF-8 byte offsets.
 UI_Text_Input :: struct {
+	multiline: bool,
+	first_line: int,
+	scroll_x: f32,
 	buf:    [UI_TEXT_INPUT_CAP]u8,
 	len:    int,
 	cursor: int, // Caret byte index in [0..len]
@@ -451,9 +465,7 @@ view_kind_title :: proc(kind: View_Kind) -> string {
 	case .Versions:
 		return "Versions"
 	case .BOM:
-		return "BOM"
-	case .Overlay:
-		return "Overlay"
+		return "Parts List"
 	case .Profiler:
 		return "Debug Profiler"
 	}
@@ -477,10 +489,8 @@ view_kind_from_name :: proc(name: string) -> (View_Kind, bool) {
 		return .Export_Log, true
 	case "versions", "version", "history", "versions_inspector":
 		return .Versions, true
-	case "bom", "components":
+	case "parts_list", "bom", "components":
 		return .BOM, true
-	case "overlay":
-		return .Overlay, true
 	case "profiler", "debug_profiler":
 		return .Profiler, true
 	}
@@ -608,6 +618,7 @@ ui_auto_pop_all :: proc(ui: ^UI_State) {
 
 ui_font_init :: proc(font: ^UI_Font, allocator: mem.Allocator, pixel_height: f32 = 15.0) {
 	font.atlas_w = UI_FONT_ATLAS_W
+	font.unicode_count = 0
 	font.atlas_h = UI_FONT_ATLAS_H
 	font.pixel_height = clamp_f32(pixel_height, 11.0, 26.0)
 	if len(font.atlas_pixels) != UI_FONT_ATLAS_W * UI_FONT_ATLAS_H {
@@ -705,7 +716,7 @@ ui_measure_text :: proc(font: ^UI_Font, text: string) -> Vec2 {
 		if idx >= 0 && idx < UI_FONT_NUM_CHARS {
 			w += font.glyphs[idx].x_advance
 		} else {
-			w += font.pixel_height * 0.5
+			w += ui_unicode_glyph(font,ch).x_advance
 		}
 	}
 	return Vec2{math.ceil(w), math.ceil(font.line_height)}
@@ -1285,11 +1296,12 @@ ui_emit_text :: proc(ui: ^UI_State, text: string, pos: Vec2, color: u32, clip: R
 
 	for ch in text {
 		idx := int(ch) - UI_FONT_FIRST_CHAR
-		if idx < 0 || idx >= UI_FONT_NUM_CHARS {
-			x += ui.font.pixel_height * 0.5
-			continue
+		g: UI_Glyph
+		if idx >= 0 && idx < UI_FONT_NUM_CHARS {
+			g = ui.font.glyphs[idx]
+		} else {
+			g = ui_unicode_glyph(&ui.font,ch)
 		}
-		g := ui.font.glyphs[idx]
 		if g.x1 > g.x0 && g.y1 > g.y0 && (g.u1 > g.u0) {
 			rx0 := math.round(x + g.x0)
 			ry0 := math.round(baseline_y + g.y0)
@@ -1669,7 +1681,9 @@ ui_text_input_clear :: proc(ti: ^UI_Text_Input) {
 }
 
 ui_text_input_set :: proc(ti: ^UI_Text_Input, text: string) {
+	ti.first_line,ti.scroll_x = 0,0
 	n := min(len(text), UI_TEXT_INPUT_CAP)
+	for n > 0 && n < len(text) && text[n] & 0xc0 == 0x80 { n -= 1 }
 	if n > 0 {
 		mem.copy(&ti.buf[0], raw_data(text), n)
 	}
@@ -1694,7 +1708,7 @@ ui_is_word_byte :: proc(c: u8) -> bool {
 }
 
 ui_is_space_byte :: proc(c: u8) -> bool {
-	return c == ' ' || c == '\t'
+	return c == ' ' || c == '\t' || c == '\n'
 }
 
 ui_text_input_word_left :: proc(ti: ^UI_Text_Input, from: int) -> int {
@@ -1753,6 +1767,12 @@ ui_text_input_delete_range :: proc(ti: ^UI_Text_Input, lo, hi: int) -> bool {
 	return true
 }
 
+ui_rune_step :: proc(ti: ^UI_Text_Input, direction: int) -> int {
+	i := clamp(ti.cursor+direction,0,ti.len)
+	for i > 0 && i < ti.len && ti.buf[i] & 0xc0 == 0x80 { i += direction }
+	return i
+}
+
 ui_text_input_insert_str :: proc(ti: ^UI_Text_Input, s: string) -> bool {
 	ui_text_input_clamp(ti)
 	changed := false
@@ -1760,21 +1780,15 @@ ui_text_input_insert_str :: proc(ti: ^UI_Text_Input, s: string) -> bool {
 		lo, hi := ui_text_input_sel_range(ti)
 		changed = ui_text_input_delete_range(ti, lo, hi)
 	}
-	for i in 0 ..< len(s) {
-		b := s[i]
-		if b < 32 || b >= 127 {
-			continue
-		}
-		if ti.len >= UI_TEXT_INPUT_CAP {
-			break
-		}
-		tail := ti.len - ti.cursor
-		if tail > 0 {
-			mem.copy(&ti.buf[ti.cursor + 1], &ti.buf[ti.cursor], tail)
-		}
-		ti.buf[ti.cursor] = b
-		ti.len += 1
-		ti.cursor += 1
+	for ch in s {
+		if (ch < 32 && !(ti.multiline && ch == '\n')) || ch == 127 { continue }
+		bytes,n := utf8.encode_rune(ch)
+		if ti.len+n > UI_TEXT_INPUT_CAP { break }
+		tail := ti.len-ti.cursor
+		if tail > 0 { mem.copy(&ti.buf[ti.cursor+n],&ti.buf[ti.cursor],tail) }
+		mem.copy(&ti.buf[ti.cursor],&bytes[0],n)
+		ti.len += n
+		ti.cursor += n
 		ti.mark = ti.cursor
 		changed = true
 	}
@@ -1784,10 +1798,9 @@ ui_text_input_insert_str :: proc(ti: ^UI_Text_Input, s: string) -> bool {
 ui_text_input_handle_key :: proc(ti: ^UI_Text_Input, ev: UI_Key_Event) -> (consumed: bool, changed: bool) {
 	ui_text_input_clamp(ti)
 
-	// 1. Printable ASCII character insert
-	if ev.char_rune >= 32 && ev.char_rune < 127 {
-		ch := [1]u8{u8(ev.char_rune)}
-		return true, ui_text_input_insert_str(ti, string(ch[:]))
+	if ev.char_rune >= 32 && ev.char_rune != 127 {
+		ch,n := utf8.encode_rune(ev.char_rune)
+		return true, ui_text_input_insert_str(ti, string(ch[:n]))
 	}
 	if ev.vk == 0 {
 		return false, false
@@ -1822,6 +1835,24 @@ ui_text_input_handle_key :: proc(ti: ^UI_Text_Input, ev: UI_Key_Event) -> (consu
 		}
 	}
 
+	if ti.multiline && !ev.ctrl && (ev.vk == VK_UP || ev.vk == VK_DOWN || ev.vk == VK_HOME || ev.vk == VK_END) {
+		start,end := ui_line_range(ti,ti.cursor)
+		if ev.vk == VK_HOME || ev.vk == VK_END {
+			ti.cursor = ev.vk == VK_HOME ? start : end
+		} else if (ev.vk == VK_UP && start > 0) || (ev.vk == VK_DOWN && end < ti.len) {
+			column := 0
+			for _ in string(ti.buf[start:ti.cursor]) { column += 1 }
+			next,stop := ui_line_range(ti,ev.vk == VK_UP ? start-1 : end+1)
+			ti.cursor = next
+			for column > 0 && ti.cursor < stop {
+				ti.cursor = ui_rune_step(ti,1)
+				column -= 1
+			}
+		}
+		if !ev.shift { ti.mark = ti.cursor }
+		return true,false
+	}
+
 	// 3. Standard caret navigation, word jumps, Shift selection, Backspace/Delete, Ctrl+Backspace/Delete
 	switch ev.vk {
 	case VK_LEFT:
@@ -1830,7 +1861,7 @@ ui_text_input_handle_key :: proc(ti: ^UI_Text_Input, ev: UI_Key_Event) -> (consu
 			ti.cursor = lo
 			ti.mark = lo
 		} else {
-			dst := ev.ctrl ? ui_text_input_word_left(ti, ti.cursor) : max(0, ti.cursor - 1)
+			dst := ev.ctrl ? ui_text_input_word_left(ti, ti.cursor) : ui_rune_step(ti,-1)
 			ti.cursor = dst
 			if !ev.shift {
 				ti.mark = dst
@@ -1844,7 +1875,7 @@ ui_text_input_handle_key :: proc(ti: ^UI_Text_Input, ev: UI_Key_Event) -> (consu
 			ti.cursor = hi
 			ti.mark = hi
 		} else {
-			dst := ev.ctrl ? ui_text_input_word_right(ti, ti.cursor) : min(ti.len, ti.cursor + 1)
+			dst := ev.ctrl ? ui_text_input_word_right(ti, ti.cursor) : ui_rune_step(ti,1)
 			ti.cursor = dst
 			if !ev.shift {
 				ti.mark = dst
@@ -1874,7 +1905,7 @@ ui_text_input_handle_key :: proc(ti: ^UI_Text_Input, ev: UI_Key_Event) -> (consu
 		if ti.cursor == 0 {
 			return true, false
 		}
-		lo := ev.ctrl ? ui_text_input_word_left(ti, ti.cursor) : (ti.cursor - 1)
+		lo := ev.ctrl ? ui_text_input_word_left(ti, ti.cursor) : ui_rune_step(ti,-1)
 		return true, ui_text_input_delete_range(ti, lo, ti.cursor)
 
 	case VK_DELETE:
@@ -1885,7 +1916,7 @@ ui_text_input_handle_key :: proc(ti: ^UI_Text_Input, ev: UI_Key_Event) -> (consu
 		if ti.cursor >= ti.len {
 			return true, false
 		}
-		hi := ev.ctrl ? ui_text_input_word_right(ti, ti.cursor) : (ti.cursor + 1)
+		hi := ev.ctrl ? ui_text_input_word_right(ti, ti.cursor) : ui_rune_step(ti,1)
 		return true, ui_text_input_delete_range(ti, ti.cursor, hi)
 	}
 
@@ -1901,15 +1932,77 @@ ui_text_input_handle_key :: proc(ti: ^UI_Text_Input, ev: UI_Key_Event) -> (consu
 	return false, false
 }
 
+ui_line_range :: proc(ti: ^UI_Text_Input, at: int) -> (start,end: int) {
+	start,end = at,at
+	for start > 0 && ti.buf[start-1] != '\n' { start -= 1 }
+	for end < ti.len && ti.buf[end] != '\n' { end += 1 }
+	return
+}
+
+// Single text buffer, with per-line hit testing and selection rectangles.
+ui_multiline_box :: proc(ui: ^UI_State, box: ^UI_Box, ti: ^UI_Text_Input, sig: UI_Signal, focused: bool, alignment: f32) {
+	txt := ui_text_input_str(ti)
+	step := math.ceil(ui.font.line_height)+2
+	width := max(16,rect_width(box.rect)-16)
+	lines: [UI_TEXT_INPUT_CAP+1]int
+	count,caret := 1,0
+	for ch,i in txt {
+		if ch != '\n' { continue }
+		lines[count] = i+1
+		if i < ti.cursor { caret = count }
+		count += 1
+	}
+	if focused && (sig.pressed || sig.dragging || sig.double_clicked) {
+		local := ui.input.mouse_pos - Vec2{box.rect.x0+8,box.rect.y0+6}
+		line := clamp(ti.first_line+int(math.floor(local.y/step)),0,count-1)
+		start,end := ui_line_range(ti,lines[line])
+		offset := math.round(max(0,width-ui_measure_text(&ui.font,txt[start:end]).x)*alignment)
+		ti.cursor = start+ui_text_hit_index(&ui.font,txt[start:end],local.x+ti.scroll_x-offset)
+		if sig.pressed && !ui.input.shift { ti.mark = ti.cursor }
+		if sig.double_clicked { ti.mark,ti.cursor = start,end }
+		caret = line
+	}
+	if focused {
+		ti.first_line = clamp(ti.first_line,max(0,caret-2),caret)
+		x := ui_measure_text(&ui.font,txt[lines[caret]:ti.cursor]).x
+		ti.scroll_x = clamp_f32(ti.scroll_x,max(0,x-width+2),x)
+	}
+	lo,hi := ui_text_input_sel_range(ti)
+	ui_push_parent(ui,box)
+	for i in ti.first_line..<min(count,ti.first_line+3) {
+		start,end := ui_line_range(ti,lines[i])
+		y := 6+f32(i-ti.first_line)*step
+		x := 8-ti.scroll_x+math.round(max(0,width-ui_measure_text(&ui.font,txt[start:end]).x)*alignment)
+		if focused && lo != hi && lo <= end && hi > start {
+			a := ui_measure_text(&ui.font,txt[start:max(start,lo)]).x
+			b := ui_measure_text(&ui.font,txt[start:min(end,hi)]).x
+			sel := ui_make_box(ui,"",{.Floating_X,.Floating_Y,.Draw_Background})
+			sel.fixed_pos = {x+a,y}
+			sel.pref_size = {ui_px(max(2,b-a),1),ui_px(step,1)}
+			sel.bg_color = pack_rgba8(255,255,255,58)
+		}
+		line := ui_make_box(ui,"",{.Floating_X,.Floating_Y,.Draw_Text})
+		line.fixed_pos = {x,y}
+		line.pref_size = {ui_text_dim(0,1),ui_px(step,1)}
+		line.label = strings.clone(txt[start:end],arena_allocator(&ui.frame_arena))
+		if focused && i == caret {
+			cursor := ui_make_box(ui,"",{.Floating_X,.Floating_Y,.Draw_Background})
+			cursor.fixed_pos = {x+ui_measure_text(&ui.font,txt[start:ti.cursor]).x,y}
+			cursor.pref_size = {ui_px(1,1),ui_px(step,1)}
+			cursor.bg_color = ui_theme_color(ui,.Border_Focused)
+		}
+	}
+	ui_pop_parent(ui)
+}
+
 ui_text_hit_index :: proc(font: ^UI_Font, text: string, rel_x: f32) -> int {
 	if rel_x <= 0 || len(text) == 0 {
 		return 0
 	}
 	x: f32 = 0
-	for i in 0 ..< len(text) {
-		ch := rune(text[i])
+	for ch,i in text {
 		idx := int(ch) - UI_FONT_FIRST_CHAR
-		adv := (idx >= 0 && idx < UI_FONT_NUM_CHARS) ? font.glyphs[idx].x_advance : (font.pixel_height * 0.5)
+		adv := (idx >= 0 && idx < UI_FONT_NUM_CHARS) ? font.glyphs[idx].x_advance : ui_unicode_glyph(font,ch).x_advance
 		if rel_x < x + adv * 0.5 {
 			return i
 		}

@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:mem"
 import "core:sys/windows"
 import "core:time"
+import "core:testing"
 
 WM_APP_WAKE :: windows.WM_APP + 1
 MODAL_RESIZE_TIMER_ID :: windows.UINT_PTR(1)
@@ -26,10 +27,12 @@ Win32_Platform :: struct {
 	height:          u32,
 	running:         bool,
 	needs_redraw:    bool,
+	high_surrogate:  rune,
 	in_size_move:    bool,
 
 	mouse_pos:       Vec2,
 	prev_mouse:      Vec2,
+	wrap_capture:    bool,
 	mouse_wheel:     f32,
 	mouse_left:      bool,
 	mouse_left_dn:   bool,
@@ -44,6 +47,7 @@ Win32_Platform :: struct {
 
 	keys:            [UI_MAX_KEY_EVENTS]UI_Key_Event,
 	key_count:       int,
+	focus_lost:      bool,
 
 	cur_arrow:       windows.HCURSOR,
 	cur_size_we:     windows.HCURSOR,
@@ -70,10 +74,10 @@ platform_dialog_file :: proc(ctx: rawptr, is_save: bool, default_path: string, a
 	caption := is_save ? "Save Ply-Pilot Project" : "Open Ply-Pilot Project"
 	if ext == "svg" {
 		filter = "SVG (*.svg)\x00*.svg\x00\x00"
-		caption = "Export SVG"
+		caption = is_save ? "Export SVG" : "Import SVG artwork"
 	} else if ext == "dxf" {
 		filter = "DXF (*.dxf)\x00*.dxf\x00\x00"
-		caption = "Export DXF"
+		caption = is_save ? "Export DXF" : "Import DXF artwork"
 	}
 	wfilter := windows.utf8_to_utf16(filter, context.temp_allocator)
 	file_buf: [512]u16
@@ -406,6 +410,11 @@ win32_wndproc :: proc "system" (
 		win.needs_redraw = true
 		return 0
 
+	case windows.WM_KILLFOCUS:
+		win.focus_lost = true
+		win.needs_redraw = true
+		return 0
+
 	case windows.WM_KEYDOWN, windows.WM_SYSKEYDOWN:
 		vk := u32(wparam)
 		ctrl, shift, alt := win32_modifiers()
@@ -415,9 +424,10 @@ win32_wndproc :: proc "system" (
 		}
 		is_repeat := (uintptr(lparam) & (1 << 30)) != 0
 		is_modifier := vk == windows.VK_SHIFT || vk == windows.VK_CONTROL || vk == windows.VK_MENU
-		if !(is_repeat && is_modifier) {
+		if !(is_repeat && (is_modifier || vk == 'F' || (vk == 'Z' && !ctrl))) {
 			win32_push_key(win, UI_Key_Event{
 				vk    = vk,
+				repeated = is_repeat,
 				ctrl  = ctrl,
 				shift = shift,
 				alt   = alt,
@@ -428,6 +438,7 @@ win32_wndproc :: proc "system" (
 
 	case windows.WM_KEYUP, windows.WM_SYSKEYUP:
 		vk := u32(wparam)
+		if vk == 'Z' { win.needs_redraw = true }
 		if vk == windows.VK_CONTROL || vk == windows.VK_SHIFT || vk == windows.VK_MENU || vk == 'W' || vk == 'A' || vk == 'E' || vk == 'R' || vk == 'G' || vk == 'S' {
 			win.needs_redraw = true
 		}
@@ -439,9 +450,19 @@ win32_wndproc :: proc "system" (
 
 	case windows.WM_CHAR:
 		ch := rune(wparam)
-		if ch >= 32 && ch < 127 {
+		if ch >= 0xd800 && ch <= 0xdbff {
+			win.high_surrogate = ch
+			return 0
+		}
+		high := win.high_surrogate
+		win.high_surrogate = 0
+		if ch >= 0xdc00 && ch <= 0xdfff {
+			if high == 0 { return 0 }
+			ch = 0x10000 + ((high-0xd800) << 10) + ch-0xdc00
+		}
+		if ch >= 32 && ch != 127 {
 			ctrl, shift, alt := win32_modifiers()
-			if !ctrl && !alt {
+			if ch >= 128 || (!ctrl && !alt) {
 				win32_push_key(win, UI_Key_Event{
 					char_rune = ch,
 					ctrl      = ctrl,
@@ -464,6 +485,46 @@ win32_wndproc :: proc "system" (
 	return windows.DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+arrange_wrap_axis :: proc(p, lo, hi: f32) -> f32 {
+	if hi - lo < 6 { return p }
+	if p <= lo { return hi - 3 }
+	if p >= hi - 1 { return lo + 2 }
+	return p
+}
+
+@(test)
+test_arrange_wrap :: proc(t: ^testing.T) {
+	for p in ([4]f32{90, 100, 499, 510}) {
+		q := arrange_wrap_axis(p, 100, 500)
+		testing.expect(t, q == (p <= 100 ? f32(497) : f32(102)))
+		testing.expect(t, arrange_wrap_axis(q, 100, 500) == q)
+	}
+	testing.expect(t, arrange_wrap_axis(250, 100, 500) == 250)
+	testing.expect(t, arrange_wrap_axis(100, 100, 102) == 100)
+}
+
+win32_arrange_move :: proc(win: ^Win32_Platform) -> bool {
+	app := win.app
+	return app.vec_transform_active && app.vec_transform_mode == .Move &&
+	       !app.vec_transform_ephemeral && !app.draw.dragging && app.vec_snap.stage == .Off &&
+	       app.ui.has_vector_rect && !win.in_size_move && !win.focus_lost &&
+	       windows.GetFocus() == win.hwnd
+}
+
+win32_wrap_arrange :: proc(win: ^Win32_Platform) {
+	app := win.app
+	r := app.ui.vector_rect
+	p := win.mouse_pos
+	q := Vec2{arrange_wrap_axis(p.x, r.x0, r.x1), arrange_wrap_axis(p.y, r.y0, r.y1)}
+	if p == q { return }
+	pt := windows.POINT{x = i32(q.x), y = i32(q.y)}
+	if !windows.ClientToScreen(win.hwnd, &pt) || !windows.SetCursorPos(pt.x, pt.y) { return }
+	// Rebase both absolute and relative motion so the warp contributes no movement.
+	app.vec_transform_start_mm += vector_screen_to_mm(&app.vector_space, r, q) - vector_screen_to_mm(&app.vector_space, r, p)
+	win.prev_mouse += q - p
+	win.mouse_pos = q
+}
+
 win32_pump_frame :: proc(win: ^Win32_Platform) {
 	now := time.tick_now()
 	dt := f32(time.duration_seconds(time.tick_diff(win.last_tick, now)))
@@ -471,6 +532,9 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 	dt = clamp_f32(dt, 0.0005, 0.05)
 
 	ctrl, shift, alt := win32_modifiers()
+	if win32_arrange_move(win) && !alt && !win.mouse_middle && win.mouse_pos != win.prev_mouse {
+		win32_wrap_arrange(win)
+	}
 	input := UI_Input{
 		mouse_pos       = win.mouse_pos,
 		mouse_delta     = win.mouse_pos - win.prev_mouse,
@@ -489,6 +553,8 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 		shift           = shift,
 		alt             = alt,
 		w_held          = (u16(windows.GetKeyState('W')) & 0x8000) != 0,
+		z_held          = (u16(windows.GetKeyState('Z')) & 0x8000) != 0,
+		focus_lost      = win.focus_lost,
 		a_held          = (u16(windows.GetKeyState('A')) & 0x8000) != 0,
 		e_held          = (u16(windows.GetKeyState('E')) & 0x8000) != 0,
 		g_held          = (u16(windows.GetKeyState('G')) & 0x8000) != 0,
@@ -511,9 +577,23 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 	win.mouse_middle_dn = false
 	win.mouse_middle_up = false
 	win.key_count = 0
+	win.focus_lost = false
 	win.needs_redraw = false
 
 	app_gui_frame(win.app, input)
+
+	// Capture fast crossings even when the panel touches the window border.
+	if win32_arrange_move(win) {
+		if windows.GetCapture() == nil {
+			windows.SetCapture(win.hwnd)
+			win.wrap_capture = windows.GetCapture() == win.hwnd
+		}
+	} else if win.wrap_capture {
+		if !win.mouse_left && !win.mouse_right && !win.mouse_middle && windows.GetCapture() == win.hwnd {
+			windows.ReleaseCapture()
+		}
+		win.wrap_capture = false
+	}
 
 	// Handle custom titlebar window control actions
 	switch win.app.ui.window_action {

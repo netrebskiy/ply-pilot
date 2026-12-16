@@ -205,6 +205,474 @@ test_panel_tree_and_box_select_and_hide_arranged :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_arrange_offsets :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track,context.allocator)
+	defer {
+		testing.expect_value(t,len(track.allocation_map),0)
+		testing.expect_value(t,len(track.bad_free_array),0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	// Shuffled, reversed square. Both sides must stay closed and preserve direction.
+	square := [4]Draw_Curve{
+		{a={0,0},b={40,0}}, {a={0,40},b={40,40}},
+		{a={0,0},b={0,40}}, {a={40,40},b={40,0}},
+	}
+	for d in ([2]f64{-5,5}) {
+		path := draw_parallel(square[:],0,d)
+		testing.expect_value(t,len(path),4)
+		if len(path) == 4 {
+			testing.expect_value(t,path[0].a,Vec2_f64{d,d})
+			testing.expect_value(t,path[1].b,Vec2_f64{40-d,40-d})
+			links,ok := draw_links(path)
+			testing.expect(t,ok)
+			for end in links { testing.expect(t,end >= 0) }
+		}
+	}
+	testing.expect_value(t,len(draw_parallel(square[:],0,21)),0)
+	bow := [2]Draw_Curve{{a={0,0},b={10,10}},{a={0,10},b={10,0}}}
+	testing.expect(t,draw_offset_crosses(bow[:]))
+	branch := [3]Draw_Curve{{a={0,0},b={1,0}},{a={1,0},b={2,0}},{a={1,0},b={1,1}}}
+	draw_connected(branch[:],0,false,false)
+	for c in branch { testing.expect(t,c.selected) }
+	testing.expect_value(t,len(draw_parallel(branch[:],0,1)),0)
+	rim := [1]Draw_Curve{{kind=.Circle,a={10,0},b={10,0},v={2*math.PI,0}}}
+	testing.expect_value(t,len(draw_parallel(rim[:],0,10)),0)
+	cap := [2]Draw_Curve{{kind=.Arc,a={10,0},b={-10,0},v={math.PI,0}},{a={-10,0},b={10,0}}}
+	for d in ([2]f64{-2,2}) {
+		joined := draw_parallel(cap[:],0,d)
+		testing.expect_value(t,len(joined),d > 0 ? 2 : 4)
+		links,ok := draw_links(joined)
+		testing.expect(t,ok)
+		for end in links { testing.expect(t,end >= 0) }
+	}
+	curve := [1]Draw_Curve{{kind=.Cubic,a={0,0},u={0,60},v={70,60},b={70,0}}}
+	for d in ([4]f64{-5,-30,-32,90}) {
+		offset := draw_parallel(curve[:],0,d)
+		testing.expect(t,len(offset)>0,"Bézier offset survives the curvature threshold")
+		for id in path_ids(offset) { testing.expect(t,id == 0,fmt.tprintf("disconnected offset %.1f",d)) }
+		for seg in offset {
+			testing.expect(t,draw_valid(seg))
+			pt := draw_eval(seg,0.5)
+			nearest := draw_eval(curve[0],draw_near(curve[0],pt))
+			testing.expect(t,math.abs(draw_len(pt-nearest)-math.abs(d)) <= 0.025)
+		}
+	}
+	// Inside joins can consume multiple fitted cubic spans, or an entire short bevel.
+	arch := [2]Draw_Curve{curve[0],{a={70,0},b={0,0}}}
+	bevel := [5]Draw_Curve{{a={0,0},b={99,0}},{a={99,0},b={100,1}},{a={100,1},b={100,50}},{a={100,50},b={0,50}},{a={0,50},b={0,0}}}
+	sharp := [3]Draw_Curve{{a={0,0},b={100,0}},{a={100,0},b={0,20}},{a={0,20},b={0,0}}}
+	for shape,i in ([3][]Draw_Curve{arch[:],bevel[:],sharp[:]}) {
+		for d in ([4]f64{-7,-2,2,7}) {
+			result := draw_parallel(shape,0,d)
+			testing.expect(t,len(result)>0,fmt.tprintf("offset shape %d at %.1f",i,d))
+			ids := path_ids(result)
+			for c,j in result {
+				testing.expect(t,ids[j] == 0 && draw_len(c.a-c.b) >= OFFSET_JOIN_TOL)
+				if c.kind == .Arc { testing.expect(t,draw_len(draw_eval(c,1)-c.b) < OFFSET_JOIN_TOL) }
+			}
+		}
+	}
+	fillet := bevel
+	fillet[1] = {kind=.Arc,a={99,0},b={100,1},u={99,1},v={math.PI/2,0}}
+	for d in ([3]f64{0.9999999,1,5}) {
+		inset := draw_parallel(fillet[:],0,d)
+		testing.expect_value(t,len(inset),4)
+		for c in inset { testing.expect_value(t,c.kind,Draw_Kind.Line) }
+	}
+	// Exercise changing distances as well as idle preview frames on the same curve chain.
+	vs := Vector_Space_State{allocator=context.allocator,items=make([dynamic]Flat_Item,context.allocator)}
+	defer vector_space_destroy(&vs)
+	for i in 0 ..< 64 {
+		x := f64(i)*25
+		c := Draw_Curve{kind=.Cubic,a={x,0},b={x+25,0},u={x+8,8},v={x+17,-8},selected=true}
+		append(&vs.items,draw_item(c,u32(i+1)))
+	}
+	for cached in ([2]bool{false,true}) {
+		start := timer_start()
+		for i in 0 ..< 12 {
+			y := cached ? f64(2.1) : 1+f64(i)*0.1
+			result := draw_transform(&vs,{tool=.Offset},{12.5,y},1,true)
+			testing.expect(t,len(result) >= 64)
+		}
+		fmt.printf("64 cubic offset, cached=%v, %.3f ms per preview\n",cached,timer_elapsed_ms(start)/12)
+	}
+	fit := draw_parallel(curve[:],0,5)
+	testing.expect(t,len(fit) > 1)
+	for seg,i in fit {
+		if i > 0 { testing.expect(t,draw_len(fit[i-1].b-seg.a) < 1e-7) }
+		for j in 0 ..= 10 {
+			pt := draw_eval(seg,f64(j)/10)
+			t0 := draw_near(curve[0],pt)
+			testing.expect(t,math.abs(draw_len(pt-draw_eval(curve[0],t0))-5) < NURBS_CHORD_TOL_MM)
+		}
+	}
+}
+
+@(test)
+test_path_operations_and_import :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track,context.allocator)
+	defer {
+		testing.expect_value(t,len(track.allocation_map),0)
+		testing.expect_value(t,len(track.bad_free_array),0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	a,_ := draw_construct({count=1,tool=.Rectangle,p={0,0},mode=1},{10,10},{})
+	b,_ := draw_construct({count=1,tool=.Rectangle,p={5,5},mode=1},{15,15},{})
+	src := make([dynamic]Draw_Curve,context.temp_allocator)
+	append(&src,..a[:])
+	append(&src,..b[:])
+	for op in ([6]Path_Op{.Union,.Intersect,.Subtract,.Reverse_Subtract,.Exclude,.Divide}) {
+		result,ok := path_result(src[:],op,100)
+		testing.expect(t,ok)
+		area := f64(0)
+		for c in result { area += draw_cross(c.a,c.b)*0.5 }
+		expected := f64(75)
+		if op == .Intersect { expected = 25 }
+		if op == .Union || op == .Divide { expected = 175 }
+		if op == .Exclude { expected = 150 }
+		testing.expect_value(t,area,expected)
+	}
+	third,_ := draw_construct({count=1,tool=.Rectangle,p={7,-2},mode=1},{12,12},{})
+	triple := make([dynamic]Draw_Curve,context.temp_allocator)
+	append(&triple,..src[:])
+	append(&triple,..third[:])
+	regions,valid := path_result(triple[:],.Divide,100)
+	areas := make(map[u32]f64,context.temp_allocator)
+	for c in regions { areas[c.compound] += draw_cross(c.a,c.b)*0.5 }
+	total := f64(0)
+	for _,area in areas { total += area }
+	testing.expect(t,valid && len(areas) == 7)
+	testing.expect_value(t,total,195)
+	joined,ok_join := path_result(src[:],.Combine,100)
+	testing.expect(t,ok_join && path_ids(joined)[7] == 0)
+	apart,ok_break := path_result(joined,.Break_Apart,200)
+	testing.expect(t,ok_break && path_ids(apart)[7] == 7)
+	open := [2]Draw_Curve{{a={0,0},b={5,0}},{a={8,0},b={8,10}}}
+	bridged,ok_bridge := path_result(open[:],.Join,300)
+	testing.expect(t,ok_bridge && len(bridged) == 3 && draw_len(bridged[2].a-bridged[2].b) == 3)
+	closed,ok_close := path_result(bridged,.Close,301)
+	testing.expect(t,ok_close && len(closed) == 4)
+	cross := [2]Draw_Curve{{a={0,0},b={10,0}},{a={5,-10},b={5,10}}}
+	cut,ok_cut := path_result(cross[:],.Cut,400)
+	testing.expect(t,ok_cut && len(cut) == 2 && cut[0].b.x == 5 && path_ids(cut)[1] == 1)
+	circles := [2]Draw_Curve{{kind=.Circle,a={10,0},b={10,0},v={2*math.PI,0}},
+	                         {kind=.Circle,a={20,0},b={20,0},u={10,0},v={2*math.PI,0}}}
+	lens,ok_lens := path_result(circles[:],.Intersect,500)
+	testing.expect(t,ok_lens && path_inside(lens,{5,1}) && !path_inside(lens,{-5,1}))
+	for c in lens { testing.expect_value(t,c.kind,Draw_Kind.Arc) }
+	shapes := make([dynamic]Draw_Curve,context.temp_allocator)
+	rounded := `<svg width="50mm" height="20mm" viewBox="0 0 50 20"><rect width="50" height="20" rx="3" style="stroke: #9333ea"/><circle r="2" style="display:none"/></svg>`
+	testing.expect(t,svg_read(transmute([]u8)rounded,.Cut,&shapes))
+	testing.expect_value(t,len(shapes),8)
+	for c,i in shapes {
+		testing.expect_value(t,c.layer,Proj_Layer.Engrave)
+		testing.expect(t,draw_len(c.b-shapes[(i+1)%len(shapes)].a) < 1e-7)
+	}
+	clear(&shapes)
+	ellipse := "0\nSECTION\n2\nENTITIES\n0\nELLIPSE\n10\n0\n20\n0\n11\n10\n21\n0\n40\n0.5\n41\n0\n42\n6.283185307179586\n0\nENDSEC\n0\nEOF"
+	testing.expect(t,dxf_read(ellipse,.Score,&shapes))
+	testing.expect_value(t,len(shapes),8)
+	if len(shapes) == 8 {
+		testing.expect(t,draw_len(shapes[0].a-Vec2_f64{10,5}) < 1e-7)
+		testing.expect(t,draw_len(shapes[2].a) < 1e-7)
+	}
+	// Exercise the UI's nonblocking load and ownership transfer.
+	app: App_State
+	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	defer app_destroy(&app)
+	testing.expect(t,app_dispatch_async_load(&app,.Artwork,"tests/golden/artwork.svg"))
+	worker_pool_wait_idle(&app.pool)
+	app_consume_async_load(&app)
+	testing.expect_value(t,vector_space_count_kind(&app.vector_space,.Artwork),8)
+	testing.expect(t,app_dispatch_async_load(&app,.Artwork,"tests/golden/artwork.dxf"))
+	worker_pool_wait_idle(&app.pool)
+	app_consume_async_load(&app)
+	art := draw_collect(&app.vector_space)
+	testing.expect_value(t,len(art),13)
+	if len(art) == 13 {
+		testing.expect_value(t,art[6].layer,Proj_Layer.Engrave)
+		testing.expect_value(t,art[10].kind,Draw_Kind.Arc)
+		testing.expect_value(t,art[10].v.x,-math.PI)
+	}
+	path_insert(&app.vector_space,src[:],false)
+	operands := draw_collect(&app.vector_space)
+	testing.expect(t,app_dispatch_async_load(&app,.Artwork,"Combine paths",nil,operands[13:],.Intersect))
+	worker_pool_wait_idle(&app.pool)
+	app_consume_async_load(&app)
+	testing.expect_value(t,vector_space_count_kind(&app.vector_space,.Artwork),17)
+}
+
+@(test)
+test_arrange_artwork_input :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track,context.allocator)
+	defer {
+		testing.expect_value(t,len(track.allocation_map),0)
+		testing.expect_value(t,len(track.bad_free_array),0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	app: App_State
+	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	defer app_destroy(&app)
+	frame :: proc(a: ^App_State,pos: Vec2,input := UI_Input{},key := u32(0)) {
+		ev := input
+		ev.mouse_pos,ev.viewport_w,ev.viewport_h,ev.dt = pos,1400,800,0.016
+		if key != 0 { ev.key_count = 1; ev.keys[0].vk,ev.keys[0].shift = key,input.shift }
+		app_gui_frame(a,ev)
+	}
+	frame(&app,{})
+	frame(&app,{})
+	vs,vr := &app.vector_space,app.ui.vector_rect
+	p := Vec2{(vr.x0+vr.x1)*0.5,(vr.y0+vr.y1)*0.5}
+	frame(&app,p,{},'Q')
+	frame(&app,p,{},'W')
+	testing.expect_value(t,app.draw.tool,Draw_Tool.Line)
+	for d in ([3]Vec2{{-60,0},{0,0},{0,60}}) {
+		frame(&app,p+d,{mouse_left_dn=true,mouse_left=true,ctrl=true})
+		frame(&app,p+d,{mouse_left_up=true,ctrl=true})
+	}
+	frame(&app,p,{},VK_ESCAPE)
+	frame(&app,p,{},VK_ESCAPE)
+	testing.expect_value(t,app.draw.tool,Draw_Tool.Nodes)
+	frame(&app,p,{},VK_TAB)
+	testing.expect_value(t,app.draw.tool,Draw_Tool.Off)
+	before := draw_collect(vs)
+	testing.expect_value(t,len(before),2)
+	if len(before) != 2 { return }
+	frame(&app,p-Vec2{30,0},{mouse_left_dn=true})
+	frame(&app,p-Vec2{30,0},{mouse_left_up=true})
+	testing.expect_value(t,vector_space_selected_count(vs),2)
+	drag :: proc(a: ^App_State,start,delta: Vec2) {
+		frame(a,start,{mouse_left_dn=true,mouse_left=true})
+		frame(a,start+delta,{mouse_left=true})
+		frame(a,start+delta,{mouse_left_up=true})
+	}
+	drag(&app,p-Vec2{30,0},{20,0})
+	testing.expect_value(t,draw_collect(vs)[1].a,before[1].a)
+	frame(&app,p-Vec2{30,0},{mouse_left_dn=true})
+	frame(&app,p-Vec2{30,0},{mouse_left_up=true})
+	frame(&app,p,{},'G')
+	frame(&app,p,{},'X')
+	testing.expect_value(t,app.vec_axis_lock,Vec_Axis_Lock.X)
+	frame(&app,p+Vec2{20,0},{mouse_left_dn=true})
+	after := draw_collect(vs)
+	testing.expect(t,math.abs(after[1].a.x-before[1].a.x-20/f64(vs.zoom)) < 1e-4)
+	frame(&app,p,{},VK_TAB)
+	testing.expect_value(t,app.draw.tool,Draw_Tool.Nodes)
+	drag(&app,p+Vec2{20,0},{0,-20})
+	edit := draw_collect(vs)
+	testing.expect(t,math.abs(edit[0].b.y-after[0].b.y+20/f64(vs.zoom)) < 1e-4)
+	testing.expect_value(t,edit[1].a,edit[0].b)
+	drag(&app,p-Vec2{70,40},{110,125})
+	count,_,_ := draw_node_bounds(vs)
+	testing.expect_value(t,count,4)
+	for key in ([3]u32{'G','S','R'}) {
+		frame(&app,p+Vec2{75,0},{},key)
+		testing.expect(t,app.vec_transform_active)
+		frame(&app,p+Vec2{0,100})
+		testing.expect_value(t,app.draw.preview.action,Draw_Action.Transform)
+		frame(&app,p,{},VK_ESCAPE)
+		testing.expect_value(t,draw_collect(vs)[0].a,edit[0].a)
+	}
+	// Edit rotation is continuous until Shift is pressed.
+	_,node_box,_ := draw_node_bounds(vs)
+	center := (node_box.min+node_box.max)*0.5
+	start := vector_mm_to_screen(vs,vr,center+Vec2_f64{60,0})
+	app_begin_vector_transform(&app,start,false,.Rotate)
+	target := center+rotate_vec2_cw_deg({60,0},23)
+	app_update_vector_transform(&app,p,false,false,target,true)
+	testing.expect(t,math.abs(app.draw.preview.angle-23)<1e-3)
+	app_update_vector_transform(&app,p,true,false,target,true)
+	testing.expect_value(t,app.draw.preview.angle,f64(30))
+	app_cancel_vector_transform(&app)
+	frame(&app,p,{a_held=true},'A')
+	frame(&app,p+Vec2{35,0},{a_held=true})
+	testing.expect_value(t,app.draw.preview.align,Align_Mode.Right)
+	frame(&app,p,{},VK_ESCAPE)
+	frame(&app,p,{},VK_TAB)
+	testing.expect_value(t,app.draw.tool,Draw_Tool.Off)
+
+	// Move a selected endpoint near an independent snap target. Ctrl bypasses the snap.
+	anchor := edit[1].b
+	snap := anchor+Vec2_f64{35,12}/f64(vs.zoom)
+	other := [1]Draw_Curve{{a=snap,b=snap+{40,0}}}
+	path_insert(vs,other[:],false)
+	frame(&app,p,{},VK_TAB)
+	from,to := vector_mm_to_screen(vs,vr,anchor),vector_mm_to_screen(vs,vr,snap)
+	frame(&app,from,{mouse_left_dn=true,mouse_left=true})
+	frame(&app,to+{2,1},{mouse_left=true})
+	testing.expect(t,app.draw.snapped && draw_len(app.draw.snap_point-snap) < 1e-6)
+	frame(&app,to+{2,1},{mouse_left=true,ctrl=true})
+	testing.expect(t,!app.draw.snapped)
+	frame(&app,to+{2,1},{mouse_left_up=true})
+	testing.expect(t,draw_len(draw_collect(vs)[1].b-snap) < 1e-6)
+	frame(&app,p,{},VK_TAB)
+
+	// Exercise the same prefix and Shift events as the native keyboard.
+	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
+	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
+	part := -1
+	for it,i in vs.items { if it.kind == .Part { part = i; break } }
+	testing.expect(t,part >= 0)
+	if part < 0 { return }
+	id := vs.items[part].id
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=id}))
+	n := vector_space_count_kind(vs,.Artwork)
+	frame(&app,p,{},'Q')
+	frame(&app,p,{shift=true},0x10)
+	frame(&app,p,{shift=true},'C')
+	testing.expect_value(t,app.draw.tool,Draw_Tool.Contours)
+	pos,_ := flat_item_world_pose(vs,&vs.items[part])
+	vs.pan_mm,vs.zoom = -pos,2
+	fill := vector_mm_to_screen(vs,vr,pos+{20,20})
+	frame(&app,fill,{mouse_left_dn=true,mouse_left=true})
+	frame(&app,fill,{mouse_left_up=true})
+	testing.expect_value(t,app.draw.tool,Draw_Tool.Nodes)
+	testing.expect(t,vector_space_count_kind(vs,.Artwork)>n && !vs.items[part].selected)
+	frame(&app,p,{},VK_TAB)
+	frame(&app,p,{},'X')
+	testing.expect_value(t,vector_space_count_kind(vs,.Artwork),n)
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=id}))
+	testing.expect(t,app_execute_command(&app,Cmd_Duplicate_Selected_Flats{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Translate_Selected_Flats{delta_mm={0,110}}))
+	line := [1]Draw_Curve{{a=pos+{-10,45},b=pos+{150,45},layer=.Score}}
+	path_insert(vs,line[:],false)
+	vector_space_clear_selection(vs)
+	vs.pan_mm,vs.zoom = -pos,2
+	// With nothing selected, both the overhang and the hole still pick the original.
+	for x in ([2]f64{-5,70}) {
+		idx,target := draw_pick(vs,pos+{x,45})
+		testing.expect(t,idx == vector_space_count_kind(vs,.Artwork)-1 && target == -1)
+	}
+	originals := 0
+	for piece in path_display(vs) {
+		if piece.source != len(vs.items)-1 || piece.target >= 0 { continue }
+		testing.expect(t,piece.curve.a == line[0].a && piece.curve.b == line[0].b)
+		originals += 1
+	}
+	testing.expect_value(t,originals,1)
+	replica := vector_mm_to_screen(vs,vr,pos+{20,155})
+	frame(&app,replica,{mouse_left_dn=true})
+	frame(&app,replica,{mouse_left_up=true})
+	testing.expect(t,!draw_selected(vs))
+	frame(&app,replica,{mouse_left_dbl=true})
+	testing.expect(t,draw_selected(vs))
+	testing.expect(t,draw_len(vector_screen_to_mm(vs,vr,p)-(pos+{70,45}))<0.01)
+	// Live transform must update the clipped geometry before committing it.
+	pieces := path_project(vs,{action=.Transform,whole=true,scale=1,drag={0,5}})
+	hits := 0
+	for piece in pieces {
+		if piece.source == len(vs.items)-1 && piece.target != piece.origin {
+			testing.expect(t,math.abs(piece.curve.a.y-pos.y-160)<1e-6)
+			hits += 1
+		}
+	}
+	testing.expect_value(t,hits,2)
+	for it,i in vs.items {
+		if it.kind != .Part || i == part { continue }
+		testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=it.id}))
+		app_begin_vector_transform(&app,p)
+		app_update_vector_transform(&app,p,false,false,app.vec_transform_start_mm+{10,10},true)
+		for piece in path_project(vs) {
+			if piece.target == i && piece.source == len(vs.items)-1 {
+				testing.expect(t,math.abs(piece.curve.a.y-pos.y-165)<1e-6)
+			}
+		}
+		app_cancel_vector_transform(&app)
+		app_begin_vector_transform(&app,p,false,.Rotate)
+		app_apply_vector_rotation_delta(&app,90)
+		rotated := 0
+		for piece in path_project(vs) {
+			if piece.target == i && piece.source == len(vs.items)-1 {
+				testing.expect(t,math.abs(piece.curve.a.x-piece.curve.b.x)<1e-6)
+				rotated += 1
+			}
+		}
+		testing.expect_value(t,rotated,2)
+		app_cancel_vector_transform(&app)
+		break
+	}
+	frame(&app,p,{},VK_TAB)
+	frame(&app,p,{})
+	testing.expect_value(t,vs.hovered_item,FLAT_ITEM_NONE)
+
+	// Three independent circles on the same layer must share a parity pass.
+	// Exercise the free layer, the original placement and its projected copy.
+	vs.pan_mm,vs.zoom = -pos+{50,0},2
+	rings := make([dynamic]Draw_Curve,context.temp_allocator)
+	for origin in ([2]Vec2_f64{pos+{-25,20},pos+{25,20}}) {
+		for radius in ([3]f64{12,7,3}) {
+			circle,_ := draw_construct({count=1,tool=.Circle,mode=1,p=origin,layer=.Engrave},origin+{radius,0},{})
+			append(&rings,circle[0])
+		}
+		append(&rings,Draw_Curve{a=origin,b=origin+{8,0},layer=.Engrave})
+	}
+	path_insert(vs,rings[:],false)
+	ui_begin_frame(&app.ui,UI_Input{viewport_w=1400,viewport_h=800})
+	draw_fills(&app,vr,path_project(vs))
+	free,masked := 0,0
+	for q in app.ui.draw_list.quads[:app.ui.draw_list.count] {
+		if q.flags_border != 128 || q.color != pack_rgba8(176,101,246,98) { continue }
+		if q.uv_rect.w > 0 {
+			testing.expect_value(t,int(q.uv_rect.y-q.uv_rect.x),3)
+			masked += 1
+		} else {
+			testing.expect_value(t,int(q.uv_rect.y-q.uv_rect.x),6)
+			free += 1
+		}
+	}
+	testing.expect_value(t,free,1)
+	testing.expect_value(t,masked,1)
+}
+
+@(test)
+test_delete_edit_points :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track,context.allocator)
+	defer {
+		testing.expect_value(t,len(track.allocation_map),0)
+		testing.expect_value(t,len(track.bad_free_array),0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	app: App_State
+	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	defer app_destroy(&app)
+	vs := &app.vector_space
+	// Two adjacent interior anchors, stored out of order with one reversed edge.
+	curves := [3]Draw_Curve{
+		{a={20,0},b={10,5}},
+		{kind=.Cubic,a={0,0},u={3,4},v={8,4},b={10,5}},
+		{kind=.Cubic,a={20,0},u={22,1},v={27,4},b={30,0}},
+	}
+	path_insert(vs,curves[:],false)
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Box,p={9,-1},drag={21,6}}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Delete_Nodes}))
+	result := draw_collect(vs)
+	testing.expect_value(t,len(result),1)
+	if len(result) != 1 { return }
+	testing.expect_value(t,result[0].kind,Draw_Kind.Cubic)
+	testing.expect_value(t,result[0].a,curves[1].a)
+	testing.expect_value(t,result[0].b,curves[2].b)
+	testing.expect_value(t,result[0].u,curves[1].u)
+	testing.expect_value(t,result[0].v,curves[2].v)
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Box,p={-1,-1},drag={1,1}}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Delete_Nodes}))
+	testing.expect_value(t,vector_space_count_kind(vs,.Artwork),0)
+}
+
+@(test)
 test_async_load_loading_bar_keybinds_and_find_nav :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
@@ -567,6 +1035,50 @@ test_duplicate_body_names_find_textbox_isolation_and_instant_esc :: proc(t: ^tes
 }
 
 @(test)
+test_multiline_edit_and_text_scale :: proc(t: ^testing.T) {
+	app: App_State
+	if !app_init(&app,true,0,nil,nil,"build/out",context.allocator) {
+		testing.expect(t,false,"app_init")
+		return
+	}
+	defer app_destroy(&app)
+	key :: proc(app: ^App_State,ev: UI_Key_Event) {
+		input := UI_Input{key_count=1,mouse_pos={900,350}}
+		input.keys[0] = ev
+		app_process_keyboard(app,input)
+	}
+	vs := &app.vector_space
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Text}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p={25,35},free=true}))
+	key(&app,{char_rune='A'})
+	key(&app,{vk=VK_RETURN})
+	key(&app,{char_rune='日'})
+	dl := Vector_2D_Draw_List{verts=app_vector_vertices(&app)}
+	app_build_ui(&app,{viewport_w=1440,viewport_h=820,dt=0.016},&dl)
+	testing.expect_value(t,app.inspector_edit.field,Inspector_Field.Label_Text)
+	testing.expect_value(t,flat_item_name(vs,selected_text(vs)),"Text")
+	key(&app,{char_rune='本'})
+	key(&app,{vk=VK_UP})
+	key(&app,{vk=VK_END})
+	key(&app,{char_rune='B'})
+	key(&app,{vk=VK_RETURN,ctrl=true})
+	testing.expect_value(t,flat_item_name(vs,selected_text(vs)),"AB\n日本")
+	center := flat_item_world_center_mm(vs,selected_text(vs))
+	key(&app,{vk='S'})
+	testing.expect(t,app.scaling_text && app.vec_transform_active)
+	key(&app,{vk=VK_ESCAPE})
+	testing.expect(t,!app.scaling_text && !app.vec_transform_active)
+	vr := app_vector_rect_or_default(&app)
+	testing.expect(t,app_execute_command(&app,Cmd_Preview_Spacing{
+		start_px=vector_mm_to_screen(vs,vr,center+Vec2_f64{100,0}),
+		end_px=vector_mm_to_screen(vs,vr,center+Vec2_f64{200,0}),
+	}))
+	key(&app,{vk=VK_RETURN})
+	testing.expect(t,math.abs(selected_text(vs).text_height_mm-16) < 1e-4)
+	testing.expect(t,draw_len(flat_item_world_center_mm(vs,selected_text(vs))-center) < 1e-5)
+}
+
+@(test)
 test_unified_text_input_navigation_and_editing :: proc(t: ^testing.T) {
 	ti: UI_Text_Input
 	ui_text_input_set(&ti, "hello world_two three")
@@ -652,6 +1164,10 @@ test_bulk_inspector :: proc(t: ^testing.T) {
 	vs := &app.vector_space
 	b := vector_space_find_by_id(vs, vs.selected_item)
 	a := vector_space_find_by_id(vs, 1)
+	app_inspector_begin_edit(&app, .Sheet_W, vs.selected_item, "100.00")
+	testing.expect_value(t, ui_text_input_str(&app.inspector_edit.input), "100.00")
+	testing.expect(t, app_inspector_command(&app) == nil)
+	app_inspector_commit_edit(&app)
 	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = 1, additive = true}))
 	testing.expect(t, !app_execute_command(&app, Cmd_Edit_Selected{.Sheet_W, "$-99"}))
 	testing.expect_value(t, vs.items[a].size_mm.x, 304.8)
@@ -853,7 +1369,23 @@ test_vector_space_sheet_move_duplicate_cancel_and_parenting :: proc(t: ^testing.
 		vs := &app.vector_space
 		part := &vs.items[p0_idx]
 		testing.expect(t, !app_flat_item_point_hit(vs, part, {82, 57}, 4), "hole is empty")
-		testing.expect(t, !app_flat_item_point_hit(vs, part, {11, 40}, 4), "no picking pad on parts")
+		vr := Rect{0, 0, 800, 600}
+		zoom := vs.zoom
+		vs.zoom = 2
+		pick := proc(vs: ^Vector_Space_State, vr: Rect, x: f64) -> u32 {
+			return app_pick_vector_item(vs, vr, vector_mm_to_screen(vs, vr, {x, 40}), false, .Overlay)
+		}
+		testing.expect_value(t, pick(vs, vr, 10), p0_id)
+		testing.expect_value(t, pick(vs, vr, 9.5), FLAT_ITEM_NONE)
+		label := vs.items[1]
+		vs.items[1] = part^
+		vs.items[1].id = lbl_a_id
+		vs.items[1].pos_mm.x = 155
+		testing.expect_value(t, pick(vs, vr, 153.25), p0_id)
+		testing.expect_value(t, pick(vs, vr, 153.75), lbl_a_id)
+		testing.expect_value(t, pick(vs, vr, 153.5), p0_id)
+		vs.items[1] = label
+		vs.zoom = zoom
 		testing.expect(t, app_flat_item_point_hit(vs, part, {30, 30}, 4), "solid interior")
 		testing.expect(t, !app_flat_item_point_hit(vs, part, {151, 101}, 4), "rounded corner is empty")
 		testing.expect(t, app_flat_item_point_hit(vs, part, {147, 97}, 4), "inside rounded corner")
@@ -2496,6 +3028,23 @@ test_bom_hover_press_and_frame :: proc(t: ^testing.T) {
 		testing.expect(t, rect_contains(vr, vector_mm_to_screen(vs, vr, b.min)))
 		testing.expect(t, rect_contains(vr, vector_mm_to_screen(vs, vr, b.max)))
 	}
+	model := &app_get_snapshot(&app).model
+	rows := parts_list_rows(&app, model)
+	testing.expect_value(t, len(rows), 4)
+	for row in rows { testing.expect(t, row.component != 0) }
+	testing.expect(t, rows[0].component == 2 && rows[0].missing == 2)
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {-450, 30}}))
+	rows = parts_list_rows(&app, model)
+	testing.expect(t, rows[1].component == 2 && rows[1].flat_id == "A1" && rows[1].missing == 1)
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {-50, 0}}))
+	rows = parts_list_rows(&app, model)
+	testing.expect(t, rows[0].component == 2 && rows[0].missing == 2, "Overhang does not count")
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {50, 0}}))
+	for copies in 2 ..= 3 {
+		testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{}))
+		rows = parts_list_rows(&app, model)
+		testing.expect(t, rows[3].component == 2 && rows[3].missing == 2-copies)
+	}
 }
 
 @(test)
@@ -2752,6 +3301,18 @@ test_vector_pattern_linear_and_rectangular_ux :: proc(t: ^testing.T) {
 	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
 	vr_center := rect_center(app.ui.vector_rect)
 
+	in_flip := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
+	in_flip.keys[0] = UI_Key_Event{vk = 'F'}
+	modes := [2]Vec_Transform_Mode{.Move, .Rotate}
+	for mode in modes {
+		app_begin_vector_transform(&app, vr_center, false, mode)
+		app_process_keyboard(&app, in_flip)
+		app_update_vector_transform(&app, vr_center, false, false)
+		testing.expect_value(t, math.abs(app.vector_space.items[pidx].rot_deg), 180.0)
+		app_cancel_vector_transform(&app)
+		testing.expect_value(t, app.vector_space.items[pidx].rot_deg, 0.0)
+	}
+
 	// 1. Press 'T' -> enters 1D Linear Pattern (count_1 = 2, default gap = 5 mm)
 	in_t := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
 	in_t.keys[0] = UI_Key_Event{vk = 'T'}
@@ -2799,12 +3360,25 @@ test_vector_pattern_linear_and_rectangular_ux :: proc(t: ^testing.T) {
 	app_gui_frame(&app, in_10)
 	testing.expect(t, app.vec_pattern.has_typed_2 && math.abs(app.vec_pattern.step_2_mm.y - 90.0) < 1e-6, "typed 10 mm Y gap -> pitch 90 mm")
 
+	app_gui_frame(&app, in_flip)
+	testing.expect(t, app.vec_pattern.alternate_flip)
+	app_gui_frame(&app, in_flip)
+	testing.expect(t, !app.vec_pattern.alternate_flip)
+	app_gui_frame(&app, in_flip)
+
 	// 3. LMB confirm -> commits 3x2 = 6 total parts (5 new) in 1 undo step
 	undo_before := len(app.undo_stack)
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, mouse_left_dn = true})
 	testing.expect(t, !app.vec_pattern.active, "LMB confirms pattern")
 	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 6)
 	testing.expect_value(t, len(app.undo_stack), undo_before + 1)
+
+	cell := 0
+	for it in app.vector_space.items {
+		if it.kind != .Part { continue }
+		testing.expect_value(t, math.abs(it.rot_deg), f64(cell%2)*180)
+		cell += 1
+	}
 
 	// Verify last cell (i=2, j=1) position = (20 + 250, 20 + 90) = (270, 110)
 	last_part := &app.vector_space.items[len(app.vector_space.items) - 1]

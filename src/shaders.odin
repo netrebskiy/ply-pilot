@@ -58,6 +58,7 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 	UI_Quad_GPU q = g_quads[iid];
 	float2 t = CORNERS[vid];
 	float2 px = lerp(q.rect.xy, q.rect.zw, t);
+	if (q.flags_border == 256u) px = -2.0; // Fill edge record. No rasterized triangles.
 	if ((q.flags_border & 64u) != 0u) {
 		// Cubic endpoints and controls. Bound the preview by their convex hull.
 		float2 lo = min(min(q.rect.xy, q.rect.zw), min(q.uv_rect.xy, q.uv_rect.zw));
@@ -210,8 +211,63 @@ float eval_ui_icon_sdf(uint id, float2 p, float st) {
 		float ribs = min(sd_seg(p, float2(-0.14, -0.14), float2(-0.11, 0.38)),
 		                 sd_seg(p, float2(0.14, -0.14), float2(0.11, 0.38)));
 		d = min(min(lid, hdl), min(bin, ribs)) - st * 0.95;
+	} else if (id == 23u) { // Bold
+		float stem = sd_seg(p,float2(-0.36,-0.60),float2(-0.36,0.60));
+		float bars = min(sd_seg(p,float2(-0.36,-0.60),float2(0.06,-0.60)),
+		             min(sd_seg(p,float2(-0.36,0.00),float2(0.10,0.00)),
+		                 sd_seg(p,float2(-0.36,0.60),float2(0.10,0.60))));
+		float2 q = p - float2(p.y < 0 ? 0.06 : 0.10, p.y < 0 ? -0.30 : 0.30);
+		float bowl = max(abs(length(q)-0.30), -q.x);
+		d = min(min(stem,bars),bowl) - 0.125;
+	} else if (id == 24u) { // Italic
+		p.x += 0.30*p.y;
+		d = min(sd_seg(p,float2(0,-0.60),float2(0,0.60)) - 0.105,
+		        sd_seg(float2(p.x,abs(p.y)),float2(-0.29,0.60),float2(0.29,0.60)) - 0.075);
+	} else if (id >= 25u && id <= 27u) { // Text alignment
+		float shift = (float(id)-26.0)*0.28;
+		float full = sd_seg(float2(p.x,abs(p.y+0.23)),float2(-0.68,0.45),float2(0.68,0.45));
+		float shorter = sd_seg(float2(p.x-shift,abs(p.y-0.23)),float2(-0.40,0.45),float2(0.40,0.45));
+		d = min(full,shorter)-0.085;
 	}
 	return d;
+}
+
+bool fill_cross(float2 p, float2 a, float2 b) {
+	return (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y-a.y)*(b.x-a.x)/(b.y-a.y);
+}
+
+// Even-odd coverage. The second span, when present, is the component mask.
+bool fill_inside(float2 p, uint first, uint last) {
+	bool parity = false;
+	[loop] for (uint j=first; j<last; j++) {
+		UI_Quad_GPU e = g_quads[j];
+		if (p.y < e.clip_rect.x || p.y >= e.clip_rect.y || p.x >= e.clip_rect.z) continue;
+		if (e.color == 0u) {
+			parity = parity != fill_cross(p,e.rect.xy,e.rect.zw);
+		} else if (e.color == 1u) {
+			float2 a = e.rect.xy;
+			[loop] for (int k=1; k<=24; k++) {
+				float t=k/24.0, s=1-t;
+				float2 b = s*s*s*e.rect.xy + 3*s*t*(s*e.uv_rect.xy+t*e.uv_rect.zw) + t*t*t*e.rect.zw;
+				parity = parity != fill_cross(p,a,b);
+				a=b;
+			}
+		} else {
+			float2 d = p-e.uv_rect.xy;
+			float h = e.corner_radius*e.corner_radius-d.y*d.y;
+			if (h <= 0) continue;
+			if (e.color == 3u) {
+				parity = parity != (d.x*d.x < h);
+			} else {
+				[unroll] for (int signX=-1; signX<=1; signX+=2) {
+					float x = signX*sqrt(h);
+					float angle = frac((atan2(d.y,x)-e.uv_rect.z)/6.28318531)*6.28318531;
+					if (x > d.x && angle < e.uv_rect.w) parity = !parity;
+				}
+			}
+		}
+	}
+	return parity;
 }
 
 float4 ps_main(VS_Out i) : SV_TARGET {
@@ -221,6 +277,12 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 		discard;
 	}
 
+	if ((i.flags & 128u) != 0u) {
+		uint4 span = uint4(i.uv_rect);
+		if (!fill_inside(i.px_pos,span.x,span.y)) discard;
+		if (span.w > span.z && !fill_inside(i.px_pos,span.z,span.w)) discard;
+		return i.color;
+	}
 	if ((i.flags & 1u) != 0u) {
 		float cov = g_font.Sample(g_samp, i.uv);
 		float4 col = i.color;
@@ -424,12 +486,7 @@ PS_Out ps_main(VS_Out i) {
 	bool is_sel_part = (bf & 1u) != 0u;
 	bool is_sel_face = (i.face_id == selected_face);
 	bool is_diff_act = (bf & 256u) != 0u;
-	if (is_sel_part) {
-		base_col = lerp(base_col, float3(0.32, 0.64, 1.0), 0.16);
-	}
-	if (is_sel_face) {
-		base_col = lerp(base_col, float3(0.32, 0.64, 1.0), 0.24);
-	} else if (i.face_id == hovered_face || (bf & 2u) != 0u) {
+	if (!is_sel_part && !is_sel_face && (i.face_id == hovered_face || (bf & 2u) != 0u)) {
 		base_col = lerp(base_col, float3(0.92, 0.92, 0.95), 0.35);
 	}
 
@@ -540,9 +597,6 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 	}
 	if (ghost_pass != 0u) {
 		return ((bf & 256u) != 0u) ? float4(1.0, 0.50, 0.46, 0.95) : float4(0.98, 0.34, 0.36, 0.78);
-	}
-	if (i.face_id == selected_face || (bf & 1u) != 0u) {
-		return float4(0.25, 0.61, 1.0, 1.0);
 	}
 	if ((bf & 256u) != 0u) {
 		return float4(1.0, 0.90, 0.34, 1.0);
@@ -688,30 +742,8 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 	int2 lo = int2(vp_rect.xy);
 	int2 hi = lo + int2(vp_rect.zw) - int2(1, 1);
 
-	float center = sample_mask(px, lo, hi);
-	if (center >= 0.999) {
-		discard;
-	}
-
-	float max_m = 0.0;
-	[unroll]
-	for (int dy = -2; dy <= 2; dy++) {
-		[unroll]
-		for (int dx = -2; dx <= 2; dx++) {
-			int d2 = dx * dx + dy * dy;
-			if (d2 == 0 || d2 > 5) {
-				continue;
-			}
-			float w = (d2 <= 2) ? 1.0 : 0.78;
-			max_m = max(max_m, sample_mask(px + int2(dx, dy), lo, hi) * w);
-		}
-	}
-
-	float alpha = saturate(max_m * (1.0 - center));
-	if (alpha <= 0.01) {
-		discard;
-	}
-	return float4(outline_color.rgb, outline_color.a * alpha);
+	float coverage = sample_mask(px, lo, hi);
+	return float4(outline_color.rgb, 0.5 * outline_color.a * coverage);
 }
 `
 

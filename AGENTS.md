@@ -202,7 +202,7 @@ Run `build.bat` from the repository root. It stops at the first failing step:
    | 9 | `save_undo.cmd` | `build\state_save_undo.json` |
    | 10 | `diff_resolve_views.cmd` | `build\state_diff_resolve.json` |
    | 11 | `versioning.cmd` | `build\state_versioning.json` |
-   | 12 | `overlay.cmd` | `build\state_overlay.json` |
+   | 12 | `drawing.cmd` | `build\state_drawing.json` |
 
 13. **Native C++ Fusion 360 Add-In** (`fusion_exporter\build_addin.bat`, MSVC via `vswhere`/`vcvars64`):
     * Builds and runs the BRP0 C++17 unit tests: `cl /std:c++17 /W3 /WX ... test_brp0.cpp` -> `build\test_brp0.exe`.
@@ -229,3 +229,8 @@ Before declaring a task complete:
 3. Keep diffs minimal, flat, and human-auditable. Never refactor unrelated code in the same change.
 
 4. Report exact commands run and exact verification results—never claim a build or test passed without running it.
+
+## File Editing Rules
+- Always use `apply_patch` to create, modify, or delete project files.
+- Never use Python scripts, `sed`, `cat <<EOF`, or shell redirection to edit files.
+- Use `rg` or `sed -n` to read targeted line ranges instead of Python scripts.

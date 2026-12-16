@@ -596,11 +596,32 @@ proj_pool_equals_proj :: proc(pp: ^Proj_Pool, id: u32, b: ^Proj_Face_2D) -> bool
 }
 
 // Derived single-line label stroke cache (never serialized into undo, versions, or .plyp)
+TEXT_FONTS :: [4]string{"Stroke", "Stroke Mono", "Stroke Condensed", "Stroke Extended"}
+TEXT_FONT_MASK :: u8(3)
+TEXT_BOLD :: u8(4)
+TEXT_ITALIC :: u8(8)
+TEXT_ALIGN_MASK :: u8(0x30)
+TEXT_CENTER :: u8(0x10)
+TEXT_RIGHT :: u8(0x20)
+
+text_alignment :: proc(style: u8) -> f64 {
+	return f64((style & TEXT_ALIGN_MASK) >> 4)*0.5
+}
+
+stroke_font_index :: proc(name: string) -> int {
+	for family,i in TEXT_FONTS {
+		if name == family { return i }
+	}
+	return -1
+}
+
 Label_Cache_Entry :: struct {
+	style: u8,
 	next: u32,
 	hash:      u64,
 	height_mm: f64,
-	text:      [64]u8,
+	text:      [UI_TEXT_INPUT_CAP]u8,
+	family_id: u32,
 	text_len:  u8,
 	proj:      Proj_Face_2D,
 }
@@ -616,6 +637,7 @@ Flat_Item_Kind :: enum u8 {
 	Part,
 	Label,
 	Group,
+	Artwork,
 }
 
 Label_Anchor :: enum u8 {
@@ -645,6 +667,7 @@ Flat_Item :: struct {
 	tx_origin_anchor: Label_Anchor,
 	sub_origin_mm:    Vec2_f64,
 	sub_origin_deg:   f64,
+	spacing_shift, spacing_rate: Vec2_f64,
 
 	// Sheets store their rank. Overhanging parts store host rank + 1 for undo and project reload.
 	size_mm:          Vec2_f64,
@@ -668,8 +691,11 @@ Flat_Item :: struct {
 	delta_w_mm:       f64,
 	delta_h_mm:       f64,
 
+	curve: Draw_Curve,
+
 	// Label payload (kind == .Label)
 	label_anchor:     Label_Anchor,
+	text_style:       u8,
 	text_height_mm:   f64,
 	geom_text:        [64]u8,
 	geom_text_len:    u8,
@@ -677,12 +703,11 @@ Flat_Item :: struct {
 
 	// Derived / live recomputed state (zero-alloc)
 	host_sheet_id:    u32,
-	computed_id:      [64]u8,
+	computed_id:      [UI_TEXT_INPUT_CAP]u8,
 	computed_id_len:  u8,
 	overhang_warn:    bool,
 	arrival_t:        f32,
 	// Translation-independent, excluded from Packed_Flat_Item.
-	art_first, art_count: int,
 	bounds_proj_id:   u32,
 	bounds_rot_deg:   f64,
 	bounds_local:     BBox2_f64,
@@ -748,9 +773,10 @@ pack_flat_item :: proc(it: Flat_Item) -> Packed_Flat_Item {
 		part_group_id   = it.part_group_id,
 		sheet_rank      = it.sheet_rank,
 		kind            = u8(it.kind),
-		flags           = fl,
+		flags           = fl | (it.text_style << 4),
 		diff_kind       = u8(it.diff_kind),
-		label_anchor    = u8(it.label_anchor),
+		// The anchor byte's upper nibble was zero in older projects (left aligned).
+		label_anchor    = u8(it.label_anchor) | (it.text_style & TEXT_ALIGN_MASK),
 	}
 }
 
@@ -780,7 +806,8 @@ unpack_flat_item :: proc(p: Packed_Flat_Item) -> Flat_Item {
 		stale           = (p.flags & PACKED_FLAG_STALE) != 0,
 		delta_w_mm      = p.delta_w_mm,
 		delta_h_mm      = p.delta_h_mm,
-		label_anchor    = Label_Anchor(p.label_anchor),
+		label_anchor    = Label_Anchor(p.label_anchor &~ TEXT_ALIGN_MASK),
+		text_style      = (p.flags >> 4) | (p.label_anchor & TEXT_ALIGN_MASK),
 		text_height_mm  = p.text_height_mm,
 		host_sheet_id   = FLAT_ITEM_NONE,
 		arrival_t       = 1.0,
@@ -790,13 +817,14 @@ unpack_flat_item :: proc(p: Packed_Flat_Item) -> Flat_Item {
 Vector_Space_State :: struct {
 	item_slots: map[u32]int,
 	label_count: int,
+	preview_label: ^Proj_Face_2D, // Scoped to the selected item's canvas draw.
 	label_heads: [256]u32, // One-based indices survive label_cache reallocations.
 	revision: u64,
+	path_revision: u64,
+	pieces: [dynamic]Path_Piece,
+	offset_cache: [2]Draw_Offset_Cache,
 	allocator:           mem.Allocator,
 	items:               [dynamic]Flat_Item,
-	overlays:            [dynamic]Flat_Item,
-	art, fragments:      [dynamic]Overlay_Line,
-	art_dirty:           bool,
 	str_pool:            String_Pool,
 	proj_pool:           Proj_Pool,
 	label_cache:         [dynamic]Label_Cache_Entry,
@@ -975,9 +1003,13 @@ stroke_glyph_strokes :: proc(ch: u8) -> (strokes: string, advance_units: f64) {
 	return "00 60 69 09 00", 7.6
 }
 
-build_stroke_label_proj :: proc(text: string, height_mm: f64, allocator := context.allocator) -> Proj_Face_2D {
+build_stroke_label_proj :: proc(text: string, height_mm: f64, allocator := context.allocator, style: u8 = 0) -> Proj_Face_2D {
 	h := max(f64(1.0), height_mm)
 	scale := h / 9.0
+	font := style & TEXT_FONT_MASK
+	widths := [4]f64{1, 1, 0.72, 1.25}
+	width := widths[font]
+	slant: f64 = (style & TEXT_ITALIC) != 0 ? 0.22 : 0
 	proj := Proj_Face_2D{
 		loops = make([dynamic]Proj_Loop, 0, 16, allocator),
 	}
@@ -994,6 +1026,11 @@ build_stroke_label_proj :: proc(text: string, height_mm: f64, allocator := conte
 	for i in 0 ..< len(text) {
 		ch := text[i]
 		strokes, adv := stroke_glyph_strokes(ch)
+		offset: f64
+		if font == 1 {
+			offset = (9-adv)*0.5
+			adv = 9
+		}
 		if len(strokes) > 0 {
 			si := 0
 			for si < len(strokes) {
@@ -1017,7 +1054,7 @@ build_stroke_label_proj :: proc(text: string, height_mm: f64, allocator := conte
 					if si + 1 < len(strokes) {
 						gx := f64(strokes[si] - '0')
 						gy := decode_y(strokes[si + 1])
-						pt := Vec2_f64{cursor_x + gx * scale, gy * scale}
+						pt := Vec2_f64{cursor_x + (offset + gx*width + gy*slant)*scale, gy*scale}
 						bbox2_expand_point(&proj.bbox, pt, &bbox_init)
 						if has_prev {
 							append(&lp.segments, Proj_Segment{
@@ -1035,12 +1072,25 @@ build_stroke_label_proj :: proc(text: string, height_mm: f64, allocator := conte
 				}
 				if len(lp.segments) > 0 {
 					append(&proj.loops, lp)
+					if style & TEXT_BOLD != 0 {
+						// A second pen pass carries the weight into single-line exports.
+						pass := Proj_Loop{is_outer=true, is_open=true, segments=make([dynamic]Proj_Segment,0,len(lp.segments),allocator)}
+						for seg in lp.segments {
+							line := seg
+							line.p0.x += 0.55*scale
+							line.p1.x += 0.55*scale
+							bbox2_expand_point(&proj.bbox,line.p0,&bbox_init)
+							bbox2_expand_point(&proj.bbox,line.p1,&bbox_init)
+							append(&pass.segments,line)
+						}
+						append(&proj.loops,pass)
+					}
 				} else {
 					delete(lp.segments)
 				}
 			}
 		}
-		cursor_x += adv * scale
+		cursor_x += adv * scale * width
 	}
 
 	if !bbox_init {
@@ -1062,16 +1112,61 @@ proj_face_destroy :: proc(p: ^Proj_Face_2D, allocator: mem.Allocator) {
 	p^ = Proj_Face_2D{}
 }
 
-vector_space_ensure_label_proj :: proc(vs: ^Vector_Space_State, text: string, height_mm: f64) -> ^Proj_Face_2D {
+label_line_proj :: proc(line,family: string,h: f64,style: u8,allocator: mem.Allocator) -> Proj_Face_2D {
+	if family != "" { return windows_text_proj(line,family,h,style,allocator) }
+	for ch in line {
+		if ch > 127 { return windows_text_proj(line,"Segoe UI",h,style,allocator) }
+	}
+	return build_stroke_label_proj(line,h,allocator,style)
+}
+
+// Align the actual contours, including italic overhang, relative to the widest line.
+label_text_proj :: proc(text,family: string,h: f64,style: u8,allocator: mem.Allocator) -> Proj_Face_2D {
+	if strings.index_byte(text,'\n') < 0 { return label_line_proj(text,family,h,style,allocator) }
+	lines := strings.split(text,"\n",context.temp_allocator)
+	rows := make([]Proj_Face_2D,len(lines),context.temp_allocator)
+	width: f64
+	loop_count := 0
+	for line,i in lines {
+		if strings.trim_space(line) == "" { continue }
+		rows[i] = label_line_proj(line,family,h,style,allocator)
+		b := rows[i].bbox
+		width = max(width,b.max.x-b.min.x)
+		loop_count += len(rows[i].loops)
+	}
+	result := Proj_Face_2D{loops=make([dynamic]Proj_Loop,0,loop_count,allocator)}
+	init := false
+	for row,i in rows {
+		if len(row.loops) > 0 {
+			b := row.bbox
+			delta := Vec2_f64{(width-(b.max.x-b.min.x))*text_alignment(style)-b.min.x,-1.25*h*f64(i)}
+			bbox2_expand_point(&result.bbox,b.min+delta,&init)
+			bbox2_expand_point(&result.bbox,b.max+delta,&init)
+			for lp in row.loops {
+				for &seg in lp.segments {
+					seg.p0 += delta
+					seg.p1 += delta
+					if seg.kind == .Cubic_Bezier { seg.c1 += delta; seg.c2 += delta }
+				}
+				append(&result.loops,lp)
+			}
+		}
+		// The result now owns each loop's segment array.
+		if row.loops != nil { delete(row.loops) }
+	}
+	return result
+}
+
+vector_space_ensure_label_proj :: proc(vs: ^Vector_Space_State, text: string, height_mm: f64, style: u8 = 0, family_id: u32 = 0) -> ^Proj_Face_2D {
 	h := max(f64(1.0), height_mm)
-	n := min(len(text), 64)
+	n := min(len(text), UI_TEXT_INPUT_CAP)
 	tstr := text[:n]
-	key_h := fnv64a_str(tstr)
+	key_h := fnv64a_str(tstr) ~ u64(style) ~ (u64(family_id) << 8)
 	bucket := key_h % len(vs.label_heads)
 	for link := vs.label_heads[bucket]; link != 0; {
 		e := &vs.label_cache[link-1]
 		link = e.next
-		if e.hash == key_h && int(e.text_len) == n && math.abs(e.height_mm - h) <= 1e-6 && string(e.text[:n]) == tstr {
+		if e.family_id == family_id && e.style == style && e.hash == key_h && int(e.text_len) == n && math.abs(e.height_mm - h) <= 1e-6 && string(e.text[:n]) == tstr {
 			return &e.proj
 		}
 	}
@@ -1086,12 +1181,15 @@ vector_space_ensure_label_proj :: proc(vs: ^Vector_Space_State, text: string, he
 	entry := Label_Cache_Entry{
 		next      = vs.label_heads[bucket],
 		hash      = key_h,
+		style     = style,
 		height_mm = h,
 		text_len  = u8(n),
-		proj      = build_stroke_label_proj(tstr, h, vs.allocator),
+		family_id = family_id,
 	}
 	if n > 0 {
 		mem.copy(&entry.text[0], raw_data(tstr), n)
+		family := str_pool_get(&vs.str_pool,family_id)
+		entry.proj = label_text_proj(tstr,family,h,style,vs.allocator)
 	}
 	append(&vs.label_cache, entry)
 	vs.label_heads[bucket] = u32(len(vs.label_cache))
@@ -1102,7 +1200,9 @@ vector_space_get_label_proj :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> 
 	if vs == nil || it == nil || it.kind != .Label {
 		return nil
 	}
+	if vs.preview_label != nil && it.id == vs.selected_item { return vs.preview_label }
 	t := flat_item_geom_text(it)
+	if content := flat_item_name(vs,it); content != "" { t = content }
 	if len(t) == 0 {
 		t = flat_item_computed_id(it)
 	}
@@ -1110,7 +1210,7 @@ vector_space_get_label_proj :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> 
 		t = "?"
 	}
 	th := (it.geom_height_mm > 0) ? it.geom_height_mm : max(f64(1.0), it.text_height_mm)
-	return vector_space_ensure_label_proj(vs, t, th)
+	return vector_space_ensure_label_proj(vs, t, th, it.text_style,it.token_str_id)
 }
 
 flat_item_destroy :: proc(it: ^Flat_Item, allocator: mem.Allocator) {
@@ -1212,6 +1312,7 @@ flat_item_geometric_parent_idx :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) 
 }
 
 flat_item_local_size_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> Vec2_f64 {
+	if it.kind == .Artwork { return it.size_mm }
 	if it.kind == .Group {
 		return {0, 0}
 	}
@@ -1290,6 +1391,7 @@ flat_item_world_corners_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> [
 
 // Exact rotated world-mm bounding box (including exact arc cardinal extrema)
 flat_item_world_bbox_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, rotated: ^map[[2]u64]BBox2_f64 = nil) -> (b: BBox2_f64, ok: bool) {
+	if it.kind == .Artwork { return draw_item_bounds(vs,it) }
 	if it.kind == .Group {
 		init := false
 		for &ch in vs.items {
@@ -1434,11 +1536,13 @@ bbox_inside_mm :: proc(b, box: BBox2_f64) -> bool {
 Contour_Query :: struct {
 	box: BBox2_f64,
 	point, inside: bool,
+	nearest: ^f64,
 }
 
 contour_line :: proc(q: ^Contour_Query, a, b: Vec2_f64) -> bool {
 	if !q.point { return segment_intersects_rect(a, b, q.box) }
 	p := q.box.min
+	if q.nearest != nil { q.nearest^ = min(q.nearest^, point_to_segment_dist2d(p, a, b)) }
 	if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
 		q.inside = !q.inside
 	}
@@ -1457,6 +1561,29 @@ contour_ellipse :: proc(q: ^Contour_Query, c, u, v: Vec2_f64) -> bool {
 		p = Vec2_f64{d.x * v.y - d.y * v.x, u.x * d.y - u.y * d.x} / det
 		inside := p.x * p.x + p.y * p.y <= 1
 		if q.point {
+			if q.nearest != nil {
+				// Work in the ellipse's orthogonal axes. Circles need no iteration.
+				rx, ry := math.hypot(u.x, u.y), math.hypot(v.x, v.y)
+				if rx == ry {
+					q.nearest^ = min(q.nearest^, math.abs(math.hypot(d.x, d.y) - rx))
+				} else {
+					x, y := math.abs(p.x)*rx, math.abs(p.y)*ry
+					if rx < ry { rx, ry, x, y = ry, rx, y, x }
+					// Closest point satisfies X = x*rx²/(rx²+t), likewise Y.
+					a, b := rx*rx, ry*ry
+					left, right := -b, rx*x + ry*y
+					for _ in 0 ..< 48 {
+						t := (left+right)*0.5
+						if t == left || t == right { break }
+						s, h := x*rx/(a+t), y*ry/(b+t)
+						if s*s+h*h > 1 { left = t } else { right = t }
+					}
+					px := min(rx, x*a/(a+right))
+					py := y*b/(b+right)
+					if y == 0 { py = ry*math.sqrt(max(0.0, 1-px*px/a)) }
+					q.nearest^ = min(q.nearest^, math.hypot(px-x, py-y))
+				}
+			}
 			if inside { q.inside = !q.inside }
 			return false
 		}
@@ -1475,7 +1602,17 @@ contour_arc :: proc(q: ^Contour_Query, c, a, b: Vec2_f64, r, a0, a1: f64, ccw: b
 		p := q.box.min
 		d := p - c
 		// Replace the arc by its chord, then XOR the circular segment between them.
-		_ = contour_line(q, a, b)
+		chord := q^
+		chord.nearest = nil
+		_ = contour_line(&chord, a, b)
+		q.inside = chord.inside
+		if q.nearest != nil {
+			dist := math.abs(math.hypot(d.x, d.y)-r)
+			if !angle_in_arc_sweep(a0, a1, math.atan2(d.y, d.x), ccw) {
+				dist = min(math.hypot(p.x-a.x, p.y-a.y), math.hypot(p.x-b.x, p.y-b.y))
+			}
+			q.nearest^ = min(q.nearest^, dist)
+		}
 		if d.x*d.x + d.y*d.y <= r*r {
 			side := (b.x-a.x)*(p.y-a.y) - (b.y-a.y)*(p.x-a.x)
 			if (ccw ? side < 0 : side > 0) { q.inside = !q.inside }
@@ -1501,9 +1638,10 @@ contour_arc :: proc(q: ^Contour_Query, c, a, b: Vec2_f64, r, a0, a1: f64, ccw: b
 
 // Prune the control hull before splitting. No per-hover point buffers.
 contour_cubic :: proc(q: ^Contour_Query, a, u, v, b: Vec2_f64, depth := 0) -> bool {
-	if max(a.y, u.y, v.y, b.y) < q.box.min.y || min(a.y, u.y, v.y, b.y) > q.box.max.y ||
-	   max(a.x, u.x, v.x, b.x) < q.box.min.x || (!q.point && min(a.x, u.x, v.x, b.x) > q.box.max.x) { return false }
-	if depth >= 20 || (q.point && min(a.x, u.x, v.x, b.x) > q.box.min.x) ||
+	pad := q.nearest != nil ? q.nearest^ : 0.0
+	if max(a.y, u.y, v.y, b.y) < q.box.min.y-pad || min(a.y, u.y, v.y, b.y) > q.box.max.y+pad ||
+	   max(a.x, u.x, v.x, b.x) < q.box.min.x-pad || (!q.point && min(a.x, u.x, v.x, b.x) > q.box.max.x) { return false }
+	if depth >= 20 || (q.point && min(a.x, u.x, v.x, b.x) > q.box.min.x+pad) ||
 	   max(point_to_segment_dist2d(u, a, b), point_to_segment_dist2d(v, a, b)) < 1e-6 {
 		return contour_line(q, a, b)
 	}
@@ -1513,14 +1651,14 @@ contour_cubic :: proc(q: ^Contour_Query, a, u, v, b: Vec2_f64, depth := 0) -> bo
 	return contour_cubic(q, a, au, l, mid, depth+1) || contour_cubic(q, mid, h, vb, b, depth+1)
 }
 
-part_contour_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, box: BBox2_f64, point: bool, cuts_only := false) -> bool {
+part_contour_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, box: BBox2_f64, point: bool, cuts_only := false, nearest: ^f64 = nil) -> bool {
 	pp := &vs.proj_pool
 	slot := proj_pool_slot(pp, it.proj_id)
 	if slot < 0 { return false }
 	pos, rot := flat_item_world_pose(vs, it)
 	pb := pp.bboxes[slot]
 	theta := rot * (math.PI / 180.0)
-	q := Contour_Query{box = box, point = point}
+	q := Contour_Query{box = box, point = point, nearest = nearest}
 	start := pp.loop_start[slot]
 	for lp in pp.loops[start : start + pp.loop_count[slot]] {
 		if (point || cuts_only) && (lp.is_open != 0 || Proj_Layer(lp.layer) != .Cut) { continue }
@@ -1808,11 +1946,15 @@ vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 			s := flat_item_computed_id(&vs.items[pidx])
 			if len(s) > 0 { target_id = s }
 		}
-		flat_item_set_computed_id(&it, target_id)
+		if name := flat_item_name(vs,&it); name != "" { target_id = name }
+		// Keep tree rows and Inspector headings single-line.
+		title := target_id
+		if end := strings.index_byte(title,'\n'); end >= 0 { title = title[:end] }
+		flat_item_set_computed_id(&it, title)
 		th := max(f64(1.0), it.text_height_mm)
 		flat_item_set_geom_text(&it, target_id)
 		it.geom_height_mm = th
-		_ = vector_space_ensure_label_proj(vs, target_id, th)
+		_ = vector_space_ensure_label_proj(vs, target_id, th, it.text_style,it.token_str_id)
 	}
 }
 
@@ -1910,10 +2052,7 @@ vector_space_init :: proc(vs: ^Vector_Space_State, allocator := context.allocato
 	vs^ = Vector_Space_State{
 		allocator     = allocator,
 		items         = make([dynamic]Flat_Item, 0, 32, allocator),
-		overlays      = make([dynamic]Flat_Item, 0, 0, allocator),
-		art           = make([dynamic]Overlay_Line, allocator),
-		fragments     = make([dynamic]Overlay_Line, allocator),
-		label_cache   = make([dynamic]Label_Cache_Entry, 0, 16, allocator),
+			label_cache   = make([dynamic]Label_Cache_Entry, 0, 16, allocator),
 		selected_item = FLAT_ITEM_NONE,
 		hovered_item  = FLAT_ITEM_NONE,
 		zoom          = 1.15,
@@ -1928,9 +2067,8 @@ vector_space_destroy :: proc(vs: ^Vector_Space_State) {
 		flat_item_destroy(&it, vs.allocator)
 	}
 	delete(vs.items)
-	delete(vs.overlays)
-	delete(vs.art)
-	delete(vs.fragments)
+	delete(vs.pieces)
+	for &cache in vs.offset_cache { delete(cache.source); delete(cache.result) }
 	for &e in vs.label_cache {
 		proj_face_destroy(&e.proj, vs.allocator)
 	}
@@ -1947,9 +2085,6 @@ vector_space_clear :: proc(vs: ^Vector_Space_State, keep_history_pools := false)
 		flat_item_destroy(&it, vs.allocator)
 	}
 	clear(&vs.items)
-	clear(&vs.overlays)
-	clear(&vs.art)
-	clear(&vs.fragments)
 	for &e in vs.label_cache {
 		proj_face_destroy(&e.proj, vs.allocator)
 	}
@@ -2223,6 +2358,13 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 
 	include, any_sel := vector_space_collect_include_mask(vs, context.temp_allocator)
 	if !any_sel { return 0, false }
+	// A bound path already appears on the new placement.
+	for it,i in vs.items {
+		if !include[i] || it.kind != .Artwork || it.curve.group == 0 { continue }
+		for &part,j in vs.items {
+			if include[j] && draw_match(&part,it.curve.group) { include[i] = false; break }
+		}
+	}
 	// Hosted parts use spatial ownership. Labels use explicit parents.
 	for it, i in vs.items {
 		if it.kind != .Part || it.host_sheet_id == FLAT_ITEM_NONE { continue }
@@ -2296,6 +2438,7 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 		if k, found := clone_index[c.parent_id]; found { c.parent_id = clones[k].id }
 	}
 
+	path_retag(clones[:])
 	vs.selected_item = FLAT_ITEM_NONE
 	for c in clones {
 		append(&vs.items, c)
@@ -2489,8 +2632,10 @@ vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode, p
 		}
 	}
 
+	frames := path_frames(vs)
 	for idx in top {
 		ib, has_ib := flat_item_world_bbox_mm(vs, &vs.items[idx])
+		if len(frames) != 0 && frames[idx].valid { ib = frames[idx].box }
 		if !has_ib { continue }
 		delta := align_delta(mode, ref_bbox, ib)
 		if math.abs(delta.x) <= 1e-9 && math.abs(delta.y) <= 1e-9 { continue }
@@ -2532,12 +2677,26 @@ vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode, p
 	return moved_count, ref_bbox, true
 }
 
+vector_pattern_bounds :: proc(vs: ^Vector_Space_State, include: []bool) -> (BBox2_f64, bool) {
+	base_bbox: BBox2_f64
+	init := false
+	for &it, i in vs.items {
+		if !include[i] { continue }
+		if fb, has := flat_item_world_bbox_mm(vs, &it); has {
+			bbox2_expand_point(&base_bbox, fb.min, &init)
+			bbox2_expand_point(&base_bbox, fb.max, &init)
+		}
+	}
+	return base_bbox, init
+}
+
 vector_space_pattern_selected :: proc(
 	vs: ^Vector_Space_State,
 	count_1: int,
 	step_1_mm: Vec2_f64,
 	count_2: int,
 	step_2_mm: Vec2_f64,
+	alternate_flip := false,
 ) -> (created_count: int, ok: bool) {
 	n_orig := len(vs.items)
 	if n_orig == 0 { return 0, false }
@@ -2563,6 +2722,13 @@ vector_space_pattern_selected :: proc(
 	free_ranks, has_ranks := vector_space_collect_free_sheet_ranks(vs, sheet_clone_cnt * (total_cells - 1), context.temp_allocator)
 	if !has_ranks {
 		return 0, false
+	}
+
+	pivot: Vec2_f64
+	if alternate_flip {
+		b, valid := vector_pattern_bounds(vs, include)
+		if !valid { return 0, false }
+		pivot = (b.min + b.max)*0.5
 	}
 
 	// Each cell has identical clone order. Resolve parent slots once, including
@@ -2626,7 +2792,9 @@ vector_space_pattern_selected :: proc(
 		for i in 0 ..< count_1 {
 			if i == 0 && j == 0 { continue }
 			cell_off := step_1_mm * f64(i) + step_2_mm * f64(j)
+			flip := alternate_flip && (j*count_1+i)%2 == 1
 			base := vs.next_item_id
+			first := len(vs.items)
 			for idx in 0 ..< n_orig {
 				if !include[idx] { continue }
 				src := &vs.items[idx]
@@ -2637,7 +2805,16 @@ vector_space_pattern_selected :: proc(
 					sheet_ri += 1
 				}
 				if parents[idx] != 0 { clone.parent_id = base + u32(parents[idx]) }
-				if top_reparent[idx] {
+				if flip && (parents[idx] == 0 || flat_item_geometric_parent_idx(vs, src) < 0) {
+					delta := cell_off + (pivot-flat_item_world_center_mm(vs, src))*2
+					if p := flat_item_geometric_parent_idx(vs, src); p >= 0 {
+						flat_item_bake_bottom_right_anchor(vs, &clone)
+						_, angle := flat_item_world_pose(vs, &vs.items[p])
+						delta = rotate_vec2_cw_deg(delta, -angle)
+					}
+					clone.pos_mm += delta
+					clone.rot_deg = normalize_deg_180(clone.rot_deg+180)
+				} else if top_reparent[idx] {
 					clone.pos_mm += cell_off
 				} else if p := flat_item_geometric_parent_idx(vs, src); p < 0 {
 					clone.pos_mm += cell_off
@@ -2650,6 +2827,7 @@ vector_space_pattern_selected :: proc(
 				if clone.selected { vs.selected_item = clone.id }
 				created_count += 1
 			}
+			path_retag(vs.items[first:])
 		}
 	}
 
@@ -2902,6 +3080,35 @@ vector_space_sync_updated :: proc(vs: ^Vector_Space_State) {
 	vector_space_recompute_ids(vs)
 }
 
+selected_text :: proc(vs: ^Vector_Space_State) -> ^Flat_Item {
+	idx := vector_space_find_by_id(vs,vs.selected_item)
+	if idx < 0 { return nil }
+	it := &vs.items[idx]
+	if it.kind != .Label || !it.selected || it.name_str_id == 0 || vector_space_selected_count(vs) != 1 { return nil }
+	return it
+}
+
+// A drag scales the cached outlines in scratch memory. Only the final height
+// needs a new persistent projection.
+text_scale_preview :: proc(src: ^Proj_Face_2D, k: f64) -> Proj_Face_2D {
+	dst := Proj_Face_2D{loops=make([dynamic]Proj_Loop,0,len(src.loops),context.temp_allocator)}
+	dst.bbox = {min=src.bbox.min*k,max=src.bbox.max*k}
+	for lp in src.loops {
+		out := lp
+		out.segments = make([dynamic]Proj_Segment,0,len(lp.segments),context.temp_allocator)
+		for seg in lp.segments {
+			s := seg
+			s.p0 *= k
+			s.p1 *= k
+			s.c1 *= k
+			s.c2 *= k
+			append(&out.segments,s)
+		}
+		append(&dst.loops,out)
+	}
+	return dst
+}
+
 vector_space_selected_count :: proc(vs: ^Vector_Space_State) -> int {
 	cnt := 0
 	for it in vs.items {
@@ -3124,14 +3331,6 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 	// 2. Parts (Black cut contours)
 	has_score := false
 	has_engrave := false
-	emit_art :: proc(sb: ^strings.Builder, vs: ^Vector_Space_State, it: ^Flat_Item, pos: Vec2_f64, rot: f64, pb, sheet_box: BBox2_f64, layer: Proj_Layer) {
-		for line in vs.fragments[it.art_first:it.art_first+it.art_count] {
-			if line.layer != layer { continue }
-			a := map_svg(pos,rot,pb,sheet_box,line.a)
-			b := map_svg(pos,rot,pb,sheet_box,line.b)
-			fmt.sbprintf(sb,"      <path data-overlay=\"%d\" fill=\"none\" d=\"M %.6f %.6f L %.6f %.6f\" />\n",line.id,a.x,a.y,b.x,b.y)
-		}
-	}
 	fmt.sbprint(&sb, "  <g id=\"parts\" fill=\"none\" stroke=\"#000000\" stroke-width=\"0.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
 	for &it in vs.items {
 		if it.kind != .Part || it.diff_kind == .Removed { continue }
@@ -3142,11 +3341,6 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 		slot := proj_pool_slot(pp, it.proj_id)
 		if slot >= 0 {
 			pb := pp.bboxes[slot]
-			emit_art(&sb,vs,&it,pos,rot,pb,sheet_box,.Cut)
-			for line in vs.fragments[it.art_first:it.art_first+it.art_count] {
-				if line.layer == .Score { has_score = true }
-				if line.layer == .Engrave { has_engrave = true }
-			}
 			ls := int(pp.loop_start[slot])
 			lc := int(pp.loop_count[slot])
 			for li in 0 ..< lc {
@@ -3180,7 +3374,6 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 			pb := pp.bboxes[slot]
 			ls := int(pp.loop_start[slot])
 			lc := int(pp.loop_count[slot])
-			emit_art(&sb,vs,&it,pos,rot,pb,sheet_box,.Score)
 			for li in 0 ..< lc {
 				lp := pp.loops[ls + li]
 				if Proj_Layer(lp.layer) != .Score || lp.seg_count == 0 { continue }
@@ -3204,7 +3397,6 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 			pb := pp.bboxes[slot]
 			ls := int(pp.loop_start[slot])
 			lc := int(pp.loop_count[slot])
-			emit_art(&sb,vs,&it,pos,rot,pb,sheet_box,.Engrave)
 			emitted_groups := make([dynamic]u32, 0, 8, context.temp_allocator)
 			for li in 0 ..< lc {
 				lp := pp.loops[ls + li]
@@ -3228,7 +3420,7 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 		fmt.sbprint(&sb, "  </g>\n")
 	}
 
-	// 3. Labels (Red single-line open stroke paths — never closed with Z)
+	// 3. Open stroke labels and closed Windows font outlines.
 	fmt.sbprint(&sb, "  <g id=\"labels\" fill=\"none\" stroke=\"#DC2626\" stroke-width=\"0.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
 	for &it in vs.items {
 		if it.kind != .Label { continue }
@@ -3236,27 +3428,39 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 		if lp_proj == nil { continue }
 		pos, rot := flat_item_world_pose(vs, &it)
 		cid := flat_item_computed_id(&it)
-		fmt.sbprintf(&sb, "    <g data-kind=\"label\" data-id=\"%s\">\n", cid)
+		escaped,_ := strings.replace_all(cid,"&","&amp;",context.temp_allocator)
+		escaped,_ = strings.replace_all(escaped,"\"","&quot;",context.temp_allocator)
+		escaped,_ = strings.replace_all(escaped,"<","&lt;",context.temp_allocator)
+		fmt.sbprintf(&sb, "    <g data-kind=\"label\" data-id=\"%s\">\n", escaped)
 		for lp in lp_proj.loops {
 			if len(lp.segments) == 0 { continue }
 			fmt.sbprint(&sb, "      <path d=\"")
 			started := false
 			for seg in lp.segments {
-				if seg.kind == .Line {
+				if seg.kind == .Line || seg.kind == .Cubic_Bezier {
 					p0 := map_svg(pos, rot, lp_proj.bbox, sheet_box, seg.p0)
 					p1 := map_svg(pos, rot, lp_proj.bbox, sheet_box, seg.p1)
 					if !started {
 						fmt.sbprintf(&sb, "M %.6f %.6f ", p0.x, p0.y)
 						started = true
 					}
-					fmt.sbprintf(&sb, "L %.6f %.6f ", p1.x, p1.y)
+					if seg.kind == .Cubic_Bezier {
+						c1 := map_svg(pos,rot,lp_proj.bbox,sheet_box,seg.c1)
+						c2 := map_svg(pos,rot,lp_proj.bbox,sheet_box,seg.c2)
+						fmt.sbprintf(&sb,"C %.6f %.6f %.6f %.6f %.6f %.6f ",c1.x,c1.y,c2.x,c2.y,p1.x,p1.y)
+					} else {
+						fmt.sbprintf(&sb, "L %.6f %.6f ", p1.x, p1.y)
+					}
 				}
 			}
+			if !lp.is_open { fmt.sbprint(&sb,"Z") }
 			fmt.sbprint(&sb, "\" />\n")
 		}
 		fmt.sbprint(&sb, "    </g>\n")
 	}
-	fmt.sbprint(&sb, "  </g>\n</svg>\n")
+	fmt.sbprint(&sb, "  </g>\n")
+	draw_export(&sb,vs,sheet_box,true)
+	fmt.sbprint(&sb, "</svg>\n")
 	return strings.to_string(sb), true
 }
 
@@ -3300,7 +3504,7 @@ export_vector_space_dxf :: proc(vs: ^Vector_Space_State, allocator := context.te
 	// 2. Parts (Layers OUTER/INNER, ACI 7 = White/Black) & Labels (Layer LABEL, ACI 1 = Red)
 	pp := &vs.proj_pool
 	for &it in vs.items {
-		if it.kind == .Sheet || it.kind == .Group || (it.kind == .Part && it.diff_kind == .Removed) {
+		if it.kind == .Artwork || it.kind == .Sheet || it.kind == .Group || (it.kind == .Part && it.diff_kind == .Removed) {
 			continue
 		}
 		pos, rot := flat_item_world_pose(vs, &it)
@@ -3308,15 +3512,23 @@ export_vector_space_dxf :: proc(vs: ^Vector_Space_State, allocator := context.te
 		if it.kind == .Label {
 			lp_proj := vector_space_get_label_proj(vs, &it)
 			if lp_proj == nil { continue }
+			pts := make([dynamic]Vec2_f64,0,32,context.temp_allocator)
 			for lp in lp_proj.loops {
 				for seg in lp.segments {
-					if seg.kind == .Line {
-						p0 := map_dxf(pos, rot, lp_proj.bbox, sheet_box, seg.p0)
-						p1 := map_dxf(pos, rot, lp_proj.bbox, sheet_box, seg.p1)
+					clear(&pts)
+					if seg.kind == .Cubic_Bezier {
+						cubic_bezier_flatten(seg.p0,seg.c1,seg.c2,seg.p1,NURBS_CHORD_TOL_MM,&pts)
+					} else {
+						append(&pts,seg.p1)
+					}
+					p0 := map_dxf(pos,rot,lp_proj.bbox,sheet_box,seg.p0)
+					for pt in pts {
+						p1 := map_dxf(pos,rot,lp_proj.bbox,sheet_box,pt)
 						fmt.sbprintf(&sb,
 							"0\nLINE\n8\nLABEL\n62\n1\n10\n%.6f\n20\n%.6f\n30\n0.0\n11\n%.6f\n21\n%.6f\n31\n0.0\n",
 							p0.x, p0.y, p1.x, p1.y,
 						)
+						p0 = p1
 					}
 				}
 			}
@@ -3327,13 +3539,6 @@ export_vector_space_dxf :: proc(vs: ^Vector_Space_State, allocator := context.te
 		pb := pp.bboxes[slot]
 		ls := int(pp.loop_start[slot])
 		lc := int(pp.loop_count[slot])
-		for line in vs.fragments[it.art_first:it.art_first+it.art_count] {
-			a := map_dxf(pos,rot,pb,sheet_box,line.a)
-			b := map_dxf(pos,rot,pb,sheet_box,line.b)
-			name := [Proj_Layer]string{.Cut="OUTER",.Score="SCORE",.Engrave="ENGRAVE"}
-			aci := [Proj_Layer]int{.Cut=7,.Score=3,.Engrave=6}
-			fmt.sbprintf(&sb,"0\nLINE\n8\n%s\n62\n%d\n10\n%.6f\n20\n%.6f\n30\n0.0\n11\n%.6f\n21\n%.6f\n31\n0.0\n",name[line.layer],aci[line.layer],a.x,a.y,b.x,b.y)
-		}
 		for li in 0 ..< lc {
 			lp := pp.loops[ls + li]
 			layer := "OUTER"
@@ -3404,6 +3609,7 @@ export_vector_space_dxf :: proc(vs: ^Vector_Space_State, allocator := context.te
 			}
 		}
 	}
+	draw_export(&sb,vs,sheet_box,false)
 	fmt.sbprint(&sb, "0\nENDSEC\n0\nEOF\n")
 	return strings.to_string(sb), true
 }

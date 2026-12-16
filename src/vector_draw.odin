@@ -147,7 +147,6 @@ vector_emit_proj_pool_entry :: proc(
 	dash_mode: u32,
 	score_col: u32 = 0,
 	engrave_col: u32 = 0,
-	art_first: int = 0, art_count: int = 0,
 ) {
 	pp := &vs.proj_pool
 	slot := proj_pool_slot(pp, proj_id)
@@ -163,14 +162,14 @@ vector_emit_proj_pool_entry :: proc(
 	if !dl.retained && dl.uses[slot] <= 1 && !dl.pattern_active {
 		// Keep unique parts in the same draw as adjacent uninstanced lines.
 		first := dl.count
-		vector_emit_local_mesh(dl, vs, slot, outer_col, inner_col, dash_mode, score_col, engrave_col, vs.fragments[art_first:art_first+art_count])
+		vector_emit_local_mesh(dl, vs, slot, outer_col, inner_col, dash_mode, score_col, engrave_col)
 		for &v in dl.verts[first:dl.count] {
 			v.pos = center + Vec2{v.pos.x*c - v.pos.y*s, v.pos.x*s + v.pos.y*c}
 		}
 		return
 	}
 
-	key := [7]u32{proj_id, outer_col, inner_col, dash_mode, score_col, engrave_col, art_count > 0 ? u32(art_first+1) : 0}
+	key := [6]u32{proj_id, outer_col, inner_col, dash_mode, score_col, engrave_col}
 	vec2d_flush_raw(dl)
 	// Every cell in this pattern uses the same ghost colors and dash mode.
 	ghost := dl.pattern_active && dash_mode == 1 && len(dl.ghost_meshes) > 0
@@ -184,7 +183,7 @@ vector_emit_proj_pool_entry :: proc(
 	}
 	if !cached {
 		first := dl.count
-		vector_emit_local_mesh(dl, vs, slot, outer_col, inner_col, dash_mode, score_col, engrave_col, vs.fragments[art_first:art_first+art_count])
+		vector_emit_local_mesh(dl, vs, slot, outer_col, inner_col, dash_mode, score_col, engrave_col)
 		mesh = {u32(first), u32(dl.count - first)}
 		if ghost { dl.ghost_meshes[slot] = mesh } else { dl.meshes[key] = mesh }
 		dl.raw_start = dl.count
@@ -202,7 +201,6 @@ vector_emit_proj_pool_entry :: proc(
 vector_emit_local_mesh :: proc(
 	dl: ^Vector_2D_Draw_List, vs: ^Vector_Space_State, slot: int,
 	outer_col, inner_col, dash_mode, score_col, engrave_col: u32,
-	art: []Overlay_Line,
 ) {
 	pp := &vs.proj_pool
 	b := pp.bboxes[slot]
@@ -297,10 +295,6 @@ vector_emit_local_mesh :: proc(
 			}
 		}
 	}
-	for stroke in art {
-		color := stroke.layer == .Score ? score_col : (stroke.layer == .Engrave ? engrave_col : outer_col)
-		_ = vec2d_push_line(dl,map_pt(vs,b,stroke.a),map_pt(vs,b,stroke.b),color)
-	}
 }
 
 Vector_Cache_Key :: struct {
@@ -361,16 +355,16 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	col_white := pack_rgba8(248, 248, 252, 255)
 	col_sheet := pack_rgba8(216, 216, 216, 255)
 	col_sheet_hov := col_white
-	col_part := pack_rgba8(196, 196, 206, 255)
-	col_score := pack_rgba8(52, 211, 153, 255)
-	col_engrave := pack_rgba8(192, 132, 252, 255)
+	col_part := arrange_layer_color(.Cut)
+	col_score := arrange_layer_color(.Score)
+	col_engrave := arrange_layer_color(.Engrave)
 	col_label := pack_rgba8(196, 196, 196, 255)
 	col_dim := pack_rgba8(72, 72, 80, 255)
 
 	vs_search, vs_search_sel := app_active_pane_search(app, .Vector_Space)
 	mouse_in_vec := rect_contains(vr, ui.input.mouse_pos) && app.palette.kind == .None && !ui.drag_tab.active
 	vec_modal_active := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active
-	if mouse_in_vec && !vec_modal_active && !ui.input.mouse_middle && ui.input.mouse_wheel == 0 {
+	if app.draw.tool == .Off && mouse_in_vec && !vec_modal_active && !ui.input.mouse_middle && ui.input.mouse_wheel == 0 {
 		vs.hovered_item = app_pick_vector_item(vs, vr, ui.input.mouse_pos, app.diff.active, app.diff.mode, &app.vector_cache)
 	} else {
 		vs.hovered_item = FLAT_ITEM_NONE
@@ -378,7 +372,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 
 	// Cache the base layer. Cursor guides remain a separate, small dynamic stream.
 	cache := &app.vector_cache
-	dl.retained = app.renderer.initialized && len(vs.items) >= 128 && !app.diff.active &&
+	dl.retained = vs.preview_label == nil && app.draw.tool == .Off && app.renderer.initialized && len(vs.items) >= 128 && !app.diff.active &&
 	              !app.vec_align.active && len(vs_search) == 0 &&
 	              (!app.vec_transform_active || app.gpu_preview)
 	if !dl.retained && app.gpu_preview { app_materialize_preview(app) }
@@ -389,7 +383,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		if pat := &app.vec_pattern; pat.active && vector_pattern_dynamic(app) {
 			// Only cell counts and overlap color affect retained geometry.
 			key.pattern = Vec_Pattern_State{active = true, count_1 = pat.count_1, count_2 = pat.count_2,
-			                                base_center_mm = pat.base_center_mm}
+			                                alternate_flip = pat.alternate_flip, base_center_mm = pat.base_center_mm}
 			if vector_pattern_overlap(pat) { key.pattern.gap_1_mm = -1 }
 			dl.constants.pivot = {f32(pat.step_1_mm.x)*vs.zoom, f32(pat.step_1_mm.y)*vs.zoom}
 			dl.constants.delta = {f32(pat.step_2_mm.x)*vs.zoom, f32(pat.step_2_mm.y)*vs.zoom}
@@ -454,7 +448,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 				if slot := proj_pool_slot(&app.vector_space.proj_pool, item.proj_id); slot >= 0 { dl.uses[slot] += 1 }
 			}
 		}
-		dl.meshes = make(map[[7]u32][2]u32, context.temp_allocator)
+		dl.meshes = make(map[[6]u32][2]u32, context.temp_allocator)
 		dl.instances = make([dynamic]Vector_Instance, 0, len(app.vector_space.items) + 2, context.temp_allocator)
 		dl.runs = make([dynamic]Vector_Run, 0, len(app.vector_space.items) + 1, context.temp_allocator)
 		append(&dl.instances, Vector_Instance{pose = {0, 0, 1, 0}})
@@ -522,6 +516,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 				}
 				search_dim := len(vs_search) > 0 && is_search_dim[idx]
 				search_hit := len(vs_search) > 0 && is_search_hit[idx]
+				if app.draw.tool != .Off { is_sel,is_hov,search_hit = false,false,false }
 				w_pos, w_rot := flat_item_world_pose(vs, &it)
 
 				// Sheets and labels are emitted in screen coordinates. Give moving
@@ -635,7 +630,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 							oc = col_white
 							ic = col_white
 						}
-						vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, current, oc, ic, 0, sc_col, eg_col, it.art_first, it.art_count)
+						vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, current, oc, ic, 0, sc_col, eg_col)
 					}
 				}
 
@@ -915,6 +910,7 @@ vector_emit_pattern :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Draw_List,
 		for j in 0 ..< pat.count_2 {
 			for i in 0 ..< pat.count_1 {
 				if i == 0 && j == 0 { continue }
+				flip := pat.alternate_flip && (j*pat.count_1+i)%2 == 1
 				cell_off := pat.step_1_mm * f64(i) + pat.step_2_mm * f64(j)
 				if dynamic_cells {
 					dl.instance_flags = 5 | (u32(i)<<8) | (u32(j)<<16)
@@ -923,8 +919,13 @@ vector_emit_pattern :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Draw_List,
 				for &it, idx in vs.items {
 					if !include[idx] { continue }
 					w_pos, w_rot := flat_item_world_pose(vs, &it)
+					if flip {
+						w_pos = pat.base_center_mm*2 - w_pos - flat_item_local_size_mm(vs, &it)
+						w_rot += 180
+					}
 					if it.kind == .Sheet {
 						corners := flat_item_world_corners_mm(vs, &it)
+						if flip { for &pt in corners { pt = pat.base_center_mm*2 - pt } }
 						dist: f32 = 0
 						for k in 0 ..< 4 {
 							p0 := vector_mm_to_screen(vs, vr, corners[k] + cell_off)

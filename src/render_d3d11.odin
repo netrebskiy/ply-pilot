@@ -90,7 +90,7 @@ Vector_2D_Draw_List :: struct {
 	instance_flags, hover_id: u32,
 	pattern_active: bool,
 	uses: []u32,
-	meshes: map[[7]u32][2]u32,
+	meshes: map[[6]u32][2]u32,
 	ghost_meshes: [][2]u32,
 	instances: [dynamic]Vector_Instance,
 	runs: [dynamic]Vector_Run,
@@ -411,7 +411,7 @@ render_create_size_targets :: proc(r: ^D3D11_Renderer, w, h: u32) -> bool {
 	if r.device->CreateTexture2D(&mc_desc, nil, &r.msaa_color_tex) < 0 { return false }
 	if r.device->CreateRenderTargetView(r.msaa_color_tex, nil, &r.msaa_rtv) < 0 { return false }
 
-	// 4x MSAA Selection Mask Target (R8_UNORM -> RTV during solid mesh pass + Texture2DMS SRV for blue outline pass)
+	// The solid pass writes coverage for the translucent selection overlay.
 	ms_desc := d3d11.TEXTURE2D_DESC{
 		Width      = r.width,
 		Height     = r.height,
@@ -1226,7 +1226,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			render_draw_brep_edges(r, r.edge_vb, r.edge_vert_count)
 		}
 
-		// GPU Screen-Space Silhouette Outline pass around selected 3D objects or active diff conflict
+		// Tint visible selected surfaces and their edges together after shading.
 		if drew_solid && has_3d_selection && r.msaa_sel_mask_srv != nil {
 			r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, nil)
 			out_col := p.outline_color
@@ -1474,6 +1474,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->PSSetShader(r.ui_ps, nil, 0)
 		r.ctx->VSSetConstantBuffers(0, 1, &r.ui_cb)
 		r.ctx->VSSetShaderResources(0, 1, &r.ui_quad_srv)
+		r.ctx->PSSetShaderResources(0, 1, &r.ui_quad_srv)
 		if r.font_srv != nil {
 			r.ctx->PSSetShaderResources(1, 1, &r.font_srv)
 		}
@@ -1483,6 +1484,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 
 		null_srv: ^d3d11.IShaderResourceView = nil
 		r.ctx->VSSetShaderResources(0, 1, &null_srv)
+		r.ctx->PSSetShaderResources(0, 1, &null_srv)
 	}
 
 	if timer != nil {

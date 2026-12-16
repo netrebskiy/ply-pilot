@@ -1,5 +1,5 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 
 if not exist build mkdir build
 if not exist build\out mkdir build\out
@@ -37,75 +37,16 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [3/12] Running Headless Smoke Verification (smoke.cmd)...
-build\PlyPilot.exe --headless tests\scripts\smoke.cmd --dump-state build\state.json --out-dir build\out
-if errorlevel 1 (
-    echo HEADLESS SMOKE VERIFICATION FAILED.
-    exit /b 1
-)
-
-echo [4/12] Running Headless 4-Pane and Git-Diff Verification (workflow_diff.cmd)...
-build\PlyPilot.exe --headless tests\scripts\workflow_diff.cmd --dump-state build\state_diff.json --out-dir build\out
-if errorlevel 1 (
-    echo HEADLESS WORKFLOW_DIFF VERIFICATION FAILED.
-    exit /b 1
-)
-
-echo [5/12] Running Vector Space v2 Verification (vector_space.cmd)...
-build\PlyPilot.exe --headless tests\scripts\vector_space.cmd --dump-state build\state_vector.json --out-dir build\out
-if errorlevel 1 (
-    echo HEADLESS VECTOR_SPACE VERIFICATION FAILED.
-    exit /b 1
-)
-
-echo [6/12] Running Vector Space Align and Pattern Verification (vector_align_pattern.cmd)...
-build\PlyPilot.exe --headless tests\scripts\vector_align_pattern.cmd --dump-state build\state_align_pattern.json --out-dir build\out
-if errorlevel 1 (
-    echo HEADLESS VECTOR_ALIGN_PATTERN VERIFICATION FAILED.
-    exit /b 1
-)
-
-echo [7/12] Running Fusion Component Import and Layer Verification (fusion_import.cmd)...
-build\PlyPilot.exe --headless tests\scripts\fusion_import.cmd --dump-state build\state_fusion.json --out-dir build\out
-if errorlevel 1 (
-    echo HEADLESS FUSION_IMPORT VERIFICATION FAILED.
-    exit /b 1
-)
-
-echo [8/12] Running Golden Fusion Lay-Flat Verification (layflat_valid.cmd)...
-build\PlyPilot.exe --headless tests\scripts\layflat_valid.cmd --dump-state build\state_layflat_valid.json --out-dir build\out
-if errorlevel 1 (
-    echo HEADLESS LAYFLAT_VALID VERIFICATION FAILED.
-    exit /b 1
-)
-
-echo [9/12] Running Undo/Redo and .plyp Save/Open Verification (save_undo.cmd)...
-build\PlyPilot.exe --headless tests\scripts\save_undo.cmd --dump-state build\state_save_undo.json --out-dir build\out
-if errorlevel 1 (
-    echo HEADLESS SAVE_UNDO VERIFICATION FAILED.
-    exit /b 1
-)
-
-echo [10/12] Running Design View Modes and Guided Diff Resolution Verification (diff_resolve_views.cmd)...
-build\PlyPilot.exe --headless tests\scripts\diff_resolve_views.cmd --dump-state build\state_diff_resolve.json --out-dir build\out
-if errorlevel 1 (
-    echo HEADLESS DIFF_RESOLVE_VIEWS VERIFICATION FAILED.
-    exit /b 1
-)
-
-echo [11/12] Running Versioning ^& Proj_Pool Verification (versioning.cmd)...
-build\PlyPilot.exe --headless tests\scripts\versioning.cmd --dump-state build\state_versioning.json --out-dir build\out
-if errorlevel 1 (
-    echo HEADLESS VERSIONING VERIFICATION FAILED.
-    exit /b 1
-)
-
-echo [12/12] Running Overlay palette verification (overlay.cmd)...
-build\PlyPilot.exe --headless tests\scripts\overlay.cmd --dump-state build\state_overlay.json --out-dir build\out
-if errorlevel 1 (
-    echo HEADLESS OVERLAY VERIFICATION FAILED.
-    exit /b 1
-)
+call :verify 3 smoke state || exit /b 1
+call :verify 4 workflow_diff state_diff || exit /b 1
+call :verify 5 vector_space state_vector || exit /b 1
+call :verify 6 vector_align_pattern state_align_pattern || exit /b 1
+call :verify 7 fusion_import state_fusion || exit /b 1
+call :verify 8 layflat_valid state_layflat_valid || exit /b 1
+call :verify 9 save_undo state_save_undo || exit /b 1
+call :verify 10 diff_resolve_views state_diff_resolve || exit /b 1
+call :verify 11 versioning state_versioning || exit /b 1
+call :verify 12 drawing state_drawing || exit /b 1
 
 if /i not "%~1"=="fusion" goto passed
 echo [Fusion] Building and Verifying Native C++ Fusion 360 Add-In...
@@ -118,4 +59,13 @@ if errorlevel 1 (
 :passed
 echo.
 echo ALL CHECKS PASSED.
+exit /b 0
+
+:verify
+echo [%1/12] Running headless verification (%2.cmd)...
+build\PlyPilot.exe --headless tests\scripts\%2.cmd --dump-state build\%3.json --out-dir build\out
+if errorlevel 1 (
+    echo HEADLESS VERIFICATION FAILED FOR %2.cmd.
+    exit /b 1
+)
 exit /b 0

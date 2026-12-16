@@ -28,12 +28,18 @@ classify_selected 0.5
 undo
 export_sheet_svg fusion_v1.svg
 export_sheet_dxf fusion_v1.dxf
-split_panel down bom
-select_component 0
-frame_arrange
+split_panel down parts_list
 select_component 2
 frame_arrange
-render_png bom.png 1440 820
+render_png parts_list_off_sheet.png 1440 820
+translate_flats -450 30
+duplicate_flats
+translate_flats 0 60
+frame_arrange
+render_png parts_list.png 1440 820
+undo
+undo
+undo
 clear_selection
 
 # 5. Reload Fusion assembly v2 (Panel_Engraved renamed + moved out of SubAsm -> Moved; Rib wider + Rib:2 hidden -> Modified)

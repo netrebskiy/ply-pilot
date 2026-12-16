@@ -306,6 +306,9 @@ app_emit_vec_outliner_children :: proc(
 		v_ic_col := ui_theme_color(ui, .Text)
 		v_name := flat_item_name(vs, it)
 		switch it.kind {
+		case .Artwork:
+			v_name = fmt.tprintf("%v %d",it.curve.kind,it.id)
+			v_ic_col = arrange_layer_color(it.curve.layer)
 		case .Sheet:
 			v_icon = .Sheet
 			v_name = (len(cid) > 0) ? fmt.tprintf("Sheet %s (%.0fx%.0f)", cid, it.size_mm.x, it.size_mm.y) : fmt.tprintf("Sheet %.0fx%.0f", it.size_mm.x, it.size_mm.y)
@@ -375,20 +378,47 @@ app_emit_vec_outliner_children :: proc(
 	}
 }
 
-app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: string) {
-	ui := &app.ui
+Parts_List_Row :: struct {
+	component: int,
+	flat_id: string,
+	missing: int,
+	selected: bool,
+}
+
+parts_list_rows :: proc(app: ^App_State, model: ^BRP0_Model) -> []Parts_List_Row {
 	vs := &app.vector_space
-	counts := make([]int, len(model.components), context.temp_allocator)
-	selected := make([]bool, len(counts), context.temp_allocator)
+	rows := make([]Parts_List_Row, len(model.components), context.temp_allocator)
+	for comp, ci in model.components {
+		rows[ci] = {component = ci, missing = int(comp.visible_qty)}
+	}
 	for body, bi in model.bodies {
-		if int(body.component_idx) < len(counts) && app.selected_parts[bi] { selected[body.component_idx] = true }
+		if int(body.component_idx) < len(rows) && app.selected_parts[bi] { rows[body.component_idx].selected = true }
 	}
 	for &it in vs.items {
+		if it.ephemeral { continue }
 		if id := bom_component_id(vs, &it, model); id != max(u32) {
-			counts[id] += 1
-			if it.selected { selected[id] = true }
+			row := &rows[id]
+			if len(row.flat_id) == 0 { row.flat_id = flat_item_computed_id(&it) }
+			if it.host_sheet_id != FLAT_ITEM_NONE && !it.overhang_warn { row.missing -= 1 }
+			if it.selected { row.selected = true }
 		}
 	}
+	n := 0
+	for comp, ci in model.components {
+		if comp.flags & BRP0_COMP_FLAG_LEAF == 0 { continue }
+		rows[n] = rows[ci]
+		n += 1
+	}
+	slice.sort_by(rows[:n], proc(a, b: Parts_List_Row) -> bool {
+		if a.missing == b.missing { return a.component < b.component }
+		return a.missing > b.missing
+	})
+	return rows[:n]
+}
+
+app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: string) {
+	ui := &app.ui
+	rows := parts_list_rows(app, model)
 
 	sc := ui_make_box(ui, fmt.tprintf("###bom_%d", panel), {.Clip, .Scroll_Y, .Allow_Overflow_Y})
 	sc.pref_size = {ui_fill(), ui_fill()}
@@ -396,21 +426,25 @@ app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: st
 	_ = ui_signal_from_box(ui, sc)
 	ui_push_parent(ui, sc)
 	defer ui_pop_parent(ui)
-	for i in 0 ..< len(counts)+1 {
-		ci := i-1
-		header := i == 0
+	for index in 0 ..< len(rows)+1 {
+		header := index == 0
+		part := Parts_List_Row{component = -1}
+		if !header { part = rows[index-1] }
+		ci := part.component
+		i := ci+1
 		cells := [4]string{"Component", "ID", "Original", "Arranged"}
 		if !header {
 			name := brep_component_name(model, ci)
 			if len(query) > 0 && !fuzzy_match_ci(name, query) { continue }
-			cells = {name, fmt.tprintf("%d", ci), fmt.tprintf("%d", model.components[ci].visible_qty), fmt.tprintf("%d", counts[ci])}
+			original := int(model.components[ci].visible_qty)
+			cells = {name, len(part.flat_id) > 0 ? part.flat_id : "-", fmt.tprintf("%d", original), fmt.tprintf("%d", original-part.missing)}
 		}
 		row := ui_make_box(ui, fmt.tprintf("###bom_row_%d_%d", panel, i), {.Clip, .Draw_Background})
 		row.pref_size = {ui_pct(1, 1), ui_em(ui, 1.65, 1)}
 		row.child_layout_axis = .X
 		if !header {
 			row.flags += {.Clickable, .Draw_Hot_Effects, .Draw_Active_Effects}
-			row.bg_color = selected[ci] ? ui_theme_color(ui, .Selected) : 0
+			row.bg_color = part.selected ? ui_theme_color(ui, .Selected) : 0
 			row.hot_bg_color = ui_theme_color(ui, .Button_Hot)
 			if rect_contains(sc.rect, ui.input.mouse_pos) || ui.active_key == row.key {
 				sig := ui_signal_from_box(ui, row)
@@ -422,7 +456,8 @@ app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: st
 		for value, col in cells {
 			cell := ui_label(ui, fmt.tprintf("%s###bom_cell_%d_%d_%d", value, panel, i, col), header, 1.65)
 			cell.flags += {.Clip}
-			cell.pref_size[0] = col == 0 ? ui_fill() : ui_em(ui, col == 1 ? 3 : 5.5, 0.75)
+			if part.missing > 0 { cell.text_color = ui_theme_color(ui, .Diff_Removed) }
+			cell.pref_size[0] = col == 0 ? ui_fill() : ui_em(ui, col == 1 ? 4 : 5.5, 0.75)
 			cell.text_align_center = col != 0
 		}
 		ui_pop_parent(ui)
@@ -472,7 +507,10 @@ app_build_view_contents :: proc(
 		ui_push_bullet_grid(ui, view_rect, origin_px, step_mm * vs.zoom, 1.2, pack_rgba8(72, 72, 82, 190))
 		if app.vec_transform_active && app.vec_transform_mode == .Spacing {
 			axis := app.vec_axis_lock == .X ? "X" : (app.vec_axis_lock == .Y ? "Y" : "XY")
-			label := fmt.tprintf("Spacing  %s   %.2fx###spacing_%d", axis, app.vec_spacing_scale, panel_id)
+			if app.spacing_equal { axis = app.spacing_axis == .X ? "Equal X" : "Equal Y" }
+			groups := app.spacing_group ? fmt.tprintf("   G: %d groups",app.spacing_groups) : ""
+			label := fmt.tprintf("Spacing  %s   %.2fx%s###spacing_%d", axis, app.vec_spacing_scale, groups, panel_id)
+			if app.scaling_text { label = fmt.tprintf("Scale text   %.2fx###spacing_%d",app.vec_spacing_scale,panel_id) }
 			badge := ui_make_box(ui, label, {.Floating_X, .Floating_Y, .Draw_Text, .Draw_Background, .Draw_Border})
 			badge.pref_size = {ui_text_dim(16, 1), ui_em(ui, 1.6, 1)}
 			badge.fixed_pos = {10, 10}
@@ -881,11 +919,13 @@ app_build_view_contents :: proc(
 		_ = ui_signal_from_box(ui, sc)
 		ui_push_parent(ui, sc)
 
-		insp_field_row :: proc(app: ^App_State, panel_id: u32, item_id: u32, field: Inspector_Field, label: string, initial := "") {
+		draw_inspector(app,panel_id)
+
+		insp_field_row :: proc(app: ^App_State, panel_id: u32, item_id: u32, field: Inspector_Field, label: string, initial := "", alignment: f32 = 0) {
 			ui := &app.ui
 			pair := field == .Pos_X || field == .Pos_Y || field == .Sheet_W || field == .Sheet_H
 			width := ui_pct(pair ? 0.5 : 1.0, 0)
-			numeric := field != .Sheet_ID && field != .Label_Parent
+			numeric := field != .Sheet_ID && field != .Label_Parent && field != .Label_Text
 			val_str := initial
 			value: f64
 			mixed := false
@@ -893,9 +933,11 @@ app_build_view_contents :: proc(
 				number := &app.vector_cache.inspector.numbers[field]
 				if !number.ready {
 					first := true
-					for &it in app.vector_space.items {
+					frames := path_frames(&app.vector_space)
+					for &it,i in app.vector_space.items {
 						if !it.selected { continue }
 						v, valid := inspector_number(&it, field)
+						if it.kind == .Artwork { v = path_number(frames[i],field) }
 						if !valid { return }
 						if first { value = v; first = false }
 						if math.abs(v-value) > 1e-8 { mixed = true; break }
@@ -903,18 +945,44 @@ app_build_view_contents :: proc(
 					number.ready, number.value, number.mixed = true, value, mixed
 				}
 				value, mixed = number.value, number.mixed
+				if field == .Label_Height && app.scaling_text { value *= app.vec_spacing_scale }
 				val_str = mixed ? "Mixed" : fmt.tprintf("%.2f", value)
 			}
 			editing := (app.inspector_edit.field == field && app.inspector_edit.item_id == item_id)
+			if field == .Label_Text {
+				box := ui_make_box(ui,fmt.tprintf("###text_edit_%d",panel_id),{.Clickable,.Clip,.Draw_Background,.Draw_Border,.Draw_Hot_Effects})
+				box.pref_size = {width,ui_px(12+3*(math.ceil(ui.font.line_height)+2),1)}
+				box.bg_color = ui_theme_color(ui,.Button)
+				box.hot_bg_color = ui_theme_color(ui,.Button_Hot)
+				box.hover_cursor = .IBeam
+				box.corner_radius = 2
+				sig := ui_signal_from_box(ui,box)
+				if sig.pressed && !editing {
+					app_inspector_begin_edit(app,field,item_id,initial)
+					editing = true
+				}
+				if editing {
+					app.inspector_edit.text_rect = box.rect
+					box.border_px = 1
+					box.border_color = ui_theme_color(ui,.Border_Focused)
+					ui_multiline_box(ui,box,&app.inspector_edit.input,sig,true,alignment)
+				} else {
+					display: UI_Text_Input
+					ui_text_input_set(&display,initial)
+					ui_multiline_box(ui,box,&display,sig,false,alignment)
+				}
+				return
+			}
+			height := ui_em(ui,field == .Label_Height ? 1.95 : 1.65)
 			if editing {
-				input := ui_text_input_box(ui, fmt.tprintf("insp_ed_%d_%d", panel_id, int(field)), &app.inspector_edit.input, fmt.tprintf("%s ", label), "", "", true, ui_em(ui, 1.65, 1.0), 2.0)
+				input := ui_text_input_box(ui, fmt.tprintf("insp_ed_%d_%d", panel_id, int(field)), &app.inspector_edit.input, fmt.tprintf("%s ", label), "", "", true, height, 2.0)
 				input.pref_size[0] = width
 				return
 			}
 			row := ui_make_box(ui, fmt.tprintf("###insp_r_%d_%d_%d", panel_id, item_id, int(field)), {
 				.Clickable, .Draw_Background, .Draw_Hot_Effects, .Clip,
 			})
-			row.pref_size = {width, ui_em(ui, 1.65, 1.0)}
+			row.pref_size = {width, height}
 			row.child_layout_axis = .X
 			row.padding = {math.round(ui.font_size * 0.35), 2}
 			row.gap = 6
@@ -1017,6 +1085,7 @@ app_build_view_contents :: proc(
 				case .Part:  h_icon = .Flat_Part
 				case .Label: h_icon = .Tag; h_title = "Label"
 				case .Group: h_icon = .Assembly
+				case .Artwork: h_title = fmt.tprintf("%v %d",sel_it.curve.kind,sel_it.id)
 				}
 				badge_txt := cid
 				if sel_cnt > 1 {
@@ -1068,7 +1137,7 @@ app_build_view_contents :: proc(
 
 				if same_kind {
 				switch sel_it.kind {
-				case .Group:
+				case .Group,.Artwork:
 				case .Sheet:
 					ui_section_header(ui, fmt.tprintf("insp_sh_h_%d", panel_id), "SHEET SIZE", "mm", .Sheet)
 					_ = ui_card_begin(ui, fmt.tprintf("###insp_sh_card_%d", panel_id))
@@ -1205,8 +1274,59 @@ app_build_view_contents :: proc(
 					ui_section_header(ui, fmt.tprintf("insp_lb_h_%d", panel_id), "LABEL", "", .Tag)
 					_ = ui_card_begin(ui, fmt.tprintf("###insp_lb_card_%d", panel_id))
 					{
+						if name := flat_item_name(&app.vector_space,sel_it); name != "" && sel_cnt == 1 {
+							insp_field_row(app,panel_id,sel_it.id,.Label_Text,"Text",name,f32(text_alignment(sel_it.text_style)))
+						}
+						family := flat_item_token(&app.vector_space,sel_it)
+						if family == "" {
+							legacy := TEXT_FONTS
+							family = legacy[sel_it.text_style & TEXT_FONT_MASK]
+						}
+						open := app.font_menu_item == sel_it.id
+						picker := ui_button(ui,fmt.tprintf("%s###font_%d",family,panel_id),0,open)
+						picker.box.pref_size = {ui_pct(1,0),ui_em(ui,1.95)}
+						picker.box.flags += {.Clip}
+						picker.box.text_align_center = false
+						picker.box.bg_color = ui_theme_color(ui,open ? .Selected : .Button)
+						ui_push_parent(ui,picker.box)
+						ui_spacer(ui)
+						_ = ui_icon_box(ui,fmt.tprintf("###font_chevron_%d",panel_id),.Chevron_Down,ui_theme_color(ui,.Text_Muted))
+						ui_pop_parent(ui)
+						if open { app.font_catalog.anchor = picker.box }
+						if picker.clicked {
+							if cmd := app_inspector_command(app); cmd != nil { app_push_command(app,cmd) }
+							app.inspector_edit.field = .None
+							app_push_command(app,Cmd_Open_Font_Menu{})
+						}
+
+						format := ui_make_box(ui,fmt.tprintf("###text_format_%d",panel_id),{})
+						format.pref_size = {ui_pct(1,0),ui_em(ui,1.95)}
+						format.child_layout_axis = .X
+						format.gap = 4
+						ui_push_parent(ui,format)
+						for flag,i in ([2]u8{TEXT_BOLD,TEXT_ITALIC}) {
+							active := sel_it.text_style & flag != 0
+							style := ui_mini_icon_button(ui,fmt.tprintf("###style_%d_%d",panel_id,i),
+								i == 0 ? .Bold : .Italic,ui_theme_color(ui,active ? .Text_Accent : .Text))
+							style.box.pref_size[0] = ui_em(ui,2.25)
+							style.box.icon_size = math.round(ui.font_size*1.12)
+							style.box.bg_color = ui_theme_color(ui,active ? .Selected : .Button)
+							if style.clicked { app_push_command(app,Cmd_Format_Text{mask=flag,value=active ? 0 : flag}) }
+						}
+						ui_spacer(ui)
+						for icon,i in ([3]UI_Icon{.Align_Left,.Align_Center,.Align_Right}) {
+							value := u8(i)<<4
+							active := sel_it.text_style & TEXT_ALIGN_MASK == value
+							align := ui_mini_icon_button(ui,fmt.tprintf("###text_align_%d_%d",panel_id,i),
+								icon,ui_theme_color(ui,active ? .Text_Accent : .Text))
+							align.box.pref_size[0] = ui_em(ui,2.25)
+							align.box.icon_size = math.round(ui.font_size*1.12)
+							align.box.bg_color = ui_theme_color(ui,active ? .Selected : .Button)
+							if align.clicked { app_push_command(app,Cmd_Format_Text{mask=TEXT_ALIGN_MASK,value=value}) }
+						}
+						ui_pop_parent(ui)
+						insp_field_row(app,panel_id,sel_it.id,.Label_Height,"Height (mm)")
 						insp_field_row(app, panel_id, sel_it.id, .Label_Parent, "Parent", mixed_parent ? "Mixed" : par_disp)
-						insp_field_row(app, panel_id, sel_it.id, .Label_Height, "Height (mm)")
 						anc_str := mixed_anchor ? "Mixed" : (sel_it.label_anchor == .Bottom_Right ? "Bottom-Right" : "Free")
 						if ui_icon_button(ui, fmt.tprintf("Anchor: %s###insp_anc_%d", anc_str, panel_id), .Tag, false, false, true).clicked {
 							nxt_anc: Label_Anchor = (sel_it.label_anchor == .Bottom_Right) ? .Free : .Bottom_Right
@@ -1585,8 +1705,6 @@ app_build_view_contents :: proc(
 		}
 		ui_pop_parent(ui)
 
-	case .Overlay:
-		app_build_overlay(app, panel_id, view_rect)
 	case .Profiler:
 		profile_panel(app, panel_id)
 
@@ -1965,7 +2083,7 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 		}
 
 		active_kind := (n.tab_count > 0 && n.selected_tab >= 0 && n.selected_tab < n.tab_count) ? n.tabs[n.selected_tab].kind : View_Kind.Design_Space
-		is_viewport_view := (active_kind == .Design_Space || active_kind == .Vector_Space || active_kind == .Overlay)
+		is_viewport_view := (active_kind == .Design_Space || active_kind == .Vector_Space)
 
 		pbox_flags := UI_Box_Flags{.Floating_X, .Floating_Y, .Clip}
 		pbox := ui_make_box(ui, fmt.tprintf("###panel_leaf_%d", pid), pbox_flags)
@@ -2699,10 +2817,38 @@ inspector_scrub_command :: proc(ed: ^Inspector_Edit_State) -> Command {
 
 app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Draw_List) {
 	ed := &app.inspector_edit
+	if app.scaling_text || ed.field == .Label_Text {
+		vs := &app.vector_space
+		if it := selected_text(vs); it != nil {
+			original := it^
+			scaled: Proj_Face_2D
+			if app.scaling_text {
+				k := app.vec_spacing_scale
+				scaled = text_scale_preview(vector_space_get_label_proj(vs,it),k)
+				if flat_item_geometric_parent_idx(vs,it) < 0 {
+					it.pos_mm += flat_item_local_size_mm(vs,it)*(0.5*(1-k))
+				}
+				it.text_height_mm *= k
+				vs.preview_label = &scaled
+			} else if it.id == ed.item_id {
+				// Do not intern each keystroke or run the commit handler during preview.
+				scaled = vector_space_ensure_label_proj(vs,ui_text_input_str(&ed.input),it.text_height_mm,it.text_style,it.token_str_id)^
+				vs.preview_label = &scaled
+			}
+			defer {
+				vs.preview_label = nil
+				it^ = original
+			}
+			app_emit_vector_space_geometry(app,vr,dl)
+			draw_canvas(app,vr)
+			return
+		}
+	}
 	cmd := app_inspector_command(app)
 	if ed.scrub_field != .None { cmd = inspector_scrub_command(ed) }
 	if cmd == nil || app.vec_transform_active {
 		app_emit_vector_space_geometry(app, vr, dl)
+		draw_canvas(app,vr)
 		return
 	}
 
@@ -2715,18 +2861,116 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 	defer { vs.items, vs.revision = items, revision }
 	ed.previewing = true
 	_ = app_execute_command_inner(app, cmd)
-	ed.previewing = false
 	// Successive previews and the eventual commit can have the same revision.
 	app.vector_cache.key = {}
 	app.vector_cache.pick_items = nil
 	app_emit_vector_space_geometry(app, vr, dl)
+	draw_canvas(app,vr)
+	ed.previewing = false
 	app.vector_cache.key = {}
 	app.vector_cache.pick_items = nil
+}
+
+app_font_popup :: proc(app: ^App_State) {
+	ui,c := &app.ui,&app.font_catalog
+	if c.anchor == nil || app.font_menu_item != app.vector_space.selected_item || ui.input.focus_lost {
+		app.font_menu_item = 0
+		return
+	}
+	anchor := c.anchor.rect
+	ready := font_catalog_ready(c)
+	names: []string
+	if ready {
+		names = font_menu_results(c)
+	} else {
+		ui.animating = true
+	}
+	c.cursor = clamp(c.cursor,0,max(0,len(names)-1))
+	row_h := math.round(ui.font_size*1.85)
+	search_h := math.round(ui.font_size*2.1)
+	width := min(max(rect_width(anchor),math.round(ui.font_size*18)),max(f32(1),ui.input.viewport_w-12))
+	below,above := ui.input.viewport_h-anchor.y1-10,anchor.y0-10
+	height := min(search_h+16+row_h*f32(clamp(len(names),1,9)),max(row_h+search_h+16,max(above,below)))
+	x := clamp_f32(anchor.x1-width,6,max(6,ui.input.viewport_w-width-6))
+	y := below >= height || below >= above ? anchor.y1+4 : anchor.y0-height-4
+	if (ui.input.mouse_left_dn || ui.input.mouse_right_dn || ui.input.mouse_middle_dn) &&
+	   !rect_contains({x,y,x+width,y+height},ui.input.mouse_pos) {
+		app.font_menu_item = 0
+		ui.animating = true
+		return
+	}
+	ui_push_parent(ui,ui.floating_root)
+	popup := ui_make_box(ui,"###font_popup",{.Floating_X,.Floating_Y,.Draw_Background,.Draw_Border,.Draw_Drop_Shadow,.Clip})
+	popup.fixed_pos = {x,y}
+	popup.pref_size = {ui_px(width,1),ui_px(height,1)}
+	popup.child_layout_axis = .Y
+	popup.padding,popup.gap = {6,6},4
+	popup.bg_color = ui_theme_color(ui,.Floating)
+	popup.border_color = ui_theme_color(ui,.Border_Focused)
+	popup.border_px,popup.corner_radius = 1,3
+	ui_push_parent(ui,popup)
+	search := ui_text_input_box(ui,"font_search",&c.search,"","Find font...","",true,ui_px(search_h,1),2)
+	search.flags += {.Draw_Background}
+	search.bg_color = ui_theme_color(ui,.Button)
+	list := ui_make_box(ui,"###font_results",{.Clip,.Scroll_Y,.Allow_Overflow_Y})
+	list_h := height-search_h-16
+	list.pref_size = {ui_pct(1,0),ui_px(list_h,1)}
+	list.child_layout_axis = .Y
+	_ = ui_signal_from_box(ui,list)
+	if c.reveal && ready {
+		top := f32(c.cursor)*row_h
+		list.view_off_y = clamp_f32(list.view_off_y,max(0,top+row_h-list_h),top)
+		list.view_off_target_y = list.view_off_y
+		c.reveal = false
+	}
+	ui_push_parent(ui,list)
+	if len(names) == 0 {
+		_ = ui_label(ui,ready ? "No matching fonts" : "Loading fonts...",true,1.6)
+	} else {
+		first := min(len(names),int(list.view_off_y/row_h))
+		last := min(len(names),first+int(math.ceil(list_h/row_h))+1)
+		window := Vector_Row_Window{stride=row_h,skipped=first}
+		vector_flush_skipped(ui,&window)
+		for i in first..<last {
+			row := ui_button(ui,fmt.tprintf("%s###font_option_%d",names[i],i),0,i == c.cursor)
+			row.box.pref_size = {ui_pct(1,0),ui_px(row_h,1)}
+			row.box.text_align_center = false
+			if i < len(TEXT_FONTS) && i+1 < len(names) && stroke_font_index(names[i]) >= 0 && stroke_font_index(names[i+1]) < 0 {
+				ui_push_parent(ui,row.box)
+				rule := ui_make_box(ui,"###stroke_font_divider",{.Floating_X,.Floating_Y,.Draw_Background})
+				rule.fixed_pos = {0,row_h-1}
+				rule.pref_size = {ui_pct(1,0),ui_px(1,1)}
+				rule.bg_color = ui_theme_color(ui,.Text_Muted)
+				ui_pop_parent(ui)
+			}
+			if names[i] == c.anchor.label {
+				ui_push_parent(ui,row.box)
+				ui_spacer(ui)
+				_ = ui_icon_box(ui,"###font_current",.Check,ui_theme_color(ui,.Text_Accent))
+				ui_pop_parent(ui)
+			}
+			if row.clicked && rect_contains(list.rect,ui.input.mouse_pos) {
+				app_push_command(app,Cmd_Format_Text{family=names[i],mask=TEXT_FONT_MASK})
+				app.font_menu_item = 0
+			}
+		}
+		window.skipped = len(names)-last
+		vector_flush_skipped(ui,&window)
+	}
+	ui_pop_parent(ui)
+	ui_pop_parent(ui)
+	ui_pop_parent(ui)
 }
 
 app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Draw_List) {
 	ui := &app.ui
 	ui_begin_frame(ui, input)
+	app.font_catalog.anchor = nil
+	if app.font_menu_item != 0 {
+		// Route pointer events exclusively to the floating list.
+		ui.input.mouse_pos = {-10000,-10000}
+		ui.input.mouse_wheel = 0
+	}
 	app.inspector_edit.scrub_field = .None
 
 	// 1. Custom Borderless Top Bar (NO native OS titlebar, NO action buttons, uniform window buttons)
@@ -2847,7 +3091,10 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 					st_txt = fmt.tprintf("Rotate (%+.1f deg, %s): Release R=Move | MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", app.vec_rot_snapped_deg, snap_lbl)
 				}
 			case .Spacing:
-				st_txt = fmt.tprintf("Spacing (%.2fx%s): X/Y=Lock | MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", app.vec_spacing_scale, axis_tag)
+				st_txt = fmt.tprintf("Spacing (%.2fx%s): E=Equal gaps | G=Group nearby copies | X/Y=Lock | LMB Confirm | RMB/Esc Cancel###st_msg", app.vec_spacing_scale, axis_tag)
+				if app.scaling_text {
+					st_txt = fmt.tprintf("Scale text %.2fx   Enter or click to apply   Esc to cancel###st_msg",app.vec_spacing_scale)
+				}
 			case .Move:
 				st_txt = fmt.tprintf("Move%s: X/Y=Lock | Hold R=Rotate | MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", axis_tag)
 			}
@@ -2875,5 +3122,9 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 
 	// 4. Floating Overlays (Box-Select Rect + Unified Palette)
 	app_build_floating_overlays(app)
+	if app.font_menu_item != 0 {
+		ui.input = input
+		app_font_popup(app)
+	}
 	ui_end_frame(ui)
 }

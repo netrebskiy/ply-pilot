@@ -47,15 +47,21 @@ Cmd_Select_Part :: struct { body_id: u32, additive: bool }
 Cmd_Clear_Selection :: struct {}
 Cmd_Select_All_Parts :: struct {}
 
-Cmd_Send_Overlay :: struct { arrange: bool, face: u32, explicit: bool, pick: bool, relink: u32 }
-Cmd_Overlay_Pick :: struct { face: u32, cancel: bool }
-Cmd_Select_Overlay :: struct { id: u32, line, additive: bool }
-Cmd_Overlay_View :: struct { pan: Vec2, wheel: f32, anchor: Vec2, fit: bool }
-Cmd_Overlay_Tool :: struct { mode: Overlay_Mode, start: Vec2_f64 }
-Cmd_Overlay_Line :: struct { a, b: Vec2_f64, layer: Proj_Layer }
-Cmd_Overlay_Layer :: struct { layer: Proj_Layer }
-Cmd_Overlay_Delete :: struct {}
-Cmd_Remove_Overlay :: struct { id: u32 }
+Cmd_Draw :: struct {
+	action: Draw_Action,
+	tool: Draw_Tool,
+	mode: int,
+	p, drag: Vec2_f64,
+	free, additive, subtract: bool,
+	angle, scale: f64,
+	whole: bool,
+	axis: Vec_Axis_Lock,
+	operation: Path_Op,
+	file: string,
+	align: Align_Mode,
+	layer: Proj_Layer,
+	index: int,
+}
 Cmd_Send_Flat :: struct { skip_non_flat: bool }
 Cmd_Dismiss_Flat_Prompt :: struct {}
 Cmd_Select_Node :: struct { node_idx: u32, additive: bool }
@@ -67,6 +73,7 @@ Cmd_Toggle_Outliner_Section :: struct { section: Outliner_Section }
 Cmd_Toggle_Vector_Branch :: struct { item_id: u32 }
 Cmd_Preview_Spacing :: struct { start_px, end_px: Vec2, axis: Vec_Axis_Lock }
 Cmd_Cancel_Spacing :: struct {}
+Cmd_Toggle_Spacing :: struct { group: bool }
 Cmd_Collapse_All_Child_Nodes :: struct { node_idx: u32 }
 Cmd_Toggle_Hide_Selected :: struct {}
 Cmd_Isolate_Selection :: struct {}
@@ -89,7 +96,9 @@ Cmd_Add_Sheet :: struct { size_mm: Vec2_f64, pos_mm: Vec2_f64, has_pos: bool }
 Cmd_Resize_Sheet :: struct { item_id: u32, size_mm: Vec2_f64 }
 Cmd_Set_Sheet_Rank :: struct { item_id: u32, rank: u16 }
 Cmd_Add_Label :: struct { parent_id: u32, text_height_mm: f64, anchor: Label_Anchor, ephemeral: bool }
-Cmd_Set_Label_Height :: struct { item_id: u32, text_height_mm: f64 }
+Cmd_Format_Text :: struct { content, family: string, mask, value: u8 }
+Cmd_Open_Font_Menu :: struct { query: string }
+Cmd_Set_Label_Height :: struct { item_id: u32, text_height_mm: f64, centered: bool }
 Cmd_Set_Label_Anchor :: struct { item_id: u32, anchor: Label_Anchor }
 Cmd_Set_Flat_Parent :: struct { item_id: u32, parent_id: u32 }
 Cmd_Set_Flat_Transform :: struct { item_id: u32, pos_mm: Vec2_f64, rot_deg: f64 }
@@ -102,6 +111,7 @@ Cmd_Pattern_Selected_Flats :: struct {
 	step_1_mm: Vec2_f64,
 	count_2:   int,
 	step_2_mm: Vec2_f64,
+	alternate_flip: bool,
 }
 
 Cmd_Box_Select :: struct {
@@ -160,7 +170,8 @@ Cmd_Orbit_Camera :: struct { dyaw: f32, dpitch: f32, droll: f32 }
 Cmd_Pan_Camera :: struct { dx_px: f32, dy_px: f32, vp_h: f32 }
 Cmd_Zoom_Camera :: struct { wheel_delta: f32 }
 Cmd_Reset_Camera :: struct {}
-Cmd_Frame_Selection :: struct { arrange: bool }
+Cmd_Frame_Selection :: struct { arrange, eagle: bool }
+Cmd_End_Eagle :: struct { cursor: Vec2, cancel: bool }
 Cmd_Pan_Zoom_Vector :: struct { dpan_px: Vec2, wheel_delta: f32, has_zoom_pos: bool, zoom_pos: Vec2 }
 Cmd_Set_Font_Size :: struct { delta_px: f32 }
 
@@ -206,8 +217,7 @@ Command :: union {
 	Cmd_Select_Part,
 	Cmd_Clear_Selection,
 	Cmd_Select_All_Parts,
-	Cmd_Overlay_View, Cmd_Overlay_Tool, Cmd_Overlay_Line, Cmd_Overlay_Layer, Cmd_Overlay_Delete,
-	Cmd_Send_Overlay, Cmd_Overlay_Pick, Cmd_Select_Overlay, Cmd_Remove_Overlay,
+	Cmd_Draw,
 	Cmd_Send_Flat,
 	Cmd_Remove_Flat,
 	Cmd_Select_Component,
@@ -218,6 +228,8 @@ Command :: union {
 	Cmd_Resize_Sheet,
 	Cmd_Set_Sheet_Rank,
 	Cmd_Add_Label,
+	Cmd_Format_Text,
+	Cmd_Open_Font_Menu,
 	Cmd_Set_Label_Height,
 	Cmd_Set_Label_Anchor,
 	Cmd_Set_Flat_Parent,
@@ -269,6 +281,7 @@ Command :: union {
 	Cmd_Zoom_Camera,
 	Cmd_Reset_Camera,
 	Cmd_Frame_Selection,
+	Cmd_End_Eagle,
 	Cmd_Pan_Zoom_Vector,
 	Cmd_Set_Font_Size,
 	Cmd_Open_Palette,
@@ -279,6 +292,7 @@ Command :: union {
 	Cmd_Toggle_Vector_Branch,
 	Cmd_Preview_Spacing,
 	Cmd_Cancel_Spacing,
+	Cmd_Toggle_Spacing,
 	Cmd_Collapse_All_Child_Nodes,
 	Cmd_Toggle_Hide_Selected,
 	Cmd_Isolate_Selection,
@@ -333,9 +347,11 @@ Inspector_Field :: enum u8 {
 	Sheet_ID,
 	Label_Height,
 	Label_Parent,
+	Label_Text,
 }
 
 Inspector_Edit_State :: struct {
+	text_rect: Rect,
 	scrub_field: Inspector_Field,
 	scrub_delta: f64,
 	previewing: bool,
@@ -348,6 +364,7 @@ Inspector_Edit_State :: struct {
 
 Async_Load_Kind :: enum u8 {
 	None,
+	Artwork,
 	Sample,
 	File,
 	Buffer,
@@ -357,6 +374,10 @@ Async_Load_Kind :: enum u8 {
 }
 
 Async_Load_State :: struct {
+	artwork, operands: []Draw_Curve,
+	operation: Path_Op,
+	art_tag: u32,
+	art_layer: Proj_Layer,
 	branch_base:         ^Render_Snapshot,
 	branch_target:       int,
 	reject_source: ^Render_Snapshot,
@@ -482,7 +503,7 @@ W_Select_State :: struct {
 	radius_mm:         f64,
 	vec_cur_parent_id: u32,
 	vec_origin_mm:     Vec2_f64,
-	vec_base_kinds:    [4]bool,
+	vec_base_kinds:    [5]bool,
 	vec_stack:         [MAX_HIER_SEL_STACK]Vec_Hier_Sel_Step,
 	vec_stack_len:     int,
 }
@@ -508,9 +529,7 @@ App_State :: struct {
 	async_load:           Async_Load_State,
 	async_save:           Async_Save_State,
 	flat_job:             Send_Flat_Job_Data,
-	overlay_pick:         Overlay_Pick,
-	overlay_view:         Overlay_View,
-	overlay_changed:      bool,
+	draw: Draw_State,
 	export_job:           Export_Job,
 	next_gen:             u64,
 	last_file_path:       [260]u8,
@@ -537,6 +556,12 @@ App_State :: struct {
 
 	// Design Space orthographic camera & selection (single by default, Ctrl for persistent multi-selection)
 	camera:               Orbit_Camera,
+	eagle: struct {
+		active, arrange: bool,
+		camera: Orbit_Camera,
+		pan: Vec2_f64,
+		zoom: f32,
+	},
 	body_state:           []bool,
 	selected_parts:       []bool,
 	hidden_parts:         []bool,
@@ -600,6 +625,10 @@ App_State :: struct {
 	vec_transform_start_mm:  Vec2_f64,
 	vec_spacing_start_dist:  f64,
 	vec_spacing_scale:       f64,
+	scaling_text:            bool,
+	spacing_equal, spacing_group: bool,
+	spacing_axis: Vec_Axis_Lock,
+	spacing_groups: int,
 	vec_rot_pivot_mm:        Vec2_f64,
 	vec_rot_prev_angle:      f64,
 	vec_rot_accum_rad:       f64,
@@ -609,6 +638,8 @@ App_State :: struct {
 	vec_rot_align:           Vec_Rot_Align_State,
 	vec_pattern:             Vec_Pattern_State,
 	inspector_edit:          Inspector_Edit_State,
+	font_menu_item:          u32,
+	font_catalog:            Font_Catalog,
 }
 
 Vec_Transform_Mode :: enum u8 {
@@ -660,6 +691,7 @@ Vec_Pattern_State :: struct {
 	dir_1_locked:    bool,
 	count_2:         int,
 	step_2_mm:       Vec2_f64,
+	alternate_flip: bool,
 	dir_2:           Vec2_f64,
 	dir_2_locked:    bool,
 	gap_1_mm:        f64,
@@ -713,7 +745,6 @@ app_set_last_file :: proc(app: ^App_State, path: string) {
 
 // One allocation per model. Rows 0..2 hold selection, visibility and prompt marks.
 app_resize_body_state :: proc(app: ^App_State, snap: ^Render_Snapshot) {
-	overlay_cancel_pick(app)
 	n := snap == nil ? 0 : len(snap.model.bodies)
 	if n == len(app.selected_parts) { return }
 	if app.body_state != nil { delete(app.body_state, app.allocator) }
@@ -1057,7 +1088,7 @@ app_apply_vector_radius_selection :: proc(app: ^App_State, origin_mm: Vec2_f64, 
 	app.vector_cache.links_valid = false
 	vs := &app.vector_space
 	any_kind := false
-	for k in 0 ..< 4 {
+	for k in 0 ..< len(app.w_select.vec_base_kinds) {
 		if app.w_select.vec_base_kinds[k] { any_kind = true; break }
 	}
 	r2 := radius_mm * radius_mm
@@ -1222,7 +1253,6 @@ app_publish_snapshot :: proc(
 		app.prev_snapshot = old
 		diff_destroy(&app.diff)
 		app.diff = diff_compute(app.prev_snapshot, new_snap, &app.vector_space, app.allocator)
-		overlay_reconcile(app, old, new_snap)
 		vector_space_apply_model_diff(&app.vector_space, new_snap, &app.diff)
 		app_sync_hidden_to_laid(app)
 		if app.diff.active && app.diff.active_change >= 0 && app.diff.active_change < len(app.diff.changes) {
@@ -1306,12 +1336,8 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 		return app.headless && c.node_idx != FUSION_CHOOSE_TARGET
 	case Cmd_Restore_Version, Cmd_Reject_Update, Cmd_Reject_Changes:
 		return app.headless
-	case Cmd_Send_Overlay, Cmd_Overlay_Pick:
-		return app.overlay_changed
-	case Cmd_Remove_Overlay, Cmd_Overlay_Line, Cmd_Overlay_Layer, Cmd_Overlay_Delete:
-		return true
-	case Cmd_Select_Overlay, Cmd_Overlay_View, Cmd_Overlay_Tool:
-		return false
+	case Cmd_Draw:
+		return app.draw.changed
 	case Cmd_Send_Flat:
 		return !app.flat_prompt.active && app.flat_job.snap == nil
 	case Cmd_Duplicate_Selected_Flats:
@@ -1320,7 +1346,7 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 		return !c.ephemeral
 	case Cmd_Remove_Flat, Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats,
 	     Cmd_Add_Sheet, Cmd_Resize_Sheet, Cmd_Set_Sheet_Rank,
-	     Cmd_Set_Label_Height, Cmd_Set_Label_Anchor, Cmd_Set_Flat_Parent,
+	     Cmd_Format_Text, Cmd_Set_Label_Height, Cmd_Set_Label_Anchor, Cmd_Set_Flat_Parent,
 	     Cmd_Edit_Selected, Cmd_Set_Flat_Transform, Cmd_Delete_Selected_Flats, Cmd_Flip_Flat_Side, Cmd_Set_Flat_Face,
 	     Cmd_Align_Selected_Flats, Cmd_Pattern_Selected_Flats,
 	     Cmd_Toggle_Hide_Selected, Cmd_Isolate_Selection,
@@ -1336,10 +1362,10 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 	     Cmd_Focus_Panel_Cycle, Cmd_Focus_Panel_Dir, Cmd_Toggle_Zoom_Panel,
 	     Cmd_Open_View, Cmd_Toggle_Tab_Bar_Side, Cmd_Toggle_Pane_Search,
 	     Cmd_Reset_Layout, Cmd_Set_Camera, Cmd_Orbit_Camera, Cmd_Pan_Camera,
-	     Cmd_Zoom_Camera, Cmd_Reset_Camera, Cmd_Frame_Selection, Cmd_Pan_Zoom_Vector,
-	     Cmd_Set_Font_Size, Cmd_Open_Palette, Cmd_Begin_KB_Insert,
+	     Cmd_Zoom_Camera, Cmd_Reset_Camera, Cmd_Frame_Selection, Cmd_End_Eagle, Cmd_Pan_Zoom_Vector,
+	     Cmd_Set_Font_Size, Cmd_Open_Palette, Cmd_Open_Font_Menu, Cmd_Begin_KB_Insert,
 	     Cmd_Dismiss_Flat_Prompt, Cmd_Select_Node, Cmd_Toggle_Outliner_Section,
-	     Cmd_Toggle_Vector_Branch, Cmd_Preview_Spacing, Cmd_Cancel_Spacing,
+	     Cmd_Toggle_Vector_Branch, Cmd_Preview_Spacing, Cmd_Cancel_Spacing, Cmd_Toggle_Spacing,
 	     Cmd_Collapse_All_Child_Nodes,
 	     Cmd_Hierarchy_Select_Step, Cmd_Enter_Radius_Select, Cmd_Select_Radius,
 	     Cmd_Begin_Flat_Face_Select, Cmd_Stop_Flat_Face_Select,
@@ -1363,7 +1389,7 @@ app_init :: proc(
 		headless      = headless,
 		out_dir       = out_dir,
 		camera        = camera_default(),
-		overlay_view  = {layer = .Score},
+		draw = {layer = .Score, mode = 1},
 		selected_face = max(u32),
 		hovered_face  = max(u32),
 		hovered_body  = max(u32),
@@ -1404,6 +1430,8 @@ app_init :: proc(
 }
 
 async_load_cleanup_unconsumed :: proc(st: ^Async_Load_State, alloc: mem.Allocator) {
+	if st.artwork != nil { delete(st.artwork,alloc) }
+	if st.operands != nil { delete(st.operands,alloc) }
 	if st.reject_tokens != nil { delete(st.reject_tokens, alloc) }
 	if st.result_snap != nil {
 		snapshot_destroy(st.result_snap, alloc)
@@ -1467,13 +1495,13 @@ async_save_cleanup_unconsumed :: proc(st: ^Async_Save_State, alloc: mem.Allocato
 }
 
 app_destroy :: proc(app: ^App_State) {
+	font_catalog_close(&app.font_catalog)
 	profile_finish(&app.profiler, true)
 	ingest_server_stop(&app.server)
 	worker_pool_destroy(&app.pool)
 	if app.export_job.in_flight { _ = app_finish_export(app) }
 	delete(app.headless_clipboard, app.allocator)
 	app_clear_flat_job(app)
-	overlay_cancel_pick(app)
 	async_load_cleanup_unconsumed(&app.async_load, app.allocator)
 	async_save_cleanup_unconsumed(&app.async_save, app.allocator)
 	delete(app.vector_cache.links)
@@ -1518,7 +1546,6 @@ app_resolve_out_path :: proc(app: ^App_State, path: string) -> string {
 // --- SPMD Multi-Part Projection Job for Cmd_Send_Flat ---
 
 Send_Flat_Task :: struct {
-	reuse_proj: u32,
 	comp_idx: u32,
 	body_id:  u32,
 	face_id:  u32,
@@ -1527,8 +1554,6 @@ Send_Flat_Task :: struct {
 }
 
 Send_Flat_Job_Data :: struct {
-	overlay: bool,
-	relink: u32,
 	snap:  ^Render_Snapshot,
 	tasks: []Send_Flat_Task,
 	arenas: [MAX_LANES]virtual.Arena,
@@ -1549,8 +1574,7 @@ spmd_project_parts_job :: proc(user_data: rawptr) {
 	out := arena_allocator(&jd.arenas[idx])
 	for i in s ..< e {
 		t := &jd.tasks[i]
-		if t.reuse_proj != 0 { continue }
-		if !jd.overlay && t.comp_idx != max(u32) && int(t.comp_idx) < len(jd.snap.comp_analysis) {
+		if t.comp_idx != max(u32) && int(t.comp_idx) < len(jd.snap.comp_analysis) {
 			t.proj, t.err = project_component_flat(model, int(t.comp_idx), jd.snap.comp_analysis[t.comp_idx], false, out)
 		} else {
 			t.proj, t.err = project_planar_face(model, t.face_id, out)
@@ -1562,7 +1586,7 @@ spmd_project_parts_job :: proc(user_data: rawptr) {
 app_consume_flat_job :: proc(app: ^App_State) {
 	if app.flat_job.snap != nil && worker_pool_active_job(&app.pool) == .None {
 		if app_commit_flat_job(app) {
-			if !app.flat_job.overlay || app.overlay_changed { app_push_undo_snapshot(app) }
+			app_push_undo_snapshot(app)
 		} else { app_set_status(app, "No parts could be projected") }
 		app_clear_flat_job(app)
 		app.needs_redraw = true
@@ -1580,7 +1604,6 @@ app_clear_flat_job :: proc(app: ^App_State) {
 
 app_commit_flat_job :: proc(app: ^App_State) -> bool {
 	jd := &app.flat_job
-	if jd.overlay { return overlay_commit(app, jd) }
 	model := &jd.snap.model
 	sent_count := 0
 	cursor := Vec2_f64{}
@@ -1684,6 +1707,7 @@ app_flat_item_search_text :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, alloc
 	case .Part:  return fmt.tprintf("%s %s", cid, flat_item_name(vs, it))
 	case .Label: return fmt.tprintf("Label %s", cid)
 	case .Group: return flat_item_name(vs, it)
+	case .Artwork: return fmt.tprintf("%v %d",it.curve.kind,it.id)
 	}
 	return ""
 }
@@ -1700,7 +1724,7 @@ flat_item_has_selected_group_ancestor :: proc(vs: ^Vector_Space_State, it: ^Flat
 	return false
 }
 
-app_flat_item_point_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, pt_mm: Vec2_f64, pad_mm: f64) -> bool {
+app_flat_item_point_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, pt_mm: Vec2_f64, pad_mm: f64, nearest: ^f64 = nil) -> bool {
 	pos, rot := flat_item_world_pose(vs, it)
 	sz := flat_item_local_size_mm(vs, it)
 	center := pos + sz * 0.5
@@ -1708,8 +1732,8 @@ app_flat_item_point_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, pt_mm: 
 	hw := sz.x * 0.5
 	hh := sz.y * 0.5
 	if it.kind == .Part {
-		if math.abs(local.x) > hw || math.abs(local.y) > hh { return false }
-		return part_contour_hit(vs, it, BBox2_f64{pt_mm, pt_mm}, true)
+		if math.abs(local.x) > hw + pad_mm || math.abs(local.y) > hh + pad_mm { return false }
+		return part_contour_hit(vs, it, BBox2_f64{pt_mm, pt_mm}, true, nearest = nearest)
 	}
 	if it.kind == .Sheet {
 		// Sheets only hover/select along their perimeter edges, never inside the interior
@@ -1760,6 +1784,8 @@ app_pick_vector_item :: proc(vs: ^Vector_Space_State, vr: Rect, mouse_pos: Vec2,
 	indexed := cache != nil && !diff_active && len(vs.items) >= 128
 	if indexed { vector_prepare_pick_blocks(vs, cache) }
 	for k,j in kinds {
+		best := FLAT_ITEM_NONE
+		nearest := pad_mm + 1
 		for i := len(vs.items) - 1; i >= 0; i -= 1 {
 			if indexed && (i == len(vs.items)-1 || (i+1)%PICK_BLOCK_SIZE == 0) {
 				block := &cache.pick[i/PICK_BLOCK_SIZE]
@@ -1772,18 +1798,21 @@ app_pick_vector_item :: proc(vs: ^Vector_Space_State, vr: Rect, mouse_pos: Vec2,
 			}
 			it := &vs.items[i]
 			if it.kind != k { continue }
+			before := nearest
 			if it.kind == .Part && diff_active {
-				old, current := flat_visible_projections(it, diff_active, diff_mode)
+				old, current := flat_visible_projections(it, true, diff_mode)
 				for id in ([2]u32{current, old}) {
 					if id == PROJ_ID_NONE { continue }
 					view := it^
 					view.proj_id = id
-					if app_flat_item_point_hit(vs, &view, pt_mm, pad_mm) { return it.id }
+					if app_flat_item_point_hit(vs, &view, pt_mm, pad_mm, &nearest) { return it.id }
 				}
-			} else if app_flat_item_point_hit(vs, it, pt_mm, pad_mm) {
+			} else if app_flat_item_point_hit(vs, it, pt_mm, pad_mm, &nearest) {
 				return it.id
 			}
+			if nearest < before && nearest <= pad_mm { best = it.id }
 		}
+		if best != FLAT_ITEM_NONE { return best }
 	}
 	return FLAT_ITEM_NONE
 }
@@ -1930,7 +1959,7 @@ app_pane_search_match_count :: proc(app: ^App_State, kind: View_Kind, q: string)
 			s := fmt.tprintf("v%d %s", id, lbl)
 			if fuzzy_match_ci(s, q) { cnt += 1 }
 		}
-	case .Profiler, .Overlay, .BOM:
+	case .Profiler, .BOM:
 		return 0
 	case .Inspector:
 		cnt = 1
@@ -2028,7 +2057,7 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 			}
 			mi += 1
 		}
-	case .Inspector, .Export_Log, .Profiler, .Overlay, .BOM:
+	case .Inspector, .Export_Log, .Profiler, .BOM:
 	}
 }
 
@@ -2351,13 +2380,7 @@ app_build_render_params :: proc(
 			filtered := app.diff.active && app.diff.mode == .Changes_Only && bi < len(app.diff.curr_body_diff) && app.diff.curr_body_diff[bi] == .Unchanged
 			is_hidden := is_flat_only || filtered || (app.hidden_parts[bi] && !visible)
 
-			if app.overlay_pick.tasks != nil {
-				pick := &app.overlay_pick
-				if is_flat_only || (pick.tasks[pick.index].body_id != max(u32) && pick.tasks[pick.index].body_id != u32(bi)) {
-					p.curr_body_flags[bi] = BODY_FLAG_HIDDEN
-					continue
-				}
-			} else if app.flat_face_select_active {
+			if app.flat_face_select_active {
 				if is_flat_only || !sel_bodies[bi] {
 					p.curr_body_flags[bi] = BODY_FLAG_HIDDEN
 					continue
@@ -2471,7 +2494,8 @@ app_drain_commands :: proc(app: ^App_State) -> int {
 	return n
 }
 
-app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
+app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
+	input := raw_input
 	frame_timer := timer_start()
 	profile_begin(&app.profiler, frame_timer)
 	app.needs_redraw = false
@@ -2481,22 +2505,33 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 	app_consume_async_save(app)
 	app_consume_async_load(app)
 	app_consume_server_ingest(app)
+	was_eagle := app.eagle.active
 	app_process_keyboard(app, input)
+	if app.inspector_edit.field == .Label_Text && input.mouse_left_dn && !rect_contains(app.inspector_edit.text_rect,input.mouse_pos) {
+		app_inspector_commit_edit(app)
+	}
+	if was_eagle || app.eagle.active {
+		cancel := input.mouse_right_dn || input.focus_lost
+		if app.eagle.active && (cancel || !input.z_held) {
+			_ = app_execute_command(app, Cmd_End_Eagle{cursor = input.mouse_pos, cancel = cancel})
+		}
+		input = UI_Input{mouse_pos = input.mouse_pos, viewport_w = input.viewport_w, viewport_h = input.viewport_h, dt = input.dt}
+	}
 	// Drain keyboard & queued commands BEFORE building UI so Esc / S / Ctrl+F / A take effect on the exact same frame (0 delay!)
 	_ = app_drain_commands(app)
 
-	overlay_open := app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
+	overlay_open := app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
 	focused_node: ^Panel_Node = panel_is_leaf(&app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
 	text_editing := (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
 	if !input.a_held {
 		app.vec_align.suppressed_until_up = false
 	}
 
-	if app.vec_transform_active && app.vec_snap.stage == .Off && !app.vec_transform_standalone_rot && app.vec_transform_mode != .Spacing {
+	if app.draw.tool != .Nodes && app.vec_transform_active && app.vec_snap.stage == .Off && !app.vec_transform_standalone_rot && app.vec_transform_mode != .Spacing {
 		app_set_vector_rotation(app, input.r_held, input.mouse_pos)
 	}
 
-	release := false
+	release := app.draw.dragging && input.mouse_left_up
 	if key := app.vec_mode_key; key != 0 {
 		held := (key == 'G' && input.g_held) || (key == 'R' && input.r_held) || (key == 'S' && input.s_held) || (key == 'A' && input.a_held)
 		if !held {
@@ -2507,7 +2542,7 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 	// Apply navigation before generating the draw list so the final mouse event is visible.
 	if !overlay_open && app.ui.has_vector_rect {
 		in_vec := rect_contains(app.ui.vector_rect, input.mouse_pos) && !app.ui.mouse_over_ui
-		w_select := input.w_held && !text_editing && !app.vec_transform_active && !app.vec_align.active && !app.vec_pattern.active
+		w_select := app.draw.tool == .Off && input.w_held && !text_editing && !app.vec_transform_active && !app.vec_align.active && !app.vec_pattern.active
 		if !w_select && in_vec && input.mouse_wheel != 0 && (!app.vec_pattern.active || input.ctrl) {
 			_ = app_execute_command(app, Cmd_Pan_Zoom_Vector{wheel_delta = input.mouse_wheel, has_zoom_pos = true, zoom_pos = input.mouse_pos})
 		}
@@ -2529,12 +2564,12 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 	// --- Move and rotate transforms in Vector Space ---
 	if app.vec_transform_active && !snapping && app.vec_transform_mode != .Spacing {
 		vec_modal_consumed_click = input.mouse_left_dn || input.mouse_right_dn
-		if input.mouse_right_dn {
+		if input.mouse_right_dn || input.focus_lost {
 			app_cancel_vector_transform(app)
 		} else if input.mouse_left_dn || release {
-			if !app.vec_rot_align.active { app_update_vector_transform(app, input.mouse_pos, input.shift, false) }
+			if !app.vec_rot_align.active { app_update_vector_transform(app, input.mouse_pos, input.shift, false, free=input.ctrl) }
 			app_confirm_vector_transform(app)
-		} else if app.vec_transform_mode == .Rotate && input.a_held && !input.ctrl && !input.alt {
+		} else if app.draw.tool != .Nodes && app.vec_transform_mode == .Rotate && input.a_held && !input.ctrl && !input.alt {
 			if !app.vec_rot_align.active {
 				app_begin_rot_edge_align(app)
 			}
@@ -2543,7 +2578,7 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 			if app.vec_rot_align.active {
 				app_end_rot_edge_align(app)
 			}
-			app_update_vector_transform(app, input.mouse_pos, input.shift, app.vec_panning || input.mouse_wheel != 0)
+			app_update_vector_transform(app, input.mouse_pos, input.shift, app.vec_panning || input.mouse_wheel != 0, free=input.ctrl)
 		}
 	}
 
@@ -2553,7 +2588,7 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 			_ = app_execute_command(app, Cmd_Cancel_Spacing{})
 			vec_modal_consumed_click = true
 		} else {
-			app_update_vector_transform(app, input.mouse_pos, input.shift, false)
+			app_update_vector_transform(app, input.mouse_pos, input.shift, false, free=input.ctrl)
 			if input.mouse_left_dn || release {
 				app_confirm_vector_transform(app)
 				vec_modal_consumed_click = true
@@ -2576,7 +2611,7 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 		} else {
 			app_update_vector_align(app, input.mouse_pos, input.e_held)
 		}
-	} else if input.a_held && !app.vec_align.suppressed_until_up && !input.ctrl && !input.alt &&
+	} else if (app.draw.tool == .Off || app.draw.tool == .Nodes) && input.a_held && !app.vec_align.suppressed_until_up && !input.ctrl && !input.alt &&
 	          !overlay_open && !text_editing && !app.visual_mode && !app.vec_transform_active && !app.vec_pattern.active &&
 	          app_vector_pane_active(app, input.mouse_pos) {
 		app_begin_vector_align(app, input.mouse_pos, input.e_held)
@@ -2615,16 +2650,17 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 	app_build_ui(app, input, &vec2d_list)
 	app.renderer.profile.ui_ms = timer_elapsed_ms(ui_timer)
 
-	if app.ui.font_dirty && render_upload_font_atlas(&app.renderer, &app.ui.font) {
+	if (app.ui.font_dirty || app.ui.font.unicode_dirty) && render_upload_font_atlas(&app.renderer, &app.ui.font) {
+		app.ui.font.unicode_dirty = false
 		app.ui.font_dirty = false
 	}
 
 	snap := app_get_snapshot(app)
-	overlay_open = app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
+	overlay_open = app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
 	focused_node = panel_is_leaf(&app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
 	text_editing = (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
 	vec_modal_active := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active
-	if !input.w_held || overlay_open || text_editing || vec_modal_active {
+	if app.draw.tool != .Off || !input.w_held || overlay_open || text_editing || vec_modal_active {
 		app.w_select.active = false
 		app.w_select.radius_mode = false
 	}
@@ -2634,7 +2670,7 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 		vr := app.ui.vector_rect
 		in_vec := rect_contains(vr, input.mouse_pos) && !app.ui.mouse_over_ui
 
-		if input.w_held && in_vec && !text_editing && !vec_modal_active {
+		if app.draw.tool == .Off && input.w_held && in_vec && !text_editing && !vec_modal_active {
 			if (!app.w_select.active || !app.w_select.in_vector) && vector_space_selected_count(&app.vector_space) > 0 {
 				app_w_select_begin_vector(app)
 			}
@@ -2658,7 +2694,7 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 		dr := app.ui.design_rect
 		in_design := rect_contains(dr, input.mouse_pos) && !app.ui.mouse_over_ui
 
-		if (app.flat_face_select_active || app.overlay_pick.tasks != nil) && in_design && snap != nil && app.renderer.initialized && !app.design_orbiting && !app.design_panning {
+		if app.flat_face_select_active && in_design && snap != nil && app.renderer.initialized && !app.design_orbiting && !app.design_panning {
 			rp_hov := app_build_render_params(app, nil, nil)
 			new_hov := max(u32)
 			if fid, hit := render_pick_face(&app.renderer, snap, app.camera, dr, i32(input.mouse_pos.x), i32(input.mouse_pos.y), rp_hov.curr_body_flags, true); hit {
@@ -2738,7 +2774,7 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 		if app.design_lmb_down {
 			delta := input.mouse_pos - app.design_lmb_pos
 			moved := math.abs(delta.x) > 4 || math.abs(delta.y) > 4
-			if input.mouse_left && moved && !app.flat_face_select_active && app.overlay_pick.tasks == nil {
+			if input.mouse_left && moved && !app.flat_face_select_active {
 				app.ui.box_select = UI_Box_Select{active = true, in_vector = false, start_pos = app.design_lmb_pos, end_pos = input.mouse_pos}
 			}
 			if input.mouse_left_up {
@@ -2751,15 +2787,11 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 						deselect  = input.ctrl,
 					})
 					app.ui.box_select.active = false
-				} else if app.flat_face_select_active || app.overlay_pick.tasks != nil {
+				} else if app.flat_face_select_active {
 					if snap != nil {
 						rp_tmp := app_build_render_params(app, nil, nil)
 						if fid, hit := render_pick_face(&app.renderer, snap, app.camera, dr, i32(input.mouse_pos.x), i32(input.mouse_pos.y), rp_tmp.curr_body_flags); hit {
-							if app.overlay_pick.tasks != nil {
-								app_push_command(app, Cmd_Overlay_Pick{face = fid})
-							} else {
-								app_push_command(app, Cmd_Set_Flat_Face{item_id = FLAT_ITEM_NONE, face_id = fid})
-							}
+							app_push_command(app, Cmd_Set_Flat_Face{item_id = FLAT_ITEM_NONE, face_id = fid})
 						}
 					}
 				} else if snap != nil {
@@ -2795,17 +2827,59 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 		vr := app.ui.vector_rect
 		in_vec := rect_contains(vr, input.mouse_pos) && !app.ui.mouse_over_ui
 
-		if in_vec && input.mouse_left_dn {
+		nodes := app.draw.tool == .Nodes
+		if !nodes && app.draw.tool != .Off && app.draw.tool != .Prefix && !text_editing {
+			down := in_vec && input.mouse_left_dn
+			start := app.draw.down
+			if input.mouse_right_dn || input.focus_lost {
+				app_push_command(app,Cmd_Draw{action=.Tool,tool=.Nodes})
+			} else if down {
+				start = vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
+				app_push_command(app,Cmd_Draw{action=.Begin,p=start})
+			}
+			if input.mouse_left_up && (down || app.draw.pressed) && !input.focus_lost && !input.mouse_right_dn {
+				p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
+				d := p-start
+				if draw_len(d)*f64(app.vector_space.zoom) < 3 { d = {} }
+				app_push_command(app,Cmd_Draw{action=.Point,p=start,drag=d,free=input.ctrl})
+			}
+			app.vec_lmb_down = false
+		} else if in_vec && input.mouse_left_dbl {
+			app.vec_lmb_down = false
+			p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
+			if it := selected_text(&app.vector_space); it != nil && it.id == app.vector_space.hovered_item {
+				app_inspector_begin_edit(app,.Label_Text,it.id,flat_item_name(&app.vector_space,it))
+			} else if idx,part := draw_pick(&app.vector_space,p); idx >= 0 {
+				app_push_command(app,Cmd_Draw{action=part >= 0 ? .Frame_Source : .Connected,index=idx,additive=input.shift})
+			}
+		} else if in_vec && input.mouse_left_dn {
 			app.vec_lmb_down = true
 			app.vec_lmb_pos = input.mouse_pos
 		}
 		if app.vec_lmb_down {
 			delta := input.mouse_pos - app.vec_lmb_pos
 			moved := math.abs(delta.x) > 4 || math.abs(delta.y) > 4
-			if input.mouse_left && moved {
+			if moved && !app.ui.box_select.active {
+				vs := &app.vector_space
+				start := vector_screen_to_mm(vs,vr,app.vec_lmb_pos)
+				drag := false
+				if nodes {
+					if idx,_ := draw_node_hit(vs,start,app.draw.mode); idx >= 0 {
+						drag = app_execute_command(app,Cmd_Draw{action=.Point,p=start,mode=1,additive=input.shift})
+					}
+				}
+				if drag {
+					app.vec_lmb_down = false
+					app_begin_vector_transform(app,app.vec_lmb_pos)
+					app.draw.dragging = app.vec_transform_active
+					app_update_vector_transform(app,input.mouse_pos,input.shift,false,free=input.ctrl)
+					if input.mouse_left_up { app_confirm_vector_transform(app) }
+				}
+			}
+			if app.vec_lmb_down && moved {
 				app.ui.box_select = UI_Box_Select{active = true, in_vector = true, start_pos = app.vec_lmb_pos, end_pos = input.mouse_pos}
 			}
-			if input.mouse_left_up {
+			if app.vec_lmb_down && input.mouse_left_up {
 				if app.ui.box_select.active && app.ui.box_select.in_vector {
 					app_push_command(app, Cmd_Box_Select{
 						in_vector = true,
@@ -2815,6 +2889,10 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 						deselect  = input.ctrl,
 					})
 					app.ui.box_select.active = false
+				} else if nodes {
+					app_push_command(app,Cmd_Draw{action=.Point,p=vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos),additive=input.shift || input.ctrl})
+				} else if idx,part := draw_pick(&app.vector_space,vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)); idx >= 0 && part < 0 {
+					app_push_command(app,Cmd_Draw{action=.Select,index=idx,additive=input.ctrl || input.shift})
 				} else if app.vector_space.hovered_item != FLAT_ITEM_NONE {
 					app_push_command(app, Cmd_Select_Flat{flat_id = app.vector_space.hovered_item, additive = input.ctrl || input.shift})
 				} else if !input.ctrl && !input.shift {
@@ -2826,14 +2904,18 @@ app_gui_frame :: proc(app: ^App_State, input: UI_Input) {
 	}
 
 	// Drain commands emitted during UI widgets / mouse picking and request an immediate redraw if anything mutated
-	if app_drain_commands(app) > 0 {
+	late_commands := app_drain_commands(app) > 0
+	if late_commands {
 		app.needs_redraw = true
 	}
+	// The pending upload predates mouse commands. Preserve any cache invalidation they issued.
+	invalidate_vectors := late_commands && !app.renderer.vectors_valid
 
 	params_timer := timer_start()
 	rp := app_build_render_params(app, &vec2d_list, &app.ui.draw_list)
 	app.profiler.sample.params = timer_elapsed_ms(params_timer)
 	render_draw_frame(&app.renderer, &rp)
+	if invalidate_vectors { app.renderer.vectors_valid = false }
 
 	app.last_frame_ms = timer_elapsed_ms(frame_timer)
 	profile_record(app, input, vec2d_list.reuse)

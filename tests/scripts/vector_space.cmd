@@ -24,6 +24,10 @@ translate_flats -310.8 12
 select_flat 4
 translate_flats -320.8 12
 
+# Outside left edge and inside material.
+expect_pick_mm 11 40 3
+expect_pick_mm 40 40 3
+
 # Crossing inside hole, inside material, over hole edge, and over rounded corner.
 box_select_mm 84 59 80 55 0
 box_select_mm 44 44 40 40 0
@@ -33,6 +37,30 @@ box_select_mm 152 102 150 100 0
 box_select_mm 10 10 151 104 0
 box_select_mm 10 10 154 104 1
 box_select_mm 154 104 10 10 1
+
+# Three copies at offsets 0, 148, 598. Equal gaps move the middle
+# copy to 299. Grouping the close pair restores its original offset.
+select_flat 3
+duplicate_flats
+translate_flats 148 0
+duplicate_flats
+translate_flats 450 0
+select_flat 3
+select_flat 5 add
+select_flat 6 add
+preview_spacing 1 x
+spacing_equal
+expect_pick_mm 339 40 5
+spacing_group
+expect_pick_mm 188 40 5
+spacing_group
+expect_pick_mm 339 40 5
+cancel_spacing
+expect_pick_mm 188 40 5
+undo
+undo
+undo
+undo
 
 # Duplicate A with both parts and label. Verify history before export.
 select_flat 1
@@ -52,6 +80,10 @@ toggle_vector_branch 1
 render_png sheet_collapsed.png 1440 820
 toggle_vector_branch 1
 select_flat 3
+select_flat 4 add
+render_png linked_parts.png 1440 820
+select_flat 4 add
+render_png linked_part.png 1440 820
 select_flat 4 add
 edit_selected x $ + 1in
 edit_selected rotation $ + sqrt(pow(3,2)+16)
@@ -84,3 +116,13 @@ copy_selection_svg vector_selection.svg
 camera 38 30 540
 vector_view 0 0 -5
 render_png vector_space_4pane.png 1440 820
+vector_view 100 -50 18
+eagle arrange
+render_png eagle_arrange.png 1440 820
+eagle cancel
+eagle arrange
+eagle_release 850 320
+eagle design
+eagle cancel
+eagle design
+eagle_release 420 340

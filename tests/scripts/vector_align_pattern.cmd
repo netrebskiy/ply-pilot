@@ -25,6 +25,13 @@ redo
 # 4. Export SVG, DXF, and render 4-pane PNG
 export_sheet_svg align_pattern.svg
 export_sheet_dxf align_pattern.dxf
+reset_camera
 camera 38 30 540
 vector_view -320 40 -1
 render_png align_pattern.png 1440 820 tests/golden/align_pattern.png
+
+select_flat 4
+rotate_flats 180
+pattern_flats 3 140 0 2 0 110 flip
+undo
+redo

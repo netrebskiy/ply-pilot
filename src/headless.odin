@@ -17,19 +17,7 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 	}
 
 	// 2. Vector Space v2 invariants (Flat_Item: unique IDs, unique sheet_rank, valid acyclic parent_id, no NaNs)
-	for it, i in app.vector_space.overlays {
-		if it.id == 0 || proj_pool_slot(&app.vector_space.proj_pool, it.proj_id) < 0 ||
-		   math.is_nan(it.pos_mm.x) || math.is_nan(it.pos_mm.y) || math.is_nan(it.rot_deg) { return false }
-		for prev in app.vector_space.overlays[:i] {
-			if prev.id == it.id { return false }
-			if !it.stale && !prev.stale && it.source_comp_idx == prev.source_comp_idx &&
-			   (it.source_comp_idx != max(u32) || it.source_body_id == prev.source_body_id) { return false }
-		}
-	}
-	for l in app.vector_space.art {
-		if l.id == 0 || !overlay_valid_line(l.a,l.b) || l.layer > .Score { return false }
-	}
-	for l in app.vector_space.fragments { if !overlay_valid_line(l.a,l.b) { return false } }
+	for it in app.vector_space.items { if it.kind == .Artwork && !draw_valid(it.curve, stored = true) { return false } }
 	sheet_ranks_used: [MAX_SHEET_COUNT]bool
 	for it, i in app.vector_space.items {
 		if it.id == FLAT_ITEM_NONE {
@@ -142,7 +130,7 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 			return false
 		}
 		for pit in u.items {
-			if pit.kind == u8(Flat_Item_Kind.Part) || pit.kind == PACKED_OVERLAY {
+			if pit.kind == u8(Flat_Item_Kind.Part) {
 				if pit.proj_id != PROJ_ID_NONE && proj_pool_slot(&app.vector_space.proj_pool, pit.proj_id) < 0 {
 					log_msg(.Error, "Invariant violation: undo entry %d dangling proj_id=%d", ui, pit.proj_id)
 					return false
@@ -190,7 +178,7 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 			return false
 		}
 		for k in st ..< st + cnt {
-			if app.versions.items.kind[k] == u8(Flat_Item_Kind.Part) || app.versions.items.kind[k] == PACKED_OVERLAY {
+			if app.versions.items.kind[k] == u8(Flat_Item_Kind.Part) {
 				pid := app.versions.items.proj_id[k]
 				if pid != PROJ_ID_NONE && proj_pool_slot(&app.vector_space.proj_pool, pid) < 0 {
 					log_msg(.Error, "Invariant violation: version v%d dangling proj_id=%d", app.versions.ids[vi], pid)
@@ -317,8 +305,6 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		&sb,
 		"{{\n" +
 		"  \"art_count\": %d,\n" +
-		"  \"fragment_count\": %d,\n" +
-		"  \"overlay_count\": %d,\n" +
 		"  \"command_count\": %d,\n" +
 		"  \"snapshot_generation\": %d,\n" +
 		"  \"source_label\": \"%s\",\n" +
@@ -364,8 +350,7 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		"  \"last_export\": \"%s\",\n" +
 		"  \"status\": \"%s\"\n" +
 		"}}\n",
-		len(app.vector_space.art), len(app.vector_space.fragments),
-		len(app.vector_space.overlays),
+		vector_space_count_kind(&app.vector_space,.Artwork),
 		app.command_count,
 		gen,
 		esc_src,
@@ -509,6 +494,18 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		additive := len(toks) >= 3 && (toks[2] == "add" || toks[2] == "true" || toks[2] == "1")
 		return app_execute_command(app, Cmd_Select_Part{body_id = u32(bid), additive = additive})
 
+	case "expect_pick_mm":
+		if len(toks) != 4 { return false }
+		x, x_ok := strconv.parse_f64(toks[1])
+		y, y_ok := strconv.parse_f64(toks[2])
+		id, ok := strconv.parse_int(toks[3])
+		if !x_ok || !y_ok || !ok { return false }
+		vs := &app.vector_space
+		vr := Rect{0, 0, 1440, 820}
+		got := app_pick_vector_item(vs, vr, vector_mm_to_screen(vs, vr, {x, y}), app.diff.active, app.diff.mode)
+		if got != u32(id) { log_msg(.Error, "Line %d: expected item %d, picked %d", line_num, id, got) }
+		return got == u32(id)
+
 	case "box_select_mm":
 		if len(toks) != 6 { return false }
 		coords: [4]f64
@@ -608,6 +605,9 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 			axis     = axis,
 		})
 
+	case "spacing_equal", "spacing_group":
+		return len(toks) == 1 && app_execute_command(app, Cmd_Toggle_Spacing{group = toks[0] == "spacing_group"})
+
 	case "cancel_spacing":
 		return app_execute_command(app, Cmd_Cancel_Spacing{})
 
@@ -628,78 +628,8 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return app_execute_command(app, Cmd_Toggle_Outliner_Section{section = sec})
 
-	case "overlay_line":
-		if len(toks) != 5 { return false }
-		v: [4]f64
-		for &x,i in v {
-			value,ok := strconv.parse_f64(toks[i+1])
-			if !ok { return false }
-			x = value
-		}
-		return app_execute_command(app,Cmd_Overlay_Line{a={v[0],v[1]},b={v[2],v[3]},layer=app.overlay_view.layer})
-	case "overlay_layer":
-		if len(toks) != 2 { return false }
-		layer: Proj_Layer
-		switch toks[1] {
-		case "cut": layer = .Cut
-		case "score": layer = .Score
-		case "engrave": layer = .Engrave
-		case: return false
-		}
-		return app_execute_command(app,Cmd_Overlay_Layer{layer})
-	case "overlay_delete": return app_execute_command(app,Cmd_Overlay_Delete{})
-	case "overlay_fit": return app_execute_command(app,Cmd_Overlay_View{fit=true})
-	case "overlay_q": return app_execute_command(app,Cmd_Overlay_Tool{mode=.Prefix})
-	case "overlay_w": return app.overlay_view.mode == .Prefix && app_execute_command(app,Cmd_Overlay_Tool{mode=.Line})
-	case "overlay_escape": return app_execute_command(app,Cmd_Overlay_Tool{mode=.Off})
-	case "overlay_click":
-		if len(toks) < 3 { return false }
-		x,xok := strconv.parse_f64(toks[1])
-		y,yok := strconv.parse_f64(toks[2])
-		if !xok || !yok { return false }
-		return overlay_click(app,{x,y},len(toks)>3 && toks[3]=="ctrl",false)
-	case "expect_art", "expect_fragments", "select_art":
-		if len(toks) != 2 { return false }
-		n,ok := strconv.parse_int(toks[1])
-		if !ok || n < 0 { return false }
-		if toks[0] == "expect_art" { return len(app.vector_space.art) == n }
-		if toks[0] == "expect_fragments" { return len(app.vector_space.fragments) == n }
-		return app_execute_command(app,Cmd_Select_Overlay{id=u32(n),line=true})
-	case "begin_overlay_pick":
-		return app_execute_command(app, Cmd_Send_Overlay{pick = true})
-	case "expect_overlay_pos":
-		if len(toks) != 4 { return false }
-		id, valid := strconv.parse_int(toks[1])
-		x, ok_x := strconv.parse_f64(toks[2])
-		y, ok_y := strconv.parse_f64(toks[3])
-		if !valid || !ok_x || !ok_y { return false }
-		for it in app.vector_space.overlays {
-			if int(it.id) == id { return math.abs(it.pos_mm.x-x) < 1e-6 && math.abs(it.pos_mm.y-y) < 1e-6 }
-		}
-		return false
-	case "send_overlay":
-		if len(toks) != 2 || (toks[1] != "3d" && toks[1] != "arrange") { return false }
-		return app_execute_command(app, Cmd_Send_Overlay{arrange = toks[1] == "arrange"})
-	case "overlay_face", "pick_overlay_face", "remove_overlay", "select_overlay", "relink_overlay", "expect_overlays", "expect_stale_overlays":
-		if len(toks) != 2 { return false }
-		n, ok := strconv.parse_int(toks[1])
-		if !ok || n < 0 || n >= int(max(u32)) { return false }
-		id := u32(n)
-		switch toks[0] {
-		case "overlay_face": return app_execute_command(app, Cmd_Send_Overlay{face = id, explicit = true})
-		case "pick_overlay_face": return app_execute_command(app, Cmd_Overlay_Pick{face = id})
-		case "remove_overlay": return app_execute_command(app, Cmd_Remove_Overlay{id = id})
-		case "select_overlay": return app_execute_command(app, Cmd_Select_Overlay{id = id})
-		case "relink_overlay": return app_execute_command(app, Cmd_Send_Overlay{relink = id})
-		case "expect_overlays": return len(app.vector_space.overlays) == n
-		case "expect_stale_overlays":
-			count := 0
-			for it in app.vector_space.overlays { if it.stale { count += 1 } }
-			return count == n
-		}
-		return false
-	case "cancel_overlay_pick":
-		return app_execute_command(app, Cmd_Overlay_Pick{cancel = true})
+	case "draw":
+		return draw_script(app,toks[1:])
 	case "send_flat":
 		skip := len(toks) >= 2 && (toks[1] == "skip_non_flat" || toks[1] == "force" || toks[1] == "true" || toks[1] == "1")
 		return app_execute_command(app, Cmd_Send_Flat{skip_non_flat = skip})
@@ -819,7 +749,10 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		return app_execute_command(app, Cmd_Align_Selected_Flats{mode = m})
 
 	case "pattern_flats":
-		if len(toks) < 4 { return false }
+		flip := toks[len(toks)-1] == "flip"
+		n := len(toks)
+		if flip { n -= 1 }
+		if n != 4 && n != 7 { return false }
 		c1, ok1 := strconv.parse_int(toks[1])
 		sx1, ok2 := strconv.parse_f64(toks[2])
 		sy1, ok3 := strconv.parse_f64(toks[3])
@@ -839,6 +772,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 			step_1_mm = {sx1, sy1},
 			count_2   = c2,
 			step_2_mm = {sx2, sy2},
+			alternate_flip = flip,
 		})
 
 	case "set_flat_parent":
@@ -1118,13 +1052,38 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		delta, ok := strconv.parse_f32(toks[1])
 		return ok && app_execute_command(app, Cmd_Set_Font_Size{delta_px = delta})
 
-	case "vector_view", "overlay_view":
+	case "eagle":
+		if len(toks) != 2 { return false }
+		switch toks[1] {
+		case "arrange", "design":
+			return app_execute_command(app, Cmd_Frame_Selection{arrange = toks[1] == "arrange", eagle = true}) && app.eagle.active
+		case "cancel":
+			e := app.eagle
+			if !e.active || !app_execute_command(app, Cmd_End_Eagle{cancel = true}) { return false }
+			if e.arrange { return app.vector_space.pan_mm == e.pan && app.vector_space.zoom == e.zoom }
+			return app.camera == e.camera
+		}
+		return false
+
+	case "eagle_release":
+		if len(toks) != 3 || !app.eagle.active { return false }
+		x, x_ok := strconv.parse_f32(toks[1])
+		y, y_ok := strconv.parse_f32(toks[2])
+		if !x_ok || !y_ok { return false }
+		e, pos := app.eagle, Vec2{x, y}
+		vr := app_vector_rect_or_default(app)
+		point := vector_screen_to_mm(&app.vector_space, vr, pos)
+		if !app_execute_command(app, Cmd_End_Eagle{cursor = pos}) { return false }
+		if !e.arrange { return app.camera.distance == e.camera.distance }
+		d := vector_screen_to_mm(&app.vector_space, vr, pos) - point
+		return app.vector_space.zoom == e.zoom && math.hypot(d.x, d.y) < 1e-8
+
+	case "vector_view":
 		if len(toks) != 4 { return false }
 		x, x_ok := strconv.parse_f32(toks[1])
 		y, y_ok := strconv.parse_f32(toks[2])
 		wheel, wheel_ok := strconv.parse_f32(toks[3])
 		if !x_ok || !y_ok || !wheel_ok { return false }
-		if toks[0] == "overlay_view" { return app_execute_command(app,Cmd_Overlay_View{pan={x,y},wheel=wheel}) }
 		return app_execute_command(app, Cmd_Pan_Zoom_Vector{dpan_px = {x, y}, wheel_delta = wheel})
 
 	case "camera":

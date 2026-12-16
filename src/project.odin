@@ -138,7 +138,7 @@ app_prune_unused_resources :: proc(app: ^App_State, compact_proj_always := false
 				marks[slot] = 1
 			}
 		}
-		for it in app.vector_space.overlays { mark_id(pp, marks, it.proj_id) }
+
 		for it in app.vector_space.items {
 			if it.kind == .Part {
 				mark_id(pp, marks, it.proj_id)
@@ -218,7 +218,9 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 }
 
 app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_snap: bool, restore_camera: bool = true) {
-	overlay_refresh(app,true)
+	editing := app.restoring_undo && app.draw.tool != .Off
+	app.draw = {layer = .Score, mode = 1,tool=editing ? .Nodes : .Off}
+	for it in app.vector_space.items { if it.kind == .Artwork { app.draw.layer = it.curve.layer } }
 	meta := saved
 	app.selected_face = meta.selected_face
 	sel, hidden := meta.selected_bits[:], meta.hidden_bits[:]
@@ -241,6 +243,8 @@ app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_sn
 	}
 	app_set_last_file(app, str_pool_get(&app.vector_space.str_pool, meta.last_file_str_id))
 	app.vector_space.next_item_id = meta.next_item_id
+	// Earlier drawing records were numbered outside the item allocator.
+	for it in app.vector_space.items { app.vector_space.next_item_id = max(app.vector_space.next_item_id,it.id) }
 	app.vector_space.next_part_group_id = meta.next_part_group_id
 	app.vector_space.selected_item = meta.selected_item
 	app.vector_space.hovered_item = FLAT_ITEM_NONE
@@ -267,7 +271,7 @@ app_create_version_entry :: proc(app: ^App_State, trigger: Version_Trigger, labe
 }
 
 app_pack_live_items :: proc(vs: ^Vector_Space_State, allocator := context.allocator) -> []Packed_Flat_Item {
-	n := len(vs.items) + len(vs.overlays) + len(vs.art)
+	n := len(vs.items)
 	if n == 0 {
 		return nil
 	}
@@ -293,7 +297,6 @@ app_undo_items :: proc(app: ^App_State, index: int) -> []Packed_Flat_Item {
 }
 
 app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) {
-	overlay_refresh(app,false)
 	// Discard redo tail if branching from an earlier history point
 	if app.undo_cursor + 1 < len(app.undo_stack) {
 		for i := app.undo_cursor + 1; i < len(app.undo_stack); i += 1 {
@@ -306,7 +309,7 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) 
 
 	meta := app_capture_version_meta(app)
 	app.next_undo_gen += 1
-	n := len(app.vector_space.items) + len(app.vector_space.overlays) + len(app.vector_space.art)
+	n := len(app.vector_space.items)
 	first, end := 0, n
 	if app.undo_cursor >= 0 && n > 0 && app.next_undo_gen % 16 != 0 {
 		prev := app_undo_items(app, app.undo_cursor)
@@ -414,8 +417,6 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
 
 	// Fast POD item restore (zero serialization / deserialization)
 	clear(&app.vector_space.items)
-	clear(&app.vector_space.overlays)
-	clear(&app.vector_space.art)
 	restored := app_undo_items(app, target_idx)
 	reserve(&app.vector_space.items, len(restored))
 	for p in restored {
@@ -547,6 +548,16 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 		}
 		label := string(st.name_buf[:st.name_len])
 		switch st.kind {
+		case .Artwork:
+			curves: []Draw_Curve
+			valid: bool
+			if st.operands != nil { curves,valid = path_result(st.operands,st.operation,st.art_tag) }
+			else { curves,valid = vector_read_artwork(label,st.art_layer) }
+			if valid {
+				st.artwork = make([]Draw_Curve,len(curves),st.allocator)
+				copy(st.artwork,curves)
+			}
+			st.result_ok = valid
 		case .Snapshot:
 			if st.reject_source != nil {
 				base := st.branch_base
@@ -587,7 +598,7 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 			case .Buffer:
 				raw = st.input_buf
 				ok_raw = len(raw) > 0
-			case .None, .Snapshot, .Project, .Restore_Version:
+			case .None, .Snapshot, .Project, .Restore_Version, .Artwork:
 			}
 			if ok_raw {
 				snap, lerr := snapshot_alloc_raw_only(raw, st.generation, label, st.allocator)
@@ -735,14 +746,18 @@ export_job_run :: proc(data: rawptr) {
 		// Resolve world poses before dropping unselected parents from the snapshot.
 		all := job.vs.items
 		defer job.vs.items = all
-		if job.selection_only {
-			selected := make([dynamic]Flat_Item, 0, vector_space_selected_count(&job.vs), context.temp_allocator)
+		if job.selection_only || vector_space_count_kind(&job.vs,.Artwork) > 0 {
+			selected := make([dynamic]Flat_Item,0,len(all),context.temp_allocator)
 			for &it in all {
-				if !it.selected { continue }
+				if (job.selection_only && !it.selected) || it.kind == .Artwork { continue }
 				item := it
-				item.pos_mm, item.rot_deg = flat_item_world_pose(&job.vs, &it)
+				item.pos_mm,item.rot_deg = flat_item_world_pose(&job.vs,&it)
 				item.parent_id = FLAT_ITEM_NONE
-				append(&selected, item)
+				append(&selected,item)
+			}
+			for piece in path_project(&job.vs,selection_export=job.selection_only) {
+				if job.selection_only && !all[piece.source].selected && (piece.target < 0 || !all[piece.target].selected) { continue }
+				append(&selected,draw_item(piece.curve,all[piece.source].id))
 			}
 			job.vs.items = selected
 		}
@@ -800,7 +815,7 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 
 app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, selection_only: bool, clipboard := false) -> bool {
 	if app_is_loading(app) { return false }
-	if selection_only && vector_space_selected_count(&app.vector_space) == 0 {
+	if selection_only && vector_space_selected_count(&app.vector_space) == 0 && !draw_selected(&app.vector_space) {
 		app_set_status(app, "Select vector items first")
 		return false
 	}
@@ -946,7 +961,6 @@ app_finish_rejection :: proc(app: ^App_State, snap: ^Render_Snapshot) {
 		if ch.resolution != .Pending { app_diff_clear_body_flags_for_change(app,ch) }
 	}
 	diff_recompute_counts(&app.diff)
-	overlay_reconcile(app, old, snap)
 	vector_space_apply_model_diff(&app.vector_space,snap,&app.diff)
 	app_sync_hidden_to_laid(app)
 	snapshot_destroy(old,app.allocator)
@@ -1016,7 +1030,7 @@ app_dispatch_async_load_snapshot :: proc(app: ^App_State, snap: ^Render_Snapshot
 	return true
 }
 
-app_dispatch_async_load :: proc(app: ^App_State, kind: Async_Load_Kind, label: string, owned_buf: []u8 = nil) -> bool {
+app_dispatch_async_load :: proc(app: ^App_State, kind: Async_Load_Kind, label: string, owned_buf: []u8 = nil,operands: []Draw_Curve = nil,operation := Path_Op.Union) -> bool {
 	if app_is_loading(app) || len(label) > len(app.async_load.name_buf) {
 		if owned_buf != nil { delete(owned_buf, app.allocator) }
 		return false
@@ -1025,10 +1039,16 @@ app_dispatch_async_load :: proc(app: ^App_State, kind: Async_Load_Kind, label: s
 	st := &app.async_load
 	st^ = Async_Load_State{
 		kind       = kind,
+		art_layer  = app.draw.layer,
 		in_flight  = true,
 		input_buf  = owned_buf,
 		generation = app.next_gen,
 		allocator  = app.allocator,
+	}
+	if len(operands) > 0 {
+		st.operands = make([]Draw_Curve,len(operands),app.allocator)
+		copy(st.operands,operands)
+		st.operation,st.art_tag = operation,app.vector_space.next_item_id+1
 	}
 	if kind == .Project {
 		st.remember_path = app.dialog_ctx != nil
@@ -1045,6 +1065,7 @@ app_dispatch_async_load :: proc(app: ^App_State, kind: Async_Load_Kind, label: s
 	}
 	if !worker_pool_dispatch(&app.pool, Job_Request{kind = job_kind, proc_fn = spmd_async_load_job, user_data = st}) {
 		if owned_buf != nil { delete(owned_buf, app.allocator) }
+		if st.operands != nil { delete(st.operands,app.allocator) }
 		st^ = Async_Load_State{}
 		return false
 	}
@@ -1152,6 +1173,28 @@ app_consume_async_load :: proc(app: ^App_State) {
 	err := st.result_err
 	kind := st.kind
 
+	if kind == .Artwork {
+		replace := st.operands != nil
+		if replace {
+			n := 0
+			for c in draw_collect(&app.vector_space) {
+				if !c.selected { continue }
+				if n >= len(st.operands) || st.operands[n] != c { ok = false; break }
+				n += 1
+			}
+			ok = ok && n == len(st.operands) && st.art_tag == app.vector_space.next_item_id+1
+		}
+		if app.vec_transform_active || app.vec_align.active || app.vec_pattern.active {
+			app_set_status(app,"Finish the current transform before applying artwork")
+		} else if ok {
+			path_insert(&app.vector_space,st.artwork,replace)
+			app_push_undo_snapshot(app)
+			app_set_status(app,"%s  /  %d segments",label,len(st.artwork))
+		} else if replace { app_set_status(app,"Could not combine the selected paths. Check the selection and open ends.") }
+		else { app_set_status(app,"Could not read SVG or DXF artwork from %s",label) }
+		async_load_cleanup_unconsumed(st,app.allocator)
+		return
+	}
 	if kind == .None {
 		async_load_cleanup_unconsumed(st, app.allocator)
 		app_set_status(app, "Ready")
@@ -1210,10 +1253,7 @@ app_consume_async_load :: proc(app: ^App_State) {
 			app.prev_blob_id = prev_bid
 
 			clear(&app.vector_space.items)
-			clear(&app.vector_space.overlays)
-			clear(&app.vector_space.art)
-			append(&app.vector_space.art, ..st.result_vs.art[:])
-			for it in st.result_vs.overlays { append(&app.vector_space.overlays, it) }
+
 			for it in st.result_vs.items {
 				append(&app.vector_space.items, it)
 			}
