@@ -156,6 +156,7 @@ worker_thread_entry :: proc(t: ^thread.Thread) {
 	context.user_ptr = ctx
 	context.temp_allocator = arena_allocator(&ctx.scratch)
 	context.allocator = pool.allocator
+	context.assertion_failure_proc = diag_assertion_failure_proc
 
 	for {
 		sync.sema_wait(&pool.start_sema)
@@ -198,7 +199,7 @@ worker_pool_init :: proc(
 	count := requested_lanes
 	if count <= 0 {
 		cores := os.get_processor_core_count()
-		count = clamp(cores, 1, 8)
+		count = clamp(cores, 1, MAX_LANES)
 	}
 	if count > MAX_LANES {
 		count = MAX_LANES

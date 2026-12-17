@@ -34,6 +34,17 @@ namespace brp0 {
 
 constexpr uint32_t BRP0_MAGIC = 0x30505242u; // "BRP0" little-endian
 constexpr uint32_t BRP0_VERSION = 2u;
+// Optional aligned trailer after the v2 string table. All points are in
+// millimeters in the first display occurrence, angles in radians.
+constexpr uint32_t HAS_BENDS = 1u;
+constexpr uint32_t BND1_MAGIC = 0x31444E42u;
+enum BendKind : uint32_t { TOP_FRAME, OUTLINE, BEND_UP, BEND_DOWN, EXTENT, CYLINDER };
+struct alignas(8) BendRecord {
+    double a[3], b[3], u[3], value; // frame: origin/N/U, wire: endpoints, cylinder: origin/axis
+    uint32_t component_idx;
+    BendKind kind;
+};
+static_assert(sizeof(BendRecord) == 88);
 constexpr uint32_t U32_MAX_VAL = 0xFFFFFFFFu;
 
 constexpr double CM_TO_MM = 10.0;
@@ -524,6 +535,8 @@ struct RigidTransform {
 };
 
 struct CachedBodyData {
+    struct CylinderRadius { double mm; uint32_t face, pad; };
+    std::vector<CylinderRadius> radii;
     std::vector<BRP0_Face> faces;
     std::vector<BRP0_Loop> loops;
     std::vector<BRP0_CoEdge> coedges;
@@ -1338,7 +1351,8 @@ inline std::vector<uint8_t> serialize_jobs_parallel(
     const std::vector<ParallelBodyJob>& body_jobs,
     const std::vector<ParallelComponentDesc>& comp_descs,
     const std::vector<ParallelNodeDesc>& node_descs,
-    ParallelPool* pool
+    ParallelPool* pool,
+    const std::vector<BendRecord>& bends = {}
 ) {
     const size_t n_bodies = body_jobs.size();
     const size_t n_comps = comp_descs.size();
@@ -1427,6 +1441,8 @@ inline std::vector<uint8_t> serialize_jobs_parallel(
     const uint64_t mverts_off = cursor; cursor = align_up_8(cursor + mverts_bytes);
     const uint64_t midxs_off = cursor; cursor = align_up_8(cursor + midxs_bytes);
     const uint64_t strs_off = cursor; cursor = align_up_8(cursor + strs_bytes);
+    const uint64_t bends_off = cursor;
+    if (!bends.empty()) cursor += 8 + bends.size() * sizeof(BendRecord);
 
     // Single allocation of final wire buffer; zero only tail alignment pad bytes
     std::vector<uint8_t> out(static_cast<size_t>(cursor));
@@ -1456,6 +1472,12 @@ inline std::vector<uint8_t> serialize_jobs_parallel(
     hdr.mesh_idxs_offset = midxs_off;
     hdr.strings_offset = strs_off;
     hdr.flags = 0;
+    if (!bends.empty()) {
+        hdr.flags |= HAS_BENDS;
+        const uint32_t tag[] = {BND1_MAGIC, static_cast<uint32_t>(bends.size())};
+        std::memcpy(out.data() + bends_off, tag, sizeof(tag));
+        std::memcpy(out.data() + bends_off + sizeof(tag), bends.data(), bends.size() * sizeof(BendRecord));
+    }
     hdr.component_count = static_cast<uint32_t>(n_comps);
     hdr.node_count = static_cast<uint32_t>(n_nodes);
     hdr.body_count = static_cast<uint32_t>(n_bodies);
@@ -1542,7 +1564,7 @@ inline std::vector<uint8_t> serialize_jobs_parallel(
 // --- Persistent Flat Binary Disk Cache for Extracted Components ---
 
 constexpr uint32_t COMP_CACHE_MAGIC = 0x43435050u; // "PPCC"
-constexpr uint32_t COMP_CACHE_VERSION = 2u;
+constexpr uint32_t COMP_CACHE_VERSION = 3u;
 constexpr size_t COMP_CACHE_MAX_BYTES = 256ull * 1024ull * 1024ull;
 
 inline bool write_pod_vec_cache(std::vector<uint8_t>& buf, const void* data, size_t count, size_t elem_size) {
@@ -1574,6 +1596,7 @@ inline bool write_body_cache(std::vector<uint8_t>& buf, const CachedBodyData& b)
     std::memcpy(buf.data() + old, b.bbox_min, 3 * sizeof(double));
     std::memcpy(buf.data() + old + 3 * sizeof(double), b.bbox_max, 3 * sizeof(double));
     return write_pod_vec_cache(buf, b.faces.data(), b.faces.size(), sizeof(BRP0_Face)) &&
+           write_pod_vec_cache(buf, b.radii.data(), b.radii.size(), sizeof(CachedBodyData::CylinderRadius)) &&
            write_pod_vec_cache(buf, b.loops.data(), b.loops.size(), sizeof(BRP0_Loop)) &&
            write_pod_vec_cache(buf, b.coedges.data(), b.coedges.size(), sizeof(BRP0_CoEdge)) &&
            write_pod_vec_cache(buf, b.edges.data(), b.edges.size(), sizeof(BRP0_Edge)) &&
@@ -1673,6 +1696,7 @@ struct CacheReader {
         if (!read_bytes(b.bbox_min, 3 * sizeof(double))) return false;
         if (!read_bytes(b.bbox_max, 3 * sizeof(double))) return false;
         return read_pod_vec(b.faces) &&
+               read_pod_vec(b.radii) &&
                read_pod_vec(b.loops) &&
                read_pod_vec(b.coedges) &&
                read_pod_vec(b.edges) &&

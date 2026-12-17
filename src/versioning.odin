@@ -956,6 +956,12 @@ plyp_parse_project_v1 :: proc(raw: []u8) -> (out: PLYP_Project_Data, ok: bool) {
 // Optional trailer after the blob section. Parent-before-child records keep
 // sibling order without serializing UI pointers, search buffers or transient IDs.
 PLYP_FLAG_LAYOUT :: u32(1 << 2)
+PLYP_FLAG_STUDIOS :: u32(1 << 3)
+PLYP_Studios :: struct #align(8) {
+	magic, version, size: u32,
+	active: Studio_Kind,
+	instructions: PLYP_Layout,
+}
 PLYP_Layout_Node :: struct {
 	id, parent: u32,
 	weight: f32,
@@ -1016,6 +1022,7 @@ plyp_restore_layout :: proc(layout: ^PLYP_Layout, dest: ^Panel_Tree) -> bool {
 
 PLYP2_Serialize_Input :: struct {
 	layout: PLYP_Layout,
+	studios: PLYP_Studios,
 	str_pool:     ^String_Pool,
 	proj_pool:    ^Proj_Pool,
 	versions:     ^Version_Store,
@@ -1208,6 +1215,12 @@ plyp2_build_copy_plan :: proc(
 		append(&task_list, PLYP2_Copy_Task{dst_offset = cursor, src = &inp.layout, size = size_of(PLYP_Layout)})
 		cursor += size_of(PLYP_Layout)
 	}
+	if inp.studios.version != 0 {
+		flags |= PLYP_FLAG_STUDIOS
+		cursor = align_up_int(cursor, 8)
+		append(&task_list, PLYP2_Copy_Task{dst_offset = cursor, src = &inp.studios, size = size_of(PLYP_Studios)})
+		cursor += size_of(PLYP_Studios)
+	}
 	if inp.curr_blob_id != 0 { flags |= PLYP_FLAG_HAS_CURR_BRP0 }
 	if inp.prev_blob_id != 0 { flags |= PLYP_FLAG_HAS_PREV_BRP0 }
 
@@ -1236,6 +1249,7 @@ plyp2_build_copy_plan :: proc(
 
 PLYP_Unpack_Result :: struct {
 	layout: PLYP_Layout,
+	studios: PLYP_Studios,
 	is_v1:           bool,
 	meta:            Version_Meta,
 	legacy_last_dir: string,
@@ -1338,6 +1352,20 @@ plyp_parse_and_unpack :: proc(
 		offset := hdr.blobs_offset + hdr.blobs_size
 		if check_range(len(raw), offset, size_of(PLYP_Layout)) {
 			mem.copy(&res.layout, &raw[offset], size_of(PLYP_Layout))
+		}
+	}
+	if hdr.flags & PLYP_FLAG_STUDIOS != 0 {
+		offset := hdr.blobs_offset + hdr.blobs_size
+		if hdr.flags & PLYP_FLAG_LAYOUT != 0 { offset += size_of(PLYP_Layout) }
+		offset = (offset + 7) & ~u64(7)
+		if !check_range(len(raw), offset, size_of(PLYP_Studios)) {
+			delete(res.blobs)
+			return {}, false
+		}
+		mem.copy(&res.studios, &raw[offset], size_of(PLYP_Studios))
+		if !studio_validate(&res.studios) {
+			delete(res.blobs)
+			return {}, false
 		}
 	}
 

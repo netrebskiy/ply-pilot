@@ -10,10 +10,12 @@ import "core:strconv"
 import "core:strings"
 
 verify_invariants :: proc(app: ^App_State) -> bool {
+	if !instr_verify(&app.instr) { log_msg(.Error,"Invalid instruction document"); return false }
+	if !warp_verify(&app.vector_space) { log_msg(.Error,"Invalid warp group or lattice"); return false }
 	if !effect_verify(&app.vector_space) { log_msg(.Error,"Invalid effect snapshot"); return false }
 	if !joint_verify(&app.tab_slots, app_get_snapshot(app)) { return false }
 	// 1. Panel Tree invariants (UI_GUIDELINES.md §8)
-	if pt_ok, pt_reason := panel_tree_verify_invariants(&app.panels); !pt_ok {
+	if pt_ok, pt_reason := panel_tree_verify_invariants(app.panels); !pt_ok {
 		log_msg(.Error, "Invariant violation (Panel_Tree): %s", pt_reason)
 		return false
 	}
@@ -231,7 +233,12 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 		log_msg(.Error, "Invariant violation: selected_face=%d >= face_count=%d", app.selected_face, len(model.faces))
 		return false
 	}
-	if len(snap.edge_verts) % 2 != 0 {
+	if snap.fill_count%3 != 0 || snap.fill_count > snap.marking_count ||
+	   (snap.marking_count-snap.fill_count)%2 != 0 || int(snap.marking_count) > len(snap.edge_verts) {
+		log_msg(.Error, "Invalid marking vertex count %d", snap.marking_count)
+		return false
+	}
+	if (len(snap.edge_verts)-int(snap.fill_count)) % 2 != 0 {
 		log_msg(.Error, "Invariant violation: edge_verts count %d is not even", len(snap.edge_verts))
 		return false
 	}
@@ -272,6 +279,9 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 	edges := 0
 	mesh_tris := 0
 	edge_verts := 0
+	marking_verts: u32
+	engraving_triangles: u32
+	patterns, bends, extents, cylinders, registered := 0,0,0,0,0
 	bmin := Vec3_f64{0, 0, 0}
 	bmax := Vec3_f64{0, 0, 0}
 
@@ -285,6 +295,18 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		edges = len(snap.model.edges)
 		mesh_tris = len(snap.model.mesh_indices) / 3
 		edge_verts = len(snap.edge_verts)
+		marking_verts = snap.marking_count
+		engraving_triangles = snap.fill_count/3
+		for record in snap.model.bends {
+			switch record.kind {
+			case .Top_Frame: patterns += 1
+			case .Bend_Up, .Bend_Down: bends += 1
+			case .Extent: extents += 1
+			case .Cylinder: cylinders += 1
+			case .Outline:
+			}
+		}
+		for ca in snap.comp_analysis { if ca.bend_registered { registered += 1 } }
 		bmin = snap.model.bbox.min
 		bmax = snap.model.bbox.max
 	}
@@ -305,9 +327,18 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 	sb := strings.builder_make(context.temp_allocator)
 	strings.write_string(&sb, "{\n")
 	effect_dump(&sb,&app.vector_space)
+	if e := &app.vector_space.warp; e.owner != 0 {
+		strings.write_string(&sb,"  \"warp\": {")
+		fmt.sbprintf(&sb,"\"owner\":%d,\"columns\":%d,\"rows\":%d,\"curves\":%d",e.owner,e.mesh.cols,e.mesh.rows,e.mesh.count)
+		strings.write_string(&sb,"},\n")
+	}
 	if app.tab_slots.valid && snap != nil && app.tab_slots.generation == gen {
 		joint_dump(&sb, &app.tab_slots)
 	}
+	strings.write_string(&sb,"  \"instructions\": {")
+	fmt.sbprintf(&sb,"\"views\": %d, \"parts\": %d, \"overrides\": %d, \"pages\": %d",len(app.instr.views),len(app.instr.parts),len(app.instr.overrides),app.instr.pages)
+	strings.write_string(&sb,"},\n")
+	fmt.sbprintf(&sb, "  \"studio\": \"%v\",\n", app.studio)
 	fmt.sbprintf(
 		&sb,
 		"  \"art_count\": %d,\n" +
@@ -323,6 +354,10 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		"  \"edge_count\": %d,\n" +
 		"  \"mesh_triangles\": %d,\n" +
 		"  \"edge_vertices\": %d,\n" +
+		"  \"marking_vertices\": %d,\n" +
+		"  \"engraving_triangles\": %d,\n" +
+		"  \"markings_visible\": %v,\n" +
+		"  \"sheet_metal\": {{\"patterns\": %d, \"bend_lines\": %d, \"extents\": %d, \"cylinders\": %d, \"registered_components\": %d}},\n" +
 		"  \"panel_leaf_count\": %d,\n" +
 		"  \"vector_flat_count\": %d,\n" +
 		"  \"vector_item_count\": %d,\n" +
@@ -369,7 +404,9 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		edges,
 		mesh_tris,
 		edge_verts,
-		panel_leaf_count(&app.panels),
+		marking_verts, engraving_triangles, !app.hide_markings,
+		patterns, bends, extents, cylinders, registered,
+		panel_leaf_count(app.panels),
 		vector_space_count_kind(&app.vector_space, .Part),
 		len(app.vector_space.items),
 		vector_space_count_kind(&app.vector_space, .Sheet),
@@ -424,6 +461,137 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 
 	verb := toks[0]
 	switch verb {
+	case "scroll_mode":
+		if len(toks) != 2 { return false }
+		for mode in Scroll_Mode {
+			if fmt.tprintf("%v",mode) == toks[1] { return app_execute_command(app,Cmd_Scroll_Mode{mode}) }
+		}
+		return false
+	case "instr_png":
+		if len(toks) != 4 && (len(toks) != 5 || toks[4] != "strict") { return false }
+		dpi,valid := strconv.parse_int(toks[2])
+		page,ok := strconv.parse_int(toks[3])
+		if !valid || !ok || page <= 0 || page > int(max(u32)) { return false }
+		return app_execute_command(app,Cmd_Instr_PNG{path=toks[1],dpi=dpi,page=u32(page),strict=len(toks)==5})
+	case "instr_pdf":
+		if len(toks) < 3 || len(toks) > 5 { return false }
+		dpi,valid := strconv.parse_int(toks[2])
+		if !valid { return false }
+		cmd := Cmd_Instr_PDF{path=toks[1],dpi=dpi}
+		if len(toks) >= 4 && toks[3] != "all" { cmd.pages = toks[3] }
+		if len(toks) == 5 {
+			if toks[4] != "strict" { return false }
+			cmd.strict = true
+		}
+		return app_execute_command(app,cmd)
+	case "expect_position":
+		if len(toks) != 4 { return false }
+		id,vi := strconv.parse_int(toks[1])
+		x,vx := strconv.parse_f64(toks[2])
+		y,vy := strconv.parse_f64(toks[3])
+		if !vi || !vx || !vy { return false }
+		for v in app.instr.views { if int(v.id) == id { return v.pos == Vec2_f64{x,y} } }
+		return false
+	case "instr":
+		if len(toks) < 2 { return false }
+		for action in Instr_Action {
+			if fmt.tprintf("%v",action) != toks[1] { continue }
+			cmd := Cmd_Instr{action=action}
+			if action == .Page_Format || action == .Reflow || action == .Layout_Lock || action == .Edit_Note {
+				if len(toks) != 4 { return false }
+				id,ok := strconv.parse_int(toks[2])
+				if !ok || id < 0 || id > int(max(u32)) { return false }
+				cmd.id = u32(id)
+				#partial switch action {
+				case .Edit_Note: cmd.text = toks[3]
+				case .Layout_Lock:
+					if toks[3] != "on" && toks[3] != "off" { return false }
+					cmd.keep = toks[3] == "on"
+				case .Page_Format:
+					ok = false
+					for f in Instr_Format { if fmt.tprintf("%v",f) == toks[3] { cmd.format,ok = f,true } }
+					if !ok { return false }
+				case .Reflow:
+					ok = false
+					for g in Instr_Grid { if fmt.tprintf("%v",g) == toks[3] { cmd.grid,ok = g,true } }
+					if !ok { return false }
+				case: return false
+				}
+			} else if action == .Transform {
+				if len(toks) < 6 || len(toks) > 7 || (toks[2] != "canvas" && toks[2] != "3d") { return false }
+				cmd.canvas = toks[2] == "canvas"
+				for mode in Instr_Mode { if fmt.tprintf("%v",mode) == toks[3] { cmd.mode = mode } }
+				axis,ok := strconv.parse_int(toks[4])
+				if !ok || axis < 0 || axis > 3 { return false }
+				cmd.axis = u32(axis)
+				for t,i in toks[5:] {
+					d,valid := strconv.parse_f64(t)
+					if !valid { return false }
+					cmd.delta[i] = f32(d)
+				}
+			} else if action == .Normal || action == .Reverse_Normal || action == .Joint_Offset {
+				if len(toks) < 3 || len(toks) > 4 { return false }
+				d,ok := strconv.parse_f64(toks[2])
+				if !ok { return false }
+				cmd.delta.x = f32(d)
+				if len(toks) == 4 {
+					if action == .Joint_Offset {
+						id,valid := strconv.parse_int(toks[3])
+						if !valid || id < 0 || id > int(max(u32)) { return false }
+						cmd.id = u32(id)
+					} else if toks[3] == "individual" { cmd.individual = true }
+					else { return false }
+				}
+			} else if action == .Color || action == .Material {
+				if len(toks) != 3 { return false }
+				if action == .Color { cmd.text = toks[2] }
+				else {
+					cmd.id = max(u32)
+					for m in Instr_Material { if fmt.tprintf("%v",m) == toks[2] { cmd.id = u32(m) } }
+				}
+			} else if action == .Move_Object || action == .Note {
+				if len(toks) < 5 { return false }
+				x,vx := strconv.parse_f64(toks[3])
+				y,vy := strconv.parse_f64(toks[4])
+				if !vx || !vy { return false }
+				cmd.delta = {f32(x),f32(y),0}
+				if action == .Note { cmd.text = toks[2] }
+				else {
+					id,valid := strconv.parse_int(toks[2])
+					if !valid || id < 0 { return false }
+					cmd.id = u32(id)
+				}
+			} else if action == .Select || action == .Place || action == .Select_Object {
+				if len(toks) < 3 { return false }
+				id,valid := strconv.parse_int(toks[2])
+				if !valid || id < 0 { return false }
+				cmd.id,cmd.add = u32(id),len(toks) == 4 && toks[3] == "add"
+			} else {
+				if len(toks) > 5 { return false }
+				for t,i in toks[2:] {
+					v,ok := strconv.parse_f64(t)
+					if !ok { return false }
+					cmd.delta[i] = f32(v)
+				}
+			}
+			return app_execute_command(app,cmd)
+		}
+		return false
+	case "expect_instructions":
+		actual := fmt.tprintf("%d %d %d %d",len(app.instr.views),len(app.instr.parts),len(app.instr.overrides),app.instr.pages)
+		if len(toks) == 5 && actual == trimmed[len(verb)+1:] { return true }
+		log_msg(.Error,"Views, parts, overrides, pages = %s",actual)
+		return false
+	case "studio", "expect_studio":
+		if len(toks) != 2 || (toks[1] != "arrange" && toks[1] != "instructions") { return false }
+		studio: Studio_Kind = toks[1] == "arrange" ? .Arrange : .Instructions
+		if verb == "expect_studio" { return app.studio == studio }
+		return app_execute_command(app, Cmd_Switch_Studio{studio})
+	case "expect_view":
+		if len(toks) != 2 { return false }
+		kind, valid := view_kind_from_name(toks[1])
+		_, _, found := panel_find_view(app.panels, kind)
+		return valid && found
 	case "load_sample":
 		name := len(toks) >= 2 ? toks[1] : "plate_with_hole"
 		return app_execute_command(app, Cmd_Load_Sample{name = name})
@@ -530,6 +698,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 			end_pos   = vector_mm_to_screen(&app.vector_space, vr, {coords[2], coords[3]}),
 		}) { return false }
 		actual := vector_space_selected_count(&app.vector_space)
+		if app.vector_space.warp.owner != 0 { actual,_,_ = draw_node_bounds(&app.vector_space) }
 		if actual != expected { log_msg(.Error, "Line %d: expected %d selected, got %d", line_num, expected, actual) }
 		return actual == expected
 
@@ -574,6 +743,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		additive := len(toks) >= 3 && (toks[2] == "add" || toks[2] == "true" || toks[2] == "1")
 		return app_execute_command(app, Cmd_Select_Flat{flat_id = u32(fid), additive = additive})
 
+	case "warp": return warp_script(app,toks[1:])
 	case "add_effect","effect_radius","effect_bump_params","effect_name","effect_toggle","effect_delete",
 	     "effect_all","effect_clear","effect_add_selected","effect_remove_selected","effect_reset",
 	     "effect_include","effect_exclude","expect_effect_count","expect_effect_targets","expect_effect_total":
@@ -930,6 +1100,9 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return app_execute_command(app, Cmd_Export_DXF{face_id = max(u32), out_path = toks[1], selection_only = verb == "export_selection_dxf"})
 
+	case "toggle_markings":
+		return app_execute_command(app, Cmd_Toggle_Markings{})
+
 	case "toggle_hide":
 		return app_execute_command(app, Cmd_Toggle_Hide_Selected{})
 
@@ -1182,6 +1355,14 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		return app_execute_command(app, Cmd_Frame_Selection{})
 	case "reset_camera":
 		return app_execute_command(app, Cmd_Reset_Camera{})
+
+	case "diag_dump":
+		if len(toks) < 2 {
+			log_msg(.Error, "Line %d: diag_dump requires <out_path> [minidump]", line_num)
+			return false
+		}
+		include_dmp := len(toks) >= 3 && (toks[2] == "minidump" || toks[2] == "1" || toks[2] == "true")
+		return app_execute_command(app, Cmd_Diag_Dump{out_path = toks[1], include_minidump = include_dmp})
 
 	case "render_png":
 		if len(toks) < 2 {

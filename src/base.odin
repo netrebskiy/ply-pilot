@@ -1,6 +1,5 @@
 package main
 
-import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:mem/virtual"
@@ -32,32 +31,6 @@ BBox_f64 :: struct {
 BBox2_f64 :: struct {
 	min: Vec2_f64,
 	max: Vec2_f64,
-}
-
-Log_Level :: enum {
-	Info,
-	Warn,
-	Error,
-}
-
-g_log_quiet: bool = false
-
-log_msg :: proc(level: Log_Level, format: string, args: ..any) {
-	if g_log_quiet && level == .Info {
-		return
-	}
-	prefix := "[INFO] "
-	switch level {
-	case .Info:
-		prefix = "[INFO] "
-	case .Warn:
-		prefix = "[WARN] "
-	case .Error:
-		prefix = "[ERROR] "
-	}
-	fmt.eprint(prefix)
-	fmt.eprintf(format, ..args)
-	fmt.eprintln()
 }
 
 // --- Arena helpers ---
@@ -595,6 +568,21 @@ camera_basis :: proc(cam: Orbit_Camera) -> (right, up, forward: Vec3) {
 	right = normalize32(r_raw)
 	up = normalize32(cross32(right, forward))
 	return right, up, forward
+}
+
+// Turntable motion keeps horizontal rotation on world Z, even near a pole.
+camera_turntable :: proc(cam: ^Orbit_Camera, yaw,pitch: f32) {
+	right,up,fwd := camera_basis(cam^)
+	azimuth := up.z < 0 ? -yaw : yaw
+	world_z := Vec3{0,0,1}
+	fwd = vec3_rotate_axis_angle(fwd,right,-pitch)
+	fwd = normalize32(vec3_rotate_axis_angle(fwd,world_z,azimuth))
+	right = vec3_rotate_axis_angle(right,world_z,azimuth)
+	up = normalize32(cross32(right,fwd))
+	cam.basis_right,cam.basis_up,cam.basis_fwd = normalize32(cross32(fwd,up)),up,fwd
+	cam.has_basis = true
+	cam.yaw += azimuth
+	cam.pitch += pitch
 }
 
 camera_free_orbit :: proc(cam: ^Orbit_Camera, dyaw, dpitch: f32, droll: f32 = 0) {

@@ -50,6 +50,7 @@
 #include <Fusion/Components/OccurrenceList.h>
 #include <Fusion/Components/Occurrences.h>
 #include <Fusion/Fusion/Design.h>
+#include <Fusion/SheetMetal/FlatPattern.h>
 #include <Fusion/MeshData/MeshManager.h>
 #include <Fusion/MeshData/TriangleMesh.h>
 #include <Fusion/MeshData/TriangleMeshList.h>
@@ -543,6 +544,9 @@ brp0::CachedBodyData extract_brep_body_cached(
                 pt_to_mm(origin, f.origin);
                 vec_to_arr(axis, f.normal);
                 normalize_arr3(f.normal);
+                if (radius > 0 && std::isfinite(radius)) {
+                    data.radii.push_back({radius * brp0::CM_TO_MM, local_face_id, 0});
+                }
             }
         }
 
@@ -701,6 +705,94 @@ struct CollectedComponent {
     uint32_t score_body_start = 0;
     uint32_t score_body_count = 0;
 };
+
+// Read the native pattern afresh, even on body-cache hits. A companion
+// solid and the independent FlatPattern product can change separately.
+void collect_bends(const CollectedComponent& comp, uint32_t ci,
+                   const brp0::CachedBodyData& display, std::vector<brp0::BendRecord>& out) {
+    const auto& xf = comp.first_xf;
+    for (const auto& radius : display.radii) {
+        if (radius.face >= display.faces.size()) continue;
+        const auto& face = display.faces[radius.face];
+        if (face.surface_type != brp0::SURFACE_CYLINDER) continue;
+        brp0::BendRecord r{};
+        r.component_idx = ci;
+        r.kind = brp0::CYLINDER;
+        xf.transform_point(face.origin, r.a);
+        xf.transform_vec(face.normal, r.b);
+        r.value = radius.mm;
+        out.push_back(r);
+    }
+
+    Ptr<FlatPattern> fp = comp.comp_obj->flatPattern();
+    if (!fp || fp->foldedBody() != comp.nat_disp || !fp->flatBody()) return;
+    Ptr<BRepFace> top = fp->topFace();
+    if (!top) return;
+    Ptr<Plane> plane = top->geometry();
+    if (!plane) return;
+    brp0::BendRecord frame{};
+    frame.component_idx = ci;
+    frame.kind = brp0::TOP_FRAME;
+    double p[3], n[3], u[3];
+    pt_to_mm(plane->origin(), p);
+    vec_to_arr(plane->normal(), n);
+    vec_to_arr(plane->uDirection(), u);
+    if (top->isParamReversed()) for (double& v : n) v = -v;
+    xf.transform_point(p, frame.a);
+    xf.transform_vec(n, frame.b);
+    xf.transform_vec(u, frame.u);
+    out.push_back(frame);
+
+    auto wire = [&](const Ptr<BRepEdge>& edge, brp0::BendKind kind) -> bool {
+        if (!edge) return false;
+        Ptr<Line3D> line = edge->geometry();
+        Ptr<Point3D> start, end;
+        if (!line || !line->getData(start, end) || !start || !end) return false;
+        brp0::BendRecord r{};
+        r.component_idx = ci;
+        r.kind = kind;
+        if (kind == brp0::BEND_UP) {
+            bool up = false;
+            if (!fp->getBendInfo(edge, up, r.value) || !std::isfinite(r.value)) return false;
+            r.kind = up ? brp0::BEND_UP : brp0::BEND_DOWN;
+        }
+        pt_to_mm(start, p);
+        xf.transform_point(p, r.a);
+        pt_to_mm(end, p);
+        xf.transform_point(p, r.b);
+        out.push_back(r);
+        return true;
+    };
+    // A complete rectangular outline lets the reader verify registration.
+    // Leave other outlines unregistered, retaining their native bend wires.
+    Ptr<BRepLoops> loops = top->loops();
+    const size_t loop_count = loops ? loops->count() : 0;
+    for (size_t i = 0; i < loop_count; ++i) {
+        Ptr<BRepLoop> loop = loops->item(i);
+        if (!loop || !loop->isOuter()) continue;
+        Ptr<BRepCoEdges> sides = loop->coEdges();
+        if (!sides || sides->count() != 4) break;
+        const size_t first = out.size();
+        for (size_t j = 0; j < 4; ++j) {
+            Ptr<BRepCoEdge> co = sides->item(j);
+            if (!co || !wire(co->edge(), brp0::OUTLINE)) { out.resize(first); break; }
+        }
+        break;
+    }
+    for (bool extent : {false, true}) {
+        Ptr<BRepBody> body = extent ? fp->extentLinesBody() : fp->bendLinesBody();
+        if (!body) continue;
+        Ptr<BRepEdges> edges = body->edges();
+        const size_t count = edges ? edges->count() : 0;
+        const size_t first = out.size();
+        for (size_t i = 0; i < count; ++i) {
+            if (!wire(edges->item(i), extent ? brp0::EXTENT : brp0::BEND_UP)) {
+                out.resize(first);
+                break;
+            }
+        }
+    }
+}
 
 struct CollectedNode {
     uint32_t parent_idx = brp0::U32_MAX_VAL;
@@ -1134,6 +1226,7 @@ std::vector<uint8_t> serialize_design_to_brp0(const Ptr<Design>& design, ExportT
     }
 
     // Pass 2: Queue flat-only bodies (sheet-metal companion flat solid + score surfaces) per unique leaf component
+    std::vector<brp0::BendRecord> bends;
     for (size_t ci = 0; ci < comps.size(); ++ci) {
         CollectedComponent& comp = comps[ci];
         if (!comp.is_leaf) continue;
@@ -1153,6 +1246,7 @@ std::vector<uint8_t> serialize_design_to_brp0(const Ptr<Design>& design, ExportT
 
         if (comp.is_sheet_metal && comp.nat_flat) {
             if (use_cache && ce->flat_body.valid) {
+                if (ce->display_body.valid) collect_bends(comp, static_cast<uint32_t>(ci), ce->display_body, bends);
                 comp.flat_body_id = static_cast<uint32_t>(body_jobs.size());
                 body_jobs.push_back(brp0::ParallelBodyJob{
                     &ce->flat_body,
@@ -1252,7 +1346,7 @@ std::vector<uint8_t> serialize_design_to_brp0(const Ptr<Design>& design, ExportT
     }
 
     std::vector<uint8_t> payload = brp0::serialize_jobs_parallel(
-        body_jobs, comp_descs, node_descs, g_pool.get()
+        body_jobs, comp_descs, node_descs, g_pool.get(), bends
     );
 
     timings.emit_ms = std::chrono::duration<double, std::milli>(clock::now() - te_emit0).count();

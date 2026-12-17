@@ -393,6 +393,7 @@ static void test_disk_cache_roundtrip() {
     c.flat_rev_id = "flat_rev_1";
     c.score_rev_ids = {"score_rev_1"};
     c.display_body = make_sample_cached_plate();
+    c.display_body.radii.push_back({30.687365, 0, 0});
     c.flat_body = make_sample_cached_plate();
     c.score_bodies = {make_sample_cached_plate()};
     cache.emplace("tok:panel_01", std::move(c));
@@ -409,6 +410,8 @@ static void test_disk_cache_roundtrip() {
     assert(it->second.is_sheet_metal);
     assert(it->second.display_body.valid);
     assert(it->second.display_body.faces.size() == 1);
+    assert(it->second.display_body.radii.size() == 1);
+    assert(it->second.display_body.radii[0].mm == 30.687365);
     assert(it->second.display_body.edges.size() == 4);
     assert(it->second.display_body.mesh_verts.size() == 4);
     assert(it->second.score_bodies.size() == 1);
@@ -461,6 +464,25 @@ static void test_parallel_direct_serializer_and_benchmark() {
     const std::vector<uint8_t> raw_parallel = brp0::serialize_jobs_parallel(jobs, comps, nodes, &pool);
     assert(raw_serial.size() == raw_parallel.size());
     assert(std::memcmp(raw_serial.data(), raw_parallel.data(), raw_serial.size()) == 0);
+
+    // Optional BND1 records must leave all v2 sections at their old offsets.
+    std::vector<brp0::BendRecord> bends(2);
+    bends[0].kind = brp0::BEND_DOWN;
+    bends[0].value = 1.25;
+    bends[0].b[0] = 140;
+    bends[1].kind = brp0::EXTENT;
+    bends[1].a[1] = bends[1].b[1] = 5;
+    bends[1].b[0] = 140;
+    auto sheet = comps;
+    sheet[0].flags |= brp0::BRP0_COMP_FLAG_SHEET_METAL;
+    const auto extended = brp0::serialize_jobs_parallel(jobs, sheet, nodes, &pool, bends);
+    const auto& header = *reinterpret_cast<const brp0::BRP0_Header*>(extended.data());
+    assert(header.version == 2 && header.flags == brp0::HAS_BENDS && header.total_bytes == extended.size());
+    const auto offset = brp0::align_up_8(header.strings_offset + header.strings_bytes);
+    assert(offset == raw_parallel.size() && offset + 8 + bends.size()*88 == extended.size());
+    const auto* tag = reinterpret_cast<const uint32_t*>(extended.data() + offset);
+    assert(tag[0] == 0x31444e42 && tag[1] == 2);
+    assert(std::memcmp(tag+2, bends.data(), bends.size()*88) == 0);
 
     // 2) Benchmark 1,518 bodies (~24 MB payload, matching 'atakebune' assembly scale)
     brp0::CachedBodyData heavy = make_sample_cached_plate();

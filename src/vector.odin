@@ -800,6 +800,7 @@ Flat_Item :: struct {
 	tx_origin_mm:     Vec2_f64,
 	tx_origin_deg:    f64,
 	tx_origin_anchor: Label_Anchor,
+	warp_first:       u32, // First generated child slot + 1, rebuilt with item_slots.
 	sub_origin_mm:    Vec2_f64,
 	sub_origin_deg:   f64,
 	spacing_shift, spacing_rate: Vec2_f64,
@@ -950,10 +951,14 @@ unpack_flat_item :: proc(p: Packed_Flat_Item) -> Flat_Item {
 }
 
 Vector_Space_State :: struct {
+	warp: Warp_Edit,
 	effect_id: u32, // Immutable effect definitions and projection links in str_pool.
 	undo_selection,pose_range: [2]int, // half-open item ranges
 	item_slots: map[u32]int,
 	label_count: int,
+	warp_group_count: int,
+	warp_suspended_count: int,
+	warp_groups: [dynamic]int,
 	preview_label: ^Proj_Face_2D, // Scoped to the selected item's canvas draw.
 	label_heads: [256]u32, // One-based indices survive label_cache reallocations.
 	revision: u64,
@@ -1886,12 +1891,32 @@ flat_item_is_descendant_of :: proc(vs: ^Vector_Space_State, item_id, ancestor_id
 // Recomputes all Sheet IDs, Part host_sheet_id + overhang + group IDs (e.g. AB1), and Label vector strokes
 vector_index_items :: proc(vs: ^Vector_Space_State) {
 	clear(&vs.item_slots)
-	vs.label_count = 0
+	clear(&vs.warp_groups)
+	vs.label_count,vs.warp_group_count,vs.warp_suspended_count = 0,0,0
 	for &it, i in vs.items {
 		if it.kind == .Label { vs.label_count += 1 }
+		if it.kind == .Artwork { it.curve.warp_output = false }
+		if it.kind == .Group {
+			it.warp_first = 0
+			if it.token_str_id != 0 {
+				vs.warp_group_count += 1
+				if vs.warp_groups.allocator.procedure == nil { vs.warp_groups = make([dynamic]int, vs.allocator) }
+				append(&vs.warp_groups, i)
+				if warp_is_suspended(vs, &it) { vs.warp_suspended_count += 1 }
+			}
+		}
 		if it.id == u32(i+1) { continue }
 		if vs.item_slots == nil { vs.item_slots = make(map[u32]int, len(vs.items), vs.allocator) }
 		vs.item_slots[it.id] = i
+	}
+	if vs.warp_group_count == 0 { return }
+	for &it,i in vs.items {
+		if it.kind != .Artwork { continue }
+		if parent := warp_parent(vs,&it); parent >= 0 {
+			it.curve.warp_output = true
+			it.curve.nodes,it.curve.targets = 0,0
+			if vs.items[parent].warp_first == 0 { vs.items[parent].warp_first = u32(i+1) }
+		}
 	}
 }
 
@@ -2207,6 +2232,7 @@ vector_space_destroy :: proc(vs: ^Vector_Space_State) {
 	}
 	delete(vs.label_cache)
 	delete(vs.item_slots)
+	delete(vs.warp_groups)
 	proj_pool_destroy(&vs.proj_pool)
 	str_pool_destroy(&vs.str_pool)
 	vs^ = Vector_Space_State{}
@@ -2214,6 +2240,9 @@ vector_space_destroy :: proc(vs: ^Vector_Space_State) {
 
 vector_space_clear :: proc(vs: ^Vector_Space_State, keep_history_pools := false) {
 	vs.effect_id = 0
+	vs.warp = {}
+	vs.warp_group_count,vs.warp_suspended_count = 0,0
+	clear(&vs.warp_groups)
 	vs.revision += 1
 	for &it in vs.items {
 		flat_item_destroy(&it, vs.allocator)
@@ -2420,6 +2449,13 @@ vector_space_collect_include_mask :: proc(vs: ^Vector_Space_State, allocator := 
 		}
 	}
 	if !any_sel { return include, false }
+	// Duplicate the modifier with its selected output curves.
+	if vs.warp_group_count > 0 {
+		for &it,i in vs.items {
+			if !include[i] || it.kind != .Artwork || it.parent_id == FLAT_ITEM_NONE { continue }
+			if parent := warp_parent(vs,&it); parent >= 0 { include[parent] = true }
+		}
+	}
 
 	// Include attached parent_id children (e.g. Sheet's Label, Part's Label), but NOT unselected Parts on a Sheet
 	for it, i in vs.items {

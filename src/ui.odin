@@ -54,17 +54,9 @@ UI_Cursor_Kind :: enum u8 {
 }
 
 UI_Theme_Tag :: enum u8 {
-	Default,
 	Root,
-	Surface,
-	Panel,
 	Toolbar,
 	Floating,
-	Tab,
-	Tab_Active,
-	Focused,
-	Unfocused,
-	Weak,
 	Accent,
 	Button,
 	Button_Hot,
@@ -76,14 +68,10 @@ UI_Theme_Tag :: enum u8 {
 	Text,
 	Text_Muted,
 	Text_Accent,
-	Status_Ok,
-	Status_Warn,
 	Diff_Added,
-	Diff_Added_Bg,
 	Diff_Removed,
 	Diff_Removed_Bg,
 	Diff_Modified,
-	Diff_Modified_Bg,
 	Diff_Unchanged,
 }
 
@@ -104,8 +92,6 @@ UI_Box_Flag :: enum u32 {
 	Draw_Hot_Effects,
 	Draw_Active_Effects,
 	Clip,
-	Focus_Hot,
-	Focus_Active,
 }
 
 UI_Icon :: enum u8 {
@@ -124,9 +110,6 @@ UI_Icon :: enum u8 {
 	Minus         = 12,
 	Link          = 13,
 	Flip          = 14,
-	View_Unlaid   = 15,
-	View_Hybrid   = 16,
-	View_All      = 17,
 	Arrow_Left    = 18,
 	Arrow_Right   = 19,
 	Diff          = 20,
@@ -161,6 +144,7 @@ UI_Draw_List :: struct {
 	storage: ^[dynamic]UI_Quad,
 	offset, chrome_start: int,
 	strokes: []UI_Quad,
+	warp: ^Warp_Constants,
 	projected: []UI_Quad,
 	projected_first, projected_start: int,
 	projected_generation: u64,
@@ -195,6 +179,7 @@ UI_Font :: struct {
 }
 
 UI_Key_Event :: struct {
+	scan:      u32,
 	vk:        u32,
 	repeated:  bool,
 	char_rune: rune,
@@ -207,6 +192,11 @@ UI_Input :: struct {
 	mouse_pos:       Vec2,
 	mouse_delta:     Vec2,
 	mouse_wheel:     f32,
+	touch_scroll:    Vec2,
+	touch_pan:       Vec2,
+	touch_zoom:      f32,
+	touch_routed:    bool,
+	touch_end:       bool,
 	mouse_left:      bool,
 	mouse_left_dn:   bool,
 	mouse_left_up:   bool,
@@ -292,7 +282,6 @@ UI_Box :: struct {
 	// Persistent exponential animation & scroll state
 	hot_t:             f32,
 	active_t:          f32,
-	focus_t:           f32,
 	view_off_y:        f32,
 	view_off_target_y: f32,
 	view_bounds_y:     f32,
@@ -322,6 +311,8 @@ View_Kind :: enum u8 {
 	Versions       = 6,
 	Profiler       = 7,
 	BOM            = 9,
+	Step_3D = 10,
+	Instructions_Canvas = 11,
 }
 
 Panel_Split_Dir :: enum u8 {
@@ -478,6 +469,8 @@ view_kind_title :: proc(kind: View_Kind) -> string {
 		return "Export Log"
 	case .Versions:
 		return "Versions"
+	case .Step_3D: return "Step 3D"
+	case .Instructions_Canvas: return "Canvas"
 	case .BOM:
 		return "Parts List"
 	case .Profiler:
@@ -489,6 +482,8 @@ view_kind_title :: proc(kind: View_Kind) -> string {
 view_kind_from_name :: proc(name: string) -> (View_Kind, bool) {
 	lower := strings.to_lower(name, context.temp_allocator)
 	switch lower {
+	case "step_3d": return .Step_3D, true
+	case "canvas": return .Instructions_Canvas, true
 	case "3d", "design", "design_space":
 		return .Design_Space, true
 	case "arrange", "vector", "vector_space":
@@ -515,17 +510,9 @@ view_kind_from_name :: proc(name: string) -> (View_Kind, bool) {
 
 ui_default_theme :: proc() -> UI_Theme {
 	t: UI_Theme
-	t.colors[.Default]          = pack_rgba8(12, 12, 14, 255)
 	t.colors[.Root]             = pack_rgba8(9, 9, 10, 255)
-	t.colors[.Surface]          = pack_rgba8(11, 11, 13, 255)
-	t.colors[.Panel]            = pack_rgba8(12, 12, 14, 255)
 	t.colors[.Toolbar]          = pack_rgba8(14, 14, 16, 255)
 	t.colors[.Floating]         = pack_rgba8(13, 13, 15, 252)
-	t.colors[.Tab]              = pack_rgba8(0, 0, 0, 0)
-	t.colors[.Tab_Active]       = pack_rgba8(0, 0, 0, 0)
-	t.colors[.Focused]          = pack_rgba8(244, 244, 248, 255)
-	t.colors[.Unfocused]        = pack_rgba8(36, 36, 40, 255)
-	t.colors[.Weak]             = pack_rgba8(18, 18, 21, 255)
 	t.colors[.Accent]           = pack_rgba8(242, 242, 246, 255)
 	t.colors[.Button]           = pack_rgba8(20, 20, 24, 255)
 	t.colors[.Button_Hot]       = pack_rgba8(34, 34, 40, 255)
@@ -537,14 +524,10 @@ ui_default_theme :: proc() -> UI_Theme {
 	t.colors[.Text]             = pack_rgba8(240, 240, 244, 255)
 	t.colors[.Text_Muted]       = pack_rgba8(126, 126, 136, 255)
 	t.colors[.Text_Accent]      = pack_rgba8(255, 255, 255, 255)
-	t.colors[.Status_Ok]        = pack_rgba8(220, 220, 228, 255)
-	t.colors[.Status_Warn]      = pack_rgba8(240, 178, 68, 255)
 	t.colors[.Diff_Added]       = pack_rgba8(72, 214, 122, 255)
-	t.colors[.Diff_Added_Bg]    = pack_rgba8(18, 42, 26, 255)
 	t.colors[.Diff_Removed]     = pack_rgba8(238, 86, 86, 255)
 	t.colors[.Diff_Removed_Bg]  = pack_rgba8(48, 18, 20, 255)
 	t.colors[.Diff_Modified]    = pack_rgba8(244, 184, 64, 255)
-	t.colors[.Diff_Modified_Bg] = pack_rgba8(48, 36, 14, 255)
 	t.colors[.Diff_Unchanged]   = pack_rgba8(96, 96, 106, 255)
 	return t
 }
@@ -887,7 +870,7 @@ ui_make_box :: proc(ui: ^UI_State, spec: string, flags: UI_Box_Flags) -> ^UI_Box
 	display, key := ui_split_label_and_key(spec)
 	box := ui_box_lookup_or_create(ui, key)
 
-	// Reset per-frame fields while preserving rect, hot_t, active_t, focus_t, view_off, anim_val
+	// Reset per-frame fields while preserving rect, hot_t, active_t, view_off, anim_val
 	box.first = nil
 	box.last = nil
 	box.next = nil
@@ -938,7 +921,7 @@ ui_make_box :: proc(ui: ^UI_State, spec: string, flags: UI_Box_Flags) -> ^UI_Box
 	return box
 }
 
-// Interaction against previous-frame rect + exponential hot_t/active_t/focus_t animation
+// Interaction against previous-frame rect + exponential hot_t/active_t animation
 ui_signal_from_box :: proc(ui: ^UI_State, box: ^UI_Box) -> UI_Signal {
 	sig := UI_Signal{box = box}
 	in_rect := rect_contains(box.rect, ui.input.mouse_pos)
@@ -1011,13 +994,10 @@ ui_signal_from_box :: proc(ui: ^UI_State, box: ^UI_Box) -> UI_Signal {
 	dt := clamp_f32(ui.input.dt, 0.001, 0.05)
 	hot_target: f32 = sig.hovering ? 1.0 : 0.0
 	act_target: f32 = (ui.active_key == box.key && ui.input.mouse_left) ? 1.0 : 0.0
-	foc_target: f32 = (.Focus_Active in box.flags) ? 1.0 : 0.0
-
-	anim_h, anim_a, anim_f: bool
+	anim_h, anim_a: bool
 	box.hot_t, anim_h = exp_smooth_f32(box.hot_t, hot_target, 18.0, dt)
 	box.active_t, anim_a = exp_smooth_f32(box.active_t, act_target, 24.0, dt)
-	box.focus_t, anim_f = exp_smooth_f32(box.focus_t, foc_target, 16.0, dt)
-	if anim_h || anim_a || anim_f {
+	if anim_h || anim_a {
 		ui.animating = true
 	}
 
@@ -1545,9 +1525,7 @@ ui_divider :: proc(ui: ^UI_State, key: string) {
 	d.pref_size = {ui_pct(1.0, 0.0), ui_px(6, 1.0)}
 }
 
-ui_badge :: proc(ui: ^UI_State, spec: string, bg: u32, fg: u32, border: u32 = 0) -> ^UI_Box {
-	_ = bg
-	_ = border
+ui_badge :: proc(ui: ^UI_State, spec: string, fg: u32) -> ^UI_Box {
 	b := ui_make_box(ui, spec, {.Draw_Text})
 	b.padding = {2, 1}
 	b.pref_size = {ui_text_dim(0, 1.0), ui_em(ui, 1.28, 1.0)}
@@ -1572,7 +1550,7 @@ ui_section_header :: proc(ui: ^UI_State, key, title, count_str: string, icon: UI
 	lbl.text_color = ui_theme_color(ui, .Text_Muted)
 	ui_spacer(ui)
 	if len(count_str) > 0 {
-		_ = ui_badge(ui, fmt.tprintf("%s###%s_c", count_str, key), 0, ui_theme_color(ui, .Text_Muted))
+		_ = ui_badge(ui, fmt.tprintf("%s###%s_c", count_str, key), ui_theme_color(ui, .Text_Muted))
 	}
 	ui_pop_parent(ui)
 }
@@ -1683,9 +1661,7 @@ ui_mini_icon_button :: proc(ui: ^UI_State, key: string, icon: UI_Icon, icon_col:
 	return sig
 }
 
-ui_card_begin :: proc(ui: ^UI_State, key: string, bg_col: u32 = 0, border_col: u32 = 0) -> ^UI_Box {
-	_ = bg_col
-	_ = border_col
+ui_card_begin :: proc(ui: ^UI_State, key: string) -> ^UI_Box {
 	card := ui_make_box(ui, key, {.Clip})
 	card.pref_size = {ui_pct(1.0, 0.0), ui_children_sum(1.0)}
 	card.child_layout_axis = .Y
@@ -2289,7 +2265,7 @@ panel_fix_axes_recursive :: proc(pt: ^Panel_Tree, id: u32, axis: UI_Axis) {
 }
 
 // Default Workspace: 4-Pane Horizontal Split — Outliner (15%) | Design Space (35%) | Vector Space (35%) | Inspector (15%)
-panel_tree_init_default :: proc(pt: ^Panel_Tree) {
+panel_tree_init_default :: proc(pt: ^Panel_Tree, studio: Studio_Kind = .Arrange) {
 	pt^ = Panel_Tree{
 		root      = PANEL_NULL,
 		focused   = PANEL_NULL,
@@ -2297,7 +2273,8 @@ panel_tree_init_default :: proc(pt: ^Panel_Tree) {
 	}
 
 	root_id, _ := panel_alloc_node(pt)
-	outliner_id, _ := panel_alloc_node(pt)
+	outliner_id := PANEL_NULL
+	if studio == .Arrange { outliner_id, _ = panel_alloc_node(pt) }
 	design_id, _ := panel_alloc_node(pt)
 	vector_id, _ := panel_alloc_node(pt)
 	inspector_id, _ := panel_alloc_node(pt)
@@ -2313,14 +2290,20 @@ panel_tree_init_default :: proc(pt: ^Panel_Tree) {
 		pt.nodes[id].selected_tab = 0
 	}
 
-	setup_leaf(pt, outliner_id,  0.15, .Outliner)
-	setup_leaf(pt, design_id,    0.35, .Design_Space)
-	setup_leaf(pt, vector_id,    0.35, .Vector_Space)
+	if studio == .Instructions {
+		setup_leaf(pt, design_id, 0.48, .Step_3D)
+		setup_leaf(pt, vector_id, 0.37, .Instructions_Canvas)
+	} else {
+		setup_leaf(pt, outliner_id,  0.15, .Outliner)
+		setup_leaf(pt, design_id,    0.35, .Design_Space)
+		setup_leaf(pt, vector_id,    0.35, .Vector_Space)
+		panel_link_child_back(pt, root_id, outliner_id)
+	}
 	setup_leaf(pt, inspector_id, 0.15, .Inspector)
 	pt.nodes[inspector_id].tabs[1] = Panel_Tab{view_id = panel_next_view_id(pt), kind = .Versions}
 	pt.nodes[inspector_id].tab_count = 2
 
-	panel_link_child_back(pt, root_id, outliner_id)
+	// Both studios share the Inspector and Versions pane.
 	panel_link_child_back(pt, root_id, design_id)
 	panel_link_child_back(pt, root_id, vector_id)
 	panel_link_child_back(pt, root_id, inspector_id)

@@ -39,15 +39,23 @@ project_unmap :: proc(view: Project_View) {
 	if view.mapping != nil { windows.CloseHandle(view.mapping) }
 }
 
+portable_directory :: proc(exe_dir: string) -> bool {
+	if len(exe_dir) == 0 { return false }
+	marker, err := filepath.join({exe_dir, "portable.ini"}, context.temp_allocator)
+	return err == nil && os.is_file(marker)
+}
+
 app_last_project_config_path :: proc(allocator := context.temp_allocator) -> (path: string, ok: bool) {
-	appdata := os.get_env("APPDATA", context.temp_allocator)
-	if len(appdata) == 0 {
-		return "", false
-	}
-	dir, derr := filepath.join({appdata, "PlyPilot"}, context.temp_allocator)
-	if derr != nil { return "", false }
-	out_p, perr := filepath.join({dir, "last_project.txt"}, allocator)
-	return out_p, perr == nil
+	exe_dir, _ := os.get_executable_directory(context.temp_allocator)
+	return last_project_path(exe_dir, os.get_env("APPDATA", context.temp_allocator), allocator)
+}
+
+last_project_path :: proc(exe_dir, appdata: string, allocator := context.temp_allocator) -> (path: string, ok: bool) {
+	base, folder := appdata, "PlyPilot"
+	if portable_directory(exe_dir) { base, folder = exe_dir, "settings" }
+	if len(base) == 0 { return "", false }
+	out, err := filepath.join({base, folder, "last_project.txt"}, allocator)
+	return out, err == nil
 }
 
 app_save_last_project_path :: proc(path: string) {
@@ -90,6 +98,7 @@ app_set_project_path :: proc(app: ^App_State, path: string) {
 	n := min(len(path), len(app.project_path))
 	if n > 0 { mem.copy(&app.project_path[0], raw_data(path), n) }
 	app.project_path_len = n
+	diag_set_active_project(path)
 }
 
 app_get_project_path :: proc(app: ^App_State) -> string {
@@ -234,7 +243,7 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 	stride := (len(app.selected_parts) + 7) / 8
 	masks: []u8
 	sel, hidden := meta.selected_bits[:], meta.hidden_bits[:]
-	if stride > len(sel) || app.vector_space.effect_id != 0 {
+	if stride > len(sel) || app.vector_space.effect_id != 0 || app.instr.next_id != 0 || len(app.instr.objects) != 0 || len(app.instr.overrides) != 0 || app.instr.finalized || app.instr.draft_camera.distance > 0 {
 		masks = make([]u8, 2*stride, context.temp_allocator)
 		sel, hidden = masks[:stride], masks[stride:]
 		meta.external_masks = 1
@@ -252,15 +261,18 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 			mem.copy(&meta.selected_bits[4],&app.vector_space.effect_id,4)
 		}
 	}
+	instr_capture(app,&meta)
 	return meta
 }
 
 app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_snap: bool, restore_camera: bool = true,prepared_layer: ^Proj_Layer = nil) {
 	editing := app.restoring_undo && app.draw.tool != .Off
 	app.draw = {layer = .Score, mode = 1,tool=editing ? .Nodes : .Off}
+	app.vector_space.warp = {}
 	if prepared_layer != nil { app.draw.layer = prepared_layer^ }
 	else { for it in app.vector_space.items { if it.kind == .Artwork { app.draw.layer = it.curve.layer } } }
 	meta := saved
+	instr_restore(app,&meta)
 	app.vector_space.effect_id = effect_meta_id(saved)
 	app.fx = {}
 	app.selected_face = meta.selected_face
@@ -379,7 +391,7 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 		first,end = pose.x,pose.y
 		// Selection has no separate undo entry. Include it in the next edit,
 		// without packing a large untouched gap between selection and pose.
-		if s := app.vector_space.undo_selection; s.y > 0 {
+		if s := app.vector_space.undo_selection; s.y > 0 && s.y <= n {
 			if s.y < first { gap_start,gap_end = s.y,first }
 			if end < s.x { gap_start,gap_end = end,s.x }
 			first,end = min(first,s.x),max(end,s.y)
@@ -572,6 +584,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 			if item.flags != 0 { curve.targets |= EDIT_STROKE }
 		}
 	}
+
 	if app.draw.tool != .Off {
 		art := draw_collect(&app.vector_space)
 		draw_resolve_edit(art[:])
@@ -597,6 +610,8 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 
 	app_apply_version_meta(app, entry.meta, app.prev_snapshot != nil, false)
 	vector_space_recompute_ids(&app.vector_space)
+	app.vector_space.undo_selection = {}
+	if app.draw.tool == .Nodes { _ = warp_enter(app,warp_selected(&app.vector_space)) }
 	if entry.active_version_id == 0 || version_store_find(&app.versions, entry.active_version_id) >= 0 {
 		app.versions.active_id = entry.active_version_id
 	}
@@ -802,6 +817,7 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 				} else {
 					st.result_meta = unpack_res.meta
 					st.result_layout = unpack_res.layout
+					st.result_studios = unpack_res.studios
 					st.result_curr_blob_id = unpack_res.curr_blob_id
 					st.result_prev_blob_id = unpack_res.prev_blob_id
 					st.result_blobs = unpack_res.blobs
@@ -999,10 +1015,12 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 		app_set_status(app, ok ? "Copied SVG" : "Copy SVG failed")
 	} else if ok {
 		app_set_last_export(app, job.path)
-		app_set_status(app, "Exported %s -> %s", job.svg ? "SVG" : "DXF", job.path)
+		app_set_status(app, "Exported %s -> %s", job.print.png ? "PNG" : job.print.page_count > 0 ? "PDF" : job.svg ? "SVG" : "DXF", job.path)
 	} else {
-		app_set_status(app, "Export failed: %s", job.path)
+		if job.print.state == .Canceled { app_set_status(app,"Publication canceled") }
+		else { app_set_status(app, "Export failed: %s", job.path) }
 	}
+	if job.print.page_count > 0 { instr_print_destroy(&job.print,app.allocator) }
 	if job.vs.items != nil { delete(job.vs.items) }
 	delete(job.vs.item_slots)
 	for &e in job.vs.label_cache { proj_face_destroy(&e.proj, app.allocator) }
@@ -1326,6 +1344,7 @@ app_commit_loaded_project :: proc(
 	blobs: []PLYP2_Parsed_Blob,
 	diff_computed: Model_Diff,
 	layout: ^PLYP_Layout,
+	studios: ^PLYP_Studios,
 	view: ^Project_View,
 	prepared: ^Async_Load_State = nil,
 ) {
@@ -1380,7 +1399,13 @@ app_commit_loaded_project :: proc(
 	app.renderer.vectors_valid = false
 	app_collapse_all_outliner_nodes(app)
 	app_reconcile_diff_after_restore(app)
-	if plyp_restore_layout(layout, &app.panels) {
+	studio_activate(app, .Arrange)
+	if studios.version == 0 {
+		panel_tree_init_default(&app.studio_panels[.Instructions], .Instructions)
+	} else {
+		_ = plyp_restore_layout(&studios.instructions, &app.studio_panels[.Instructions])
+	}
+	if plyp_restore_layout(layout, app.panels) {
 		app.diff_panel_auto_opened = false
 		app.ui.drag_tab = {}
 	} else if app.diff.active && len(app.diff.changes) > 0 {
@@ -1388,6 +1413,7 @@ app_commit_loaded_project :: proc(
 	} else {
 		app_close_auto_diff_solver(app)
 	}
+	studio_activate(app, studios.active)
 	if new_curr != nil {
 		if app.selected_face != max(u32) && int(app.selected_face) >= len(new_curr.model.faces) {
 			app.selected_face = max(u32)
@@ -1491,6 +1517,7 @@ app_consume_async_load :: proc(app: ^App_State) {
 				st.result_blobs[:],
 				diff_tmp,
 				&st.result_layout,
+				&st.result_studios,
 				&st.result_file_raw,
 				st,
 			)
@@ -1679,7 +1706,8 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 		if pn > 0 { mem.copy(&st.path_buf[0], raw_data(full_path), pn) }
 		st.path_len = pn
 		st.ser_input = PLYP2_Serialize_Input{
-			layout       = plyp_pack_layout(&app.panels),
+			layout       = plyp_pack_layout(&app.studio_panels[.Arrange]),
+			studios      = studio_pack(app),
 			str_pool     = &st.str_pool,
 			proj_pool    = &st.proj_pool,
 			versions     = &st.versions,
@@ -1704,7 +1732,8 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 	defer delete(blob_list)
 	packed_items := app_pack_live_items(&app.vector_space, context.temp_allocator)
 	ser_in := PLYP2_Serialize_Input{
-		layout       = plyp_pack_layout(&app.panels),
+		layout       = plyp_pack_layout(&app.studio_panels[.Arrange]),
+		studios      = studio_pack(app),
 		str_pool     = &app.vector_space.str_pool,
 		proj_pool    = &app.vector_space.proj_pool,
 		versions     = &app.versions,
@@ -1861,6 +1890,7 @@ app_load_project :: proc(app: ^App_State, c: Cmd_Load_Project) -> bool {
 		unpack_res.blobs[:],
 		diff_computed,
 		&unpack_res.layout,
+		&unpack_res.studios,
 		&raw,
 	)
 	return true

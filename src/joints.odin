@@ -812,6 +812,16 @@ joint_consume :: proc(app: ^App_State) {
 	if app.joint_job.model == nil || worker_pool_active_job(&app.pool) != .None { return }
 	job := &app.joint_job
 	defer app.joint_job = {}
+	if job.result == &app.instr.joints {
+		s := &app.instr
+		snap := app_get_snapshot(app)
+		if snap == nil || snap.generation != s.joints.generation { joint_clear(&s.joints); s.pending_peel = false; return }
+		if s.pending_peel && !app.headless {
+			s.pending_peel = false
+			app_push_command(app,Cmd_Instr{action=.Quick_Peel,delta={s.peel_start.x,s.peel_start.y,0}})
+		} else { app_set_status(app,"Detected %d assembly joints",len(s.joints.items)) }
+		return
+	}
 	r := &app.tab_slots
 	snap := app_get_snapshot(app)
 	if snap == nil || snap.generation != r.generation { joint_clear(r); return }
@@ -1116,21 +1126,23 @@ slot_edit :: proc(app: ^App_State, c: Cmd_Edit_Slots) -> bool {
 	return true
 }
 
-joint_detect :: proc(app: ^App_State, clearance: f64) -> bool {
+joint_detect :: proc(app: ^App_State, clearance: f64, instructions := false) -> bool {
 	snap := app_get_snapshot(app)
 	if snap == nil { app_set_status(app,"Load a model to detect tabs and slots"); return false }
 	if app_is_loading(app) { app_set_status(app,"Background operation in progress"); return false }
 	if clearance < 0 || math.is_nan(clearance) || math.is_inf(clearance) { return false }
 	r := &app.tab_slots
+	if instructions { r = &app.instr.joints }
 	joint_clear(r)
 	if arena_init(&r.arena,mem.Megabyte) != .None { return false }
 	r.valid, r.generation, r.clearance = true, snap.generation, clearance
 	job := &app.joint_job
 	job^ = Joint_Job{view=snap.model, snap=snap, result=r}
+	if instructions { job.snap = nil } // Detection only. Leave Arrange slot layers untouched.
 	job.model = &job.view
 	// Freeze the selected components on dispatch, including all their copies.
 	flat := app_has_selected_flat_part(app)
-	if flat || app_selected_part_count(app) > 0 {
+	if !instructions && (flat || app_selected_part_count(app) > 0) {
 		r.scoped = true
 		alloc := arena_allocator(&r.arena)
 		job.receivers = make([]bool,len(snap.model.bodies),alloc)

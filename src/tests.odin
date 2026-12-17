@@ -6,6 +6,7 @@ import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sys/windows"
 import "core:testing"
 
 // --- Unit Tests ---
@@ -609,6 +610,8 @@ test_retained_artwork_drag :: proc(t: ^testing.T) {
 		setup := timer_elapsed_ms(start)
 		rest := dl.count
 		testing.expect_value(t,len(app.vector_cache.artwork.extents),count+1)
+		app_update_vector_transform(&app,{},true,false,app.vec_transform_start_mm+{30,-20},true)
+		testing.expect(t,draw_len(app.preview_delta-Vec2_f64{25,-25}) < 1e-6)
 		start = timer_start()
 		for i in 0 ..< 50 {
 			app_update_vector_transform(&app,{},false,false,app.vec_transform_start_mm+{f64(i%20),0},true)
@@ -675,7 +678,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	frame(&app,p,{},VK_ESCAPE)
 	frame(&app,p,{},VK_ESCAPE)
 	testing.expect_value(t,app.draw.tool,Draw_Tool.Nodes)
-	frame(&app,p,{},'2')
+	frame(&app,p,{},'4')
 	frame(&app,p-Vec2{30,0},{mouse_left_dn=true})
 	frame(&app,p-Vec2{30,0},{mouse_left_up=true})
 	testing.expect_value(t,vector_space_selected_count(vs),1)
@@ -726,9 +729,9 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	testing.expect(t,math.abs(app.draw.preview.angle+90)<1e-5)
 	frame(&app,p,{},VK_ESCAPE)
 	testing.expect_value(t,draw_collect(vs)[0].a,orig[0].a)
-	frame(&app,p,{},'1')
+	frame(&app,p,{},'2')
 	testing.expect_value(t,vector_space_selected_count(vs),0)
-	frame(&app,p,{},'4')
+	frame(&app,p,{},'3')
 	for c in draw_collect(vs) { testing.expect_value(t,c.nodes,u8(0)) }
 	frame(&app,p,{},'V')
 	testing.expect_value(t,app.draw.mode,1)
@@ -761,6 +764,12 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	edit := draw_collect(vs)
 	testing.expect(t,math.abs(edit[0].b.y-after[0].b.y+20/f64(vs.zoom)) < 1e-4)
 	testing.expect_value(t,edit[1].a,edit[0].b)
+	frame(&app,p,{},'G')
+	frame(&app,p+Vec2{30,-20},{shift=true})
+	testing.expect(t,draw_len(app.draw.preview.drag-Vec2_f64{25,-25}/f64(vs.zoom)) < 1e-4)
+	frame(&app,p+Vec2{30,-20},{})
+	testing.expect(t,draw_len(app.draw.preview.drag-Vec2_f64{30,-20}/f64(vs.zoom)) < 1e-4)
+	frame(&app,p,{},VK_ESCAPE)
 	drag(&app,p-Vec2{70,40},{110,125})
 	count,_,_ := draw_node_bounds(vs)
 	testing.expect_value(t,count,4)
@@ -772,15 +781,15 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 		frame(&app,p,{},VK_ESCAPE)
 		testing.expect_value(t,draw_collect(vs)[0].a,edit[0].a)
 	}
-	// Edit and Arrange both snap to 15 degrees unless Shift is held.
+	// Edit rotates freely. Shift snaps to 15 degrees.
 	_,node_box,_ := draw_node_bounds(vs)
 	center := (node_box.min+node_box.max)*0.5
 	start := vector_mm_to_screen(vs,vr,center+Vec2_f64{60,0})
 	app_begin_vector_transform(&app,start,false,.Rotate)
 	target := center+rotate_vec2_cw_deg({60,0},23)
-	app_update_vector_transform(&app,p,true,false,target,true)
-	testing.expect(t,math.abs(app.draw.preview.angle-23)<1e-3)
 	app_update_vector_transform(&app,p,false,false,target,true)
+	testing.expect(t,math.abs(app.draw.preview.angle-23)<1e-3)
+	app_update_vector_transform(&app,p,true,false,target,true)
 	testing.expect_value(t,app.draw.preview.angle,f64(30))
 	app_cancel_vector_transform(&app)
 	frame(&app,p,{a_held=true},'A')
@@ -1208,7 +1217,7 @@ test_async_load_loading_bar_keybinds_and_find_nav :: proc(t: ^testing.T) {
 	app_process_keyboard(&app, in_l)
 	app_drain_commands(&app)
 	testing.expect(t, !app.kb_insert.active, "kb_insert finishes after directional key")
-	ok_inv, _ := panel_tree_verify_invariants(&app.panels)
+	ok_inv, _ := panel_tree_verify_invariants(app.panels)
 	testing.expect(t, ok_inv, "panel tree invariants hold after L split")
 
 	// Arrow Up ('k' / VK_UP) also works in keyboard pane insertion mode
@@ -1221,7 +1230,7 @@ test_async_load_loading_bar_keybinds_and_find_nav :: proc(t: ^testing.T) {
 	app_process_keyboard(&app, in_up)
 	app_drain_commands(&app)
 	testing.expect(t, !app.kb_insert.active, "kb_insert finishes after VK_UP")
-	ok_inv2, _ := panel_tree_verify_invariants(&app.panels)
+	ok_inv2, _ := panel_tree_verify_invariants(app.panels)
 	testing.expect(t, ok_inv2, "panel tree invariants hold after Up split")
 
 	// Ctrl+Shift+F toggles maximize (zoom) on the focused pane
@@ -1560,7 +1569,7 @@ test_bulk_inspector :: proc(t: ^testing.T) {
 	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = 1, additive = true}))
 	testing.expect(t, !app_execute_command(&app, Cmd_Edit_Selected{.Sheet_W, "$-99"}))
 	testing.expect_value(t, vs.items[a].size_mm.x, 304.8)
-	pid, _, found := panel_find_view(&app.panels, .Inspector)
+	pid, _, found := panel_find_view(app.panels, .Inspector)
 	testing.expect(t, found)
 	input := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}
 	app_build_ui(&app, input, nil)
@@ -2584,7 +2593,7 @@ test_selection_non_persistent_and_ctrl_additive :: proc(t: ^testing.T) {
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "reset design")
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "reload fresh cabinet_v1")
 	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
-	out_pid, _, found_out := panel_find_view(&app.panels, .Outliner)
+	out_pid, _, found_out := panel_find_view(app.panels, .Outliner)
 	testing.expect(t, found_out, "Outliner panel exists")
 
 	click_pt :: proc(app: ^App_State, pt: Vec2, ctrl: bool) {
@@ -3048,14 +3057,14 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 	testing.expect(t, app_execute_command(&app, Cmd_Add_Label{parent_id = bb_id, text_height_mm = 8.0}), "add label to BackBrace")
 	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 2)
 
-	insp_pid_before, _, has_insp_before := panel_find_view(&app.panels, .Inspector)
+	insp_pid_before, _, has_insp_before := panel_find_view(app.panels, .Inspector)
 	testing.expect(t, has_insp_before, "Inspector pane present before diff")
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v2"}), "load cabinet_v2")
 	testing.expect(t, app.diff.active, "diff active")
 
 	// Diff Solver auto-opens inside Inspector pane, selects it, and focuses that pane
-	ds_pid, ds_ti, has_ds := panel_find_view(&app.panels, .Diff_Inspector)
+	ds_pid, ds_ti, has_ds := panel_find_view(app.panels, .Diff_Inspector)
 	testing.expect(t, has_ds, "Diff Solver tab auto-opened")
 	testing.expect_value(t, ds_pid, insp_pid_before)
 	testing.expect_value(t, app.panels.focused, ds_pid)
@@ -3126,7 +3135,7 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 
 	// Accept Diff closes auto-opened Diff Solver tab and returns pane to Inspector
 	testing.expect(t, app_execute_command(&app, Cmd_Accept_Diff{}), "accept diff closes auto Diff Solver")
-	_, _, still_ds := panel_find_view(&app.panels, .Diff_Inspector)
+	_, _, still_ds := panel_find_view(app.panels, .Diff_Inspector)
 	testing.expect(t, !still_ds, "auto-opened Diff Solver closed after Accept Diff")
 	testing.expect_value(t, app.panels.nodes[insp_pid_before].tabs[app.panels.nodes[insp_pid_before].selected_tab].kind, View_Kind.Inspector)
 
@@ -3399,7 +3408,7 @@ test_bom_hover_press_and_frame :: proc(t: ^testing.T) {
 	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}))
 	testing.expect(t, app_execute_command(&app, Cmd_Clear_Selection{}))
 	testing.expect(t, app_execute_command(&app, Cmd_Open_View{panel_id = app.panels.focused, view_kind = .BOM}))
-	pid, _, found := panel_find_view(&app.panels, .BOM)
+	pid, _, found := panel_find_view(app.panels, .BOM)
 	testing.expect(t, found)
 	input := UI_Input{viewport_w = 1440, viewport_h = 820, dt = 0.016}
 	app_build_ui(&app, input, nil)
@@ -3483,7 +3492,7 @@ test_outliner_collapsible_sections_and_clean_ui :: proc(t: ^testing.T) {
 		return false
 	}
 
-	out_pid, _, found_out := panel_find_view(&app.panels, .Outliner)
+	out_pid, _, found_out := panel_find_view(app.panels, .Outliner)
 	testing.expect(t, found_out, "Outliner panel exists")
 
 	n0_key := fmt.tprintf("out_n_%d_0", out_pid)
@@ -4151,7 +4160,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		testing.expect(t, app_execute_command(&app, Cmd_Open_View{panel_id = PANEL_NULL, view_kind = .Versions}))
 		testing.expect(t, app_execute_command(&app, Cmd_Toggle_Tab_Bar_Side{panel_id = PANEL_NULL}))
 		testing.expect(t, app_execute_command(&app, Cmd_Toggle_Zoom_Panel{panel_id = PANEL_NULL}))
-		layout := plyp_pack_layout(&app.panels)
+		layout := plyp_pack_layout(app.panels)
 		// Async PLYP2 save on SPMD Worker_Pool
 		testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = plyp_rel}), "dispatch async project save")
 		testing.expect(t, app_execute_command(&app, Cmd_Reset_Layout{}))
@@ -4188,7 +4197,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		worker_pool_wait_idle(&app2.pool)
 		testing.expect(t, app_has_completed_async_load(&app2), "async load completed")
 		app_consume_async_load(&app2)
-		testing.expect(t, plyp_pack_layout(&app2.panels) == layout, "restore the layout captured at save dispatch")
+		testing.expect(t, plyp_pack_layout(app2.panels) == layout, "restore the layout captured at save dispatch")
 
 		testing.expect_value(t, len(app2.versions.ids), 1)
 		testing.expect_value(t, len(app2.vector_space.proj_pool.ids), len(app.vector_space.proj_pool.ids))
@@ -4302,7 +4311,7 @@ test_vector_grouping_w_select_and_outliner :: proc(t: ^testing.T) {
 	// 5. Outliner orders all Sheets first (even newly added Sheet B) & supports collapsing Group nodes
 	testing.expect(t, app_execute_command(&app, Cmd_Add_Sheet{size_mm = {304.8, 304.8}}), "add Sheet B")
 	sheet_b_id := app.vector_space.selected_item
-	out_pid, _, found_out := panel_find_view(&app.panels, .Outliner)
+	out_pid, _, found_out := panel_find_view(app.panels, .Outliner)
 	testing.expect(t, found_out, "Outliner panel exists")
 
 	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
@@ -4729,9 +4738,14 @@ test_rotate_edge_align_submode :: proc(t: ^testing.T) {
 	testing.expect(t, found_h, "found straight edge")
 	app_begin_vector_transform(&app,vr_center)
 	app_update_vector_transform(&app,vr_center+Vec2{35,10},true,false)
-	testing.expect_value(t,app.vec_shift_lock,Vec_Axis_Lock.X)
+	testing.expect(t,draw_len(it.pos_mm-base_pos-Vec2_f64{35,0}/f64(app.vector_space.zoom)) < 1e-4)
+	app_update_vector_transform(&app,vr_center+Vec2{30,20},true,false)
+	testing.expect(t,draw_len(it.pos_mm-base_pos-Vec2_f64{25,25}/f64(app.vector_space.zoom)) < 1e-4)
 	app_update_vector_transform(&app,vr_center+Vec2{5,50},true,false)
-	testing.expect_value(t,app.vec_shift_lock,Vec_Axis_Lock.X)
+	testing.expect(t,draw_len(it.pos_mm-base_pos-Vec2_f64{0,50}/f64(app.vector_space.zoom)) < 1e-4)
+	app.vec_axis_lock = .X
+	app_update_vector_transform(&app,vr_center+Vec2{5,50},true,false)
+	testing.expect(t,draw_len(it.pos_mm-base_pos-Vec2_f64{5,0}/f64(app.vector_space.zoom)) < 1e-4)
 	app_process_keyboard(&app,UI_Input{mouse_pos = vr_center,key_count = 1,keys = {0 = UI_Key_Event{vk = 'Q'}}})
 	mid, ok_mid := vector_space_selected_midpoint_mm(&app.vector_space)
 	testing.expect(t,ok_mid && app.vec_transform_active)
@@ -4898,4 +4912,219 @@ test_align_large_selection :: proc(t: ^testing.T) {
 			break
 		}
 	}
+}
+
+@(test)
+test_instructions_canvas_pointer :: proc(t: ^testing.T) {
+	app: App_State
+	if !app_init(&app,true,0,nil,nil) { testing.expect(t,false); return }
+	defer app_destroy(&app)
+	defer free_all(context.temp_allocator)
+	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
+	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Instructions}))
+	testing.expect(t,app_execute_command(&app,Cmd_Instr{action=.Base}))
+	s := &app.instr
+	c := &s.board
+	c.rect,c.pan,c.zoom = {100,100,900,700},{20,30},2
+	camera := s.views[0].camera
+	pump :: proc(a: ^App_State) {
+		instr_canvas_input(a,a.panels.focused)
+		_ = app_drain_commands(a)
+	}
+	app.ui.input = {mouse_pos={200,200},mouse_left_dn=true,mouse_left=true}
+	pump(&app)
+	app.ui.input = {mouse_pos={280,240},mouse_left_up=true}
+	pump(&app)
+	testing.expect(t,s.views[0].pos == Vec2_f64{40,20})
+	app.ui.input = {mouse_pos={280,240},mouse_left_dn=true,mouse_left=true}
+	pump(&app)
+	app.ui.input = {mouse_pos={340,400},mouse_right_dn=true}
+	pump(&app)
+	testing.expect(t,c.moving == .None && s.views[0].pos == Vec2_f64{40,20})
+	local := Vec2{180,140}
+	anchor := (local-c.pan)/c.zoom
+	app.ui.input = {mouse_pos={280,240},mouse_wheel=1}
+	pump(&app)
+	err := (local-c.pan)/c.zoom-anchor
+	testing.expect(t,c.zoom > 2 && math.abs(err.x)+math.abs(err.y) < 0.001)
+	testing.expect(t,camera == s.views[0].camera)
+}
+
+@(test)
+test_instructions_camera_group :: proc(t: ^testing.T) {
+	app: App_State
+	if !app_init(&app,true,0,nil,nil) { testing.expect(t,false); return }
+	defer app_destroy(&app)
+	defer free_all(context.temp_allocator)
+	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
+	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Instructions}))
+	s := &app.instr
+	for action in ([]Instr_Action{.Base,.Duplicate,.Duplicate}) {
+		testing.expect(t,app_execute_command(&app,Cmd_Instr{action=action}))
+	}
+	testing.expect(t,app_execute_command(&app,Cmd_Instr{action=.Select,id=1,add=true}))
+	old := s.views[1].camera
+	for end in ([]Instr_Action{.Cancel,.Finish}) {
+		testing.expect(t,app_execute_command(&app,Cmd_Instr{action=.Begin}))
+		testing.expect(t,app_execute_command(&app,Cmd_Orbit_Camera{dyaw=0.15,droll=0.1}))
+		testing.expect(t,app_execute_command(&app,Cmd_Pan_Camera{dx_px=16,dy_px=20,vp_h=200}))
+		testing.expect(t,s.views[0].camera == s.views[2].camera && s.views[0].camera.target != old.target)
+		testing.expect(t,s.views[1].camera == old)
+		testing.expect(t,app_execute_command(&app,Cmd_Instr{action=end}))
+		testing.expect(t,!s.dragging && (s.views[0].camera == old) == (end == .Cancel))
+	}
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
+	testing.expect(t,s.selected[0] && !s.selected[1] && s.selected[2])
+	for v in s.views { testing.expect(t,v.camera == old) }
+}
+
+@(test)
+test_diagnostics_logging_and_rotation :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+
+	test_dir := "build/out/test_diag_logs"
+	_ = os.make_directory_all(test_dir)
+
+	// Seed 5 dummy log files so rotation (max_log_files = 3) prunes older ones.
+	for i in 0 ..< 5 {
+		p := fmt.tprintf("%s/plypilot_20200101_00000%d_pid1.log", test_dir, i)
+		_ = os.write_entire_file(p, transmute([]u8)string("old\n"))
+	}
+
+	ok := diag_init(Diag_Config{
+		log_dir               = test_dir,
+		crash_dir             = test_dir,
+		min_level             = .Info,
+		file_enabled          = true,
+		stderr_enabled        = false,
+		install_crash_handler = false,
+		max_log_files         = 3,
+	})
+	testing.expect(t, ok)
+
+	log_path := strings.clone(diag_get_log_path(), context.temp_allocator)
+	testing.expect(t, len(log_path) > 0)
+
+	log_debug("filtered_debug_sentinel")
+	log_info("hello_info_sentinel %d", 42)
+	log_warn("hello_warn_sentinel")
+	log_error("hello_error_sentinel")
+	diag_record_status("ui_status_sentinel")
+	diag_flush()
+
+	// Check in-memory ring buffer snapshot
+	ring_buf: [4096]u8
+	ring_n := diag_copy_recent_logs(ring_buf[:])
+	ring_str := string(ring_buf[:ring_n])
+	testing.expect(t, !strings.contains(ring_str, "filtered_debug_sentinel"))
+	testing.expect(t, strings.contains(ring_str, "hello_info_sentinel 42"))
+	testing.expect(t, strings.contains(ring_str, "hello_warn_sentinel"))
+	testing.expect(t, strings.contains(ring_str, "hello_error_sentinel"))
+	testing.expect(t, strings.contains(ring_str, "[UI] ui_status_sentinel"))
+
+	diag_shutdown()
+
+	// Verify session log file on disk contains header, messages, and footer
+	raw, rerr := os.read_entire_file(log_path, context.temp_allocator)
+	testing.expect(t, rerr == nil)
+	file_str := string(raw)
+	testing.expect(t, strings.contains(file_str, "Ply-Pilot session started"))
+	testing.expect(t, strings.contains(file_str, "hello_info_sentinel 42"))
+	testing.expect(t, strings.contains(file_str, "hello_error_sentinel"))
+	testing.expect(t, strings.contains(file_str, "Ply-Pilot session ended"))
+
+	// Restore default stderr logging for subsequent tests
+	g_diag.stderr_enabled = true
+}
+
+@(test)
+test_diagnostics_crash_report_and_minidump :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+
+	test_dir := "build/out/test_diag_crash"
+	_ = os.make_directory_all(test_dir)
+
+	_ = diag_init(Diag_Config{
+		log_dir               = test_dir,
+		crash_dir             = test_dir,
+		min_level             = .Debug,
+		file_enabled          = true,
+		stderr_enabled        = false,
+		install_crash_handler = false,
+	})
+	defer {
+		diag_shutdown()
+		g_diag.stderr_enabled = true
+	}
+
+	diag_set_last_command("Cmd_Export_SVG")
+	diag_set_active_project("tests/golden/sample.plyp")
+	log_info("breadcrumb_before_dump")
+
+	// 1. Test synthetic Windows exception report + real minidump generation
+	er := windows.EXCEPTION_RECORD{
+		ExceptionCode    = 0xC0000005,
+		ExceptionAddress = rawptr(uintptr(0x00007FF712345678)),
+		NumberParameters = 2,
+	}
+	er.ExceptionInformation[0] = rawptr(uintptr(1)) // write violation
+	er.ExceptionInformation[1] = rawptr(uintptr(0x0000000000000040))
+
+	ctx := windows.CONTEXT{
+		Rip    = 0x00007FF712345678,
+		Rsp    = 0x0000001234567890,
+		Rax    = 0xDEADBEEFCAFEBABE,
+		EFlags = 0x00010246,
+	}
+	ep := windows.EXCEPTION_POINTERS{
+		ExceptionRecord = &er,
+		ContextRecord   = &ctx,
+	}
+
+	res := diag_write_crash_artifacts("Synthetic Unit Test Crash", &ep, test_dir, "synthetic_crash", true, 1, true)
+	testing.expect(t, res.ok)
+	testing.expect(t, res.minidump_written)
+
+	report_path := string(res.report_path[:res.report_path_len])
+	dmp_path := string(res.minidump_path[:res.minidump_path_len])
+
+	rep_bytes, rep_err := os.read_entire_file(report_path, context.temp_allocator)
+	testing.expect(t, rep_err == nil)
+	rep := string(rep_bytes)
+	testing.expect(t, strings.contains(rep, "EXCEPTION_ACCESS_VIOLATION"))
+	testing.expect(t, strings.contains(rep, "write at 0x0000000000000040"))
+	testing.expect(t, strings.contains(rep, "RAX=0xDEADBEEFCAFEBABE"))
+	testing.expect(t, strings.contains(rep, "Last Command:   Cmd_Export_SVG"))
+	testing.expect(t, strings.contains(rep, "Active Project: tests/golden/sample.plyp"))
+	testing.expect(t, strings.contains(rep, "--- Stack Trace"))
+	testing.expect(t, strings.contains(rep, "breadcrumb_before_dump"))
+
+	// Verify minidump file starts with valid Windows MDMP signature ("MDMP")
+	dmp_bytes, dmp_err := os.read_entire_file(dmp_path, context.temp_allocator)
+	testing.expect(t, dmp_err == nil && len(dmp_bytes) >= 32)
+	testing.expect(t, string(dmp_bytes[:4]) == "MDMP")
+
+	// 2. Test manual diagnostic dump via Cmd_Diag_Dump
+	app: App_State
+	if !app_init(&app, true, 0, nil, nil) { testing.expect(t, false); return }
+	defer app_destroy(&app)
+	manual_base := fmt.tprintf("%s/manual_dump", test_dir)
+	testing.expect(t, app_execute_command(&app, Cmd_Diag_Dump{out_path = manual_base, include_minidump = false}))
+	testing.expect(t, os.is_file(fmt.tprintf("%s.txt", manual_base)))
 }

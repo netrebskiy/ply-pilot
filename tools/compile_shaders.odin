@@ -27,6 +27,8 @@ main :: proc() {
 	compile("ui_vs_blob", UI_SHADER_HLSL, "vs_main", "vs_5_0")
 	compile("ui_ps_blob", UI_SHADER_HLSL, "ps_main", "ps_5_0")
 	compile("clear_blob", SSAO_SHADER_HLSL, "clear_vector", "ps_5_0")
+	compile("paper_blob", SSAO_SHADER_HLSL, "clear_paper", "ps_5_0")
+	compile("canvas_blob", SSAO_SHADER_HLSL, "canvas_grid", "ps_5_0")
 	compile("ssao_vs_blob", SSAO_SHADER_HLSL, "vs_main", "vs_5_0")
 	compile("ssao_ps_blob", SSAO_SHADER_HLSL, "ps_main", "ps_5_0")
 	compile("out_vs_blob", OUTLINE_SHADER_HLSL, "vs_main", "vs_5_0")

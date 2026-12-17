@@ -1,201 +1,89 @@
-# UI Guidelines
+# PlyPilot UI guidelines
 
-This document defines the user interface architecture, layout conventions, interaction model, and visual standards for this application. It adapts **Ryan Fleury’s immediate-mode UI architecture** (`rfleury.com` UI series) and the **RAD Debugger (`raddbg`)** tiled-panel/tab model to our native Windows Odin CAD B-rep viewer and exact 2D vector exporter (see [AGENTS.md](AGENTS.md)).
+Keep the right hand on the mouse and the model visible. A user should be able to select a part in 3D, send it to Arrange, position it on a sheet and export it without arranging tool windows first.
 
----
+## Workspace
 
-## 1. Design Philosophy & Performance Bar
+- **Arrange Studio** starts with Outliner, 3D, Arrange and Inspector. Use those names in UI text. The internal view kinds remain `Design_Space` and `Vector_Space`. The Outliner describes hierarchy and placement. The Inspector shows and edits properties of the selection.
+- **Instructions Studio** has its own pane layout. Keep steps, annotations and views on a continuous canvas. Pages and sheets are spatial hosts. Moving outside a page must preserve the object.
+- **3D** shows source geometry and visibility. **Arrange** contains placed parts, sheets, labels and free artwork. Component effects, holes, tabs and slots follow the definition across copies. Placement and rotation belong to each copy.
+- **Diff Solver** owns conflict resolution. The Outliner shows a pending removal once, under its surviving parent or at the root. Keep the previous geometry available during review. Avoid blanket synchronization that discards unresolved placements.
+- Use tiled panes with borderless tabs and pixel-snapped gutters. Preserve the alternating-axis split tree, minimum sizes and focused leaf. Dragging a tab and keyboard insertion use the same dock targets. Keep the title area available for dragging the window. Put actions in context instead of expanding the title bar.
 
-- **Latency & Responsiveness:** Instant cold boot, sub-4 ms frame times, `0.0%` idle CPU usage (`WaitMessage()` when `!ui.animating && active_job == .None`), zero UI freezes on file I/O, `.brp0` parsing, curve projection, or SVG/DXF export.
-- **Windowing & Instant Launch:** Native Win32 GUI subsystem (`-subsystem:windows`, zero terminal window on launch) using `WS_OVERLAPPEDWINDOW | WS_EX_APPWINDOW` + `WM_NCCALCSIZE` so tiling window managers (**komorebi**) manage it cleanly while rendering our **custom borderless top bar** (no native title bar, no top action buttons). UI presents Frame 1 immediately; uninitialized or loading panes stay empty with a minimal cycling loading bar while model I/O and tessellation run asynchronously on the SPMD worker pool.
-- **Color Scheme, Typography & Rounding:** Pure **dark black** surfaces with **crisp white** highlights, **Segoe UI** (`segoeui.ttf`) font, and **2px maximum corner rounding** across all UI elements.
-- **Typed Views, Not Universal Watchers:** Unlike `raddbg` (where nearly every pane evaluates watch expressions), tabs host **typed domain views** (`Design_Space`, `Vector_Space`, `Outliner`, `Inspector`, `Diff_Inspector`, `Export_Log`). The panel/tab system is strictly view-agnostic.
-- **Everything Is a Command:** UI widgets never mutate core application, model, or panel-tree state directly. Every user action emits a `Command` variant (`src/main.odin`) so all workflows are deterministic, undoable, serializable, and testable in `--headless` mode.
+## Keyboard contract
 
----
+Use physical left-hand keys for new primary shortcuts. Keep compatibility aliases out of hints. A space between keys means a sequence. A plus sign means a simultaneous combination.
 
-## 2. Core Immediate-Mode `UI_Box` Engine
+| Task | Primary input |
+| --- | --- |
+| Switch to Arrange or Instructions | Ctrl+1 or Ctrl+2 |
+| New, open, save, save as | Ctrl+G, Ctrl+R, Ctrl+S, Ctrl+Shift+S |
+| Undo, redo | Ctrl+Z, Ctrl+Shift+Z |
+| Commands, add tab, close tab | Space, Ctrl+T, Ctrl+W |
+| Choose a result, insert a split | Ctrl+Space, Ctrl+Shift+Space in Add Tab |
+| Move through search results | Alt+W or Alt+S |
+| Place a split | W up, A left, S down, D right. Space adds a tab. Esc cancels. |
+| Cycle tabs | Ctrl+Tab, with Shift for reverse |
+| Cycle panes | Ctrl+E in Arrange or Tab in Instructions, with Shift for reverse |
+| Focus a neighboring pane in Arrange | Ctrl+Alt with W, A, S or D |
+| Search or maximize the focused pane | Ctrl+F or Ctrl+Shift+F |
+| Reduce or increase UI font size | Ctrl+Shift+1 or Ctrl+Shift+2 |
+| Previous or next conflict | Alt+A or Alt+D during a diff |
+| Frame selection, Eagle Eye | Shift+F, hold Z |
+| Send selected 3D parts to Arrange, toggle visibility | F, Shift+E |
+| Choose the face that lies down in 3D or Arrange. Scores appear on the opposite side. | Space → Select Flat Face, click the face, Enter to finish or Esc to cancel |
+| Edit or return to Normal | Tab over Arrange |
+| Move, rotate, space or scale, align | G, R, S, A |
+| Duplicate, add attached label, delete | Shift+D, Shift+B, X |
+| Pattern, increase or decrease count | T, G or V while patterning |
 
-1. **Single Fat Node (`UI_Box`):**
-   - Every UI element (container, button, tab, splitter, drop site, viewport host, diff badge) is a `UI_Box` configured by a `UI_BoxFlags` bitmask and per-frame properties. No OOP widget hierarchy or vtables.
-2. **Persistent Hash Cache + Per-Frame Intrusive Tree:**
-   - Boxes are cached in a fixed-size hash table keyed by `fnv64a` (`UI_Key`), supporting `"Display###StableID"` so visible labels decouple from identity.
-   - Tree links (`first`, `last`, `next`, `prev`, `parent`) rebuild every frame on `ui.frame_arena`; persistent interaction/animation fields (`hot_t`, `active_t`, `focus_hot_t`, `focus_active_t`, `view_off`, `view_off_target`, `last_touched_build_index`) live in `ui.persist_arena`. Unreferenced boxes prune when `last_touched_build_index < build_index`.
-3. **Scoped Context Stacks:**
-   - Avoid wide widget constructors. Push/pop layout and styling state on context stacks (`Parent`, `ChildLayoutAxis`, `PrefWidth`, `PrefHeight`, `MinWidth`, `MinHeight`, `Flags`, `OmitFlags`, `FocusHot`, `FocusActive`, `BackgroundColor`, `TextColor`, `BorderColor`, `CornerRadius`, `Font`, `FontSize`, `Transparency`, `Squish`, `HoverCursor`, `Tag`) using Odin `defer` scopes and single-box `set_next_*` auto-pop setters.
-4. **5-Pass Constraint Layout Solver (`X` then `Y`):**
-   - **Size kinds:** `Pixels` (and `Em = font_size * value`), `TextContent`, `PercentOfParent`, `ChildrenSum`, each with `strictness` in `[0.0, 1.0]` (`1.0` = rigid, `0.0` = elastic).
-   - **Passes:**
-     1. *Standalone* (`Pixels`, `TextContent`)
-     2. *Upwards-dependent* pre-order (`PercentOfParent`)
-     3. *Downwards-dependent* post-order (`ChildrenSum`)
-     4. *Violation / constraint enforcement* (clamp `min_size`; distribute overflow shrink proportional to `1 - strictness`, skipping `AllowOverflow`)
-     5. *Final positions & pixel snapping* (accumulate offsets minus `view_off` unless `SkipViewOff`; snap screen rects with `math.round()`).
-5. **1-Frame-Delayed Signals & Idle-Safe Smoothing:**
-   - `ui_signal_from_box` tests current input against the *previous frame’s* solved `rect`.
-   - Exponential smoothing updates `hot_t`, `active_t`, `focus_t`, scroll offsets, and panel transitions. Set `ui.animating = true` only while any delta exceeds `0.005`.
-6. **Single-Draw-Call SDF Rendering:**
-   - Emit flat 64-byte `UI_Quad` records into `Draw_List` with per-quad `clip_rect` evaluated in the pixel shader so scissor changes never split draw calls.
-   - 3D/2D viewports embed cleanly by reserving a `UI_Box` viewport rect and rendering the D3D11 scene/vector pass into its pixel-snapped bounds.
+Route native text editing, search, palette and pane placement before studio hotkeys. Preserve typed characters, Backspace, arrows, Enter and Esc across keyboard layouts. Enter commits single-line text. Ctrl+Enter commits a multiline label. Ctrl+Space provides a left-hand commit. Keep ordinary spaces available inside text.
 
----
+## Prefixes and tools
 
-## 3. Tiled Panel Tree, Splitters & Tabs
+Show choices in the existing status bar for the duration of the prefix. Clear them on selection, invalid input, Esc, pointer cancellation or focus loss. A pending Q must preserve the previous tool, selection and edit targets. Do not add floating shortcut guides or repeat the same value on the canvas and status bar.
 
-### 3.1 N-ary Alternating-Axis Panel Tree
-- The main window `content_rect` (between top bar and bottom status bar) is partitioned by a flat-array `Panel_Tree` of `Panel_Node`s indexed by `u32`.
-- **Alternating Split Axes:** The root splits along `.X` (columns); each child level flips the axis (`.X -> .Y -> .X -> ...`). Splitting along a parent’s axis inserts a sibling directly; splitting perpendicular wraps the target node in a new internal parent.
-- **Normalized Percentages:** Each child stores `pct_of_parent: f32`; siblings always sum to `1.0`. Target pixel rects are computed top-down from `content_rect` and pixel-snapped.
-- **Internal vs. Leaf Nodes:**
-  - *Internal nodes* own child panels and build **splitter drag handles** between adjacent siblings.
-  - *Leaf nodes* own a list of **tabs** (`tabs`, `selected_tab`) and render the active view.
-- **No Degenerate Wrappers:** Closing the last tab in a leaf closes that leaf; if its parent has only 1 remaining child, collapse/promote that child (merging into grandparent if axes match).
-- **Panel Zoom (`zoom_root`):** Any leaf or subtree can temporarily zoom to 100% of `content_rect` (`Toggle_Zoom_Panel`) without mutating the underlying tree; non-zoomed panels fade out while the zoomed panel animates to fill.
+| Context | Prefix | Choices |
+| --- | --- | --- |
+| Arrange | Q | W line, G rectangle, E pen, C circle, A arc, T trim, X extend, S offset, R mirror, F profile, B text, V nodes, Shift+C contours |
+| Arrange | Shift+G | C components, S sheets, T text, V nodes, A everything |
+| Normal visibility | V | E isolate selection, A show all, F unlaid, D laid, S toggle 3D scores and filled engravings |
+| Instructions visibility | V | E isolate, A exit isolation, D hide, S show, G ghost, R reset, T remaining |
+| Instructions selection | Shift+G | C same component, T same plate thickness, S same sheet, V invert, A select visible |
+| Instructions camera | C | A orientation, S framing, D full camera, F frame, R reset roll, 1–5 presets |
 
-### 3.2 Gutters, Animation & Splitters
-- **Animated Panel Rects:** Leaf panels animate normalized `[x0, y0, x1, y1]` percentages toward their target rect, convert to pixels, inset uniformly by a gutter (`floor(font_size * 0.25)`), and snap to integer pixels.
-- **Splitter Handles:** Placed between every adjacent sibling pair with an invisible hit strip (`± font_size / 3`) and directional resize cursor (`LeftRight` / `UpDown`).
-  - *Drag:* Captures initial `(min_pct, max_pct)` on press, converts pixel delta to percentage delta, and enforces a minimum panel dimension (`>= 50px` per side).
-  - *Double-Click:* Resets the two adjacent siblings to an equal `50/50` split of their combined `pct_of_parent`.
+In Arrange, Shift+1 selects Hybrid (Normal), Shift+2 selects Artwork (Edit), and Shift+3 selects Part. Part mode dims artwork and excludes it from selection. Tab still toggles Edit.
 
-### 3.3 Borderless Tab Bars, Zoom Icon & RAD-Style Docking
-- **Borderless Tabs:** Tabs have **no visual containers** (no background boxes or borders); the close cross (`x`) is combined inline with the tab name, and the active tab uses bright white text + a thin 1px underline.
-- **Add Tab (`+` / `Ctrl+T`) & Zoom Icons:** The borderless `+` button sits directly after the last tab (and `Ctrl+T` opens it on the focused pane), launching the **reusable Palette widget** in Add-Tab mode (pure view list: `Enter` inserts into the current tab group; `Ctrl+Enter` enters keyboard pane insertion mode using `h`/`j`/`k`/`l` or arrow keys). The borderless **Zoom** button on the right renders as a small single rectangle (and switches to a **double overlapping rectangle** when zoomed in).
-- **Per-Pane Search (`Ctrl+F`):** Every pane supports `Ctrl+F` to insert an inline search box at the top of that pane, filtering/highlighting its contents live.
-- **Drag-and-Drop Docking:** Dragging a tab shows a **floating preview card**, subtle **between-pane boundary drop icons**, and an **in-pane center docking cluster** (top/bottom/left/right split-insert + center tab-group merge) that **only appears while the cursor is inside that pane's bounds**.
+Use one Edit mode for paths, nodes and warp sources. Filter keys follow command order from 1 through 5 — Auto, Anchors, Handles, Segments, Paths. V returns to automatic picking in Edit.
 
----
+Tap G, R, S or A to stay in the operation. Hold for at least 250 ms to confirm on release. LMB confirms and RMB or Esc cancels. X and V constrain horizontal and vertical movement. In Normal, rotation steps by 15° and Shift frees it. In Edit, rotation is free and Shift steps by 15°. Preserve pan, zoom and Eagle Eye during operations. Navigation must never commit geometry.
 
-## 4. Default Workspace: 4-Pane Split & `Send Flat` Workflow
+In Instructions, G moves, R rotates, A aligns and S changes spacing. S scales a single illustration, note or arrow on Canvas. Parts keep their physical size. Use X and V for horizontal and vertical constraints, plus Z in Step 3D. Shift snaps rotation to 15° and translation to millimeters. Type an expression for exact values. Space confirms. Use 1 and 2 for previous and next, Shift to extend, 3 for the active view only and Shift+3 for its siblings.
 
-On startup (and on `Reset_Layout`), the workspace opens with a **4-pane horizontal split (`15% / 35% / 35% / 15%`)**:
+In either 3D viewport, two fingers orbit around world Z and the view’s horizontal axis. Shift pans and Ctrl zooms. Three fingers pan when the touchpad reports individual contacts. Leave Windows gesture assignments unchanged. Windows Precision Touchpads use Direct Manipulation for two-finger motion and separate pinch zoom. Check that lifting fingers after a pan does not rotate the view and a diagonal swipe preserves distance. Auto mode uses physical mouse reports to keep wheel zoom. For wheel-only drivers, the palette offers Touchpad and Mouse overrides. Mouse mode disables native gestures. Canvas navigation stays independent.
 
-```text
-+---------------------------------------------------------------------------------------------------+
-| PLY-PILOT                                                                               [-] [] [x]|
-+--------------+-------------------------------+-------------------------------+--------------------+
-| Outliner     | Design Space                  | Vector Space                  | Inspector          |
-| (15%)        | (35%)                         | (35%)                         | (15%)              |
-|              |                               |                               |                    |
-| - 3D Bodies  |   Unarranged 3D Design Space  |   2D Exact Vector Space       | - Selected Item ID |
-| - Sheets     |   - Imported .brp0 parts      |   - Unified Flat_Item model   | - X/Y/Rot (mm/deg) |
-| - Parts      |   - Shaded B-rep + edges      |   - Sheet A (12x12") + Label  | - Sheet W/H & ID   |
-| - Labels     |   - Multi-part picking        |   - Analytic Part & Label     | - Label Parent/H   |
-|              |                               |   - Git-diff overlay          | - Effects (future) |
-+--------------+-------------------------------+-------------------------------+--------------------+
-| Status Bar: Ready                                                                       0.85 ms   |
-+---------------------------------------------------------------------------------------------------+
-```
+Plywood color applies only to the veneers. Keep layered edges natural in Step 3D, Canvas and PDF.
 
-### 4.1 Unarranged Design Space (`View_Kind.Design_Space`)
-- **Pure 3D Canvas (Zero Text):** Renders in **orthographic mode** with **4x MSAA GPU anti-aliasing** and **GPU screen-space ambient occlusion (SSAO)**.
-- **Arranged Parts Hidden:** Any 3D body with at least one active `.Part` in Vector Space is automatically hidden in Design Space (and excluded from picking/box-select) so only unarranged parts remain.
-- **Controls:**
-  - *Right-mouse drag:* Free orbit.
-  - *Middle-mouse drag:* Pan (1:1 orthographic tracking).
-  - *Left-mouse click:* Single selection by default; hold `Ctrl` for persistent toggle selection (`Space` / `Esc` deselects).
-  - *Left-mouse drag:* Fusion-style box select (Left→Right = window/covered; Right→Left = crossing/intersecting).
+In Instructions use Shift+E from either pane to peel. F previews a suggested distance in Step 3D. G then F constrains movement to a plate normal. F cycles directions and Shift+F toggles individual normals. Ctrl+A selects visible parts over Step 3D, Ctrl+Shift+A inverts that selection and Alt+A clears it. V E toggles temporary isolation and V A restores inspection visibility.
 
-### 4.2 Vector Space (`View_Kind.Vector_Space`)
-- **Single Primitive (`Flat_Item`):** Every object in Vector Space—`Sheet`, `Part`, and `Label`—is stored in one contiguous array of `Flat_Item` fat structs (`items: [dynamic]Flat_Item`). All selection, transform, duplication, deletion, Inspector editing, rendering, and export operate uniformly on `Flat_Item`.
-- **Explicit Parenting (`parent_id`):** Parent-child links (e.g. `Label → Sheet` or `Label → Part`) are assigned explicitly at creation or interactively in the Inspector—never inferred from spatial distance. Moving/rotating a parent transforms its `parent_id` children; deleting a parent cascades to its children.
-- **Initial State:** Opens immediately (even before a 3D model is loaded) with a single `12" × 12"` (`304.8 × 304.8 mm`) **Sheet `A`** and an attached single-line stroke **Label `A`** pinned to its lower-right corner.
-- **Automatic Unique Sheet & Part IDs (Zero-Alloc Live Recomputation):**
-  - **Sheet IDs (`0..701`):** `A..Z`, then `Aa..Za`, `Ab..Zb`, …, `Az..Zz` (uppercase increments first, lowercase is the wrap count, capped after `Zz`). New or duplicated sheets always claim the lowest unused rank.
-  - **Part IDs (`<sheet_group_id><unique_id_in_sheet_group>`):** Each `.Part` resolves its spatial `host_sheet_id` from its bbox center; instances sharing a `part_group_id` (created via `Ctrl+D`) collect their sorted unique host Sheet IDs (e.g. `A` + `B` → `AB`, `Z` + `Aa` → `ZAa`, off-sheet → `?`), numbered stably by creation order within each `sheet_group_id` (`AB1`, `AB2`).
-  - **Static Single-Line Vector Labels:** `.Label` items display their `parent_id`'s `computed_id` using static single-line stroke vector geometry (`Proj_Face_2D` open polylines in `f64` mm), rebuilt only when the text or height changes.
-- **Zero-Friction Controls:**
-  - *`G` key:* Blender-style transform mode on selected `Flat_Item`s (`MMB` pan and `Wheel` zoom remain active; hold `Alt` for midpoint-origin rotation in 15° increments, release `Alt` to resume moving; `LMB`/`Enter` confirms; `RMB`/`Space`/`Esc` restores). Moving/rotating a `Sheet` carries its attached Label and spatially contained Parts (without double-transforming if both are selected).
-  - *`Ctrl+D`:* Duplicates selected items (+ their attached `parent_id` children; selecting a `Sheet` alone duplicates only the blank `Sheet + Label`, while box-selecting a `Sheet` and `Part`s duplicates both) and immediately enters transform mode (`Esc`/`RMB`/`Space` cancels and deletes the ephemeral duplicates).
-  - *`L` key (`Add Label`):* Attaches a new `.Label` to the selected `Sheet` or `Part` and immediately enters transform mode to place it.
-  - *`Delete` / `Backspace`:* Deletes selected items (cascading to attached labels; removing the last instance of a `Part` restores its 3D body in Design Space).
-  - *Left-mouse click / drag:* Priority hit-testing (`Label` → `Part` → `Sheet`) and Fusion-style box select (`Sheet` crossing `R→L` box-select tests perimeter edges only so crossing inside a sheet selects only the parts inside); hold `Ctrl` for persistent additive/toggle selection.
-- **Single-File Multi-Color Export (SVG & DXF):** Exports all Vector Space items into one `.svg` / `.dxf` file with distinct colors and layers per item type (`Sheet`, `Part`, `Label`).
+While drawing or moving any Arrange selection in Normal or Edit, hold Shift to project the pointer onto the nearest 45° direction. Recompute the direction as the pointer moves. Move uses the grab point and applies one delta to the whole selection, including duplicate placement, nodes and warp controls. Explicit X or V locks take priority. Show four faint lines through the anchor inside the canvas only while constrained. Geometry snaps must stay on the chosen ray. Ctrl bypasses geometry snapping independently.
 
-### 4.3 `Send Flat` Workflow
-1. User selects one or more parts (or planar faces) in the **Design Space** pane.
-2. User invokes **`Send Flat`** (via keyboard shortcut, Command Palette `F1`, context menu, or top-bar button), emitting `Command.Send_Flat{ part_ids }`.
-3. Background SPMD worker lanes project the selected parts’ planar faces into 2D (`f64` mm, verifying coplanarity and arc/co-edge orientation) without blocking the UI thread.
-4. On completion, the resulting flat profiles are **automatically placed into the Vector Space pane** (avoiding overlap with existing flats), smoothly animating into view and flashing a brief arrival highlight.
-5. If a part was already in Vector Space and its upstream geometry changed, `Send Flat` updates the corresponding flat in-place and updates its diff state.
+Line and Pen use the last node. Press to fix a Pen node, then hold or release Shift independently during the handle drag. Circle and Arc use the center for radius and sweep, the first endpoint for a diameter, or the last placed point for three-point construction. Mirror locks its axis from the first point. Shift makes rectangles square. For a three-point rectangle it locks the first edge direction, then matches the height to the edge length.
 
----
+## Inspector and palette
 
-## 5. Visual Git-Diff Style Update Differences
+- Keep the Inspector property-only in both studios. A field belongs here when it displays or edits a value such as position, size, layer, material, effect radius or offset distance. Keep operation buttons, tool selectors, selection filters and shortcut guides out of this pane.
+- Put commands in the Space palette and on shortcuts. Filter by studio, selection and tool. Align, Combine Paths, Warp, Send Flat, detection, visibility and effect management belong here. Show body name and plate analysis in the Inspector. Leave it empty when there are no properties to show.
+- Count connected paths only when needed by the palette. A rectangle has four segments and one path. Preserve single-path Close and Break Apart. Keep bound artwork and live warp output out of destructive combinations.
+- Keep Add Tab as the view catalog. Mouse and keyboard activation must produce the same command and leave a newly opened palette active. Keep the selected result visible beyond the first page.
+- Edit slot and tab membership by clicking the property, then picking geometry in Arrange. Press R in that mode to restore automatic assignments or Esc to leave.
+- Pair X/Y and width/height. Numeric fields are transparent at rest, scrub horizontally and select the value on click. Seed multi-target edits with `$`. Evaluate `$*2+1cm` separately for every original. Use the shared expression parser for arithmetic, functions and mm, cm, in or inch quotes. Reject invalid, nonfinite and out-of-range results before committing any target.
+- Preview against committed values. Cancel restores the original and commit creates one document undo entry. Offset distance is tool state. Zero means automatic distance from the cursor. Preserve the last canvas point while editing the distance in the Inspector.
 
-Whenever an upstream `.brp0` file is reloaded or updated (e.g., after a Fusion 360 re-export), the application computes a structural & geometric diff against the previous snapshot and renders differences visually in **git-diff style** across both panes.
+## Rendering and verification
 
-### 5.1 Semantic Diff Palette & Visual Grammar
-All diff colors are defined as semantic theme tags (never hardcoded RGBs in widgets):
+Use the shared UI theme for dark surfaces, white text, muted secondary labels and semantic state colors. Avoid local RGBA literals for widgets, permanent input fills, decorative borders and ASCII substitutes for icons. Use readable action names where no icon exists. Keep corner rounding at most 2 px. Convey errors and changes through text or symbols as well as color.
 
-| Diff State | Badge / Prefix | 3D Design Space (Left) | 2D Vector Space (Right) |
-| :--- | :--- | :--- | :--- |
-| **Added** | `+` (Green) | Solid green-tinted shading + bright green analytic edges | Solid bright green vector contour (`+` tag) |
-| **Removed** | `-` (Red) | Translucent red ghost mesh + dashed/muted red edges | Dashed red ghost contour where geometry previously existed |
-| **Modified** | `~` (Amber) | **Paired overlay:** translucent red ghost of *old* geometry + solid green/amber highlight of *new* geometry (unchanged faces muted) | **Paired overlay:** dashed red *old* profile underneath solid green *new* profile, with delta callouts (e.g., `ΔW +4.0 mm`, hole shift vector) |
-| **Unchanged** | *(none)* | Neutral desaturated/dimmed baseline so changes pop immediately | Muted neutral stroke so diffed contours dominate visual hierarchy |
+Build each widget with a stable `###` key and the existing UI box, signal and layout helpers. Measure interaction against the previous frame, solve X then Y, and round final coordinates. Keep per-quad clipping and one UI draw. Use frame scratch and cache expensive selection summaries by revision. Keep disk access, parsing, tessellation and export off the UI thread.
 
-### 5.2 Diff Display Modes & Controls
-- **Diff Mode Selector** (in top bar / pane header when a diff is active):
-  - `Overlay` *(default)*: Old (red ghost/dashed) and New (green solid) superimposed in the same coordinate frame for exact geometric comparison.
-  - `New Only` / `Old Only`: Quick toggle (hold or press key) to blink-compare before vs. after.
-  - `Changes Only`: Hides unchanged parts/profiles to isolate modified geometry in dense assemblies.
-- **Diff Summary Pill & Hunk Navigation:**
-  - Compact git-style summary pill in the top bar / status bar: `+N  ~M  -K` (clickable to open/focus a `Diff_Inspector` tab or filter).
-  - Step through changed parts/flats via `F7` (Next Change) / `Shift+F7` (Previous Change), framing the active change simultaneously in both Design Space and Vector Space.
-- **Sync / Resolution Actions (Command-Driven):**
-  - Stale flats in Vector Space (whose source part changed in Design Space) display a `~ Stale` indicator until synced.
-  - `Command.Sync_Updated_Flats` (or re-running `Send_Flat` on modified parts) updates Vector Space flats to the new geometry; `Command.Accept_Diff` clears the diff baseline once reviewed.
-
----
-
-## 6. Typed Domain Views & Command Contract
-
-Every tab hosts one of the following typed views (`View_Kind`), each owning isolated persistent UI state (camera, scroll, filter) and emitting only `Command` values:
-
-- `Design_Space`: 3D unarranged B-rep viewport, part/face picking, 3D git-diff overlay.
-- `Vector_Space`: 2D flat layout viewport (`Flat_Item`: Sheets, Parts, Labels), exact analytic curve & single-line stroke preview, 2D git-diff overlay, export bounds.
-- `Outliner`: Flat/tree list of 3D bodies (with git-diff `+ / ~ / -` gutter badges and sent indicators) plus Vector Space items (`Sheet`, `Part`, `Label`).
-- `Inspector`: Live editable properties (`X`, `Y`, `Rotation`, Sheet `W`/`H`/ID, Part group/host/overhang, Label parent/height/anchor) and future `Effects` stack for selected `Flat_Item`s.
-- `Export_Log` *(optional tab)*: Headless/export diagnostics, coplanarity/tolerance checks, SVG/DXF output paths.
-
-### Required Panel & Workflow Commands
-- **Layout:** `Split_Panel`, `Close_Panel`, `Resize_Split`, `Select_Tab`, `Move_Tab`, `Close_Tab`, `Focus_Panel`, `Toggle_Zoom_Panel`, `Open_View`, `Reset_Layout`.
-- **Design → Vector:** `Select_Parts`, `Clear_Selection`, `Send_Flat`, `Add_Sheet`, `Resize_Sheet`, `Add_Label`, `Duplicate_Selected_Flats`, `Delete_Selected_Flats`, `Remove_Flat`, `Export_SVG`, `Export_DXF`.
-- **Diff:** `Reload_Model`, `Set_Diff_Mode`, `Next_Diff_Change`, `Prev_Diff_Change`, `Sync_Updated_Flats`, `Accept_Diff`.
-
----
-
-## 7. Window Chrome, Focus, Keyboard & Theming
-
-1. **Layering Order (per frame):**
-   1. Top bar (menus, primary workflow actions: `Send Flat`, `Export`, Diff pill/mode toggle).
-   2. Non-leaf panel splitter handles & boundary drop sites.
-   3. Leaf panels (tab bar, zoom/menu controls, active view content).
-   4. Bottom status bar (selection count, contextual shortcuts, units `mm`, background job progress).
-   5. Floating overlays (tooltips, context menus, command palette, drag ghosts) with `DrawBackgroundBlur`, `DrawDropShadow`, and `SquishAnchored` transitions.
-2. **Hierarchical Focus (`UI_FocusKind`):**
-   - Only one leaf panel holds `FocusActive` at a time; suppressed automatically whenever a popup, context menu, or command palette is open.
-   - Unfocused panels slightly dim borders and tab chrome so active focus is unmistakable. Clicking inside an unfocused pane emits `Focus_Panel`.
-3. **Keyboard-First Shortcuts & Reusable Palette:**
-   - `S` — Unified reusable Palette (Command Palette; the exact same widget is reused for `+` / `Ctrl+T` Add Tab and other pickers).
-   - `Ctrl+T` — Open New Tab selector on the focused pane.
-   - Inside any view selector palette: `Enter` inserts the view into the current pane's tab group; `Ctrl+Enter` enters **keyboard pane insertion mode** (`h`/`Left` = insert left, `j`/`Down` = insert down, `k`/`Up` = insert up, `l`/`Right` = insert right, `Enter` = tab group, `Esc`/`Space` = cancel).
-   - `A` — `Send Flat` (send selected Design Space parts to Vector Space).
-   - `Space` — Deselect parts (clears selection; also cancels active transform).
-   - `Ctrl+F` — Toggle inline per-pane search box at the top of the active pane (`Up` / `Down` arrows step through matching results, `Enter` selects/focuses match, `Esc` closes).
-   - `Esc` — Close palette / search, cancel active transform, or clear selection.
-   - `Ctrl+,` / `Ctrl+Shift+,` — Focus next / previous panel (`Ctrl+Alt+Arrows` for directional focus).
-   - `Ctrl+Tab` / `Ctrl+Shift+Tab` — Next / previous tab in active panel; `Ctrl+W` — Close tab.
-   - `G` (Vector Space) — Blender-style move/rotate transform; `Ctrl+D` — Duplicate selected items into transform mode; `L` — Add Label to selected item into transform mode; `Delete`/`Backspace` — Delete selected Vector Space items; `F7` / `Shift+F7` — Next / previous git-diff change; `Ctrl+Shift+F` — Toggle Maximize Pane.
-4. **Tag-Based Semantic Theming:**
-   - Resolve fills, borders, and text via `UI_ThemePattern` tag stacks (`surface`, `floating`, `tab`, `focused`, `weak`, `accent`, `diff_added`, `diff_removed`, `diff_modified`).
-   - Support global font-size zoom (`Ctrl+=` / `Ctrl+-`) with all margins, radii, and tab bars automatically rescaling in `em`.
-
----
-
-## 8. Headless & Invariant Verification
-
-Per [AGENTS.md](AGENTS.md), UI layout and workflow state must remain verifiable without a Win32 window:
-- Panel tree invariants (`sum(pct_of_parent) ≈ 1.0`, no 1-child internal wrappers, valid `focused` / `zoom_root` / `selected_tab` indices) are checked in `verify_invariants(&state)`.
-- The core `Design Space -> Select Parts -> Send Flat -> Vector Space` and `Reload -> Visual Diff -> Sync_Updated_Flats` flows must have deterministic `.cmd` replay scripts under `tests/scripts/` verifying zero memory leaks under `mem.Tracking_Allocator`.
+Every document change goes through a headless command. Test both studios, text focus, cancelled prefixes, mixed selection, undo and invalid expressions. Exercise small and retained scenes and check narrow panes. Run `build.bat` and inspect current scenario files under `build/out/`. Preserve the alignment golden export path. See [AGENTS.md](AGENTS.md) for the build and memory requirements.

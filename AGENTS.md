@@ -52,9 +52,10 @@ repo/
 │   ├── shaders.odin            # Embedded HLSL string literals (UI + B-rep mesh + edges)
 │   ├── render_d3d11.odin       # Win32 D3D11 backend, face-ID picking, GPU uploads
 │   ├── platform_windows.odin   # Idle-friendly Win32 loop, modal resize timer, input
-│   └── headless.odin           # Headless CLI command runner + leak/invariant verifier
+│   ├── headless.odin           # Headless CLI command runner + leak/invariant verifier
+│   └── tests_integration.odin  # Headless Odin integration tests
+├── tools/build.odin            # Build and test driver
 └── tests/
-    ├── scripts/                # .cmd deterministic replay scripts
     └── golden/                 # Reference .brp0 inputs, JSON dumps, SVG/DXF, PNGs
 
 ```
@@ -109,6 +110,15 @@ repo/
 
 ## 5. UI & D3D11 Rendering Standards
 
+* **Product rules for both studios** (see [UI_GUIDELINES.md](UI_GUIDELINES.md) for bindings and review cases)
+
+  * Keep the right hand on the mouse. Provide a left-hand primary shortcut or chord for every keyboard workflow. Check existing bindings, update the palette and test the real event sequence. Text controls get native editing and navigation events before studio shortcut translation.
+  * Use one Arrange Edit mode (`Tab`) for artwork, nodes and warp sources. Reuse Move, Rotate, Spacing and Align, including the 250 ms tap/hold threshold. Edit rotation is smooth by default and Shift constrains it to 15 degrees. Preserve navigation and selection during Eagle Eye.
+  * Both studios use free spatial canvases. Sheets and pages host objects without constraining where they can be placed. Effects, tab/slot definitions and hole layers belong to the component. Placed copies retain independent poses.
+  * Reserve the Inspector for reading and editing properties. Put commands such as Align, Combine Paths, Send Flat and effect creation in the filtered command palette or on shortcuts. Keep tool selection and action buttons out of the Inspector. Show pending chord choices only in the status bar, clearing them on completion or cancellation. Avoid floating guides, duplicate mode badges and permanent shortcut manuals.
+  * Use shared UI boxes, theme roles and real icons. No new hardcoded widget colors, ASCII icons or boxed idle inputs. Pair X/Y and width/height. Numeric properties support horizontal scrubbing, live preview, expressions and units through `parse_length_mm`. Select the actual value for one target and `$` for several. Evaluate against each original, cancel cleanly and create one undo entry per committed document change.
+  * Check small and retained scenes across the 128-item boundary. Profile edits at 10k and 200k items when changing hot paths. Target 144 Hz, sub-4 ms frames, zero idle CPU and at most 10 MB for an empty app. Preserve the first paint before D3D initialization, immutable save snapshots and compatibility with saved projects.
+
 * **Immediate-Mode `UI_Box` Architecture (RAD Debugger style):**
 
   * Every widget is a `UI_Box` cached in a fixed-size persistent hash table keyed by `fnv64a` of its string ID, re-linked into an intrusive tree every frame.
@@ -157,7 +167,7 @@ repo/
 
 Every user-facing mutation or export action MUST exist as a variant in the `Command` tagged union (`src/main.odin`) and be executable without creating a Win32 window.
 
-* **Headless Mode (`app.exe --headless <script.cmd>`):**
+* **Headless Mode (`PlyPilot.exe --headless <script.cmd>`):**
 
   * Runs under `mem.Tracking_Allocator`.
 
@@ -169,47 +179,33 @@ Every user-facing mutation or export action MUST exist as a variant in the `Comm
 
   1. Add/update the `Command` variant and core logic BEFORE writing any UI widget.
 
-  2. Add or update a `.cmd` script in `tests/scripts/` covering the feature and edge cases.
+  2. Add or update an Odin `@(test)` in `src/tests_integration.odin` covering the feature and edge cases.
 
   3. Wire the UI widget to emit the `Command` (UI never mutates core state directly).
 
 ## 8. Build, Debug & Mandatory Agent Workflow
 
+Use the standard verification target for application work. Run the Fusion build and C++ tests only for exporter changes or an explicit request.
+
 ### Build & Verification Commands (Windows)
 
-Run `build.bat` from the repository root. It stops at the first failing step:
+Run `build.bat` from the repository root. The launcher runs `tools/build.odin`, which stops at the first failure.
 
-0. **Resource Compile** (`rc.exe` from PATH or the Windows 10 SDK):
-   `rc /nologo /fo build\app.res assets\app.rc`
+| Command | Work |
+| --- | --- |
+| `build.bat` or `build.bat verify` | Compile shaders and resources, strict debug build, unit and integration tests |
+| `build.bat test` | Compile shaders and run unit tests only |
+| `build.bat debug` | Strict debug application build only |
+| `build.bat shaders` | Generate embedded shader bytecode only |
+| `build.bat release` | Optimized application build and full suite |
+| `build.bat fusion` | Full verification, native C++17 BRP0 tests, and add-in build and installation when the Fusion SDK is available |
 
-1. **Strict Debug Build** (GUI subsystem, preserves PDBs for RAD Debugger `raddbg`):
-   `odin build src -out:build\app.exe -resource:build\app.res -collection:ext=./ext -subsystem:windows -debug -vet -strict-style`
+After generating shaders, run a single test with
+`odin test src -out:build/unit_tests.exe -collection:ext=./ext -vet -strict-style -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=main.integration_smoke`.
 
-2. **Unit Tests** (with leak detection):
-   `odin test src -collection:ext=./ext -vet`
+Odin discovers `@(test)` procedures automatically. Keep tests serial because diagnostics state is process-wide. Integration tests create fresh headless app state, verify invariants after commands and write JSON under `build/` and scenario artifacts under `build/out/`. Preserve the alignment DXF path shown in its golden screenshot. Keep the public headless CLI available for automation.
 
-3–13. **Headless Command & Visual Verification**, one run per script:
-   `build\app.exe --headless tests\scripts\<script>.cmd --dump-state build\<state>.json --out-dir build\out`
-
-   | Step | Script | State dump |
-   | --- | --- | --- |
-   | 3 | `smoke.cmd` | `build\state.json` |
-   | 4 | `workflow_diff.cmd` | `build\state_diff.json` |
-   | 5 | `vector_space.cmd` | `build\state_vector.json` |
-   | 6 | `vector_align_pattern.cmd` | `build\state_align_pattern.json` |
-   | 7 | `fusion_import.cmd` | `build\state_fusion.json` |
-   | 8 | `layflat_valid.cmd` | `build\state_layflat_valid.json` |
-   | 9 | `save_undo.cmd` | `build\state_save_undo.json` |
-   | 10 | `diff_resolve_views.cmd` | `build\state_diff_resolve.json` |
-   | 11 | `versioning.cmd` | `build\state_versioning.json` |
-   | 12 | `drawing.cmd` | `build\state_drawing.json` |
-   | 13 | `tab_slots.cmd` | `build\state_tab_slots.json` |
-
-14. **Native C++ Fusion 360 Add-In** (`build.bat fusion` runs `fusion_exporter\build_addin.bat`, MSVC via `vswhere`/`vcvars64`):
-    * Builds and runs the BRP0 C++17 unit tests: `cl /std:c++17 /W3 /WX ... test_brp0.cpp` -> `build\test_brp0.exe`.
-    * Builds `fusion_exporter\PlyPilotExporter.dll` against the Fusion C++ SDK in `%APPDATA%\Autodesk\Autodesk Fusion 360\API\CPP`. Skipped with a warning when the SDK is not installed.
-
-When adding a new `tests/scripts/*.cmd` script, add a matching step to `build.bat` and to the table above.
+For portable operation, place an empty `portable.ini` beside `PlyPilot.exe`. Settings and default diagnostics then use the adjacent `settings/` and `diagnostics/` directories. The executable directory must be writable.
 
 All output goes to `build/`, which is git-ignored. Never commit build artifacts. Golden inputs in `tests/golden/` are tracked.
 

@@ -34,6 +34,17 @@ New artwork starts on **Score**. The Inspector assigns Cut, Score or Engrave and
 - Select a part and run **Copy Contours to Artwork** to work on editable copies of its edges. Trim and Extend use intersections with free artwork. Trim needs two distinct intersections on a circle.
 - **Q S** uses the signed distance to the nearest selected segment. Reversed segments follow the chain direction. Lines use limited miters and arcs stay concentric. Cubics subdivide until sampled normal errors fit within 0.01 mm. A sweep over curve bounds finds crossings. When an inside corner consumes a short edge or fillet, the solver trims the surviving spans, welds their endpoints within 0.00001 mm and drops collapsed joins. Closed inputs must stay closed. The preview cache reuses each side until the pointer or selected geometry changes. Branches and fully collapsed paths may have no valid result. Check very tight bends before exporting.
 
+## Warp Group
+
+Select free artwork or standalone text with a common parent and choose **Warp Group** in the Inspector or command palette. The initial 3 × 3 lattice encloses the selection in Arrange coordinates. To warp CAD contours, use **Copy Contours to Artwork** first.
+
+- Drag a control, Shift-click to extend the selection, box-select, or double-click an edge to select a row or column. Use **G**, **R**, **S**, **A**, axis locks and Ctrl to bypass snapping. Click X or Y in the Inspector to position the selection center in millimeters. Expressions such as `$+5` use its current coordinate.
+- **Esc** cancels a gesture. **Tab** returns to Arrange. Select a warped curve and press **Tab** to reopen the lattice. Rows and columns range from 2 to 16. Resampling can change the deformation.
+- **Edit Source** restores the original items for editing. Select a source item and choose **Resume Warp** to rebuild the result. The original frame stays fixed. Artwork outside it inherits displacement from the nearest boundary. While editing sources, exports use the visible originals.
+- **Reset Warp** clears offsets. **Remove Warp** restores source curves and editable text. **Apply Warp** keeps the displayed curves and discards the modifier. Undo restores it.
+- During movement the preview shows strokes. Fills and projected copies refresh after the edit. Red lattice lines indicate a sampled fold. The commit check uses a finer grid and can reject a move. Small folds and global overlaps can escape sampling.
+- Nonlinear warps produce fitted cubics, including glyph outlines on the Score layer. The fitter checks sample deviations against 0.005 mm. DXF further approximates cubics with lines. Inspect tight bends and closed contours before cutting.
+
 ## Component projection
 
 Draw across a part to project the path onto its matching instances. The original artwork remains visible, selectable and editable in full, including overhangs and spans through holes. Sheet exports include the complete original once. Exporting just a selected part clips artwork to its material, even at the original placement.
@@ -83,4 +94,4 @@ Use **Import SVG Artwork…** or **Import DXF Artwork…** from the command pale
 | `src/drawing.odin` | Shared curve math, tool state, command execution, Inspector, preview and artwork export |
 | `src/main.odin`, `src/interaction.odin`, `src/commands.odin` | Route keyboard, pointer and palette input through `Cmd_Draw`. Record edits in Arrange history |
 | `src/vector.odin`, `src/project.odin`, `src/versioning.odin` | Store paths, resolve placement transforms before selection export and restore packed snapshots. Skip legacy record 4 and read artwork record 5 |
-| `tests/scripts/drawing.cmd` | Replay the same commands with snapped `draw point` or unsnapped `draw free`. Check endpoints with `draw expect_curve`, placement counts with `draw expect_projection` and exported geometry by reimporting it with `draw import` |
+| `src/tests_integration.odin` | Exercise snapped and free points in `integration_drawing`. Check endpoints, projection counts and exported geometry by reimporting it. |

@@ -9,6 +9,19 @@ import "core:strings"
 
 BRP0_MAGIC :: u32(0x30505242) // "BRP0" little-endian
 BRP0_VERSION :: u32(2)
+BRP0_HAS_BENDS :: u32(1)
+BND1_MAGIC :: u32(0x31444e42)
+
+// Optional BND1 trailer following the aligned v2 string table. Coordinates
+// are in the first occurrence's frame. Wire endpoints retain Fusion's order.
+Bend_Kind :: enum u32 { Top_Frame, Outline, Bend_Up, Bend_Down, Extent, Cylinder }
+Bend_Record :: struct #align(8) {
+	a, b, u: Vec3_f64, // origin/normal/U, wire endpoints, or cylinder origin/axis
+	value: f64,        // angle (radians) or cylinder radius (mm)
+	component_idx: u32,
+	kind: Bend_Kind,
+}
+#assert(size_of(Bend_Record) == 88)
 COPLANAR_TOL_MM :: f64(2e-2)
 NURBS_CHORD_TOL_MM :: f64(0.02)
 NURBS_MAX_SUBDIV_DEPTH :: 10
@@ -203,6 +216,7 @@ BRP0_Model :: struct {
 	mesh_verts:   []BRP0_Mesh_Vertex,
 	mesh_indices: []u32,
 	strings:      []u8,
+	bends:        []Bend_Record,
 	bbox:         BBox_f64,
 }
 
@@ -242,6 +256,7 @@ Component_Analysis :: struct {
 	has_engrave:        bool,
 	has_score:          bool,
 	engrave_face_count: u32,
+	bend_registered:    bool,
 }
 
 // Immutable snapshot published atomically from worker/ingest to UI/renderer
@@ -250,7 +265,10 @@ Render_Snapshot :: struct {
 	arena:         virtual.Arena,
 	model:         BRP0_Model,
 	edge_verts:    []Edge_Vertex,
+	marking_count: u32, // Trailing marking vertices, including fill_count triangle vertices.
+	fill_count:    u32,
 	comp_analysis: []Component_Analysis,
+	score_surfaces: []Score_Surface,
 	tab_tips:      []u32, // Confirmed cap faces in assembly space.
 	body_fit:      []struct { fit, full: BBox_f64, valid: bool },
 	fit_bounds:    BBox_f64,
@@ -348,6 +366,36 @@ brep_load_from_bytes :: proc(raw: []u8) -> (model: BRP0_Model, err: BRP0_Load_Er
 	m.strings, ok = brep_section_slice(u8, m.raw, hdr.strings_offset, hdr.strings_bytes)
 	if !ok {
 		return {}, .Invalid_Section_Bounds
+	}
+	if hdr.flags & BRP0_HAS_BENDS != 0 {
+		if hdr.strings_offset > hdr.total_bytes { return {}, .Invalid_Section_Bounds }
+		offset := align_up_u64(hdr.strings_offset+u64(hdr.strings_bytes),8)
+		tag, valid := brep_section_slice(u32,m.raw,offset,2)
+		if !valid || tag[1] == 0 || offset+8+u64(tag[1])*size_of(Bend_Record) != hdr.total_bytes {
+			return {}, .Invalid_Section_Bounds
+		}
+		if tag[0] != BND1_MAGIC { return {}, .Unsupported_Version }
+		m.bends, ok = brep_section_slice(Bend_Record,m.raw,offset+8,tag[1])
+		if !ok { return {}, .Invalid_Section_Bounds }
+		for r in m.bends {
+			if int(r.component_idx) >= len(m.components) ||
+			   m.components[r.component_idx].flags & BRP0_COMP_FLAG_SHEET_METAL == 0 ||
+			   u32(r.kind) > u32(Bend_Kind.Cylinder) || !fit_point_valid(r.a) ||
+			   !fit_point_valid(r.b) || !fit_point_valid(r.u) || !(abs(r.value) < 1e30) {
+				return {}, .Invalid_Topology_Index
+			}
+			switch r.kind {
+			case .Top_Frame:
+				if abs(length64(r.b)-1) > 1e-4 || abs(length64(r.u)-1) > 1e-4 ||
+				   abs(dot64(r.b,r.u)) > 1e-4 { return {}, .Invalid_Topology_Index }
+			case .Cylinder:
+				if abs(length64(r.b)-1) > 1e-4 || r.value <= 0 { return {}, .Invalid_Topology_Index }
+			case .Bend_Up, .Bend_Down, .Extent, .Outline:
+				if length64(r.b-r.a) < 1e-9 { return {}, .Invalid_Topology_Index }
+				if (r.kind == .Bend_Up || r.kind == .Bend_Down) &&
+				   !(abs(r.value) > 0 && abs(r.value) <= 2*math.PI) { return {}, .Invalid_Topology_Index }
+			}
+		}
 	}
 
 	// Validate topology indices
@@ -539,6 +587,7 @@ BRP0_Builder :: struct {
 	mesh_verts:   [dynamic]BRP0_Mesh_Vertex,
 	mesh_indices: [dynamic]u32,
 	strings:      [dynamic]u8,
+	bends:        [dynamic]Bend_Record,
 }
 
 brep_builder_init :: proc(b: ^BRP0_Builder, allocator := context.temp_allocator) {
@@ -554,6 +603,7 @@ brep_builder_init :: proc(b: ^BRP0_Builder, allocator := context.temp_allocator)
 	b.mesh_verts = make([dynamic]BRP0_Mesh_Vertex, allocator)
 	b.mesh_indices = make([dynamic]u32, allocator)
 	b.strings = make([dynamic]u8, allocator)
+	b.bends = make([dynamic]Bend_Record, allocator)
 }
 
 brep_builder_add_string :: proc(b: ^BRP0_Builder, s: string) -> (offset: u32, length: u32) {
@@ -774,6 +824,12 @@ brep_combine_nodes :: proc(base, incoming: ^BRP0_Model, target,end: int, root: B
 				_ = brep_copy_branch_body(&b, m, bi, dest, max(u32), edges, verts)
 			}
 		}
+		for r in m.bends {
+			if comp_map[r.component_idx] == 0 { continue }
+			record := r
+			record.component_idx = comp_map[r.component_idx]-1
+			append(&b.bends,record)
+		}
 	}
 	return brep_builder_serialize(&b, a)
 }
@@ -816,6 +872,8 @@ brep_builder_serialize :: proc(b: ^BRP0_Builder, allocator := context.allocator)
 
 	strings_off := cursor
 	cursor = align_up_u64(cursor + u64(len(b.strings)), 8)
+	bends_off := cursor
+	if len(b.bends) > 0 { cursor += 8+u64(len(b.bends))*size_of(Bend_Record) }
 
 	total_bytes := cursor
 	// Allocate with explicit 8-byte alignment
@@ -890,6 +948,12 @@ brep_builder_serialize :: proc(b: ^BRP0_Builder, allocator := context.allocator)
 	}
 	if len(b.strings) > 0 {
 		mem.copy(&raw[strings_off], raw_data(b.strings), len(b.strings))
+	}
+	if len(b.bends) > 0 {
+		hdr.flags |= BRP0_HAS_BENDS
+		tag := [2]u32{BND1_MAGIC,u32(len(b.bends))}
+		mem.copy(&raw[bends_off],&tag,size_of(tag))
+		mem.copy(&raw[bends_off+8],raw_data(b.bends),len(b.bends)*size_of(Bend_Record))
 	}
 
 	return raw
@@ -1071,6 +1135,11 @@ Tessellate_Job_Data :: struct {
 	edge_offsets: []u32,
 	edge_faces:   []u32,
 	score_owners: []u32,
+	markings:     []Marking_Geometry,
+	back_surfaces: []Score_Surface,
+	fill_offsets: []u32,
+	mark_offsets: []u32,
+	mark_frames:  []Marking_Frame,
 	edge_bounds:  []BBox_f64,
 	total_verts:  u64,
 }
@@ -1093,6 +1162,11 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 		jd.edge_faces = make([]u32, edge_count, context.temp_allocator)
 		// Fusion places free faces in the first display occurrence's frame.
 		jd.score_owners = make([]u32, len(model.components), context.temp_allocator)
+		jd.markings = make([]Marking_Geometry, len(model.components), context.temp_allocator)
+		jd.back_surfaces = make([]Score_Surface, len(model.components), context.temp_allocator)
+		jd.fill_offsets = make([]u32, len(model.bodies), context.temp_allocator)
+		jd.mark_offsets = make([]u32, len(model.bodies), context.temp_allocator)
+		jd.mark_frames = make([]Marking_Frame, len(model.bodies), context.temp_allocator)
 		for &owner in jd.score_owners { owner = max(u32) }
 		for b, bi in model.bodies {
 			if int(b.component_idx) < len(jd.score_owners) && b.flags & BRP0_BODY_FLAG_FLAT_ONLY == 0 &&
@@ -1119,6 +1193,39 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 	lane_sync()
 
 	// Phase 1: Parallel per-edge segment count into disjoint slice
+	first, last := lane_range(len(snap.comp_analysis))
+	for ci in first ..< last {
+		jd.markings[ci] = component_markings(snap, ci, jd.score_owners[ci])
+		jd.back_surfaces[ci] = component_markings(snap,ci,jd.score_owners[ci],true).surface
+		if model.components[ci].flags & BRP0_COMP_FLAG_SHEET_METAL == 0 ||
+		   int(jd.score_owners[ci]) >= len(model.bodies) { continue }
+		front,back := &jd.markings[ci].surface,&jd.back_surfaces[ci]
+		if len(front.patches) > 0 && len(back.patches) > 0 { continue }
+		body := model.bodies[jd.score_owners[ci]]
+		reverse := len(front.patches) == 0 && rolled_reverse_normal(model,body,snap.comp_analysis[ci].front_normal)
+		mesh := make([dynamic]BRP0_Mesh_Vertex,context.temp_allocator)
+		for f in model.faces[body.face_start:][:body.face_count] {
+			if f.mesh_index_count%3 != 0 { continue }
+			for idx in model.mesh_indices[f.mesh_index_start:][:f.mesh_index_count] { append(&mesh,model.mesh_verts[idx]) }
+		}
+		front.mesh,front.reverse_normal = mesh[:],reverse
+		back.reverse_normal = reverse
+	}
+	lane_sync()
+	bs, be := lane_range(len(model.bodies))
+	for bi in bs ..< be {
+		b := model.bodies[bi]
+		ci := b.component_idx
+		if b.flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 || int(ci) >= len(jd.markings) { continue }
+		marks := jd.markings[ci]
+		if !snap.comp_analysis[ci].lay_flattable { continue }
+		frame, ok := marking_frame(model, jd.score_owners[ci], u32(bi))
+		if ok {
+			jd.mark_frames[bi] = frame
+			jd.mark_offsets[bi] = u32(len(marks.lines))
+			jd.fill_offsets[bi] = u32(len(marks.fill))
+		}
+	}
 	s0, e0 := lane_range(edge_count)
 	for ei in s0 ..< e0 {
 		face_id := jd.edge_faces[ei]
@@ -1129,7 +1236,7 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 				continue
 			}
 			b := model.bodies[body_id]
-			if b.flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 && b.flags & BRP0_BODY_FLAG_SURFACE == 0 {
+			if b.flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 {
 				jd.edge_counts[ei] = 0
 				continue
 			}
@@ -1144,11 +1251,43 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 	verts_ptr_u64: u64 = 0
 	total_verts_u64: u64 = 0
 	if lane_idx() == 0 {
+		snap.score_surfaces = make([]Score_Surface,2*len(model.components),arena_allocator(&snap.arena))
+		copies := make([][dynamic]Score_Occurrence,len(model.components),context.temp_allocator)
+		for body,bi in model.bodies {
+			ci := body.component_idx
+			if int(ci) >= len(copies) || body.flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 || !snap.comp_analysis[ci].lay_flattable { continue }
+			if u32(bi) != jd.score_owners[ci] && jd.mark_frames[bi].src.n == {} { continue }
+			if len(copies[ci]) == 0 { copies[ci] = make([dynamic]Score_Occurrence,0,1,context.temp_allocator) }
+			append(&copies[ci],Score_Occurrence{u32(bi),jd.mark_frames[bi]})
+		}
+		for marks,ci in jd.markings {
+			if !snap.comp_analysis[ci].lay_flattable { continue }
+			snap.score_surfaces[2*ci] = score_surface_copy(marks.surface,&snap.arena,true)
+			snap.score_surfaces[2*ci+1] = score_surface_copy(jd.back_surfaces[ci],&snap.arena,true)
+			snap.score_surfaces[2*ci+1].mesh = snap.score_surfaces[2*ci].mesh
+			instances := slice.clone(copies[ci][:],arena_allocator(&snap.arena))
+			snap.score_surfaces[2*ci].occurrences = instances
+			snap.score_surfaces[2*ci+1].occurrences = instances
+		}
 		running: u32 = 0
 		for ei in 0 ..< edge_count {
 			jd.edge_offsets[ei] = running
 			running += jd.edge_counts[ei]
 		}
+		plain := running
+		for &offset,bi in jd.mark_offsets {
+			count := offset
+			offset = count > 0 || jd.fill_offsets[bi] > 0 ? running : max(u32)
+			running += count
+		}
+		first_fill := running
+		for &offset in jd.fill_offsets {
+			count := offset
+			offset = running
+			running += count
+		}
+		snap.fill_count = running-first_fill
+		snap.marking_count = running-plain
 		total_verts_u64 = u64(running)
 		jd.total_verts = total_verts_u64
 		if running > 0 {
@@ -1165,6 +1304,20 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 	}
 
 	out_verts := (cast([^]Edge_Vertex)uintptr(verts_ptr_u64))[:int(total_verts_u64)]
+	for bi in bs ..< be {
+		if jd.mark_offsets[bi] == max(u32) { continue }
+		ci := model.bodies[bi].component_idx
+		marks := jd.markings[ci]
+		for vertices,group in ([2][]Marking_Vertex{marks.lines[:],marks.fill[:]}) {
+			dst := out_verts[(group == 0 ? jd.mark_offsets[bi] : jd.fill_offsets[bi]):]
+			for v,i in vertices {
+				p := v.p
+				if u32(bi) != jd.score_owners[ci] { p = marking_transform(jd.mark_frames[bi],p) }
+				dst[i] = Edge_Vertex{pos = {f32(p.x),f32(p.y),f32(p.z)}, edge_id = v.color,
+				                     face_id = max(u32), flags = u32(bi) | 0x80000000}
+			}
+		}
+	}
 
 	// Phase 3: Parallel edge tessellation into disjoint output slices
 	full := snap.full_bounds
@@ -1187,16 +1340,6 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 			if face_id != max(u32) && int(face_id) < len(model.faces) {
 				body_id = model.faces[face_id].body_id
 			}
-			edge_flags := body_id
-			if int(body_id) < len(model.bodies) {
-				b := model.bodies[body_id]
-				if b.flags & BRP0_BODY_FLAG_SURFACE != 0 {
-					if int(b.component_idx) < len(jd.score_owners) && jd.score_owners[b.component_idx] != max(u32) {
-						edge_flags = jd.score_owners[b.component_idx]
-					}
-					edge_flags |= 0x80000000
-				}
-			}
 
 			prev_pt := brep_eval_edge(model, edge, 0.0)
 			if fit_point_valid(prev_pt) { full = bbox_union(full, {min = prev_pt, max = prev_pt}) }
@@ -1208,13 +1351,13 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 					pos     = {f32(prev_pt.x), f32(prev_pt.y), f32(prev_pt.z)},
 					edge_id = u32(ei),
 					face_id = face_id,
-					flags   = edge_flags,
+					flags   = body_id,
 				}
 				out_verts[base_out + (s - 1) * 2 + 1] = Edge_Vertex{
 					pos     = {f32(next_pt.x), f32(next_pt.y), f32(next_pt.z)},
 					edge_id = u32(ei),
 					face_id = face_id,
-					flags   = edge_flags,
+					flags   = body_id,
 				}
 				prev_pt = next_pt
 			}

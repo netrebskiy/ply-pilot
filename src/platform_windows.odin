@@ -15,6 +15,14 @@ import "core:c"
 
 WM_APP_WAKE :: windows.WM_APP + 1
 MODAL_RESIZE_TIMER_ID :: windows.UINT_PTR(1)
+TOUCH_SCROLL_TIMER :: windows.UINT_PTR(2)
+
+foreign import touch_user32 "system:user32.lib"
+foreign touch_user32 {
+	GetPointerType :: proc "system" (id: u32, kind: ^u32) -> windows.BOOL ---
+	GetMessageTime :: proc "system" () -> u32 ---
+	GetCurrentInputMessageSource :: proc "system" (source: ^[2]u32) -> windows.BOOL ---
+}
 
 HTCLIENT      :: windows.LRESULT(1)
 HTCAPTION     :: windows.LRESULT(2)
@@ -41,6 +49,14 @@ Win32_Platform :: struct {
 	prev_mouse:      Vec2,
 	wrap_capture:    bool,
 	mouse_wheel:     f32,
+	pad:             Win32_Trackpad,
+	raw_pad:         Raw_Pad,
+	touch_scroll:    Vec2,
+	touch_pan:       Vec2,
+	touch_zoom:      f32,
+	raw_time:        u32,
+	raw_delta:       i32,
+	touch_end:       bool,
 	mouse_left:      bool,
 	mouse_left_dn:   bool,
 	mouse_left_up:   bool,
@@ -85,6 +101,12 @@ platform_dialog_file :: proc(ctx: rawptr, is_save: bool, default_path: string, a
 	} else if ext == "dxf" {
 		filter = "DXF (*.dxf)\x00*.dxf\x00\x00"
 		caption = is_save ? "Export DXF" : "Import DXF artwork"
+	} else if ext == "png" {
+		filter = "PNG (*.png)\x00*.png\x00\x00"
+		caption = "Export instruction page"
+	} else if ext == "pdf" {
+		filter = "PDF (*.pdf)\x00*.pdf\x00\x00"
+		caption = "Export assembly instructions"
 	}
 	wfilter := windows.utf8_to_utf16(filter, context.temp_allocator)
 	file_buf: [512]u16
@@ -186,11 +208,35 @@ win32_lparam_xy :: proc "contextless" (lp: windows.LPARAM) -> (x: f32, y: f32) {
 	return f32(sx), f32(sy)
 }
 
+win32_transform_held :: proc(win: ^Win32_Platform,vk,scan: u32) -> bool {
+	code := vk
+	if win.app != nil && win.app.studio == .Instructions { code = windows.MapVirtualKeyW(scan,1) }
+	return (u16(windows.GetKeyState(i32(code))) & 0x8000) != 0
+}
+
 win32_modifiers :: proc() -> (ctrl, shift, alt: bool) {
 	ctrl = (u16(windows.GetKeyState(windows.VK_CONTROL)) & 0x8000) != 0
 	shift = (u16(windows.GetKeyState(windows.VK_SHIFT)) & 0x8000) != 0
 	alt = (u16(windows.GetKeyState(windows.VK_MENU)) & 0x8000) != 0
 	return ctrl, shift, alt
+}
+
+// Precision touchpads can arrive as untagged wheel messages. Only a matching
+// physical mouse report proves that a vertical wheel event is a mouse notch.
+win32_touch_scroll :: proc(mode: Scroll_Mode, source: u32, horizontal, raw_mouse: bool) -> bool {
+	if mode == .Touchpad { return true }
+	if mode == .Mouse { return false }
+	return source == 0x10 || horizontal || !raw_mouse
+}
+
+win32_accumulate_touch :: proc(win: ^Win32_Platform, horizontal: bool, delta: f32, flags: windows.WPARAM) {
+	// Key-up may arrive before the frame. Capture modifiers per wheel packet.
+	// Wheel-only drivers report notches. Approximate a swipe in pixels, Y down.
+	d := horizontal ? Vec2{delta,0} : Vec2{0,-delta}
+	if flags & windows.MK_CONTROL != 0 { win.touch_zoom += delta }
+	else if flags & windows.MK_SHIFT != 0 { win.touch_pan += d*32 }
+	else { win.touch_scroll += d*16 }
+	win.touch_end = false
 }
 
 win32_push_key :: proc(win: ^Win32_Platform, ev: UI_Key_Event) {
@@ -297,6 +343,7 @@ win32_wndproc :: proc "system" (
 		return 0
 
 	case windows.WM_DESTROY:
+		trackpad_destroy(win)
 		win.running = false
 		windows.PostQuitMessage(0)
 		return 0
@@ -320,7 +367,7 @@ win32_wndproc :: proc "system" (
 
 	case windows.WM_ENTERSIZEMOVE:
 		win.in_size_move = true
-		windows.SetTimer(hwnd, MODAL_RESIZE_TIMER_ID, 16, nil)
+		windows.SetTimer(hwnd, MODAL_RESIZE_TIMER_ID, 4, nil)
 		return 0
 
 	case windows.WM_EXITSIZEMOVE:
@@ -330,6 +377,12 @@ win32_wndproc :: proc "system" (
 		return 0
 
 	case windows.WM_TIMER:
+		if windows.UINT_PTR(wparam) == THREE_FINGER_TIMER { raw_pad_end(win) }
+		if windows.UINT_PTR(wparam) == TRACKPAD_TIMER { trackpad_update(win) }
+		if windows.UINT_PTR(wparam) == TOUCH_SCROLL_TIMER {
+			windows.KillTimer(hwnd,TOUCH_SCROLL_TIMER)
+			win.touch_end,win.needs_redraw = true,true
+		}
 		if windows.UINT_PTR(wparam) == MODAL_RESIZE_TIMER_ID && win.app != nil {
 			win32_pump_frame(win)
 		}
@@ -412,13 +465,44 @@ win32_wndproc :: proc "system" (
 		win.needs_redraw = true
 		return 0
 
-	case windows.WM_MOUSEWHEEL:
-		delta := i16(u16((uintptr(wparam) >> 16) & 0xffff))
-		win.mouse_wheel += f32(delta) / 120.0
+	case 0x0250: // DM_POINTERHITTEST
+		id := u32(wparam & 0xffff)
+		kind: u32
+		if !win.raw_pad.claimed && trackpad_over_view(win) &&
+		   GetPointerType(id,&kind) && kind == 5 && trackpad_contact(win,id) {
+			return 0
+		}
+		return windows.DefWindowProcW(hwnd,msg,wparam,lparam)
+	case windows.WM_INPUT_DEVICE_CHANGE:
+		if win.raw_pad.device == windows.HANDLE(uintptr(lparam)) {
+			raw_pad_end(win)
+			win.raw_pad = {}
+		}
+		return 0
+	case windows.WM_INPUT:
+		win32_raw_input(win,windows.HRAWINPUT(lparam))
+		return windows.DefWindowProcW(hwnd,msg,wparam,lparam)
+	case windows.WM_MOUSEWHEEL, windows.WM_MOUSEHWHEEL:
+		units := i32(i16(u16((uintptr(wparam) >> 16) & 0xffff)))
+		delta := f32(units)/120
+		horizontal := msg == windows.WM_MOUSEHWHEEL
+		raw_mouse := !horizontal && units == win.raw_delta && GetMessageTime()-win.raw_time <= 8
+		win.raw_delta = 0
+		source: [2]u32
+		_ = GetCurrentInputMessageSource(&source)
+		if (win.pad.active || win.raw_pad.claimed) && (!raw_mouse || source[0] == 0x10) { return 0 }
+		if win.app != nil && win.app.ui.has_design_rect && rect_contains(win.app.ui.design_rect,win.mouse_pos) &&
+		   win32_touch_scroll(win.app.scroll_mode,source[0],horizontal,raw_mouse) {
+			win32_accumulate_touch(win,horizontal,delta,wparam)
+			windows.SetTimer(hwnd,TOUCH_SCROLL_TIMER,180,nil)
+		} else if msg == windows.WM_MOUSEWHEEL { win.mouse_wheel += delta }
 		win.needs_redraw = true
 		return 0
 
 	case windows.WM_KILLFOCUS:
+		raw_pad_end(win)
+		trackpad_end(win)
+		win.touch_scroll,win.touch_pan,win.touch_zoom,win.raw_delta = {},{},0,0
 		win.focus_lost = true
 		win.needs_redraw = true
 		return 0
@@ -434,6 +518,7 @@ win32_wndproc :: proc "system" (
 		is_modifier := vk == windows.VK_SHIFT || vk == windows.VK_CONTROL || vk == windows.VK_MENU
 		if !(is_repeat && (is_modifier || vk == 'F' || (vk == 'Z' && !ctrl))) {
 			win32_push_key(win, UI_Key_Event{
+				scan = u32((uintptr(lparam) >> 16) & 0x1ff),
 				vk    = vk,
 				repeated = is_repeat,
 				ctrl  = ctrl,
@@ -446,7 +531,7 @@ win32_wndproc :: proc "system" (
 
 	case windows.WM_KEYUP, windows.WM_SYSKEYUP:
 		vk := u32(wparam)
-		if vk == 'Z' { win.needs_redraw = true }
+		if vk == 'Z' || win.app != nil && win.app.instr.edit.mode != .None { win.needs_redraw = true }
 		if vk == windows.VK_CONTROL || vk == windows.VK_SHIFT || vk == windows.VK_MENU || vk == 'W' || vk == 'A' || vk == 'E' || vk == 'R' || vk == 'G' || vk == 'S' {
 			win.needs_redraw = true
 		}
@@ -564,6 +649,11 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 		mouse_pos       = win.mouse_pos,
 		mouse_delta     = win.mouse_pos - win.prev_mouse,
 		mouse_wheel     = win.mouse_wheel,
+		touch_scroll    = win.touch_scroll,
+		touch_pan       = win.touch_pan,
+		touch_zoom      = win.touch_zoom,
+		touch_routed    = true,
+		touch_end       = win.touch_end,
 		mouse_left      = win.mouse_left,
 		mouse_left_dn   = win.mouse_left_dn,
 		mouse_left_up   = win.mouse_left_up,
@@ -580,11 +670,11 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 		w_held          = (u16(windows.GetKeyState('W')) & 0x8000) != 0,
 		z_held          = (u16(windows.GetKeyState('Z')) & 0x8000) != 0,
 		focus_lost      = win.focus_lost,
-		a_held          = (u16(windows.GetKeyState('A')) & 0x8000) != 0,
+		a_held          = win32_transform_held(win,'A',30),
 		e_held          = (u16(windows.GetKeyState('E')) & 0x8000) != 0,
-		g_held          = (u16(windows.GetKeyState('G')) & 0x8000) != 0,
-		s_held          = (u16(windows.GetKeyState('S')) & 0x8000) != 0,
-		r_held          = (u16(windows.GetKeyState('R')) & 0x8000) != 0,
+		g_held          = win32_transform_held(win,'G',34),
+		s_held          = win32_transform_held(win,'S',31),
+		r_held          = win32_transform_held(win,'R',19),
 		keys            = win.keys,
 		key_count       = win.key_count,
 		viewport_w      = f32(win.width),
@@ -594,6 +684,8 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 
 	win.prev_mouse = win.mouse_pos
 	win.mouse_wheel = 0
+	win.touch_scroll,win.touch_end = {},false
+	win.touch_pan,win.touch_zoom = {},0
 	win.mouse_left_dn = false
 	win.mouse_left_up = false
 	win.mouse_left_dbl = false
@@ -944,6 +1036,9 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		return 1
 	}
 	win.hwnd = hwnd
+	mouse_device := windows.RAWINPUTDEVICE{usUsagePage=1,usUsage=2,hwndTarget=hwnd}
+	_ = windows.RegisterRawInputDevices(&mouse_device,1,size_of(mouse_device))
+	_ = raw_pad_register(hwnd)
 	startup_mark("window")
 	// Force WM_NCCALCSIZE before showing so the native title bar never flashes
 	windows.SetWindowPos(hwnd, nil, 0, 0, 0, 0, windows.SWP_FRAMECHANGED | windows.SWP_NOMOVE | windows.SWP_NOSIZE | windows.SWP_NOZORDER | windows.SWP_NOACTIVATE)
@@ -984,6 +1079,10 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		win.needs_redraw = true
 	}
 	if startup.benchmark && len(initial_project_path) == 0 { return 0 }
+	com_initialized := windows.CoInitializeEx() >= 0
+	defer if com_initialized { windows.CoUninitialize() }
+	_ = trackpad_init(&win)
+	defer trackpad_destroy(&win)
 	if len(initial_project_path) > 0 {
 		app_push_command(&app, Cmd_Load_Project{path = initial_project_path})
 	} else if job.last_len > 0 {

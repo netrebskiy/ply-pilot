@@ -311,6 +311,7 @@ Vector_Cache_Key :: struct {
 	design_selection: u64,
 	bom_hover: u32,
 	pattern: Vec_Pattern_State,
+	aligning: bool,
 }
 
 Inspector_Summary :: struct {
@@ -318,7 +319,8 @@ Inspector_Summary :: struct {
 	revision: u64,
 	items, snapshot: rawptr,
 	count, first, sel_cnt, members, instances: int,
-	kind_counts: [Flat_Item_Kind]int,
+	free_art, bound_art, parts: int,
+	paths_checked, multiple_paths: bool,
 	same_kind, same_group, has_group, mixed_parent, mixed_anchor: bool,
 	mixed_host, mixed_side, mixed_size: bool,
 	numbers: [Inspector_Field]struct { ready, mixed: bool, value: f64 },
@@ -338,6 +340,7 @@ Vector_Cache :: struct {
 	tree_revision: u64,
 	tree_items: rawptr,
 	pick: [dynamic]Pick_Block,
+	align_items: [dynamic]int,
 	pick_revision: u64,
 	pick_items: rawptr,
 	pick_count: int,
@@ -352,6 +355,7 @@ vector_cache_destroy :: proc(cache: ^Vector_Cache) {
 	delete(cache.runs)
 	delete(cache.tree)
 	delete(cache.pick)
+	delete(cache.align_items)
 	draw_retained_destroy(&cache.artwork)
 	cache^ = {}
 }
@@ -392,9 +396,11 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	// Cache the base layer. Cursor guides remain a separate, small dynamic stream.
 	cache := &app.vector_cache
 	nodes := app.draw.tool == .Nodes
-	dl.retained = vs.preview_label == nil && (app.draw.tool == .Off || nodes) && app.renderer.initialized && len(vs.items) >= 128 && !app.diff.active &&
-	              !app.vec_align.active && len(vs_search) == 0 &&
-	              (!app.vec_transform_active || app.gpu_preview || nodes)
+	aligning := app.vec_rot_align.active && app.vec_transform_active && !nodes
+	ghost := aligning && app.vec_rot_align.has_edge
+	dl.retained = vs.preview_label == nil && (app.draw.tool == .Off || nodes) && app.renderer.initialized &&
+	              (len(vs.items) >= 128 || aligning || app.vec_align.active) && !app.diff.active && len(vs_search) == 0 &&
+	              (!app.vec_transform_active || app.gpu_preview || nodes || aligning)
 	miss := &app.profiler.sample.cache_miss
 	miss^ = "disabled"
 	if app.vec_transform_active && !app.gpu_preview && !nodes { miss^ = "cpu_transform" }
@@ -405,7 +411,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	if dl.retained {
 		dl.constants.hover = vs.hovered_item
 		key := Vector_Cache_Key{vs.revision, len(vs.items), vs.zoom, vr, col_selected, app.gpu_preview, nodes,
-			hash_bytes_simd(transmute([]u8)app.selected_parts), app.bom_hover, app.vec_pattern}
+			hash_bytes_simd(transmute([]u8)app.selected_parts), app.bom_hover, app.vec_pattern, aligning}
 		if pat := &app.vec_pattern; pat.active && vector_pattern_dynamic(app) {
 			// Only cell counts and overlap color affect retained geometry.
 			key.pattern = Vec_Pattern_State{active = true, count_1 = pat.count_1, count_2 = pat.count_2,
@@ -443,7 +449,11 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 			app.renderer.vectors_valid = false
 			cache.key, cache.pan = key, vs.pan_mm
 		}
-		if app.gpu_preview {
+		if aligning && !ghost {
+			// Collapse the ghost offscreen without rebuilding meshes on every edge crossing.
+			dl.constants.pivot = {-1,-1}
+			dl.constants.rotation = {}
+		} else if app.gpu_preview || ghost {
 			cb := &dl.constants
 			cb.pivot = vector_mm_to_screen(vs,vr,app.vec_rot_pivot_mm)
 			cb.rotation = {1,0}
@@ -452,7 +462,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 				cb.pivot = {}
 				cb.delta = {f32(app.preview_delta.x)*vs.zoom,f32(app.preview_delta.y)*vs.zoom}
 			case .Rotate:
-				a := app.vec_rot_snapped_deg*math.PI/180
+				a := (ghost ? app.vec_rot_align.delta_deg : app.vec_rot_snapped_deg)*math.PI/180
 				cb.rotation = {f32(math.cos(a)),f32(math.sin(a))}
 			case .Spacing:
 				d := f32(app.vec_spacing_scale-1)
@@ -719,6 +729,24 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 			}
 		}
 
+		// The original stays fixed while A is held. Only the ghost instances rotate.
+		if ghost || (aligning && dl.retained) {
+			ghost_col := pack_rgba8(80, 224, 240, 165)
+			vec2d_flush_raw(dl)
+			if dl.retained { dl.instance_flags, dl.hover_id = 3, 0 }
+			for idx in cache.align_items {
+				it := &vs.items[idx]
+				if it.kind != .Part { continue }
+				pos, rot := flat_item_world_pose(vs, it)
+				if !dl.retained {
+					half := flat_item_local_size_mm(vs, it)*0.5
+					pivot := app.vec_rot_pivot_mm
+					pos = pivot + rotate_vec2_cw_deg(pos+half-pivot, app.vec_rot_align.delta_deg) - half
+					rot = normalize_deg_180(rot+app.vec_rot_align.delta_deg)
+				}
+				vector_emit_proj_pool_entry(dl, vs, vr, pos, rot, it.proj_id, ghost_col, ghost_col, 1, ghost_col, ghost_col)
+			}
+		}
 		if dl.retained {
 			if app.vec_pattern.active {
 				dl.instance_flags, dl.hover_id = 1, 0
@@ -835,18 +863,6 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		_ = vec2d_push_line(dl, {piv_px.x, piv_px.y - arm}, {piv_px.x, piv_px.y + arm}, guide_col, 0, 0)
 		if app.vec_rot_align.active {
 			if app.vec_rot_align.has_edge {
-				ghost_col := pack_rgba8(80, 224, 240, 165)
-				for &it in vs.items {
-					if !it.in_transform || it.kind != .Part { continue }
-					w_pos, w_rot := flat_item_world_pose(vs, &it)
-					sz := flat_item_local_size_mm(vs, &it)
-					w_center := w_pos + sz * 0.5
-					g_center := app.vec_rot_pivot_mm + rotate_vec2_cw_deg(w_center - app.vec_rot_pivot_mm, app.vec_rot_align.delta_deg)
-					g_pos := g_center - sz * 0.5
-					g_rot := normalize_deg_180(w_rot + app.vec_rot_align.delta_deg)
-					vector_emit_proj_pool_entry(dl, vs, vr, g_pos, g_rot, it.proj_id, ghost_col, ghost_col, 1, ghost_col, ghost_col)
-				}
-
 				op0 := vector_mm_to_screen(vs, vr, app.vec_rot_align.orig_p0_mm)
 				op1 := vector_mm_to_screen(vs, vr, app.vec_rot_align.orig_p1_mm)
 				ep0 := vector_mm_to_screen(vs, vr, app.vec_rot_align.edge_p0_mm)

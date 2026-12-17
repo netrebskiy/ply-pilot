@@ -59,7 +59,6 @@ inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect:
 				}
 				if !slot_eligible(lp) { continue }
 				number += 1
-				if lp.is_slot & SLOT_OVERRIDE != 0 { manual = true }
 				if lp.is_slot & 1 != 0 { append(&rows,Row{i,k,number}) }
 			}
 		}
@@ -72,9 +71,10 @@ inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect:
 	panel := ((u64(panel_id)+1)<<32) | effect_id
 	height := app.list_heights_em[panel]
 	if height == 0 { height = app.list_heights_em[effect_id] }
+	compact := count == 0 && !active && height == 0
 	if height == 0 { height = max(2,min(5,f32(count))*1.35+0.25) }
 	field := ui_make_box(ui, fmt.tprintf("###targets_%d",panel), {.Draw_Border,.Draw_Background,.Clickable})
-	field.pref_size = {ui_pct(1,0),ui_em(ui,height+2.5,1)}
+	field.pref_size = {ui_pct(1,0),ui_em(ui,compact ? 1.7 : height+2.5,1)}
 	field.child_layout_axis = .Y
 	field.padding = {1,1}
 	inside := rect_contains(sc.rect,ui.input.mouse_pos)
@@ -87,11 +87,15 @@ inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect:
 			else { app.fx.picking,app.fx.remove = true,effect.automatic }
 		}
 	}
-	field.border_px = 1
+	field.border_px = hover || active ? 1 : 0
 	ui_push_parent(ui,field)
 	title := ui_make_box(ui, fmt.tprintf("%s (%d)###targets_title_%d",caption,count,panel), {.Draw_Text})
 	title.pref_size = {ui_pct(1,0),ui_em(ui,1.7,1)}
 	title.padding.x = 6
+	if compact {
+		ui_pop_parent(ui)
+		return false
+	}
 	list := ui_make_box(ui, fmt.tprintf("###targets_list_%d",panel), {.Clip,.Scroll_Y,.Allow_Overflow_Y})
 	list.pref_size = {ui_pct(1,0),ui_em(ui,height,0)}
 	list.child_layout_axis = .Y
@@ -112,12 +116,6 @@ inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect:
 			if list.view_off_y != list.view_off_target_y { ui.animating = true }
 			break
 		}
-	}
-	if count == 0 {
-		hint := active ? "  Pick holes in Arrange" : "  Click to select slots"
-		if tabs { hint = active ? "  Pick tips in Arrange" : "  Click to select tabs" }
-		if effect != nil { hint = active ? "  Pick or drag in Arrange" : "  Click to select corners" }
-		_ = ui_label(ui,fmt.tprintf("%s###target_hint_%d",hint,panel),true,1.35)
 	}
 	first := max(0,min(count-1,int(list.view_off_y/rh)))
 	end := min(count,first+int(ui.font_size*height/rh)+2)
@@ -150,17 +148,6 @@ inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect:
 		label := ui_make_box(ui,fmt.tprintf("%s###slot_label_%d_%d",txt,panel,i),{.Draw_Text,.Clip})
 		label.pref_size = {ui_pct(1,0),ui_pct(1,1)}
 		label.padding.x = 6
-		x := ui_make_box(ui,fmt.tprintf("x###remove_slot_%d_%d_%d",panel,it.id,r.loop),{.Draw_Text,.Clickable,.Draw_Hot_Effects})
-		x.pref_size = {ui_px(rh,1),ui_pct(1,1)}
-		x.text_align_center = true
-		x.text_color = ui_theme_color(ui,.Text_Muted)
-		x.hover_cursor = .Hand
-		if hot || ui.active_key == x.key {
-			if ui_signal_from_box(ui,x).clicked && hot {
-				if effect == nil { app_push_command(app,Cmd_Remove_Slot(ref)) }
-				else { app_push_command(app,Cmd_Effect{action=.Pick,id=effect.id,key=corners[r.loop].key,remove=!effect.automatic}) }
-			}
-		}
 		ui_pop_parent(ui)
 	}
 	if end < count {
@@ -188,14 +175,8 @@ inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect:
 		if sig.dragging { app_push_command(app,Cmd_Resize_Part_List{height_em=ui.drag_store[0]+sig.drag_delta.y/ui.font_size,field_id=panel}) }
 	}
 	ui_pop_parent(ui)
-	reset_hot := false
 	if effect != nil { return over && f32(count)*rh > rect_height(list.rect) }
-	if manual && active {
-		reset := ui_button(ui,fmt.tprintf("Reset to automatic###slot_reset_%d",panel))
-		reset_hot = reset.hovering
-		if reset.clicked && inside { app_push_command(app,Cmd_Edit_Slots{action=.Reset}) }
-	}
-	if active && inside && !hover && !reset_hot && ui.input.mouse_left_dn { app_push_command(app,Cmd_Slot_Mode{}) }
+	if active && inside && !hover && ui.input.mouse_left_dn { app_push_command(app,Cmd_Slot_Mode{}) }
 	return over && f32(count)*rh > rect_height(list.rect)
 }
 // --- Diff Conflict UI Helpers ---
@@ -212,33 +193,33 @@ app_removed_rows :: proc(app: ^App_State, t: Diff_Tree, parent, depth: int, pane
 	}
 }
 
-app_diff_conflict_visuals :: proc(ui: ^UI_State, ch: Diff_Change_Item) -> (badge: string, bg: u32, fg: u32, icon: UI_Icon) {
+app_diff_conflict_visuals :: proc(ui: ^UI_State, ch: Diff_Change_Item) -> (badge: string, fg: u32, icon: UI_Icon) {
 	if ch.resolution != .Pending {
 		switch ch.resolution {
-		case .Accepted:       return "OK", ui_theme_color(ui, .Diff_Added_Bg), ui_theme_color(ui, .Diff_Added), .Check
-		case .Kept_Old:       return "OLD", ui_theme_color(ui, .Weak), ui_theme_color(ui, .Text_Muted), .Check
-		case .Deleted_Vector: return "DEL", ui_theme_color(ui, .Diff_Removed_Bg), ui_theme_color(ui, .Diff_Removed), .Minus
-		case .Relinked:       return "LINK", ui_theme_color(ui, .Diff_Added_Bg), ui_theme_color(ui, .Diff_Added), .Link
-		case .Kept_Detached:  return "DETACH", ui_theme_color(ui, .Weak), ui_theme_color(ui, .Text_Muted), .Check
-		case .Sent_Flat:      return "SENT", ui_theme_color(ui, .Diff_Added_Bg), ui_theme_color(ui, .Diff_Added), .Flat_Part
+		case .Accepted:       return "OK", ui_theme_color(ui, .Diff_Added), .Check
+		case .Kept_Old:       return "OLD", ui_theme_color(ui, .Text_Muted), .Check
+		case .Deleted_Vector: return "DEL", ui_theme_color(ui, .Diff_Removed), .Minus
+		case .Relinked:       return "LINK", ui_theme_color(ui, .Diff_Added), .Link
+		case .Kept_Detached:  return "DETACH", ui_theme_color(ui, .Text_Muted), .Check
+		case .Sent_Flat:      return "SENT", ui_theme_color(ui, .Diff_Added), .Flat_Part
 		case .Pending:
 		}
 	}
 	switch ch.conflict {
 	case .Missing_Part:
-		return "MISSING", ui_theme_color(ui, .Diff_Removed_Bg), ui_theme_color(ui, .Diff_Removed), .Missing
+		return "MISSING", ui_theme_color(ui, .Diff_Removed), .Missing
 	case .Became_Non_Flat:
-		return "NON-FLAT", ui_theme_color(ui, .Diff_Modified_Bg), ui_theme_color(ui, .Diff_Modified), .Warning
+		return "NON-FLAT", ui_theme_color(ui, .Diff_Modified), .Warning
 	case .Geometry_Changed:
-		return "CHANGED", ui_theme_color(ui, .Diff_Modified_Bg), ui_theme_color(ui, .Diff_Modified), .Diff
+		return "CHANGED", ui_theme_color(ui, .Diff_Modified), .Diff
 	case .Qty_Changed:
-		return "QTY", ui_theme_color(ui, .Diff_Modified_Bg), ui_theme_color(ui, .Diff_Modified), .Warning
+		return "QTY", ui_theme_color(ui, .Diff_Modified), .Warning
 	case .Added_Part:
-		return "ADDED", ui_theme_color(ui, .Diff_Added_Bg), ui_theme_color(ui, .Diff_Added), .Plus
+		return "ADDED", ui_theme_color(ui, .Diff_Added), .Plus
 	case .Removed_Unlaid:
-		return "REMOVED", ui_theme_color(ui, .Diff_Removed_Bg), ui_theme_color(ui, .Diff_Removed), .Minus
+		return "REMOVED", ui_theme_color(ui, .Diff_Removed), .Minus
 	}
-	return "DIFF", ui_theme_color(ui, .Weak), ui_theme_color(ui, .Text), .Diff
+	return "DIFF", ui_theme_color(ui, .Text), .Diff
 }
 
 app_diff_conflict_detail_lines :: proc(app: ^App_State, ch: Diff_Change_Item) -> (detail: string, sheet_tag: string) {
@@ -701,7 +682,7 @@ app_build_view_contents :: proc(
 	uninit_or_loading := (snap == nil) || app.async_load.in_flight
 
 	switch kind {
-	case .Design_Space:
+	case .Design_Space, .Step_3D:
 		if uninit_or_loading {
 			if app.async_load.in_flight {
 				ui_emit_loading_bar(ui, view_rect)
@@ -709,7 +690,15 @@ app_build_view_contents :: proc(
 			return
 		}
 		ui.design_rect = view_rect
-		ui.has_design_rect = true
+		if kind == .Step_3D {
+			// Rendering, picking and camera gestures all use the same publication frame.
+			scale := min(rect_width(view_rect)/180,rect_height(view_rect)/84)
+			half := Vec2{90,42}*scale
+			center := rect_center(view_rect)
+			ui.design_rect = {math.round(center.x-half.x),math.round(center.y-half.y),
+			                  math.round(center.x+half.x),math.round(center.y+half.y)}
+		}
+		ui.has_design_rect = rect_width(ui.design_rect) > 0 && rect_height(ui.design_rect) > 0
 
 	case .Vector_Space:
 		// Always render Vector Space immediately (initial 12x12" Sheet A + Label A visible on Frame 1)
@@ -721,22 +710,12 @@ app_build_view_contents :: proc(
 		for step_mm * vs.zoom > 44.0 && step_mm > 2.5 { step_mm *= 0.5 }
 		origin_px := vector_mm_to_screen(vs, view_rect, {0, 0})
 		ui_push_bullet_grid(ui, view_rect, origin_px, step_mm * vs.zoom, 1.2, pack_rgba8(72, 72, 82, 190))
-		if app.vec_transform_active && app.vec_transform_mode == .Spacing {
-			axis := app.vec_axis_lock == .X ? "X" : (app.vec_axis_lock == .Y ? "Y" : "XY")
-			if app.spacing_equal { axis = app.spacing_axis == .X ? "Equal X" : "Equal Y" }
-			groups := app.spacing_group ? fmt.tprintf("   G: %d groups",app.spacing_groups) : ""
-			label := fmt.tprintf("Spacing  %s   %.2fx%s###spacing_%d", axis, app.vec_spacing_scale, groups, panel_id)
-			if app.scaling_text { label = fmt.tprintf("Scale text   %.2fx###spacing_%d",app.vec_spacing_scale,panel_id) }
-			badge := ui_make_box(ui, label, {.Floating_X, .Floating_Y, .Draw_Text, .Draw_Background, .Draw_Border})
-			badge.pref_size = {ui_text_dim(16, 1), ui_em(ui, 1.6, 1)}
-			badge.fixed_pos = {10, 10}
-			badge.text_align_center = true
-			badge.bg_color = ui_theme_color(ui, .Root)
-			badge.text_color = pack_rgba8(113, 225, 252, 255)
-			badge.border_color = ui_theme_color(ui, .Border_Focused)
-			badge.border_px = 1
-			badge.corner_radius = 3
-		}
+
+	case .Instructions_Canvas:
+		if !app.async_load.in_flight { instr_canvas(app,panel_id,view_rect); return }
+		label := "Open a model to begin"
+
+		_ = ui_label(ui, fmt.tprintf("%s###instructions_%d", label, panel_id), true)
 
 	case .BOM:
 		if uninit_or_loading {
@@ -927,10 +906,10 @@ app_build_view_contents :: proc(
 						if pending > 0 && (!is_leaf || rect_width(row.rect) >= ui.font_size*14) {
 							ui_spacer(ui)
 							if v := tree.change[ni]; v > 0 {
-								label, bg, fg, _ := app_diff_conflict_visuals(ui, app.diff.changes[v-1])
-								_ = ui_badge(ui, fmt.tprintf("%s###change_%d_%d", label, panel_id, ni), bg, fg)
+								label, fg, _ := app_diff_conflict_visuals(ui, app.diff.changes[v-1])
+								_ = ui_badge(ui, fmt.tprintf("%s###change_%d_%d", label, panel_id, ni), fg)
 							} else {
-								_ = ui_badge(ui, fmt.tprintf("%d###count_%d_%d", pending, panel_id, ni), ui_theme_color(ui, .Selected), ui_theme_color(ui, .Text))
+								_ = ui_badge(ui, fmt.tprintf("%d###count_%d_%d", pending, panel_id, ni), ui_theme_color(ui, .Text))
 							}
 						}
 						ui_pop_parent(ui)
@@ -1045,32 +1024,6 @@ app_build_view_contents :: proc(
 						}
 					}
 				}
-				if app.diff.active {
-					for ch, ci in app.diff.changes {
-						if ch.kind != .Removed || !fuzzy_match_ci(ch.name, search_query) { continue }
-						row := ui_make_box(ui, fmt.tprintf("###out_rem_%d_%d", panel_id, ci), {.Clickable, .Draw_Background, .Draw_Hot_Effects, .Clip})
-						row.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.60, 1.0)}
-						row.child_layout_axis = .X
-						row.padding = {math.round(ui.font_size * 0.45), 2}
-						row.gap = math.round(ui.font_size * 0.35)
-						row.bg_color = 0
-						row.hot_bg_color = ui_theme_color(ui, .Button_Hot)
-						row.corner_radius = 2.0
-						row.hover_cursor = .Hand
-						sig := ui_signal_from_box(ui, row)
-						ui_push_parent(ui, row)
-						_ = ui_icon_box(ui, fmt.tprintf("###out_ric_%d_%d", panel_id, ci), .Minus, ui_theme_color(ui, .Diff_Removed), math.round(ui.font_size * 1.0), math.round(ui.font_size * 0.78))
-						nlbl := ui_make_box(ui, fmt.tprintf("%s###out_rt_%d_%d", ch.name, panel_id, ci), {.Draw_Text, .Clip})
-						nlbl.pref_size = {ui_text_dim(0, 0.2), ui_pct(1.0, 0.0)}
-						nlbl.text_color = ui_theme_color(ui, .Diff_Removed)
-						ui_pop_parent(ui)
-						if sig.hovering { item_hit = true }
-						if sig.clicked {
-							item_hit = true
-							app_push_command(app, Cmd_Select_Diff_Change{index = ci})
-						}
-					}
-				}
 			} else {
 				_ = ui_label(ui, "No model loaded###out_empty_3d", true, 1.3)
 			}
@@ -1127,6 +1080,7 @@ app_build_view_contents :: proc(
 		}
 
 	case .Inspector:
+		if app.studio == .Instructions { instr_panel(app,panel_id); return }
 		sc := ui_make_box(ui, fmt.tprintf("###insp_sc_%d", panel_id), {.Clip, .Scroll_Y, .Allow_Overflow_Y})
 		sc.pref_size = {ui_pct(1.0, 0.0), ui_pct(1.0, 0.0)}
 		sc.child_layout_axis = .Y
@@ -1177,7 +1131,7 @@ app_build_view_contents :: proc(
 			if field == .Label_Text {
 				box := ui_make_box(ui,fmt.tprintf("###text_edit_%d",panel_id),{.Clickable,.Clip,.Draw_Background,.Draw_Border,.Draw_Hot_Effects})
 				box.pref_size = {width,ui_px(12+3*(math.ceil(ui.font.line_height)+2),1)}
-				box.bg_color = ui_theme_color(ui,.Button)
+				box.bg_color = 0
 				box.hot_bg_color = ui_theme_color(ui,.Button_Hot)
 				box.hover_cursor = .IBeam
 				box.corner_radius = 2
@@ -1279,10 +1233,9 @@ app_build_view_contents :: proc(
 			                            revision = app.vector_space.revision, items = raw_data(items),
 			                            count = len(items), snapshot = snap, same_kind = true, same_group = true}
 			for &it, idx in app.vector_space.items {
-				summary.kind_counts[it.kind] += 1
 				if !it.selected { continue }
 				if sel_it == nil { sel_it = &it; summary.first = idx }
-				summary.sel_cnt += 1
+				inspector_count_item(summary,&it)
 				summary.same_kind = summary.same_kind && it.kind == sel_it.kind
 				summary.same_group = summary.same_group && it.part_group_id == sel_it.part_group_id
 				summary.has_group = summary.has_group || it.kind == .Group
@@ -1292,13 +1245,29 @@ app_build_view_contents :: proc(
 		} else if summary.sel_cnt > 0 {
 			sel_it = &items[summary.first]
 		}
-		kind_counts := summary.kind_counts
 		sel_cnt := summary.sel_cnt
 		same_kind := summary.same_kind
 		same_group := summary.same_group
 		has_group := summary.has_group
 		mixed_parent := summary.mixed_parent
 		mixed_anchor := summary.mixed_anchor
+		if app.draw.tool == .Off {
+			if n := app_selected_part_count(app); n > 0 && snap != nil {
+				ui_section_header(ui,fmt.tprintf("selected_3d_%d",panel_id),"3D",fmt.tprintf("%d selected",n),.Cube)
+				if n == 1 {
+					for body,i in snap.model.bodies {
+						if !app.selected_parts[i] { continue }
+						_ = ui_label(ui,fmt.tprintf("%s###body_%d",brep_body_name(&snap.model,i),panel_id),false,1.4)
+						if ci := int(body.component_idx); ci < len(snap.comp_analysis) {
+							a := snap.comp_analysis[ci]
+							info := a.lay_flattable ? fmt.tprintf("Thickness   %g mm",a.thickness_mm) : "Cannot lay flat"
+							_ = ui_label(ui,fmt.tprintf("%s###plate_%d",info,panel_id),true,1.4)
+						}
+						break
+					}
+				}
+			}
+		}
 		if sel_it != nil {
 			{
 				cid := flat_item_computed_id(sel_it)
@@ -1345,7 +1314,7 @@ app_build_view_contents :: proc(
 					hlbl.pref_size = {ui_text_dim(0, 0.2), ui_pct(1.0, 0.0)}
 					hlbl.text_color = ui_theme_color(ui, .Text)
 					ui_spacer(ui)
-					_ = ui_badge(ui, fmt.tprintf("%s###insp_hid_%d", badge_txt, panel_id), pack_rgba8(26, 26, 33, 255), ui_theme_color(ui, .Text), pack_rgba8(48, 48, 58, 255))
+					_ = ui_badge(ui, fmt.tprintf("%s###insp_hid_%d", badge_txt, panel_id), ui_theme_color(ui, .Text))
 					ui_pop_parent(ui)
 				}
 				ui_pop_parent(ui)
@@ -1369,22 +1338,6 @@ app_build_view_contents :: proc(
 					{
 						if sel_cnt == 1 { insp_field_row(app, panel_id, sel_it.id, .Sheet_ID, "Sheet ID", cid) }
 						insp_pair(app, panel_id, sel_it.id, true)
-						if sel_cnt == 1 {
-							insp_kv_row(ui, fmt.tprintf("###insp_sin_%d", panel_id), "Inches", fmt.tprintf("%.2f\" x %.2f\"", sel_it.size_mm.x / 25.4, sel_it.size_mm.y / 25.4), ui_theme_color(ui, .Text_Muted))
-
-							pr_row := ui_make_box(ui, fmt.tprintf("###insp_presets_%d", panel_id), {})
-							pr_row.pref_size = {ui_pct(1.0, 0.0), ui_children_sum(1.0)}
-							pr_row.child_layout_axis = .X
-							pr_row.gap = 4
-							ui_push_parent(ui, pr_row)
-							b1 := ui_button(ui, fmt.tprintf("12x12\"###pr_12_%d", panel_id)); b1.box.pref_size[0] = ui_pct(0.33, 0.0)
-							if b1.clicked { app_push_command(app, Cmd_Resize_Sheet{item_id = sel_it.id, size_mm = {304.8, 304.8}}) }
-							b2 := ui_button(ui, fmt.tprintf("24x12\"###pr_24_%d", panel_id)); b2.box.pref_size[0] = ui_pct(0.34, 0.0)
-							if b2.clicked { app_push_command(app, Cmd_Resize_Sheet{item_id = sel_it.id, size_mm = {609.6, 304.8}}) }
-							b3 := ui_button(ui, fmt.tprintf("24x24\"###pr_24b_%d", panel_id)); b3.box.pref_size[0] = ui_pct(0.33, 0.0)
-							if b3.clicked { app_push_command(app, Cmd_Resize_Sheet{item_id = sel_it.id, size_mm = {609.6, 609.6}}) }
-							ui_pop_parent(ui)
-						}
 					}
 					ui_pop_parent(ui)
 
@@ -1431,21 +1384,13 @@ app_build_view_contents :: proc(
 						insp_kv_row(ui, fmt.tprintf("###insp_pb_%d", panel_id), "Size", mixed_size ? "Mixed" : fmt.tprintf("%.1f x %.1f mm", sz.x, sz.y))
 						insp_kv_row(ui, fmt.tprintf("###insp_pl_%d", panel_id), "Layers", !same_group ? "By part" : fmt.tprintf("Cut, Engr:%d, Score:%d", engr_cnt, score_cnt), ui_theme_color(ui, .Text_Muted))
 						if same_group && inst_cnt > 1 {
-							insp_kv_row(ui, fmt.tprintf("###insp_pins_%d", panel_id), "Instances", fmt.tprintf("%d sheets", inst_cnt), ui_theme_color(ui, .Text_Muted))
-						}
-						btn_lbl := app.flat_face_select_active ? fmt.tprintf("Select Flat Side (Active)###insp_flat_face_%d", panel_id) : fmt.tprintf("Select Flat Side###insp_flat_face_%d", panel_id)
-						if same_group && ui_icon_button(ui, btn_lbl, .Flip, app.flat_face_select_active, false, true).clicked {
-							if app.flat_face_select_active {
-								app_push_command(app, Cmd_Stop_Flat_Face_Select{})
-							} else {
-								app_push_command(app, Cmd_Begin_Flat_Face_Select{})
-							}
+							insp_kv_row(ui, fmt.tprintf("###insp_pins_%d", panel_id), "Instances", fmt.tprintf("%d copies", inst_cnt), ui_theme_color(ui, .Text_Muted))
 						}
 					}
 					ui_pop_parent(ui)
 
 					if sel_cnt == 1 && sel_it.overhang_warn {
-						_ = ui_card_begin(ui, fmt.tprintf("###insp_ov_card_%d", panel_id), ui_theme_color(ui, .Diff_Modified_Bg), ui_theme_color(ui, .Diff_Modified))
+						_ = ui_card_begin(ui, fmt.tprintf("###insp_ov_card_%d", panel_id))
 						wrow := ui_make_box(ui, fmt.tprintf("###insp_ovr_%d", panel_id), {})
 						wrow.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.35, 1.0)}
 						wrow.child_layout_axis = .X
@@ -1481,7 +1426,7 @@ app_build_view_contents :: proc(
 						picker.box.pref_size = {ui_pct(1,0),ui_em(ui,1.95)}
 						picker.box.flags += {.Clip}
 						picker.box.text_align_center = false
-						picker.box.bg_color = ui_theme_color(ui,open ? .Selected : .Button)
+						picker.box.bg_color = open ? ui_theme_color(ui,.Selected) : 0
 						ui_push_parent(ui,picker.box)
 						ui_spacer(ui)
 						_ = ui_icon_box(ui,fmt.tprintf("###font_chevron_%d",panel_id),.Chevron_Down,ui_theme_color(ui,.Text_Muted))
@@ -1504,7 +1449,7 @@ app_build_view_contents :: proc(
 								i == 0 ? .Bold : .Italic,ui_theme_color(ui,active ? .Text_Accent : .Text))
 							style.box.pref_size[0] = ui_em(ui,2.25)
 							style.box.icon_size = math.round(ui.font_size*1.12)
-							style.box.bg_color = ui_theme_color(ui,active ? .Selected : .Button)
+							style.box.bg_color = active ? ui_theme_color(ui,.Selected) : 0
 							if style.clicked { app_push_command(app,Cmd_Format_Text{mask=flag,value=active ? 0 : flag}) }
 						}
 						ui_spacer(ui)
@@ -1515,7 +1460,7 @@ app_build_view_contents :: proc(
 								icon,ui_theme_color(ui,active ? .Text_Accent : .Text))
 							align.box.pref_size[0] = ui_em(ui,2.25)
 							align.box.icon_size = math.round(ui.font_size*1.12)
-							align.box.bg_color = ui_theme_color(ui,active ? .Selected : .Button)
+							align.box.bg_color = active ? ui_theme_color(ui,.Selected) : 0
 							if align.clicked { app_push_command(app,Cmd_Format_Text{mask=TEXT_ALIGN_MASK,value=value}) }
 						}
 						ui_pop_parent(ui)
@@ -1534,45 +1479,6 @@ app_build_view_contents :: proc(
 			}
 
 		} else {
-			ui_section_header(ui, fmt.tprintf("insp_ws_hdr_%d", panel_id), "ARRANGE", "", .Sheet)
-			stat_row := ui_make_box(ui, fmt.tprintf("###insp_stats_%d", panel_id), {})
-			stat_row.pref_size = {ui_pct(1.0, 0.0), ui_children_sum(1.0)}
-			stat_row.child_layout_axis = .X
-			stat_row.gap = 4
-			ui_push_parent(ui, stat_row)
-			{
-				make_stat :: proc(ui: ^UI_State, key: string, cnt: int, name: string, icon: UI_Icon) {
-					c := ui_card_begin(ui, key)
-					c.pref_size[0] = ui_pct(0.5, 0.0)
-					c.padding = {6, 5}
-					c.gap = 2
-					top := ui_make_box(ui, fmt.tprintf("%s_t", key), {})
-					top.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.25, 1.0)}
-					top.child_layout_axis = .X
-					top.gap = 4
-					ui_push_parent(ui, top)
-					_ = ui_icon_box(ui, fmt.tprintf("%s_ic", key), icon, ui_theme_color(ui, .Text_Muted), math.round(ui.font_size * 0.85), math.round(ui.font_size * 0.72))
-					vl := ui_make_box(ui, fmt.tprintf("%d###%s_v", cnt, key), {.Draw_Text})
-					vl.pref_size = {ui_text_dim(0, 1.0), ui_pct(1.0, 0.0)}
-					vl.text_color = ui_theme_color(ui, .Text)
-					ui_pop_parent(ui)
-					nl := ui_make_box(ui, fmt.tprintf("%s###%s_n", name, key), {.Draw_Text})
-					nl.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.15, 1.0)}
-					nl.text_color = ui_theme_color(ui, .Text_Muted)
-					ui_pop_parent(ui)
-				}
-				make_stat(ui, fmt.tprintf("###st_sh_%d", panel_id), kind_counts[.Sheet], "Sheets", .Sheet)
-				make_stat(ui, fmt.tprintf("###st_pt_%d", panel_id), kind_counts[.Part], "Parts", .Flat_Part)
-			}
-			ui_pop_parent(ui)
-
-			if snap != nil {
-				ui_divider(ui, fmt.tprintf("###insp_3d_div_%d", panel_id))
-				ui_section_header(ui, fmt.tprintf("insp_3d_hdr_%d", panel_id), "3D", fmt.tprintf("%d", len(snap.model.bodies)), .Cube)
-				_ = ui_card_begin(ui, fmt.tprintf("###insp_3d_card_%d", panel_id))
-				insp_kv_row(ui, fmt.tprintf("###insp_3ds_%d", panel_id), "Source", snap.source_label)
-				ui_pop_parent(ui)
-			}
 			if app.draw.tool == .Off { slot_scroll = inspector_slot_list(app,panel_id,sc) }
 		}
 		if app.draw.tool == .Off && (app.vector_space.effect_id != 0 || vector_space_count_kind(&app.vector_space,.Part) > 0) {
@@ -1613,13 +1519,13 @@ app_build_view_contents :: proc(
 				srow.gap = 4
 				ui_push_parent(ui, srow)
 				if app.diff.added_count > 0 {
-					_ = ui_badge(ui, fmt.tprintf("+%d###ds_sa_%d", app.diff.added_count, panel_id), ui_theme_color(ui, .Diff_Added_Bg), ui_theme_color(ui, .Diff_Added))
+					_ = ui_badge(ui, fmt.tprintf("+%d###ds_sa_%d", app.diff.added_count, panel_id), ui_theme_color(ui, .Diff_Added))
 				}
 				if app.diff.modified_count > 0 {
-					_ = ui_badge(ui, fmt.tprintf("~%d###ds_sm_%d", app.diff.modified_count, panel_id), ui_theme_color(ui, .Diff_Modified_Bg), ui_theme_color(ui, .Diff_Modified))
+					_ = ui_badge(ui, fmt.tprintf("~%d###ds_sm_%d", app.diff.modified_count, panel_id), ui_theme_color(ui, .Diff_Modified))
 				}
 				if app.diff.removed_count > 0 {
-					_ = ui_badge(ui, fmt.tprintf("-%d###ds_sr_%d", app.diff.removed_count, panel_id), ui_theme_color(ui, .Diff_Removed_Bg), ui_theme_color(ui, .Diff_Removed))
+					_ = ui_badge(ui, fmt.tprintf("-%d###ds_sr_%d", app.diff.removed_count, panel_id), ui_theme_color(ui, .Diff_Removed))
 				}
 				ui_spacer(ui)
 				left_txt := (app.diff.unresolved_count == 0) ? "All resolved" : fmt.tprintf("%d left", app.diff.unresolved_count)
@@ -1683,10 +1589,10 @@ app_build_view_contents :: proc(
 			// 2. Active Conflict Solver Card (navigator + details + stacked full-width action buttons)
 			act_idx := app.diff.active_change
 			ach := app.diff.changes[act_idx]
-			abadge, abbg, abfg, aicon := app_diff_conflict_visuals(ui, ach)
+			abadge, abfg, aicon := app_diff_conflict_visuals(ui, ach)
 			adetail, asheet := app_diff_conflict_detail_lines(app, ach)
 
-			_ = ui_card_begin(ui, fmt.tprintf("###ds_act_card_%d", panel_id), pack_rgba8(15, 15, 19, 255), abfg)
+			_ = ui_card_begin(ui, fmt.tprintf("###ds_act_card_%d", panel_id))
 			{
 				nav := ui_make_box(ui, fmt.tprintf("###ds_nav_%d", panel_id), {})
 				nav.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.55, 1.0)}
@@ -1709,7 +1615,7 @@ app_build_view_contents :: proc(
 				}
 				ui_spacer(ui)
 				if rect_width(nav.rect) >= ui.font_size * 13 {
-					bdg := ui_badge(ui, fmt.tprintf("%s###ds_abdg_%d", abadge, panel_id), abbg, abfg, abfg)
+					bdg := ui_badge(ui, fmt.tprintf("%s###ds_abdg_%d", abadge, panel_id), abfg)
 					bdg.padding = {4, 1}
 				}
 				ui_pop_parent(ui)
@@ -1752,7 +1658,7 @@ app_build_view_contents :: proc(
 					if ch.resolution != .Pending || !fuzzy_match_ci(ch.name, search_query) { continue }
 					is_act := (ci == app.diff.active_change) || (len(search_query) > 0 && match_idx == search_sel_idx)
 					match_idx += 1
-					badge, bg, fg, cicon := app_diff_conflict_visuals(ui, ch)
+					badge, fg, cicon := app_diff_conflict_visuals(ui, ch)
 
 					row := ui_make_box(ui, fmt.tprintf("###df_ch_%d_%d", panel_id, ci), {
 						.Clickable, .Draw_Background, .Draw_Hot_Effects, .Draw_Active_Effects, .Clip,
@@ -1780,7 +1686,7 @@ app_build_view_contents :: proc(
 					nl.text_color = is_act ? ui_theme_color(ui, .Text) : fg
 					ui_spacer(ui)
 					if rect_width(row.rect) >= ui.font_size * 14 {
-						_ = ui_badge(ui, fmt.tprintf("%s###df_bg_%d_%d", badge, panel_id, ci), bg, fg)
+						_ = ui_badge(ui, fmt.tprintf("%s###df_bg_%d_%d", badge, panel_id, ci), fg)
 					}
 					ui_pop_parent(ui)
 					if sig.clicked {
@@ -1794,7 +1700,7 @@ app_build_view_contents :: proc(
 				for ch, ci in app.diff.changes {
 					if ch.resolution == .Pending || !fuzzy_match_ci(ch.name, search_query) { continue }
 					is_act := (ci == app.diff.active_change)
-					badge, bg, fg, cicon := app_diff_conflict_visuals(ui, ch)
+					badge, fg, cicon := app_diff_conflict_visuals(ui, ch)
 					row := ui_make_box(ui, fmt.tprintf("###df_rch_%d_%d", panel_id, ci), {
 						.Clickable, .Draw_Background, .Draw_Hot_Effects, .Clip,
 					})
@@ -1814,7 +1720,7 @@ app_build_view_contents :: proc(
 					nl.text_color = is_act ? ui_theme_color(ui, .Text) : ui_theme_color(ui, .Text_Muted)
 					ui_spacer(ui)
 					if rect_width(row.rect) >= ui.font_size * 14 {
-						_ = ui_badge(ui, fmt.tprintf("%s###df_rbg_%d_%d", badge, panel_id, ci), bg, fg)
+						_ = ui_badge(ui, fmt.tprintf("%s###df_rbg_%d_%d", badge, panel_id, ci), fg)
 					}
 					ui_pop_parent(ui)
 					if sig.clicked {
@@ -1862,6 +1768,23 @@ app_build_view_contents :: proc(
 		ui_pop_parent(ui)
 
 	case .Export_Log:
+		hdr := ui_make_box(ui, fmt.tprintf("###log_hdr_%d", panel_id), {})
+		hdr.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.55, 1.0)}
+		hdr.child_layout_axis = .X
+		hdr.padding = {math.round(ui.font_size * 0.55), math.round(ui.font_size * 0.25)}
+		hdr.gap = 6
+		ui_push_parent(ui, hdr)
+		if lp := diag_get_log_path(); len(lp) > 0 {
+			_ = ui_label(ui, fmt.tprintf("Log: %s###log_path_%d", filepath.base(lp), panel_id), true, 1.15)
+		} else {
+			_ = ui_label(ui, fmt.tprintf("Session Log (memory)###log_path_%d", panel_id), true, 1.15)
+		}
+		ui_spacer(ui)
+		if ui_button(ui, fmt.tprintf("Save Dump###log_dump_%d", panel_id)).clicked {
+			app_push_command(app, Cmd_Diag_Dump{include_minidump = true})
+		}
+		ui_pop_parent(ui)
+
 		sc := ui_make_box(ui, fmt.tprintf("###log_sc_%d", panel_id), {.Clip, .Scroll_Y, .Allow_Overflow_Y})
 		sc.pref_size = {ui_pct(1.0, 0.0), ui_pct(1.0, 0.0)}
 		sc.child_layout_axis = .Y
@@ -1902,9 +1825,9 @@ app_build_view_contents :: proc(
 			srow.child_layout_axis = .X
 			srow.gap = 4
 			ui_push_parent(ui, srow)
-			_ = ui_badge(ui, fmt.tprintf("%d ver###ver_cnt_%d", len(app.versions.ids), panel_id), pack_rgba8(28, 32, 42, 255), ui_theme_color(ui, .Text))
+			_ = ui_badge(ui, fmt.tprintf("%d ver###ver_cnt_%d", len(app.versions.ids), panel_id), ui_theme_color(ui, .Text))
 			act_str := (app.versions.active_id != 0) ? fmt.tprintf("v%d", app.versions.active_id) : "none"
-			_ = ui_badge(ui, fmt.tprintf("cur: %s###ver_act_%d", act_str, panel_id), pack_rgba8(24, 42, 34, 255), ui_theme_color(ui, .Diff_Added))
+			_ = ui_badge(ui, fmt.tprintf("cur: %s###ver_act_%d", act_str, panel_id), ui_theme_color(ui, .Diff_Added))
 			ui_spacer(ui)
 			_ = ui_label(ui, fmt.tprintf("%d vec / %d brep###ver_pools_%d", len(app.vector_space.proj_pool.ids), len(app.brep_blobs), panel_id), true, 1.2)
 			ui_pop_parent(ui)
@@ -2111,7 +2034,7 @@ app_build_dock_icon_site :: proc(
 // --- Tiled Panel Tree UI (Image-1 Docking, Borderless Tabs, Single/Double Rect Zoom, Ctrl+F Search) ---
 
 app_build_panel_splitters_and_boundaries :: proc(app: ^App_State, root_id, panel_id: u32, content_rect: Rect) {
-	pt := &app.panels
+	pt := app.panels
 	ui := &app.ui
 	if !panel_is_valid(pt, panel_id) || panel_is_leaf(pt, panel_id) { return }
 
@@ -2204,7 +2127,7 @@ app_build_panel_splitters_and_boundaries :: proc(app: ^App_State, root_id, panel
 
 app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 	ui := &app.ui
-	pt := &app.panels
+	pt := app.panels
 	content_rect := content_box.rect
 	if rect_width(content_rect) < 8 || rect_height(content_rect) < 8 {
 		content_rect = Rect{0, ui.titlebar_h, ui.input.viewport_w, ui.input.viewport_h - math.round(ui.font_size * 1.65)}
@@ -2289,12 +2212,17 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 			tbar.gap = math.round(ui.font_size * 0.65)
 
 			ui_push_parent(ui, tbar)
-			can_close := n.tab_count > 1 || panel_leaf_count(&app.panels) > 1
+			can_close := n.tab_count > 1 || panel_leaf_count(app.panels) > 1
 			active_tab_btn: ^UI_Box = nil
 			for ti in 0 ..< n.tab_count {
 				tab := n.tabs[ti]
 				is_sel := ti == n.selected_tab
 				title := view_kind_title(tab.kind)
+				if tab.kind == .Step_3D {
+					s := &app.instr
+					if instr_draft(s) { title = "Step 3D · Remaining" }
+					else if len(s.views) > 0 { title = fmt.tprintf("Step 3D · Editing %s",instr_number_text(instr_number(s,s.active))) }
+				}
 				if tab.kind == .Diff_Inspector && app.diff.active && app.diff.unresolved_count > 0 {
 					title = fmt.tprintf("%s (%d)", title, app.diff.unresolved_count)
 				}
@@ -2485,7 +2413,7 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 			}
 		}
 
-		// Keyboard pane insertion mode overlay (reuses Image-1 docking icon sites with h/j/k/l hints!)
+		// Keyboard pane insertion mode overlay (reuses Image-1 docking icon sites with W/A/S/D hints!)
 		if app.kb_insert.active && pid == app.kb_insert.target_panel {
 			ui_push_parent(ui, ui.floating_root)
 			pc := rect_center(panel_rect)
@@ -2495,7 +2423,7 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 			cy := (panel_rect.y0 + panel_rect.y1) * 0.5
 			vk := app.kb_insert.view_kind
 
-			if app_build_dock_icon_site(app, fmt.tprintf("###kbi_u_%d", pid), {pc.x - sz.x * 0.5, pc.y - sz.y * 1.5 - gap}, sz, 1, -1, {panel_rect.x0, panel_rect.y0, panel_rect.x1, cy}, "k") {
+			if app_build_dock_icon_site(app, fmt.tprintf("###kbi_u_%d", pid), {pc.x - sz.x * 0.5, pc.y - sz.y * 1.5 - gap}, sz, 1, -1, {panel_rect.x0, panel_rect.y0, panel_rect.x1, cy}, "W") {
 				app_push_command(app, Cmd_Split_Panel{panel_id = pid, dir = .Up, view_kind = vk})
 				app.kb_insert.active = false
 			}
@@ -2503,15 +2431,15 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 				app_push_command(app, Cmd_Open_View{panel_id = pid, view_kind = vk})
 				app.kb_insert.active = false
 			}
-			if app_build_dock_icon_site(app, fmt.tprintf("###kbi_d_%d", pid), {pc.x - sz.x * 0.5, pc.y + sz.y * 0.5 + gap}, sz, 1, +1, {panel_rect.x0, cy, panel_rect.x1, panel_rect.y1}, "j") {
+			if app_build_dock_icon_site(app, fmt.tprintf("###kbi_d_%d", pid), {pc.x - sz.x * 0.5, pc.y + sz.y * 0.5 + gap}, sz, 1, +1, {panel_rect.x0, cy, panel_rect.x1, panel_rect.y1}, "S") {
 				app_push_command(app, Cmd_Split_Panel{panel_id = pid, dir = .Down, view_kind = vk})
 				app.kb_insert.active = false
 			}
-			if app_build_dock_icon_site(app, fmt.tprintf("###kbi_l_%d", pid), {pc.x - sz.x * 1.5 - gap, pc.y - sz.y * 0.5}, sz, 2, -1, {panel_rect.x0, panel_rect.y0, cx, panel_rect.y1}, "h") {
+			if app_build_dock_icon_site(app, fmt.tprintf("###kbi_l_%d", pid), {pc.x - sz.x * 1.5 - gap, pc.y - sz.y * 0.5}, sz, 2, -1, {panel_rect.x0, panel_rect.y0, cx, panel_rect.y1}, "A") {
 				app_push_command(app, Cmd_Split_Panel{panel_id = pid, dir = .Left, view_kind = vk})
 				app.kb_insert.active = false
 			}
-			if app_build_dock_icon_site(app, fmt.tprintf("###kbi_r_%d", pid), {pc.x + sz.x * 0.5 + gap, pc.y - sz.y * 0.5}, sz, 2, +1, {cx, panel_rect.y0, panel_rect.x1, panel_rect.y1}, "l") {
+			if app_build_dock_icon_site(app, fmt.tprintf("###kbi_r_%d", pid), {pc.x + sz.x * 0.5 + gap, pc.y - sz.y * 0.5}, sz, 2, +1, {cx, panel_rect.y0, panel_rect.x1, panel_rect.y1}, "D") {
 				app_push_command(app, Cmd_Split_Panel{panel_id = pid, dir = .Right, view_kind = vk})
 				app.kb_insert.active = false
 			}
@@ -2858,11 +2786,17 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 		_ = ui_text_input_box(ui, "pal_in", &app.palette.input, "> ", placeholder, "", true, ui_em(ui, 1.9, 1.0), 2.0)
 
 		items := app_build_palette_items(app)
-		shown := 0
-		for item, idx in items {
-			if !fuzzy_match_ci(item.title, q) { continue }
-			if shown >= 16 { break }
-			is_sel := shown == app.palette.sel_idx
+		n := 0
+		for item in items {
+			if fuzzy_match_ci(item.title,q) { items[n] = item; n += 1 }
+		}
+		rows := clamp(int((ui.input.viewport_h-pal_y-4*ui.font_size-20)/(1.65*ui.font_size+3)),1,16)
+		if rect_contains(pal.rect,ui.input.mouse_pos) { app.palette.sel_idx -= int(ui.input.mouse_wheel) }
+		app.palette.sel_idx = clamp(app.palette.sel_idx,0,max(0,n-1))
+		first := max(0,app.palette.sel_idx-rows+1)
+		for idx in first..<min(n,first+rows) {
+			item := items[idx]
+			is_sel := idx == app.palette.sel_idx
 
 			row := ui_make_box(ui, fmt.tprintf("###pal_row_%d", idx), {.Clickable, .Draw_Background, .Draw_Hot_Effects})
 			row.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.65, 1.0)}
@@ -2889,17 +2823,9 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 			}
 			ui_pop_parent(ui)
 
-			if rsig.clicked {
-				app_push_command(app, item.cmd)
-				app_push_command(app, Cmd_Open_Palette{kind = .None})
-			}
-			shown += 1
+			if rsig.clicked { palette_choose(app,item.cmd) }
 		}
-		if shown > 0 && app.palette.sel_idx >= shown {
-			app.palette.sel_idx = shown - 1
-		}
-
-		// Image 2 footer hint bar
+		if n == 0 { _ = ui_label(ui,"No matching commands###pal_none",true,1.4) }
 		ftr := ui_make_box(ui, "###pal_ftr", {})
 		ftr.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.55, 1.0)}
 		ftr.child_layout_axis = .X
@@ -2907,7 +2833,11 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 		ftr.border_px = 0.0
 		ui_push_parent(ui, ftr)
 		ui_spacer(ui)
-		ui_label(ui, "Up/Down: navigate   Return: tab   Ctrl+Return: split (hjkl/arrows)   Esc: cancel###pal_hint", true, 1.25)
+		if app.palette.kind == .Add_Tab {
+			ui_label(ui,"Ctrl+Space adds tab    Ctrl+Shift+Space splits###pal_hint",true,1.25)
+		} else if n > rows {
+			ui_label(ui,fmt.tprintf("%d of %d###pal_hint",app.palette.sel_idx+1,n),true,1.25)
+		}
 		ui_spacer(ui)
 		ui_pop_parent(ui)
 	}
@@ -2952,6 +2882,14 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 		}
 	}
 	cmd := app_inspector_command(app)
+	if app.vector_space.warp.owner != 0 {
+		previous := app.draw.preview
+		if move,ok := cmd.(Cmd_Draw); ok { app.draw.preview = move }
+		app_emit_vector_space_geometry(app,vr,dl)
+		draw_canvas(app,vr)
+		app.draw.preview = previous
+		return
+	}
 	if ed.scrub_field != .None { cmd = inspector_scrub_command(ed) }
 	if cmd == nil || app.vec_transform_active {
 		app_emit_vector_space_geometry(app, vr, dl)
@@ -3018,7 +2956,7 @@ app_font_popup :: proc(app: ^App_State) {
 	ui_push_parent(ui,popup)
 	search := ui_text_input_box(ui,"font_search",&c.search,"","Find font...","",true,ui_px(search_h,1),2)
 	search.flags += {.Draw_Background}
-	search.bg_color = ui_theme_color(ui,.Button)
+	search.bg_color = 0
 	list := ui_make_box(ui,"###font_results",{.Clip,.Scroll_Y,.Allow_Overflow_Y})
 	list_h := height-search_h-16
 	list.pref_size = {ui_pct(1,0),ui_px(list_h,1)}
@@ -3070,6 +3008,8 @@ app_font_popup :: proc(app: ^App_State) {
 }
 
 app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Draw_List) {
+	app.instr.board.bounds = nil
+	app.instr.board.rect = {}
 	ui := &app.ui
 	ui_begin_frame(ui, input)
 	app.font_catalog.anchor = nil
@@ -3103,6 +3043,13 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 			t_lbl.padding = {0, 0}
 			t_lbl.pref_size[1] = ui_pct(1.0, 0.0)
 			t_lbl.text_color = ui_theme_color(ui, .Text_Muted)
+			// Keep the project name stationary when the pointer enters the title bar.
+			t_lbl.flags += {.Clickable}
+			t_lbl.hover_cursor = .Hand
+			ui_register_titlebar_hit(ui,t_lbl.rect)
+			if ui_signal_from_box(ui,t_lbl).clicked {
+				app_push_command(app, Cmd_Switch_Studio{app.studio == .Arrange ? .Instructions : .Arrange})
+			}
 
 			if app.project_path_len > 0 || app_project_is_dirty(app) {
 				proj_base := app.project_path_len > 0 ? filepath.base(app_get_project_path(app)) : "untitled.plyp"
@@ -3112,6 +3059,13 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 				p_lbl.padding = {6, 0}
 				p_lbl.pref_size[1] = ui_pct(1.0, 0.0)
 				p_lbl.text_color = app_project_is_dirty(app) ? ui_theme_color(ui, .Accent) : ui_theme_color(ui, .Text_Muted)
+			}
+			if app.studio == .Instructions || (ui.input.mouse_pos.y > 0 && ui.input.mouse_pos.y < ui.titlebar_h) {
+				for studio in Studio_Kind {
+					button := ui_button(ui, studio == .Arrange ? "Arrange###studio_arrange" : "Instructions###studio_instructions", 0, app.studio == studio)
+					ui_register_titlebar_hit(ui, button.box.rect)
+					if button.clicked { app_push_command(app, Cmd_Switch_Studio{studio}) }
+				}
 			}
 		}
 		ui_pop_parent(ui)
@@ -3170,7 +3124,7 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 		section := timer_start()
 		first := ui.draw_list.count
 		app_emit_inspector_preview(app, ui.vector_rect, vec2d_list)
-		if vec2d_list != nil && app.slot_mode {
+		if vec2d_list != nil && (app.slot_mode || app.draw.parts_only) {
 			vec2d_list.constants.dim_artwork = {u32(first+1),u32(ui.draw_list.count)}
 		}
 		app.profiler.sample.vector += timer_elapsed_ms(section)
@@ -3187,9 +3141,33 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 	{
 		st_txt: string
 		if app.kb_insert.active {
-			st_txt = fmt.tprintf("Insert %s: h/Left j/Down k/Up l/Right | Enter: Tab | Esc: Cancel###st_msg", view_kind_title(app.kb_insert.view_kind))
+			st_txt = "Split with W A S D   Space adds tab   Esc cancels###st_msg"
+		} else if app.instr.edit.mode != .None {
+			e := &app.instr.edit
+			axis := e.axis == 1 ? "X" : e.axis == 2 ? "Y" : e.axis == 3 ? "Z" : "Free"
+			if e.axis == 4 || e.axis == 5 {
+				axis = fmt.tprintf("%snormal · %s",e.axis == 5 ? "Reverse " : "",e.individual ? "individual" : "rigid")
+			} else if e.axis == 6 { axis = fmt.tprintf("Joint %d",e.joint+1) }
+			if e.awaiting_joint {
+				st_txt = "Finding joint directions · Esc cancel###st_msg"
+			} else if !e.canvas && e.mode == .Move {
+				st_txt = fmt.tprintf("%s · %s · %.2f mm   %s   F cycle   Shift+F individual   Space apply   Shift+E peel   Esc cancel###st_msg",e.quick ? "Quick Peel" : "Move",axis,e.preview_mm,e.valid ? ui_text_input_str(&e.input) : "Invalid value or direction")
+			} else {
+				st_txt = fmt.tprintf("%v   %s   %s   %s   Shift snap   Space apply   Esc cancel###st_msg",e.mode,axis,ui_text_input_str(&e.input),e.valid ? (e.canvas ? "X / V axes" : "X / V / Z axes") : "Invalid value")
+			}
+		} else if app.instr.prefix == 'G' {
+			st_txt = "C Same component   T Same thickness   S Same sheet   V Invert   A All visible###st_msg"
+		} else if app.instr.prefix == 'V' {
+			toggle := app.instr.finalized || len(app.instr.views) == 0 ? "" : app.instr.remaining ? "   T Review step" : "   T Remaining"
+			st_txt = fmt.tprintf("E Isolate   A Restore inspection   D Hide   S Show   G Ghost   R Reset%s###st_msg",toggle)
+		} else if app.instr.prefix == 'C' {
+			st_txt = instr_draft(&app.instr) ? "F Fit remaining   R Reset roll   1 Front   2 Right   3 Top   4 Iso   5 Reverse###st_msg" : "A Orientation   S Framing   D Camera   F Fit   R Reset roll   1 Front   2 Right   3 Top   4 Iso   5 Reverse###st_msg"
+		} else if app.draw_pending {
+			st_txt = "W Line   G Rectangle   E Pen   C Circle   A Arc   V Nodes   T Trim   X Extend   S Offset   R Mirror   F Profile   B Text   Shift+C Contours###st_msg"
+		} else if app.auto_select_pending {
+			st_txt = "C Components   S Sheets   T Text   V Nodes   A Everything###st_msg"
 		} else if app.visual_mode {
-			st_txt = "Visual mode: e=Isolate Selection | a=Show All | f=Isolate Unlaid | d=Isolate Laid | Esc=Cancel###st_msg"
+			st_txt = "E Isolate selection   A Show all   F Unlaid   D Laid   S Scores and engravings###st_msg"
 		} else if app.w_select.active {
 			if app.w_select.radius_mode {
 				st_txt = fmt.tprintf("Radius Select (%.1f mm): Wheel adjusts radius | Release W to finish###st_msg", app.w_select.radius_mm)
@@ -3202,22 +3180,21 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 			if app.vec_axis_lock == .Y { axis_tag = " [Y]" }
 			switch app.vec_transform_mode {
 			case .Rotate:
-				snap_lbl := input.shift ? "free" : "15 deg step, Shift=Free"
-				if app.vec_transform_standalone_rot {
-					st_txt = fmt.tprintf("Rotate (%+.1f deg, %s): MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", app.vec_rot_snapped_deg, snap_lbl)
-				} else {
-					st_txt = fmt.tprintf("Rotate (%+.1f deg, %s): Release R=Move | MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", app.vec_rot_snapped_deg, snap_lbl)
-				}
+				snap_lbl := (input.shift != (app.draw.tool == .Nodes)) ? "free" : "15 deg step"
+				st_txt = fmt.tprintf("Rotate   %+.1f deg   %s###st_msg",app.vec_rot_snapped_deg,snap_lbl)
 			case .Spacing:
-				st_txt = fmt.tprintf("Spacing (%.2fx%s): E=Equal gaps | G=Group nearby copies | X/Y=Lock | LMB Confirm | RMB/Esc Cancel###st_msg", app.vec_spacing_scale, axis_tag)
 				if app.scaling_text {
-					st_txt = fmt.tprintf("Scale text %.2fx   Enter or click to apply   Esc to cancel###st_msg",app.vec_spacing_scale)
+					st_txt = fmt.tprintf("Scale text   %.2fx###st_msg",app.vec_spacing_scale)
+				} else {
+					if app.spacing_equal { axis_tag = app.spacing_axis == .X ? "   Equal gaps X" : "   Equal gaps Y" }
+					groups := app.spacing_group ? fmt.tprintf("   %d groups",app.spacing_groups) : ""
+					st_txt = fmt.tprintf("Spacing   %.2fx%s%s###st_msg",app.vec_spacing_scale,axis_tag,groups)
 				}
 			case .Move:
-				st_txt = fmt.tprintf("Move%s: X/Y=Lock | Hold R=Rotate | MMB Pan | Wheel Zoom | LMB Confirm | RMB/Esc Cancel###st_msg", axis_tag)
+				st_txt = fmt.tprintf("Move%s   X horizontal   V vertical   R rotate###st_msg",axis_tag)
 			}
 		} else if app.vec_align.active {
-			st_txt = fmt.tprintf("Align (%s): Flick Mouse | Hold E=Center | Release A or LMB Confirm | RMB/Esc Cancel###st_msg", align_mode_label(app.vec_align.mode))
+			st_txt = fmt.tprintf("Align   %s   E center###st_msg",align_mode_label(app.vec_align.mode))
 		} else if app.vec_pattern.active {
 			p := &app.vec_pattern
 			count := p.rectangular ? fmt.tprintf("%dx%d", p.count_1, p.count_2) : fmt.tprintf("%d", p.count_1)
@@ -3233,13 +3210,14 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 		}
 		ui_label(ui, st_txt, true, 1.2)
 		ui_spacer(ui)
-		if app.headless {
+		pending := app.draw_pending || app.visual_mode || app.auto_select_pending || app.instr.prefix != 0 || app.instr.edit.mode != .None
+		if !pending && app.headless {
 			ui_label(ui, fmt.tprintf("%.2f ms###st_fps", app.last_frame_ms), true, 1.2)
-		} else {
+		} else if !pending {
 			p := app.renderer.profile
 			if ui_button(ui, fmt.tprintf("%sCPU %.2f   GPU %.2f   Present %.2f ms###st_fps", app.profiler.recording ? "REC  " : "", app.last_frame_ms-p.present_ms, p.gpu_ms, p.present_ms)).clicked {
-				target, _, found := panel_find_view(&app.panels, .Profiler)
-				if !found { target, _, _ = panel_find_view(&app.panels, .Inspector) }
+				target, _, found := panel_find_view(app.panels, .Profiler)
+				if !found { target, _, _ = panel_find_view(app.panels, .Inspector) }
 				app_push_command(app, Cmd_Open_View{panel_id = target, view_kind = .Profiler})
 			}
 		}

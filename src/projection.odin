@@ -219,6 +219,58 @@ cubic_bezier_flatten :: proc(p0, c1, c2, p1: Vec2_f64, tol: f64, out: ^[dynamic]
 
 // --- Strict Plate Eligibility & Front/Back Analysis ---
 
+// Fusion may omit display meshes for hidden flat solids. Recognize a swept
+// side only when both spline rails agree through the entire sheet thickness.
+flat_spline_wall :: proc(m: ^BRP0_Model, f: BRP0_Face, axis: Vec3_f64, lo, hi: f64) -> bool {
+	if f.loop_count != 1 { return false }
+	l := m.loops[f.loop_start]
+	if l.is_outer == 0 || l.coedge_count != 4 { return false }
+	edges: [4]BRP0_Edge
+	for i in 0..<4 { edges[i] = m.edges[m.coedges[int(l.coedge_start)+i].edge_id] }
+	start := Curve_Type(edges[0].curve_type) == .Line ? 1 : 0
+	a, b := edges[start], edges[start+2]
+	if Curve_Type(a.curve_type) != .Nurbs || b.curve_type != a.curve_type { return false }
+	n, p := int(a.nurbs_ctrl_count), int(a.nurbs_degree)
+	if p < 1 || p >= n || p > 16 || b.nurbs_degree != a.nurbs_degree ||
+	   b.nurbs_ctrl_count != a.nurbs_ctrl_count || int(a.nurbs_knot_count) != n+p+1 ||
+	   b.nurbs_knot_count != a.nurbs_knot_count { return false }
+	x := m.nurbs_ctrls[a.nurbs_ctrl_start:][:n]
+	y := m.nurbs_ctrls[b.nurbs_ctrl_start:][:n]
+	u := m.nurbs_knots[a.nurbs_knot_start:][:n+p+1]
+	v := m.nurbs_knots[b.nurbs_knot_start:][:n+p+1]
+	if u[n] <= u[p] || v[n] <= v[p] { return false }
+	first, last := lo, hi
+	if dot64(x[0].pos,axis) > dot64(y[0].pos,axis) { first, last = hi, lo }
+	offset := axis*(last-first)
+	reverse := length64(x[0].pos+offset-y[0].pos) > COPLANAR_TOL_MM
+	for c,i in x {
+		d := y[reverse ? n-1-i : i]
+		if math.abs(dot64(c.pos,axis)-first) > COPLANAR_TOL_MM ||
+		   length64(c.pos+offset-d.pos) > COPLANAR_TOL_MM ||
+		   c.weight <= 0 || d.weight <= 0 || math.abs(c.weight-d.weight) > 1e-8 { return false }
+	}
+	for k,i in u {
+		if i > 0 && (k < u[i-1] || v[i] < v[i-1]) { return false }
+		if i < p && (k != u[p] || v[i] != v[p]) { return false }
+		if i > n && (k != u[n] || v[i] != v[n]) { return false }
+		s := (k-u[p])/(u[n]-u[p])
+		t := reverse ? (v[n]-v[n+p-i])/(v[n]-v[p]) : (v[i]-v[p])/(v[n]-v[p])
+		if math.abs(s-t) > 1e-8 { return false }
+	}
+	ends: [2]bool
+	for i in 0..<2 {
+		e := edges[1-start+2*i]
+		if Curve_Type(e.curve_type) != .Line { return false }
+		from, to := e.p0, e.p1
+		if dot64(to-from,offset) < 0 { from, to = to, from }
+		j := length64(from-x[0].pos) <= COPLANAR_TOL_MM ? 0 : 1
+		if length64(from-x[j*(n-1)].pos) > COPLANAR_TOL_MM ||
+		   length64(to-from-offset) > COPLANAR_TOL_MM { return false }
+		ends[j] = true
+	}
+	return ends[0] && ends[1]
+}
+
 brep_analyze_component :: proc(model: ^BRP0_Model, comp_idx: int) -> Component_Analysis {
 	if comp_idx < 0 || comp_idx >= len(model.components) {
 		return {}
@@ -374,6 +426,11 @@ brep_analyze_component :: proc(model: ^BRP0_Model, comp_idx: int) -> Component_A
 				}
 			case .Nurbs, .Other:
 				if f.mesh_index_count < 3 {
+					if f.mesh_index_count == 0 && comp.flags & BRP0_COMP_FLAG_SHEET_METAL != 0 &&
+					   body.flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 && flat_spline_wall(model,f,axis,d_min,d_max) {
+						total_side_area += f.area
+						continue
+					}
 					axis_ok = false
 					break
 				}

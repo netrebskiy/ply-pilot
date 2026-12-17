@@ -48,10 +48,10 @@ Cmd_Effect :: struct {
 	remove: bool,
 	field: int, // 1 name, 2 radius, 3 width, 4 length. Zero edits all parameters.
 	delta: f64,
+	expressions: [3]string, // Radius, width and length, relative to each component.
 }
 
 Effect_Editor :: struct {
-	add_menu: bool,
 	id: u32,
 	picking, remove: bool,
 	hover: Effect_Key,
@@ -547,13 +547,11 @@ effect_script :: proc(app: ^App_State,t: []string) -> bool {
 	case "effect_radius","effect_bump_params":
 		if e.bump != (t[0]=="effect_bump_params") || len(t) != (e.bump ? 5 : 3) { return false }
 		if e.bump {
-			c.value.width,ok = strconv.parse_f64(t[2])
-			if !ok { return false }
-			c.value.length,ok = strconv.parse_f64(t[3])
-			if !ok { return false }
-		} else { c.field = 2 }
-		c.value.radius,ok = strconv.parse_f64(t[len(t)-1])
-		if !ok { return false }
+			c.expressions = {t[4],t[2],t[3]}
+		} else {
+			c.field,c.expressions[0] = 2,t[2]
+		}
+		for expr in c.expressions[:e.bump ? 3 : 1] { if expr == "" { return false } }
 	case "effect_name":
 		c.field = 1
 		if len(t) < 3 { return false }
@@ -650,9 +648,18 @@ effect_apply_edit :: proc(d: ^Effects,g: Effect_Group,cmd: Cmd_Effect) -> bool {
 		if cmd.field == 0 || cmd.field == 1 {
 			if v.n > 0 { effect_set_name(e,effect_name(&v)) }
 		}
-		if cmd.field == 0 || cmd.field == 2 { e.radius = cmd.delta != 0 ? e.radius+cmd.delta : v.radius }
-		if cmd.field == 0 || cmd.field == 3 { e.width = cmd.delta != 0 ? e.width+cmd.delta : v.width }
-		if cmd.field == 0 || cmd.field == 4 { e.length = cmd.delta != 0 ? e.length+cmd.delta : v.length }
+		for dst,k in ([3]^f64{&e.radius,&e.width,&e.length}) {
+			if cmd.field != 0 && cmd.field != k+2 { continue }
+			if expr := cmd.expressions[k]; expr != "" {
+				n,ok := parse_length_mm(expr,dst^)
+				if !ok || math.is_nan(n) || math.is_inf(n) { return false }
+				dst^ = n
+			} else if cmd.delta != 0 {
+				dst^ += cmd.delta
+			} else {
+				dst^ = ([3]f64{v.radius,v.width,v.length})[k]
+			}
+		}
 		if !effect_valid(e) { return false }
 	}
 	return true
@@ -764,38 +771,32 @@ effect_execute :: proc(app: ^App_State,cmd: Cmd_Effect) -> bool {
 	return true
 }
 
-effect_input_value :: proc(app: ^App_State,e: ^Effect) -> bool {
-	if app.fx.scrub != 0 {
-		switch app.fx.scrub {
-		case 2: e.radius += app.fx.delta
-		case 3: e.width += app.fx.delta
-		case 4: e.length += app.fx.delta
-		}
-		return effect_valid(e)
+effect_input_command :: proc(app: ^App_State,e: ^Effect) -> (Cmd_Effect,bool) {
+	fx := &app.fx
+	cmd := Cmd_Effect{action=.Edit,id=e.id,value=e^,field=max(fx.field,fx.scrub)}
+	if fx.scrub != 0 {
+		cmd.delta = fx.delta
+		return cmd,fx.delta != 0
 	}
-	s := ui_text_input_str(&app.fx.input)
-	if app.fx.field == 1 {
-		if len(s) == 0 || len(s) > len(e.name) { return false }
-		effect_set_name(e,s)
-		return true
+	s := ui_text_input_str(&fx.input)
+	if len(s) == 0 || fx.field == 0 { return {},false }
+	if fx.field == 1 {
+		if len(s) > len(e.name) { return {},false }
+		effect_set_name(&cmd.value,s)
+	} else {
+		cmd.expressions[fx.field-2] = s
 	}
-	v,ok := strconv.parse_f64(s)
-	if !ok { return false }
-	switch app.fx.field {
-	case 2: e.radius = v
-	case 3: e.width = v
-	case 4: e.length = v
-	}
-	return effect_valid(e)
+	return cmd,true
 }
 
 effect_commit_input :: proc(app: ^App_State) {
 	d := effect_read(&app.vector_space,app.vector_space.effect_id)
-	e := effect_find(&d,app.fx.id)
-	if e != nil && effect_input_value(app,e) {
-		app_push_command(app,Cmd_Effect{action=.Edit,id=e.id,value=e^,field=max(app.fx.field,app.fx.scrub),delta=app.fx.scrub != 0 ? app.fx.delta : 0})
-	} else { app_set_status(app,"Invalid effect value. Rounding must fit the available edges.") }
-	app.fx.field = 0
+	if e := effect_find(&d,app.fx.id); e != nil {
+		if cmd,ok := effect_input_command(app,e); ok {
+			app_push_command(app,cmd)
+		} else { app_set_status(app,"Invalid effect value") }
+	}
+	app.fx.field,app.fx.scrub = 0,0
 }
 
 // The preview borrows immutable source arrays and appends a temporary suffix.
@@ -807,9 +808,8 @@ effect_preview :: proc(app: ^App_State,vr: Rect,dl: ^Vector_2D_Draw_List) -> boo
 	e := effect_find(&d,app.fx.id)
 	if e == nil { return false }
 	g := effect_group(app,&d,e.id)
-	value := e^
-	if len(g.members) == 0 || !effect_input_value(app,&value) { return false }
-	if !effect_apply_edit(&d,g,{value=value,field=max(app.fx.field,app.fx.scrub),delta=app.fx.scrub != 0 ? app.fx.delta : 0}) { return false }
+	cmd,valid := effect_input_command(app,e)
+	if !valid || len(g.members) == 0 || !effect_apply_edit(&d,g,cmd) { return false }
 	items,rev := vs.items,vs.revision
 	vs.items = make([dynamic]Flat_Item,len(items),context.temp_allocator)
 	copy(vs.items[:],items[:])
@@ -906,7 +906,7 @@ effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 	if !app_has_selected_flat_part(app) && app_selected_part_count(app)==0 { fx^ = {}; return false }
 	d := effect_read(vs,vs.effect_id)
 	groups,parts := effect_groups(app,&d)
-	if len(parts)==0 { fx^ = {}; return false }
+	if len(groups)==0 { fx^ = {}; return false }
 	inside := rect_contains(sc.rect,ui.input.mouse_pos)
 	muted,fg := ui_theme_color(ui,.Text_Muted),ui_theme_color(ui,.Text)
 	row :: proc(ui: ^UI_State,panel,id: u32,tag: string) -> ^UI_Box {
@@ -937,7 +937,7 @@ effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 		open := fx.id == id
 		header := row(ui,panel,id,"set")
 		header.flags += {.Draw_Background}
-		header.bg_color = pack_rgba8(31,31,36,255)
+		header.bg_color = ui_theme_color(ui,.Toolbar)
 		header.pref_size[1] = ui_em(ui,1.6,1)
 		header.gap = 2
 		header.padding = {3,math.round(ui.font_size*0.2)}
@@ -961,9 +961,6 @@ effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 		badge := ui_make_box(ui,fmt.tprintf("%s###fx_count_%d_%d",count,panel,id),{.Draw_Text})
 		badge.pref_size = {ui_text_dim(0,1),ui_pct(1,1)}
 		badge.text_color = len(g.members)<len(parts) ? ui_theme_color(ui,.Diff_Modified) : muted
-		if ui_mini_icon_button(ui,fmt.tprintf("###fx_delete_%d_%d",panel,id),.Trash,muted,true).clicked && inside {
-			app_push_command(app,Cmd_Effect{action=.Delete,id=id})
-		}
 		ui_pop_parent(ui)
 		if !open { continue }
 		body := ui_make_box(ui,fmt.tprintf("###fx_body_%d_%d",panel,id),{})
@@ -1017,7 +1014,9 @@ effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 			} else if sig.clicked && inside {
 				app.inspector_edit.field = .None
 				fx.field,fx.rect,fx.picking = field,box.rect,false
-				ui_text_input_set(&fx.input,g.mixed[field] ? "" : value)
+					seed := g.mixed[field] ? "" : value
+					if field > 1 && len(g.members) > 1 { seed = "$" }
+					ui_text_input_set(&fx.input,seed)
 				fx.input.mark,fx.input.cursor = 0,fx.input.len
 			}
 			ui_pop_parent(ui)
@@ -1035,20 +1034,8 @@ effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 				append(&corners,c)
 			}
 			scroll = inspector_slot_list(app,panel,sc,e,corners[:])
-			if e.automatic && len(corners)>0 && ui_button(ui,fmt.tprintf("Clear exclusions###fx_reset_%d_%d",panel,id)).clicked && inside {
-				app_push_command(app,Cmd_Effect{action=.Reset,id=id})
-			}
 		}
 		ui_pop_parent(ui)
-	}
-	add := ui_icon_button(ui,fmt.tprintf("Add Effect###add_effect_%d",panel),.Plus,fx.add_menu,false,true)
-	if add.clicked && inside {
-		fx.add_menu = !fx.add_menu
-		fx.picking = false
-	}
-	if fx.add_menu {
-		if ui_button(ui,fmt.tprintf("Slot rounding###round_%d",panel)).clicked && inside { app_push_command(app,Cmd_Effect{action=.Round}) }
-		if ui_button(ui,fmt.tprintf("Tab bumps###bumps_%d",panel)).clicked && inside { app_push_command(app,Cmd_Effect{action=.Bumps}) }
 	}
 	return scroll
 }
