@@ -1480,7 +1480,7 @@ bool register_button(
     if (!defs) return false;
     Ptr<CommandDefinition> def = defs->itemById(cmd_id);
     if (!def) {
-        def = defs->addButtonDefinition(cmd_id, cmd_name, cmd_desc);
+        def = defs->addButtonDefinition(cmd_id, cmd_name, cmd_desc, "resources");
     }
     if (!def) return false;
 

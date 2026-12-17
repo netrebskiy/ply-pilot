@@ -118,6 +118,7 @@ vector_view 0 0 -5
 render_png vector_space_4pane.png 1440 820
 vector_view 100 -50 18
 eagle arrange
+select_flat 3
 render_png eagle_arrange.png 1440 820
 eagle cancel
 eagle arrange

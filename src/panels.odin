@@ -205,6 +205,7 @@ app_vec_outliner_toggle_collapsed :: proc(app: ^App_State, item_id: u32) {
 // Frame-local display links. Spatial ownership must never change a part's transform parent.
 Vector_Tree_Row :: struct {
 	parent, first, next: int,
+	leaf_count, after_leaves: int,
 	rank: int,
 	host: u32,
 	visible, mixed: bool,
@@ -263,6 +264,17 @@ vector_tree_rows :: proc(vs: ^Vector_Space_State, query: string) -> []Vector_Tre
 		rows[i].next = link^
 		link^ = i
 	}
+	// Consecutive leaves have no collapsible descendants. Skip a whole run
+	// above or below the viewport without visiting every artwork item.
+	for i := root-1; i >= 0; i -= 1 {
+		if rows[i].first >= 0 { continue }
+		next := rows[i].next
+		rows[i].leaf_count,rows[i].after_leaves = 1,next
+		if next > i && rows[next].leaf_count > 0 {
+			rows[i].leaf_count += rows[next].leaf_count
+			rows[i].after_leaves = rows[next].after_leaves
+		}
+	}
 	return rows
 }
 
@@ -285,7 +297,19 @@ app_emit_vec_outliner_children :: proc(
 	if depth > 16 { return }
 	vs := &app.vector_space
 	ui := &app.ui
-	for idx := rows[parent].first; idx >= 0; idx = rows[idx].next {
+	for cursor := rows[parent].first; cursor >= 0; {
+		idx := cursor
+		cursor = rows[idx].next
+		if window != nil && rows[idx].leaf_count > 1 {
+			n := rows[idx].leaf_count
+			end := window.y + f32(n)*window.stride
+			if end < -3*window.stride || window.y > window.height+2*window.stride {
+				window.y = end
+				window.skipped += n
+				cursor = rows[idx].after_leaves
+				continue
+			}
+		}
 		it := &vs.items[idx]
 		has_children := rows[idx].first >= 0
 		collapsed := has_children && !searching && app_vec_outliner_is_collapsed(app, it.id)
@@ -920,6 +944,10 @@ app_build_view_contents :: proc(
 		ui_push_parent(ui, sc)
 
 		draw_inspector(app,panel_id)
+		if app.draw.tool == .Nodes {
+			ui_pop_parent(ui)
+			break
+		}
 
 		insp_field_row :: proc(app: ^App_State, panel_id: u32, item_id: u32, field: Inspector_Field, label: string, initial := "", alignment: f32 = 0) {
 			ui := &app.ui

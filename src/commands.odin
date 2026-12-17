@@ -4,6 +4,7 @@ import "core:math"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sys/windows"
 
 // Nodes are stored in preorder. Include child definitions for assembly rows.
 bom_members :: proc(model: ^BRP0_Model, row: u32) -> []bool {
@@ -62,7 +63,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	}
 	if app.async_load.branch_base != nil || app.pending_update != nil {
 		#partial switch _ in cmd {
-		case Cmd_Undo, Cmd_Redo, Cmd_Reject_Changes, Cmd_Restore_Version, Cmd_Reject_Update, Cmd_Load_Project,
+		case Cmd_Undo, Cmd_Redo, Cmd_Reject_Changes, Cmd_Restore_Version, Cmd_Reject_Update, Cmd_New_Project, Cmd_Load_Project,
 		     Cmd_Load_Sample, Cmd_Load_File, Cmd_Reload_Model, Cmd_Offset_Thickness, Cmd_Ingest_Buffer:
 			app_set_status(app, "Finish the pending branch update first")
 			return false
@@ -101,6 +102,8 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		case:
 			app.renderer.vectors_valid = false
 			app.vector_cache.inspector.valid = false
+			clear(&app.vector_cache.artwork.edit_paths)
+			if !app.vec_transform_active { app.vector_cache.artwork.ready = false }
 			app.vector_cache.links_valid = false
 		}
 	}
@@ -255,6 +258,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 
 	case Cmd_Clear_Selection:
 		app_clear_part_selection(app)
+		if app.draw.tool == .Nodes { _ = draw_execute(app,{action=.Select,index=-1}) }
 		vector_space_clear_selection(&app.vector_space)
 		app.inspector_edit.field = .None
 		app_set_status(app, "Selection cleared")
@@ -661,6 +665,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			for other in app.vector_space.items[:idx] { if other.kind == .Artwork { n += 1 } }
 			return draw_execute(app,{action=.Select,index=n,additive=c.additive})
 		}
+		if app.draw.tool == .Nodes {
+			app_set_status(app,"Press Tab to select arranged items")
+			return false
+		}
 		if !c.additive {
 			vector_space_clear_selection(&app.vector_space)
 			it.selected = true
@@ -915,10 +923,12 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app_set_status(app, "Duplicate failed (select item(s) or sheet limit reached)")
 			return false
 		}
+		draw_adopt_strokes(app)
 		app_set_status(app, "Duplicated %d item(s)", cnt)
 		return true
 
 	case Cmd_Delete_Selected_Flats:
+		if app.draw.tool == .Nodes { return draw_execute(app,{action=.Delete_Nodes}) }
 		cnt := vector_space_delete_selected(&app.vector_space)
 		if cnt == 0 { return false }
 		app.inspector_edit.field = .None
@@ -945,6 +955,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app_set_status(app, "Pattern failed (select item(s), check count <= %d, or sheet limit)", PATTERN_MAX_TOTAL_CELLS)
 			return false
 		}
+		draw_adopt_strokes(app)
 		app_set_status(app, "Patterned %d new item(s) (%dx%d)", created, c.count_1, max(c.count_2, 1))
 		return true
 
@@ -1499,10 +1510,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			vs.zoom, vs.pan_mm = e.zoom, e.pan
 			if !c.cancel { vs.pan_mm += vector_screen_to_mm(vs, vr, c.cursor) - point }
 		} else if c.cancel {
-			app.camera = e.camera
+			app.camera.target, app.camera.distance = e.camera.target, e.camera.distance
 		} else {
 			dr := app.ui.design_rect
-			right, up, _ := camera_basis(e.camera)
+			right, up, _ := camera_basis(app.camera)
 			scale := 2*(camera_ortho_half_height(app.camera)-camera_ortho_half_height(e.camera))/max(rect_height(dr), 1)
 			app.camera.distance = e.camera.distance
 			app.camera.target += (right*(c.cursor.x-(dr.x0+dr.x1)*0.5) - up*(c.cursor.y-(dr.y0+dr.y1)*0.5))*scale
@@ -1685,6 +1696,52 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			return false
 		}
 		app_set_status(app, "Redo (%d/%d)", app.undo_cursor + 1, len(app.undo_stack))
+		return true
+
+	case Cmd_New_Project:
+		if app_is_loading(app) {
+			app_set_status(app, "Background operation in progress")
+			return false
+		}
+		if !app.headless && app_project_is_dirty(app) {
+			if windows.MessageBoxW(windows.HWND(app.dialog_ctx),
+				windows.L("Discard unsaved changes and start a new project?"),
+				windows.L("New Project"), windows.MB_YESNO | windows.MB_DEFBUTTON2 | windows.MB_ICONWARNING) != windows.IDYES {
+				return false
+			}
+		}
+		app_publish_snapshot(app, nil, false)
+		app_close_auto_diff_solver(app)
+		app_clear_undo_history(app)
+		vector_space_destroy(&app.vector_space)
+		vector_space_init(&app.vector_space, app.allocator)
+		version_store_destroy(&app.versions)
+		version_store_init(&app.versions, app.allocator)
+		app_set_project_path(app, "")
+		app_set_last_file(app, "")
+		app.last_export_len = 0
+		app.camera = camera_default()
+		app.eagle = {}
+		app.selected_face = max(u32)
+		app.hovered_face = max(u32)
+		app.hovered_body = max(u32)
+		app.outliner_vec_collapsed_len = 0
+		app.draw = {layer = .Score, mode = 1}
+		app.inspector_edit = {}
+		app.font_menu_item = 0
+		app.vec_transform_active = false
+		app.vec_transform_rotating = false
+		app.vec_transform_standalone_rot = false
+		app.vec_transform_ephemeral = false
+		app.vec_transform_mode = .Move
+		app.vec_axis_lock = .None
+		app.vec_snap = {}
+		app.vec_align = {}
+		app.vec_rot_align = {}
+		app.vec_pattern = {}
+		app_push_undo_snapshot(app, true)
+		app.needs_redraw = true
+		app_set_status(app, "New project")
 		return true
 
 	case Cmd_Save_Project:
@@ -2192,12 +2249,15 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 			max = vector_screen_to_mm(&app.vector_space, vr, {sel_box.x1, sel_box.y1}),
 		}
 		if app.draw.tool == .Nodes {
-			return draw_execute(app,{action=.Box,p=box.min,drag=box.max,additive=c.additive,subtract=c.deselect})
+			return draw_execute(app,{action=.Box,p=box.min,drag=box.max,additive=c.additive,subtract=c.deselect,crossing=crossing})
 		}
 		rotated := make(map[[2]u64]BBox2_f64, context.temp_allocator)
 		hits := make([]bool,len(app.vector_space.items),context.temp_allocator)
-		for piece in path_display(&app.vector_space) {
-			if piece.origin == piece.target && draw_box_hit(piece.curve,box,crossing) { hits[piece.source] = true }
+		// Only editable originals participate in box selection.
+		for &it,i in app.vector_space.items {
+			if it.kind == .Artwork && it.curve.group == 0 {
+				hits[i] = draw_box_hit(draw_from_item(&it),box,crossing)
+			}
 		}
 		for &it,i in app.vector_space.items {
 			if it.kind == .Group { continue }

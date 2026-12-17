@@ -304,6 +304,7 @@ Vector_Cache_Key :: struct {
 	rect: Rect,
 	selection_color: u32,
 	preview: bool,
+	nodes: bool,
 	design_selection: u64,
 	bom_hover: u32,
 	pattern: Vec_Pattern_State,
@@ -321,6 +322,7 @@ Inspector_Summary :: struct {
 }
 
 Vector_Cache :: struct {
+	artwork: Draw_Retained,
 	inspector: Inspector_Summary,
 	links_revision: u64,
 	links_items: rawptr,
@@ -344,6 +346,8 @@ Vector_Cache :: struct {
 
 app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Draw_List) {
 	if dl == nil || rect_width(vr) < 8 || rect_height(vr) < 8 { return }
+	begin := timer_start()
+	defer { app.profiler.sample.geometry += timer_elapsed_ms(begin) }
 	vs := &app.vector_space
 	ui := &app.ui
 
@@ -372,13 +376,20 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 
 	// Cache the base layer. Cursor guides remain a separate, small dynamic stream.
 	cache := &app.vector_cache
-	dl.retained = vs.preview_label == nil && app.draw.tool == .Off && app.renderer.initialized && len(vs.items) >= 128 && !app.diff.active &&
+	nodes := app.draw.tool == .Nodes
+	dl.retained = vs.preview_label == nil && (app.draw.tool == .Off || nodes) && app.renderer.initialized && len(vs.items) >= 128 && !app.diff.active &&
 	              !app.vec_align.active && len(vs_search) == 0 &&
-	              (!app.vec_transform_active || app.gpu_preview)
+	              (!app.vec_transform_active || app.gpu_preview || nodes)
+	miss := &app.profiler.sample.cache_miss
+	miss^ = "disabled"
+	if app.vec_transform_active && !app.gpu_preview && !nodes { miss^ = "cpu_transform" }
+	if app.draw.tool != .Off && !nodes { miss^ = "draw_tool" }
+	if len(vs_search) > 0 { miss^ = "search" }
+	if app.diff.active { miss^ = "diff" }
 	if !dl.retained && app.gpu_preview { app_materialize_preview(app) }
 	if dl.retained {
 		dl.constants.hover = vs.hovered_item
-		key := Vector_Cache_Key{vs.revision, len(vs.items), vs.zoom, vr, col_selected, app.gpu_preview,
+		key := Vector_Cache_Key{vs.revision, len(vs.items), vs.zoom, vr, col_selected, app.gpu_preview, nodes,
 			hash_bytes_simd(transmute([]u8)app.selected_parts), app.bom_hover, app.vec_pattern}
 		if pat := &app.vec_pattern; pat.active && vector_pattern_dynamic(app) {
 			// Only cell counts and overlap color affect retained geometry.
@@ -404,11 +415,16 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		dl.reuse = app.renderer.vectors_valid && cache.key == base && ratio >= 0.5 && ratio <= VECTOR_ZOOM_HEADROOM && covered &&
 		           (!app.vec_pattern.active || ratio == 1)
 		if dl.reuse {
+			miss^ = "none"
 			dl.constants.pan = translation
 			dl.constants.zoom_delta = ratio-1
 			dl.count, dl.raw_start = cache.count, cache.count
 			dl.runs = cache.runs
 		} else {
+			miss^ = "camera"
+			if cache.key != base { miss^ = "key" }
+			if cache.key.revision != base.revision { miss^ = "revision" }
+			if !app.renderer.vectors_valid { miss^ = "invalidated" }
 			app.renderer.vectors_valid = false
 			cache.key, cache.pan = key, vs.pan_mm
 		}

@@ -53,6 +53,11 @@ if errorlevel 1 (
 
 del /q "%REPO_DIR%\build\PlyPilotExporter.obj" "%REPO_DIR%\build\PlyPilotExporter.lib" "%REPO_DIR%\build\PlyPilotExporter.exp" "%REPO_DIR%\build\test_brp0.obj" >nul 2>&1
 echo Built native add-in: %REPO_DIR%\build\PlyPilotExporter.dll
+if not exist "%SCRIPT_DIR%resources" mkdir "%SCRIPT_DIR%resources"
+for %%S in (16x16 32x32) do (
+    copy /y "%REPO_DIR%\assets\ply-pilot.svg" "%SCRIPT_DIR%resources\%%S-normal.svg" >nul
+    if errorlevel 1 exit /b 1
+)
 copy /y "%REPO_DIR%\build\PlyPilotExporter.dll" "%SCRIPT_DIR%PlyPilotExporter.dll" >nul
 if errorlevel 1 (
     tasklist /m PlyPilotExporter.dll /fo csv /nh | findstr /i /c:"Fusion360.exe" >nul

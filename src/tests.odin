@@ -235,7 +235,7 @@ test_arrange_offsets :: proc(t: ^testing.T) {
 	bow := [2]Draw_Curve{{a={0,0},b={10,10}},{a={0,10},b={10,0}}}
 	testing.expect(t,draw_offset_crosses(bow[:]))
 	branch := [3]Draw_Curve{{a={0,0},b={1,0}},{a={1,0},b={2,0}},{a={1,0},b={1,1}}}
-	draw_connected(branch[:],0,false,false)
+	path_select(branch[:],0,true)
 	for c in branch { testing.expect(t,c.selected) }
 	testing.expect_value(t,len(draw_parallel(branch[:],0,1)),0)
 	rim := [1]Draw_Curve{{kind=.Circle,a={10,0},b={10,0},v={2*math.PI,0}}}
@@ -409,6 +409,168 @@ test_path_operations_and_import :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_artwork_viewport :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	defer app_destroy(&app)
+	vs := &app.vector_space
+	project :: #config(VIEWPORT_PROJECT,"")
+	when project != "" {
+		testing.expect(t,app_execute_command(&app,Cmd_Load_Project{path=project}))
+	} else {
+		testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
+		testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
+		testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
+		idx := vector_space_find_by_body(vs,0)
+		if idx < 0 { testing.expect(t,false); return }
+		testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.items[idx].id}))
+		testing.expect(t,app_execute_command(&app,Cmd_Duplicate_Selected_Flats{}))
+		pos := Vec2_f64{-3170,-120}
+		for &it,i in vs.items {
+			if it.kind == .Part { it.pos_mm = i == idx ? pos : pos+{0,130} }
+		}
+		for i in len(vs.items) ..< 1536 {
+			a := pos+Vec2_f64{-10,f64(i%900)*0.1}
+			curve := Draw_Curve{kind=.Cubic,a=a,b=a+{160,0},u=a+{40,8},v=a+{120,-8},layer=.Score}
+			if i%64 == 0 { curve = {kind=.Circle,u=a+{40,0},a=a+{43,0},layer=.Engrave} }
+			append(&vs.items,draw_item(curve,vs.next_item_id+u32(i)))
+		}
+	}
+	vr := Rect{400,40,1600,1040}
+	ui_begin_frame(&app.ui,UI_Input{viewport_w=1920,viewport_h=1080})
+	dl := &app.ui.draw_list
+	fmt.printf("viewport fixture: %d items, %d artwork\n",len(vs.items),vector_space_count_kind(vs,.Artwork))
+	for zoom in ([2]bool{false,true}) {
+		vs.pan_mm,vs.zoom = {3576.6718,371.8475},1.326894
+		dl.count = 0
+		draw_retained_canvas(&app,vr)
+		start := timer_start()
+		for _ in 0 ..< 12 {
+			if zoom { vs.zoom *= 0.90 } else { vs.pan_mm += {25,-30} }
+			dl.count = 0
+			draw_retained_canvas(&app,vr)
+			free_all(context.temp_allocator)
+		}
+		fmt.printf("viewport zoom=%v %.3f ms/frame, %d quads\n",zoom,timer_elapsed_ms(start)/12,dl.count)
+	}
+	// A camera round trip must restore every pixel-space record, including
+	// material mask offsets, even if the original view was completely empty.
+	before := hash_bytes_simd(transmute([]u8)dl.quads[:dl.count])
+	cache := &app.vector_cache.artwork
+	when project == "" {
+		testing.expect(t,dl.count > 1536 && len(cache.replicas) > 0)
+		pan := vs.pan_mm
+		vs.pan_mm = {1e6,1e6}
+		dl.count = 0
+		draw_retained_canvas(&app,vr)
+		testing.expect_value(t,dl.count,0)
+		vs.pan_mm = pan
+	}
+	dl.count = 0
+	draw_retained_canvas(&app,vr)
+	testing.expect_value(t,hash_bytes_simd(transmute([]u8)dl.quads[:dl.count]),before)
+	cache.ready = false
+	dl.count = 0
+	draw_retained_canvas(&app,vr)
+	testing.expect_value(t,hash_bytes_simd(transmute([]u8)dl.quads[:dl.count]),before)
+	when project == "" {
+		// Simulate completed vector uploads. CPU timing excludes presentation.
+		initialized := app.renderer.initialized
+		app.renderer.initialized = true
+		defer { app.renderer.initialized,app.renderer.vectors_valid = initialized,false }
+		start := timer_start()
+		for i in 0 ..< 23 {
+			if i == 3 { start = timer_start() }
+			testing.expect(t,app_execute_command(&app,Cmd_Pan_Zoom_Vector{dpan_px={3,-2},wheel_delta=1}))
+			testing.expect(t,cache.ready && cache.partitioned)
+			stream := Vector_2D_Draw_List{verts=app_vector_vertices(&app)}
+			app_build_ui(&app,{viewport_w=1920,viewport_h=1080,dt=0.016},&stream)
+			app.renderer.vectors_valid = stream.retained
+			free_all(context.temp_allocator)
+		}
+		fmt.printf("viewport UI with commands %.3f ms/frame\n",timer_elapsed_ms(start)/20)
+	}
+}
+
+@(test)
+test_retained_artwork_drag :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	defer app_destroy(&app)
+	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
+	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
+	vs := &app.vector_space
+	index := vector_space_find_by_body(vs,0)
+	testing.expect(t,index >= 0)
+	if index < 0 { return }
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.items[index].id}))
+	testing.expect(t,app_execute_command(&app,Cmd_Duplicate_Selected_Flats{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Translate_Selected_Flats{delta_mm={0,110}}))
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.items[index].id}))
+	pos := vs.items[index].pos_mm
+	vs.pan_mm,vs.zoom = -pos,2
+	vr := Rect{0,0,900,750}
+	ui_begin_frame(&app.ui,UI_Input{viewport_w=1400,viewport_h=800})
+	dl := &app.ui.draw_list
+	// Only the moving part reaches this stroke. Its hole splits the replica.
+	append(&vs.items,draw_item({a=pos+{290,45},b=pos+{450,45},layer=.Score},vs.next_item_id+1))
+	base := len(vs.items)
+	for count in ([2]int{1000,200000}) {
+		reserve(&vs.items,base+count)
+		for i in len(vs.items)-base ..< count {
+			a := Vec2_f64{10000+f64(i%500)*3,10000+f64(i/500)*3}
+			if i&1 != 0 { a.x = -a.x }
+			if i&2 != 0 { a.y = -a.y }
+			append(&vs.items,draw_item({a=a,b=a+{1,1},layer=.Score},vs.next_item_id+u32(i)+2))
+		}
+		start := timer_start()
+		// Exercise the retained command stream without creating a D3D device.
+		initialized := app.renderer.initialized
+		app.renderer.initialized = true
+		app_begin_vector_transform(&app,{})
+		app.renderer.initialized = initialized
+		testing.expect(t,app.gpu_preview)
+		dl.count = 0
+		draw_canvas(&app,vr)
+		setup := timer_elapsed_ms(start)
+		rest := dl.count
+		testing.expect_value(t,len(app.vector_cache.artwork.extents),count+1)
+		start = timer_start()
+		for i in 0 ..< 50 {
+			app_update_vector_transform(&app,{},false,false,app.vec_transform_start_mm+{f64(i%20),0},true)
+			dl.count = 0
+			draw_canvas(&app,vr)
+			testing.expect_value(t,dl.count,rest)
+			free_all(context.temp_allocator)
+		}
+		fmt.printf("%d distant curves, begin + first canvas %.3f ms, drag canvas %.4f ms/frame\n",count,setup,timer_elapsed_ms(start)/50)
+		app_update_vector_transform(&app,{},false,false,app.vec_transform_start_mm+{300,0},true)
+		dl.count = 0
+		draw_canvas(&app,vr)
+		testing.expect_value(t,dl.count,rest+2)
+		testing.expect(t,vs.items[index].pos_mm == pos)
+		// Include Outliner, Inspector and the retained vector stream. Simulate
+		// successful upload after each build without measuring GPU presentation.
+		app.renderer.initialized = true
+		for i in 0 ..< 23 {
+			if i == 3 { start = timer_start() }
+			app_update_vector_transform(&app,{},false,false,app.vec_transform_start_mm+{f64(i),0},true)
+			stream := Vector_2D_Draw_List{verts=app_vector_vertices(&app)}
+			app_build_ui(&app,{viewport_w=1400,viewport_h=800,dt=0.016},&stream)
+			if i >= 3 { testing.expect(t,stream.reuse) }
+			app.renderer.vectors_valid = stream.retained
+			free_all(context.temp_allocator)
+		}
+		fmt.printf("%d distant curves, retained UI %.4f ms/frame\n",count,timer_elapsed_ms(start)/20)
+		app.renderer.initialized,app.renderer.vectors_valid = initialized,false
+		app_cancel_vector_transform(&app)
+	}
+}
+
+@(test)
 test_arrange_artwork_input :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track,context.allocator)
@@ -442,6 +604,63 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	frame(&app,p,{},VK_ESCAPE)
 	frame(&app,p,{},VK_ESCAPE)
 	testing.expect_value(t,app.draw.tool,Draw_Tool.Nodes)
+	frame(&app,p,{},'2')
+	frame(&app,p-Vec2{30,0},{mouse_left_dn=true})
+	frame(&app,p-Vec2{30,0},{mouse_left_up=true})
+	testing.expect_value(t,vector_space_selected_count(vs),1)
+	frame(&app,p-Vec2{30,0},{mouse_left_dbl=true})
+	testing.expect_value(t,vector_space_selected_count(vs),2)
+	// A translated L retains its pose across temporary rotation and flip.
+	orig := draw_collect(vs)
+	frame(&app,p,{},'G')
+	frame(&app,p+{20,0})
+	moved := app.draw.preview.drag
+	testing.expect(t,math.abs(moved.x*f64(vs.zoom)-20)<1e-4)
+	frame(&app,p+{20,0},{r_held=true},'R')
+	testing.expect(t,app.vec_transform_rotating)
+	frame(&app,p+{20,60},{r_held=true})
+	testing.expect(t,math.abs(app.draw.preview.angle-90)<1e-4)
+	rotated := path_preview(orig[0],app.draw.preview)
+	frame(&app,p+{20,60})
+	testing.expect_value(t,app.vec_transform_mode,Vec_Transform_Mode.Move)
+	testing.expect_value(t,path_preview(orig[0],app.draw.preview),rotated)
+	frame(&app,p+{20,60},{},'F')
+	testing.expect(t,math.abs(app.draw.preview.angle-270)<1e-4)
+	frame(&app,p,{},VK_ESCAPE)
+	testing.expect_value(t,draw_collect(vs)[0],orig[0])
+	frame(&app,p,{},'G')
+	frame(&app,p-{30,0},{a_held=true},'A')
+	testing.expect(t,app.vec_rot_align.active && app.vec_rot_align.has_edge)
+	frame(&app,p)
+	testing.expect(t,!app.vec_rot_align.active && app.vec_transform_mode == .Move)
+	frame(&app,p,{},'C')
+	frame(&app,p-{30,0},{mouse_left_dn=true})
+	testing.expect(t,app.vec_snap.stage == .Target)
+	frame(&app,p+{0,60},{mouse_left_dn=true})
+	testing.expect(t,!app.vec_transform_active && app.vec_snap.stage == .Off)
+	translated := draw_collect(vs)[0]
+	testing.expect(t,draw_len((translated.a+translated.b)*0.5-orig[1].b)<1e-6)
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
+	frame(&app,p,{mouse_left_dbl=true})
+	frame(&app,p,{},'R')
+	frame(&app,p,{},'F')
+	testing.expect(t,math.abs(app.draw.preview.angle-180)<1e-5)
+	frame(&app,p,{},'C')
+	frame(&app,p,{mouse_left_dn=true})
+	testing.expect(t,app.vec_snap.stage == .Pivot)
+	frame(&app,p,{},'A')
+	frame(&app,p-{60,0},{mouse_left_dn=true})
+	testing.expect(t,app.vec_snap.stage == .Target)
+	frame(&app,p+{0,60})
+	testing.expect(t,math.abs(app.draw.preview.angle+90)<1e-5)
+	frame(&app,p,{},VK_ESCAPE)
+	testing.expect_value(t,draw_collect(vs)[0].a,orig[0].a)
+	frame(&app,p,{},'1')
+	testing.expect_value(t,vector_space_selected_count(vs),0)
+	frame(&app,p,{},'4')
+	for c in draw_collect(vs) { testing.expect_value(t,c.nodes,u8(0)) }
+	frame(&app,p,{},'V')
+	testing.expect_value(t,app.draw.mode,1)
 	frame(&app,p,{},VK_TAB)
 	testing.expect_value(t,app.draw.tool,Draw_Tool.Off)
 	before := draw_collect(vs)
@@ -482,15 +701,15 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 		frame(&app,p,{},VK_ESCAPE)
 		testing.expect_value(t,draw_collect(vs)[0].a,edit[0].a)
 	}
-	// Edit rotation is continuous until Shift is pressed.
+	// Edit and Arrange both snap to 15 degrees unless Shift is held.
 	_,node_box,_ := draw_node_bounds(vs)
 	center := (node_box.min+node_box.max)*0.5
 	start := vector_mm_to_screen(vs,vr,center+Vec2_f64{60,0})
 	app_begin_vector_transform(&app,start,false,.Rotate)
 	target := center+rotate_vec2_cw_deg({60,0},23)
-	app_update_vector_transform(&app,p,false,false,target,true)
-	testing.expect(t,math.abs(app.draw.preview.angle-23)<1e-3)
 	app_update_vector_transform(&app,p,true,false,target,true)
+	testing.expect(t,math.abs(app.draw.preview.angle-23)<1e-3)
+	app_update_vector_transform(&app,p,false,false,target,true)
 	testing.expect_value(t,app.draw.preview.angle,f64(30))
 	app_cancel_vector_transform(&app)
 	frame(&app,p,{a_held=true},'A')
@@ -632,6 +851,99 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t,free,1)
 	testing.expect_value(t,masked,1)
+	// Replaying at a different UI offset must rebase both the parity edges
+	// and their part masks. Verify a cold build followed by a cache hit.
+	app.draw.tool = .Off
+	for start in ([2]int{7,29}) {
+		dl := &app.ui.draw_list
+		dl.count = start
+		draw_retained_canvas(&app,vr)
+		free,masked = 0,0
+		for q in dl.quads[start:dl.count] {
+			if q.flags_border != 128 || q.color != pack_rgba8(176,101,246,98) { continue }
+			testing.expect(t,int(q.uv_rect.x) >= start && int(q.uv_rect.y) <= dl.count)
+			testing.expect_value(t,dl.quads[int(q.uv_rect.x)].flags_border,256)
+			if q.uv_rect.w > 0 {
+				testing.expect(t,int(q.uv_rect.z) >= start && int(q.uv_rect.w) <= dl.count)
+				testing.expect_value(t,dl.quads[int(q.uv_rect.z)].flags_border,256)
+				testing.expect_value(t,int(q.uv_rect.y-q.uv_rect.x),3)
+				masked += 1
+			} else {
+				testing.expect_value(t,int(q.uv_rect.y-q.uv_rect.x),6)
+				free += 1
+			}
+		}
+		testing.expect_value(t,free,1)
+		testing.expect_value(t,masked,1)
+	}
+}
+
+@(test)
+test_edit_selection :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	art := [4]Draw_Curve{
+		{a={0,0},b={100,0}},
+		{a={100,0},b={100,100}},
+		{a={100,0},b={200,0},island=1},
+		{a={0,0},b={100,0},group=1},
+	}
+	i,j := draw_edit_hit(art[:],{50,0},1,1)
+	testing.expect(t,i == 0 && j == -1)
+	draw_edit_select(art[:],1,{action=.Point},i,j)
+	testing.expect(t,art[0].selected && art[1].nodes == 1 && !art[1].selected)
+	testing.expect(t,art[2].nodes == 0 && art[3].nodes == 0)
+	draw_edit_select(art[:],1,{action=.Connected},0)
+	path := art
+	draw_edit_select(art[:],1,{action=.Box,p={-1,-1},drag={101,101}})
+	// The window contains an unrelated island's endpoint at the same pixel.
+	testing.expect_value(t,art[2].targets,u8(1))
+	draw_edit_select(art[:],5,{action=.Box,p={-1,-1},drag={101,101}})
+	testing.expect_value(t,art,path)
+	window := Cmd_Draw{action=.Box,p={40,-5},drag={60,5}}
+	draw_edit_select(art[:],4,window)
+	testing.expect(t,!art[0].selected && !art[1].selected)
+	window.crossing = true
+	draw_edit_select(art[:],5,window)
+	testing.expect_value(t,art,path)
+	window.subtract = true
+	draw_edit_select(art[:],4,window)
+	testing.expect(t,!art[0].selected && art[1].selected && art[0].nodes == 2)
+	window.additive = true
+	draw_edit_select(art[:],4,window)
+	testing.expect_value(t,art,path)
+	draw_edit_select(art[:],4,window)
+	window.subtract = false
+	draw_edit_select(art[:],4,window)
+	testing.expect_value(t,art,path)
+	draw_edit_select(art[:],1,{action=.Point},0,1)
+	testing.expect(t,art[0].nodes == 2 && art[1].nodes == 1 && art[2].nodes == 0)
+	draw_edit_select(art[:],1,{action=.Point})
+	for c in art { testing.expect(t,c.nodes == 0 && c.targets == 0 && !c.selected) }
+
+	// Exercise a dense grid of separate paths without timing the test runner or disk.
+	grid := make([]Draw_Curve,3200,context.temp_allocator)
+	for &c,k in grid {
+		c.a = {f64(k%80)*20,f64(k/80)*20}
+		c.b = c.a+{16,0}
+	}
+	start := timer_start()
+	for k in 0 ..< 20 {
+		hit,_ := draw_edit_hit(grid,grid[k].a+{8,0},2,1)
+		testing.expect_value(t,hit,k)
+	}
+	hover := timer_elapsed_ms(start)/20
+	start = timer_start()
+	draw_edit_select(grid,1,{action=.Box,p={-1,-1},drag={799,399}})
+	elapsed := timer_elapsed_ms(start)
+	count := 0
+	for c in grid { if c.selected { count += 1 } }
+	testing.expect_value(t,count,800)
+	ids := path_ids(grid)
+	start = timer_start()
+	for k in 0 ..< 10 {
+		draw_edit_select(grid,1,{action=.Box,p={-1,-1},drag={799+f64(k),399}},roots=ids)
+	}
+	fmt.printf("Edit 3200 strokes, hover %.3f ms, first window %.3f ms, cached %.3f ms\n",hover,elapsed,timer_elapsed_ms(start)/10)
 }
 
 @(test)
@@ -657,6 +969,12 @@ test_delete_edit_points :: proc(t: ^testing.T) {
 	}
 	path_insert(vs,curves[:],false)
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Mode,mode=3}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p={3,4}}))
+	testing.expect_value(t,draw_collect(vs)[1].nodes,u8(4))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Line}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes}))
+	testing.expect_value(t,draw_collect(vs)[1].nodes,u8(4))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Box,p={9,-1},drag={21,6}}))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Delete_Nodes}))
 	result := draw_collect(vs)
@@ -4095,6 +4413,14 @@ test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) 
 	testing.expect(t, math.abs((c1_xlock.x - c0_xlock.x) - 2.0 * (c1_before.x - c0_before.x)) < 1.0, "X-locked spacing expands X")
 	testing.expect(t, math.abs((c1_xlock.y - c0_xlock.y) - (c1_before.y - c0_before.y)) < 1e-5, "X-locked spacing preserves Y")
 	app_confirm_vector_transform(&app)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Frame_Selection{arrange = true, eagle = true}) && app.eagle.active)
+	overview_zoom, overview_pan := app.vector_space.zoom, app.vector_space.pan_mm
+	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = rect_center(app.ui.vector_rect), z_held = true, mouse_middle_dn = true, mouse_middle = true, mouse_delta = {8, 4}, mouse_wheel = 1, key_count = 1, keys = {0 = UI_Key_Event{vk = 'V'}}})
+	testing.expect(t, app.visual_mode && app.eagle.active, "Eagle Eye allows visual mode")
+	testing.expect(t, !app.vec_panning && app.vector_space.zoom == overview_zoom && app.vector_space.pan_mm == overview_pan)
+	app.visual_mode = false
+	_ = app_execute_command(&app, Cmd_End_Eagle{cancel = true})
 
 	// 6. Undo preserves 3D camera & 2D vector pan/zoom, and 10x zoom limits work
 	testing.expect(t, app_execute_command(&app, Cmd_Orbit_Camera{dyaw = 0.45, dpitch = -0.25}), "orbit camera")

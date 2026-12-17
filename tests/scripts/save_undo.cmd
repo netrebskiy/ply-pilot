@@ -17,3 +17,7 @@ undo
 load_project save_undo.plyp
 export_sheet_svg save_undo.svg
 render_png save_undo.png 1280 720
+new_project
+add_sheet 100 200
+undo
+new_project

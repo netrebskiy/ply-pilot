@@ -52,7 +52,7 @@ Cmd_Draw :: struct {
 	tool: Draw_Tool,
 	mode: int,
 	p, drag: Vec2_f64,
-	free, additive, subtract: bool,
+	free, additive, subtract, crossing: bool,
 	angle, scale: f64,
 	whole: bool,
 	axis: Vec_Axis_Lock,
@@ -200,6 +200,7 @@ KB_Insert_State :: struct {
 Cmd_Undo :: struct {}
 Cmd_Redo :: struct {}
 Cmd_Save_Project :: struct { path: string, force_dialog: bool }
+Cmd_New_Project :: struct {}
 Cmd_Load_Project :: struct { path: string }
 Cmd_Create_Version :: struct { label: string, trigger: Version_Trigger }
 Cmd_Restore_Version :: struct { version_id: u32 }
@@ -309,6 +310,7 @@ Command :: union {
 	Cmd_Undo,
 	Cmd_Redo,
 	Cmd_Save_Project,
+	Cmd_New_Project,
 	Cmd_Load_Project,
 	Cmd_Create_Version,
 	Cmd_Restore_Version,
@@ -630,6 +632,7 @@ App_State :: struct {
 	spacing_axis: Vec_Axis_Lock,
 	spacing_groups: int,
 	vec_rot_pivot_mm:        Vec2_f64,
+	vec_edit_base:           Cmd_Draw,
 	vec_rot_prev_angle:      f64,
 	vec_rot_accum_rad:       f64,
 	vec_rot_snapped_deg:     f64,
@@ -1352,7 +1355,7 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 	     Cmd_Toggle_Hide_Selected, Cmd_Isolate_Selection,
 	     Cmd_Show_All, Cmd_Isolate_Laid, Cmd_Isolate_Unlaid:
 		return true
-	case Cmd_Undo, Cmd_Redo, Cmd_Save_Project, Cmd_Load_Project, Cmd_Create_Version, Cmd_Delete_Version, Cmd_Reload_Model,
+	case Cmd_Undo, Cmd_Redo, Cmd_Save_Project, Cmd_New_Project, Cmd_Load_Project, Cmd_Create_Version, Cmd_Delete_Version, Cmd_Reload_Model,
 	     Cmd_Save_BRP0, Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Copy_SVG, Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection,
 	     Cmd_Select_All_Parts, Cmd_Select_Component, Cmd_Select_Flat, Cmd_Box_Select,
 	     Cmd_Set_Diff_Mode, Cmd_Select_Diff_Change, Cmd_Next_Diff_Change, Cmd_Prev_Diff_Change,
@@ -1508,6 +1511,7 @@ app_destroy :: proc(app: ^App_State) {
 	delete(app.vector_cache.runs)
 	delete(app.vector_cache.tree)
 	delete(app.vector_cache.pick)
+	draw_retained_destroy(&app.vector_cache.artwork)
 	render_destroy(&app.renderer)
 	snapshot_destroy(app.pending_update, app.allocator)
 	app_publish_snapshot(app, nil, false)
@@ -2505,17 +2509,15 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	app_consume_async_save(app)
 	app_consume_async_load(app)
 	app_consume_server_ingest(app)
-	was_eagle := app.eagle.active
 	app_process_keyboard(app, input)
 	if app.inspector_edit.field == .Label_Text && input.mouse_left_dn && !rect_contains(app.inspector_edit.text_rect,input.mouse_pos) {
 		app_inspector_commit_edit(app)
 	}
-	if was_eagle || app.eagle.active {
-		cancel := input.mouse_right_dn || input.focus_lost
-		if app.eagle.active && (cancel || !input.z_held) {
-			_ = app_execute_command(app, Cmd_End_Eagle{cursor = input.mouse_pos, cancel = cancel})
-		}
-		input = UI_Input{mouse_pos = input.mouse_pos, viewport_w = input.viewport_w, viewport_h = input.viewport_h, dt = input.dt}
+	if app.eagle.active && (input.focus_lost || !input.z_held) {
+		_ = app_execute_command(app, Cmd_End_Eagle{cursor = input.mouse_pos, cancel = input.focus_lost})
+	}
+	if app.eagle.active {
+		app.vec_panning, app.design_panning = false, false
 	}
 	// Drain keyboard & queued commands BEFORE building UI so Esc / S / Ctrl+F / A take effect on the exact same frame (0 delay!)
 	_ = app_drain_commands(app)
@@ -2527,8 +2529,8 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		app.vec_align.suppressed_until_up = false
 	}
 
-	if app.draw.tool != .Nodes && app.vec_transform_active && app.vec_snap.stage == .Off && !app.vec_transform_standalone_rot && app.vec_transform_mode != .Spacing {
-		app_set_vector_rotation(app, input.r_held, input.mouse_pos)
+	if app.vec_transform_active && app.vec_snap.stage == .Off && !app.vec_transform_standalone_rot && app.vec_transform_mode != .Spacing {
+		app_set_vector_rotation(app, input.r_held || (input.a_held && !input.ctrl && !input.alt), input.mouse_pos)
 	}
 
 	release := app.draw.dragging && input.mouse_left_up
@@ -2543,10 +2545,10 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	if !overlay_open && app.ui.has_vector_rect {
 		in_vec := rect_contains(app.ui.vector_rect, input.mouse_pos) && !app.ui.mouse_over_ui
 		w_select := app.draw.tool == .Off && input.w_held && !text_editing && !app.vec_transform_active && !app.vec_align.active && !app.vec_pattern.active
-		if !w_select && in_vec && input.mouse_wheel != 0 && (!app.vec_pattern.active || input.ctrl) {
+		if !app.eagle.active && !w_select && in_vec && input.mouse_wheel != 0 && (!app.vec_pattern.active || input.ctrl) {
 			_ = app_execute_command(app, Cmd_Pan_Zoom_Vector{wheel_delta = input.mouse_wheel, has_zoom_pos = true, zoom_pos = input.mouse_pos})
 		}
-		if in_vec && input.mouse_middle_dn { app.vec_panning = true }
+		if !app.eagle.active && in_vec && input.mouse_middle_dn { app.vec_panning = true }
 		if app.vec_panning {
 			app.vec_panning = input.mouse_middle
 			if app.vec_panning && input.mouse_delta != {} {
@@ -2558,7 +2560,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	vec_modal_consumed_click := false
 	snapping := app.vec_transform_active && app.vec_snap.stage != .Off
 	if snapping {
-		if input.mouse_right_dn { app_cancel_vector_transform(app) } else { app_update_snap(app,input) }
+		if input.mouse_right_dn || input.focus_lost { app_cancel_vector_transform(app) } else { app_update_snap(app,input) }
 		vec_modal_consumed_click = input.mouse_left_dn || input.mouse_right_dn
 	}
 	// --- Move and rotate transforms in Vector Space ---
@@ -2569,7 +2571,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		} else if input.mouse_left_dn || release {
 			if !app.vec_rot_align.active { app_update_vector_transform(app, input.mouse_pos, input.shift, false, free=input.ctrl) }
 			app_confirm_vector_transform(app)
-		} else if app.draw.tool != .Nodes && app.vec_transform_mode == .Rotate && input.a_held && !input.ctrl && !input.alt {
+		} else if app.vec_transform_mode == .Rotate && input.a_held && !input.ctrl && !input.alt {
 			if !app.vec_rot_align.active {
 				app_begin_rot_edge_align(app)
 			}
@@ -2578,7 +2580,8 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 			if app.vec_rot_align.active {
 				app_end_rot_edge_align(app)
 			}
-			app_update_vector_transform(app, input.mouse_pos, input.shift, app.vec_panning || input.mouse_wheel != 0, free=input.ctrl)
+			navigating := app.vec_panning || (!app.eagle.active && input.mouse_wheel != 0)
+			app_update_vector_transform(app, input.mouse_pos, input.shift, navigating, free=input.ctrl)
 		}
 	}
 
@@ -2649,6 +2652,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	ui_timer := timer_start()
 	app_build_ui(app, input, &vec2d_list)
 	app.renderer.profile.ui_ms = timer_elapsed_ms(ui_timer)
+	post_ui_timer := timer_start()
 
 	if (app.ui.font_dirty || app.ui.font.unicode_dirty) && render_upload_font_atlas(&app.renderer, &app.ui.font) {
 		app.ui.font.unicode_dirty = false
@@ -2731,7 +2735,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 						app_push_command(app, Cmd_Hierarchy_Select_Step{expand = input.mouse_wheel > 0})
 					}
 				}
-			} else {
+			} else if !app.eagle.active {
 				app_push_command(app, Cmd_Zoom_Camera{wheel_delta = input.mouse_wheel})
 			}
 		}
@@ -2757,7 +2761,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 				app.design_orbiting = false
 			}
 		}
-		if in_design && input.mouse_middle_dn && !input.shift { app.design_panning = true }
+		if !app.eagle.active && in_design && input.mouse_middle_dn && !input.shift { app.design_panning = true }
 		if app.design_panning {
 			if input.mouse_middle {
 				if input.mouse_delta.x != 0 || input.mouse_delta.y != 0 {
@@ -2847,9 +2851,11 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		} else if in_vec && input.mouse_left_dbl {
 			app.vec_lmb_down = false
 			p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
-			if it := selected_text(&app.vector_space); it != nil && it.id == app.vector_space.hovered_item {
+			if nodes {
+				app_push_command(app,Cmd_Draw{action=.Connected,index=-1,p=p,additive=input.shift,subtract=input.ctrl})
+			} else if it := selected_text(&app.vector_space); it != nil && it.id == app.vector_space.hovered_item {
 				app_inspector_begin_edit(app,.Label_Text,it.id,flat_item_name(&app.vector_space,it))
-			} else if idx,part := draw_pick(&app.vector_space,p); idx >= 0 {
+			} else if idx,part := draw_pick(&app.vector_space,p,&app.vector_cache.artwork); idx >= 0 {
 				app_push_command(app,Cmd_Draw{action=part >= 0 ? .Frame_Source : .Connected,index=idx,additive=input.shift})
 			}
 		} else if in_vec && input.mouse_left_dn {
@@ -2864,9 +2870,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 				start := vector_screen_to_mm(vs,vr,app.vec_lmb_pos)
 				drag := false
 				if nodes {
-					if idx,_ := draw_node_hit(vs,start,app.draw.mode); idx >= 0 {
-						drag = app_execute_command(app,Cmd_Draw{action=.Point,p=start,mode=1,additive=input.shift})
-					}
+					drag = app_execute_command(app,Cmd_Draw{action=.Point,p=start,mode=1,additive=input.shift})
 				}
 				if drag {
 					app.vec_lmb_down = false
@@ -2885,13 +2889,13 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 						in_vector = true,
 						start_pos = app.ui.box_select.start_pos,
 						end_pos   = input.mouse_pos,
-						additive  = input.shift && !input.ctrl,
+						additive  = input.shift && (nodes || !input.ctrl),
 						deselect  = input.ctrl,
 					})
 					app.ui.box_select.active = false
 				} else if nodes {
-					app_push_command(app,Cmd_Draw{action=.Point,p=vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos),additive=input.shift || input.ctrl})
-				} else if idx,part := draw_pick(&app.vector_space,vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)); idx >= 0 && part < 0 {
+					app_push_command(app,Cmd_Draw{action=.Point,p=vector_screen_to_mm(&app.vector_space,vr,app.vec_lmb_pos),additive=input.shift,subtract=input.ctrl})
+				} else if idx,part := draw_pick(&app.vector_space,vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos),&app.vector_cache.artwork); idx >= 0 && part < 0 {
 					app_push_command(app,Cmd_Draw{action=.Select,index=idx,additive=input.ctrl || input.shift})
 				} else if app.vector_space.hovered_item != FLAT_ITEM_NONE {
 					app_push_command(app, Cmd_Select_Flat{flat_id = app.vector_space.hovered_item, additive = input.ctrl || input.shift})
@@ -2904,7 +2908,10 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	}
 
 	// Drain commands emitted during UI widgets / mouse picking and request an immediate redraw if anything mutated
+	app.profiler.sample.post_ui = timer_elapsed_ms(post_ui_timer)
+	command_timer := timer_start()
 	late_commands := app_drain_commands(app) > 0
+	app.profiler.sample.commands = timer_elapsed_ms(command_timer)
 	if late_commands {
 		app.needs_redraw = true
 	}

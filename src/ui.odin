@@ -11,7 +11,7 @@ import "core:unicode/utf8"
 import stbtt "vendor:stb/truetype"
 
 UI_BOX_TABLE_SIZE :: 4096
-UI_MAX_QUADS :: 32768
+UI_INITIAL_QUADS :: 32768
 UI_FONT_ATLAS_W :: 512
 UI_FONT_ATLAS_H :: 1536
 UI_FONT_FIRST_CHAR :: 32
@@ -159,6 +159,13 @@ UI_Quad :: struct {
 UI_Draw_List :: struct {
 	quads: []UI_Quad,
 	count: int,
+	storage: ^[dynamic]UI_Quad,
+	offset, chrome_start: int,
+	strokes: []UI_Quad,
+	stroke_start: int,
+	stroke_generation: u64,
+	stroke_pan: Vec2,
+	stroke_scale: f32,
 }
 
 UI_Glyph :: struct {
@@ -437,6 +444,7 @@ UI_State :: struct {
 	theme:              UI_Theme,
 	font:               UI_Font,
 	draw_list:          UI_Draw_List,
+	draw_storage:       [dynamic]UI_Quad,
 
 	// Solved viewport rects for Design Space (3D) and Vector Space (2D)
 	design_rect:        Rect,
@@ -734,12 +742,14 @@ ui_init :: proc(ui: ^UI_State) -> bool {
 		return false
 	}
 	ui.theme = ui_default_theme()
+	ui.draw_storage = make([dynamic]UI_Quad,UI_INITIAL_QUADS,context.allocator)
 	ui.font_size = 15.0
 	ui_font_init(&ui.font, arena_allocator(&ui.persist_arena), ui.font_size)
 	return true
 }
 
 ui_destroy :: proc(ui: ^UI_State) {
+	delete(ui.draw_storage)
 	arena_destroy(&ui.frame_arena)
 	arena_destroy(&ui.persist_arena)
 	ui^ = UI_State{}
@@ -847,7 +857,7 @@ ui_begin_frame :: proc(ui: ^UI_State, input: UI_Input) {
 	ui.cursor_stack.depth = 0
 
 	ui.draw_list = UI_Draw_List{
-		quads = make([]UI_Quad, UI_MAX_QUADS, arena_allocator(&ui.frame_arena)),
+		quads = ui.draw_storage[:], storage = &ui.draw_storage,
 		count = 0,
 	}
 
@@ -1227,10 +1237,20 @@ ui_layout_positions :: proc(box: ^UI_Box, axis: UI_Axis) {
 
 // --- Single-Draw-Call Quad Emitter ---
 
+ui_reserve_quads :: proc(dl: ^UI_Draw_List,n: int) {
+	if dl.count+n <= len(dl.quads) { return }
+	assert(dl.storage != nil)
+	resize(dl.storage,max(dl.offset+dl.count+n,2*len(dl.storage^)))
+	dl.quads = dl.storage^[dl.offset:]
+}
+
+ui_append_quads :: proc(dl: ^UI_Draw_List,src: []UI_Quad) {
+	ui_reserve_quads(dl,len(src))
+	dl.count += copy(dl.quads[dl.count:],src)
+}
+
 ui_push_quad :: proc(dl: ^UI_Draw_List, q: UI_Quad) {
-	if dl.count >= len(dl.quads) {
-		return
-	}
+	if dl.count >= len(dl.quads) { ui_reserve_quads(dl,1) }
 	dl.quads[dl.count] = q
 	dl.count += 1
 }
@@ -1416,6 +1436,7 @@ ui_emit_box_recursive :: proc(ui: ^UI_State, box: ^UI_Box, parent_clip: Rect) {
 }
 
 ui_end_frame :: proc(ui: ^UI_State) {
+	ui.draw_list.chrome_start = ui.draw_list.count
 	ui_pop_parent(ui) // pop root
 
 	// 5-pass layout solver on X, then Y

@@ -296,6 +296,13 @@ app_undo_items :: proc(app: ^App_State, index: int) -> []Packed_Flat_Item {
 	return out
 }
 
+// Keep transient edit targets in undo records only. Project files use bit 0.
+pack_undo_item :: proc(vs: ^Vector_Space_State,i: int) -> Packed_Flat_Item {
+	p := pack_workspace_item(vs,i)
+	if p.kind == PACKED_ART { p.flags |= vs.items[i].curve.targets << 1 }
+	return p
+}
+
 app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) {
 	// Discard redo tail if branching from an earlier history point
 	if app.undo_cursor + 1 < len(app.undo_stack) {
@@ -314,14 +321,14 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) 
 	if app.undo_cursor >= 0 && n > 0 && app.next_undo_gen % 16 != 0 {
 		prev := app_undo_items(app, app.undo_cursor)
 		if len(prev) <= n {
-			for first < len(prev) && pack_workspace_item(&app.vector_space, first) == prev[first] { first += 1 }
-			for end > first && len(prev) == n && pack_workspace_item(&app.vector_space, end-1) == prev[end-1] { end -= 1 }
+			for first < len(prev) && pack_undo_item(&app.vector_space, first) == prev[first] { first += 1 }
+			for end > first && len(prev) == n && pack_undo_item(&app.vector_space, end-1) == prev[end-1] { end -= 1 }
 		}
 	}
 	packed_items: []Packed_Flat_Item
 	if end > first {
 		packed_items = make([]Packed_Flat_Item, end-first, app.allocator)
-		for i in first ..< end { packed_items[i-first] = pack_workspace_item(&app.vector_space, i) }
+		for i in first ..< end { packed_items[i-first] = pack_undo_item(&app.vector_space, i) }
 	}
 	entry := Undo_Entry{
 		gen               = app.next_undo_gen,
@@ -420,7 +427,19 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
 	restored := app_undo_items(app, target_idx)
 	reserve(&app.vector_space.items, len(restored))
 	for p in restored {
-		restore_workspace_item(&app.vector_space, p)
+		item := p
+		if p.kind == PACKED_ART { item.flags &= 1 }
+		restore_workspace_item(&app.vector_space, item)
+		if p.kind == PACKED_ART && app.draw.tool != .Off {
+			curve := &app.vector_space.items[len(app.vector_space.items)-1].curve
+			curve.targets = p.flags >> 1
+			if item.flags != 0 { curve.targets |= EDIT_STROKE }
+		}
+	}
+	if app.draw.tool != .Off {
+		art := draw_collect(&app.vector_space)
+		draw_resolve_edit(art[:])
+		draw_commit(&app.vector_space,art[:])
 	}
 
 	if blobs_changed {
@@ -1188,6 +1207,7 @@ app_consume_async_load :: proc(app: ^App_State) {
 			app_set_status(app,"Finish the current transform before applying artwork")
 		} else if ok {
 			path_insert(&app.vector_space,st.artwork,replace)
+			draw_adopt_strokes(app)
 			app_push_undo_snapshot(app)
 			app_set_status(app,"%s  /  %d segments",label,len(st.artwork))
 		} else if replace { app_set_status(app,"Could not combine the selected paths. Check the selection and open ends.") }

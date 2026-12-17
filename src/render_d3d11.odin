@@ -44,6 +44,9 @@ UI_Globals_CB :: struct #align(16) {
 	hover:         u32,
 	zoom_delta:    f32,
 	_pad:          [2]u32,
+	stroke_pan: Vec2,
+	stroke_scale: f32,
+	stroke_start, stroke_count: u32,
 }
 
 SSAO_Globals_CB :: struct #align(16) {
@@ -100,7 +103,7 @@ Vector_2D_Draw_List :: struct {
 }
 
 #assert(size_of(Scene_Globals_CB) == 112)
-#assert(size_of(UI_Globals_CB) == 64)
+#assert(size_of(UI_Globals_CB) == 96)
 #assert(size_of(SSAO_Globals_CB) == 32)
 #assert(size_of(Outline_Globals_CB) == 32)
 #assert(size_of(Vector_2D_Vertex) == 20)
@@ -224,6 +227,11 @@ D3D11_Renderer :: struct {
 	ui_ps:                 ^d3d11.IPixelShader,
 	ui_cb:                 ^d3d11.IBuffer,
 	ui_quad_buf:           ^d3d11.IBuffer,
+	ui_quad_capacity:      int,
+	stroke_buf: ^d3d11.IBuffer,
+	stroke_srv: ^d3d11.IShaderResourceView,
+	stroke_capacity: int,
+	stroke_generation: u64,
 	ui_quad_srv:           ^d3d11.IShaderResourceView,
 	font_tex:              ^d3d11.ITexture2D,
 	font_srv:              ^d3d11.IShaderResourceView,
@@ -514,6 +522,39 @@ render_upload_font_atlas :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	return true
 }
 
+render_reserve_quads :: proc(r: ^D3D11_Renderer,needed: int,strokes := false) -> bool {
+	capacity := strokes ? r.stroke_capacity : r.ui_quad_capacity
+	if needed <= capacity { return true }
+	// Fill references are absolute, integer-valued f32 indices.
+	if needed > 1<<24 { return false }
+	count := min(1<<24,max(needed,2*capacity))
+	buf: ^d3d11.IBuffer
+	srv: ^d3d11.IShaderResourceView
+	// Dynamic StructuredBuffer<UI_Quad>
+	quad_buf_desc := d3d11.BUFFER_DESC{
+		ByteWidth           = u32(count * size_of(UI_Quad)),
+		Usage               = .DYNAMIC,
+		BindFlags           = {.SHADER_RESOURCE},
+		CPUAccessFlags      = {.WRITE},
+		MiscFlags           = {.BUFFER_STRUCTURED},
+		StructureByteStride = size_of(UI_Quad),
+	}
+	if r.device->CreateBuffer(&quad_buf_desc, nil, &buf) < 0 { return false }
+	quad_srv_desc := d3d11.SHADER_RESOURCE_VIEW_DESC{Format = .UNKNOWN, ViewDimension = .BUFFER}
+	quad_srv_desc.Buffer.NumElements = u32(count)
+	if r.device->CreateShaderResourceView(buf, &quad_srv_desc, &srv) < 0 { buf->Release(); return false }
+	if strokes {
+		safe_release(&r.stroke_srv)
+		safe_release(&r.stroke_buf)
+		r.stroke_buf,r.stroke_srv,r.stroke_capacity = buf,srv,count
+	} else {
+		safe_release(&r.ui_quad_srv)
+		safe_release(&r.ui_quad_buf)
+		r.ui_quad_buf,r.ui_quad_srv,r.ui_quad_capacity = buf,srv,count
+	}
+	return true
+}
+
 render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	sdesc := d3d11.TEXTURE2D_DESC{
 		Width          = 1,
@@ -650,19 +691,7 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	ocb := cb_desc(size_of(Outline_Globals_CB))
 	if r.device->CreateBuffer(&ocb, nil, &r.outline_cb) < 0 { return false }
 
-	// Dynamic StructuredBuffer<UI_Quad>
-	quad_buf_desc := d3d11.BUFFER_DESC{
-		ByteWidth           = u32(UI_MAX_QUADS * size_of(UI_Quad)),
-		Usage               = .DYNAMIC,
-		BindFlags           = {.SHADER_RESOURCE},
-		CPUAccessFlags      = {.WRITE},
-		MiscFlags           = {.BUFFER_STRUCTURED},
-		StructureByteStride = size_of(UI_Quad),
-	}
-	if r.device->CreateBuffer(&quad_buf_desc, nil, &r.ui_quad_buf) < 0 { return false }
-	quad_srv_desc := d3d11.SHADER_RESOURCE_VIEW_DESC{Format = .UNKNOWN, ViewDimension = .BUFFER}
-	quad_srv_desc.Buffer.NumElements = UI_MAX_QUADS
-	if r.device->CreateShaderResourceView(r.ui_quad_buf, &quad_srv_desc, &r.ui_quad_srv) < 0 { return false }
+	if !render_reserve_quads(r,UI_INITIAL_QUADS) { return false }
 
 	// Dynamic 2D Vector Space line vertex buffer
 	v2_vb_desc := d3d11.BUFFER_DESC{
@@ -911,6 +940,8 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.font_tex)
 	safe_release(&r.ui_quad_srv)
 	safe_release(&r.ui_quad_buf)
+	safe_release(&r.stroke_srv)
+	safe_release(&r.stroke_buf)
 	safe_release(&r.ui_cb)
 	safe_release(&r.ui_ps)
 	safe_release(&r.ui_vs)
@@ -1311,12 +1342,29 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->Draw(3, 0)
 	}
 
+	stroke_count := 0
+	if dl := p.ui_draw_list; dl != nil && len(dl.strokes) > 0 {
+		if r.stroke_generation != dl.stroke_generation && render_reserve_quads(r,len(dl.strokes),true) {
+			mapped: d3d11.MAPPED_SUBRESOURCE
+			if r.ctx->Map(r.stroke_buf,0,.WRITE_DISCARD,{},&mapped) >= 0 {
+				mem.copy(mapped.pData,raw_data(dl.strokes),len(dl.strokes)*size_of(UI_Quad))
+				r.ctx->Unmap(r.stroke_buf,0)
+				r.stroke_generation = dl.stroke_generation
+			}
+		}
+		if r.stroke_generation == dl.stroke_generation { stroke_count = len(dl.strokes) }
+	}
 	mapped_cb: d3d11.MAPPED_SUBRESOURCE
 	if r.ctx->Map(r.ui_cb, 0, .WRITE_DISCARD, {}, &mapped_cb) >= 0 {
 		ucb := cast(^UI_Globals_CB)mapped_cb.pData
 		ucb^ = {}
 		if p.vec2d_list != nil { ucb^ = p.vec2d_list.constants }
 		ucb.viewport_size = {f32(r.width), f32(r.height)}
+		if stroke_count > 0 {
+			dl := p.ui_draw_list
+			ucb.stroke_pan,ucb.stroke_scale = dl.stroke_pan,dl.stroke_scale
+			ucb.stroke_start,ucb.stroke_count = u32(dl.stroke_start),u32(stroke_count)
+		}
 		r.ctx->Unmap(r.ui_cb, 0)
 	}
 
@@ -1457,11 +1505,17 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 
 	// --- Pass 2: Single-Draw-Call Pixel-Snapped UI Overlay ---
 	r.ctx->OMSetRenderTargets(1, &r.rtv, nil)
-	if p.ui_draw_list != nil && p.ui_draw_list.count > 0 {
-		q_count := min(p.ui_draw_list.count, UI_MAX_QUADS)
+	if p.ui_draw_list != nil && p.ui_draw_list.count+stroke_count > 0 {
+		dl := p.ui_draw_list
+		first := 0
+		if !render_reserve_quads(r,dl.count) {
+			// Preserve controls even on GPU allocation failure.
+			first = dl.chrome_start
+		}
+		q_count := min(dl.count-first,r.ui_quad_capacity)
 		mapped_q: d3d11.MAPPED_SUBRESOURCE
 		if r.ctx->Map(r.ui_quad_buf, 0, .WRITE_DISCARD, {}, &mapped_q) >= 0 {
-			mem.copy(mapped_q.pData, raw_data(p.ui_draw_list.quads), q_count * size_of(UI_Quad))
+			mem.copy(mapped_q.pData, raw_data(dl.quads[first:]), q_count * size_of(UI_Quad))
 			r.ctx->Unmap(r.ui_quad_buf, 0)
 		}
 
@@ -1480,10 +1534,12 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		}
 		r.ctx->PSSetSamplers(0, 1, &r.font_samp)
 
-		r.ctx->DrawInstanced(6, u32(q_count), 0, 0)
+		r.ctx->VSSetShaderResources(2, 1, &r.stroke_srv)
+		r.ctx->DrawInstanced(6, u32(q_count+stroke_count), 0, 0)
 
 		null_srv: ^d3d11.IShaderResourceView = nil
 		r.ctx->VSSetShaderResources(0, 1, &null_srv)
+		r.ctx->VSSetShaderResources(2, 1, &null_srv)
 		r.ctx->PSSetShaderResources(0, 1, &null_srv)
 	}
 

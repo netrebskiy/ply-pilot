@@ -1128,6 +1128,8 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 	case "redo":
 		return app_execute_command(app, Cmd_Redo{})
 
+	case "new_project":
+		return len(toks) == 1 && app_execute_command(app, Cmd_New_Project{})
 	case "save_project":
 		path := len(toks) >= 2 ? toks[1] : ""
 		return app_execute_command(app, Cmd_Save_Project{path = path})

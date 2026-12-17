@@ -26,6 +26,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 	append(&items,
 		Palette_Item{"Undo", "Ctrl+Z", Cmd_Undo{}},
 		Palette_Item{"Redo", "Ctrl+Y", Cmd_Redo{}},
+		Palette_Item{"New Project", "Ctrl+N", Cmd_New_Project{}},
 		Palette_Item{"Save Project (.plyp)", "Ctrl+S", Cmd_Save_Project{}},
 		Palette_Item{"Save Project As... (.plyp)", "Ctrl+Shift+S", Cmd_Save_Project{force_dialog = true}},
 		Palette_Item{"Open Project... (.plyp)", "Ctrl+O", Cmd_Load_Project{}},
@@ -304,6 +305,38 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 			if !near { idx += PICK_BLOCK_SIZE-1; continue }
 		}
 		it := &vs.items[idx]
+		if it.kind == .Artwork && it.curve.group == 0 {
+			c := draw_from_item(it)
+			if s.stage == .Origin {
+				if app.draw.tool == .Nodes {
+					if c.nodes == 0 { continue }
+					for pt,j in draw_points(c) {
+						if c.nodes & (u8(1)<<uint(j)) != 0 { snap_candidate(s,mouse,pt,&best) }
+					}
+					if !c.selected && c.nodes & 3 != 3 { continue }
+				} else if !it.in_transform { continue }
+			}
+			if c.kind == .Line {
+				snap_line(s,mouse,c.a,c.b,&best,edge)
+			} else {
+				snap_candidate(s,mouse,c.a,&best)
+				snap_candidate(s,mouse,c.b,&best)
+				snap_candidate(s,mouse,draw_eval(c,0.5),&best)
+				if c.kind == .Circle { snap_candidate(s,mouse,c.u,&best) }
+				if edge {
+					t := draw_near(c,mouse)
+					pt := draw_eval(c,t)
+					dir := draw_perp(pt-c.u)
+					if c.kind == .Cubic {
+						u := 1-t
+						dir = u*u*(c.u-c.a)+2*u*t*(c.v-c.u)+t*t*(c.b-c.v)
+					}
+					snap_candidate(s,mouse,pt,&best,dir)
+				}
+			}
+			continue
+		}
+		if s.stage == .Origin && app.draw.tool == .Nodes { continue }
 		if s.stage == .Origin && !it.in_transform && !flat_item_has_selected_group_ancestor(vs, it) { continue }
 		pos, deg := flat_item_world_pose(vs, it)
 		if it.kind != .Part {
@@ -376,6 +409,7 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 		s.origin = s.hit
 		if rot {
 			app.vec_rot_pivot_mm = s.origin
+			if app.draw.tool == .Nodes { app.vec_edit_base.p = s.origin }
 			app.vec_rot_angle_init = false
 			app.vec_rot_accum_rad = 0
 			s.stage = .Pivot
@@ -406,10 +440,12 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 	if nodes {
 		n,b,_ := draw_node_bounds(&app.vector_space)
 		count,pivot = n,(b.min+b.max)*0.5
+		app.vec_edit_base = {action=.Transform,p=pivot,scale=1}
 		app.draw.preview = {}
 		for &it in app.vector_space.items { it.in_transform = false }
 	} else { count = app_compute_transform_participants(&app.vector_space) }
 	if count == 0 || (mode == .Spacing && count < 2 && !scale_text && !path_scale_active(&app.vector_space)) {
+		if nodes { app_set_status(app,"Select editable geometry to transform") }
 		return
 	}
 	vr := app_vector_rect_or_default(app)
@@ -430,10 +466,14 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 	app.vec_snap = {}
 	app.vec_shift_lock = .None
 	app.vec_mode_key = 0
-	app.gpu_preview = !nodes && vector_space_count_kind(&app.vector_space,.Artwork) == 0 && len(app.vector_space.items) >= 128 && app.renderer.initialized && !app.diff.active
+	app.gpu_preview = !nodes && len(app.vector_space.items) >= 128 && app.renderer.initialized && !app.diff.active
+	art_cache := &app.vector_cache.artwork
+	art_cache.partitioned = false
+	if art_cache.selected || art_cache.moving_art { art_cache.ready = false }
 	if app.gpu_preview {
 		for &it in app.vector_space.items {
-			if it.in_transform && (it.kind == .Group || (it.kind != .Label && flat_item_geometric_parent_idx(&app.vector_space, &it) >= 0)) {
+			if it.kind == .Artwork && (it.selected || it.in_transform) { art_cache.ready = false }
+			if it.in_transform && (it.kind == .Group || (it.kind == .Artwork && mode == .Spacing) || (it.kind != .Label && flat_item_geometric_parent_idx(&app.vector_space, &it) >= 0)) {
 				app.gpu_preview = false
 				break
 			}
@@ -472,6 +512,25 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 	}
 }
 
+app_transform_midpoint :: proc(app: ^App_State) -> (Vec2_f64,bool) {
+	if app.draw.tool != .Nodes { return vector_space_selected_midpoint_mm(&app.vector_space) }
+	_,b,ok := draw_node_bounds(&app.vector_space,app.draw.preview)
+	return (b.min+b.max)*0.5,ok
+}
+
+// Items have mutable sub-origins. Edit geometry stays immutable until confirm,
+// so accumulate each sub-mode in a single rigid transform instead.
+app_rebase_transform :: proc(app: ^App_State) {
+	if app.draw.tool == .Nodes {
+		if app.draw.preview.action == .Transform { app.vec_edit_base = app.draw.preview }
+		app.draw.snapped = false
+		return
+	}
+	for &it in app.vector_space.items {
+		if it.in_transform { it.sub_origin_mm,it.sub_origin_deg = it.pos_mm,it.rot_deg }
+	}
+}
+
 app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos: Vec2) {
 	if !app.vec_transform_active || app.vec_transform_rotating == want_rotating { return }
 	resume_gpu := app.gpu_preview
@@ -479,18 +538,13 @@ app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos:
 	if !want_rotating && app.vec_rot_align.active {
 		app_end_rot_edge_align(app)
 	}
-	for &it in app.vector_space.items {
-		if it.in_transform {
-			it.sub_origin_mm = it.pos_mm
-			it.sub_origin_deg = it.rot_deg
-		}
-	}
+	app_rebase_transform(app)
 	vr := app_vector_rect_or_default(app)
 	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
 	app.vec_axis_lock = .None
 
 	if want_rotating {
-		pivot, ok := vector_space_selected_midpoint_mm(&app.vector_space)
+		pivot, ok := app_transform_midpoint(app)
 		if !ok { return }
 		app.vec_transform_mode = .Rotate
 		app.vec_transform_rotating = true
@@ -517,7 +571,11 @@ app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos:
 app_apply_vector_rotation_delta :: proc(app: ^App_State, applied_deg: f64, update_hosts := true) {
 	app.vec_rot_snapped_deg = applied_deg
 	if app.draw.tool == .Nodes {
-		app.draw.preview = {action=.Transform,p=app.vec_rot_pivot_mm,angle=applied_deg,scale=1}
+		base := app.vec_edit_base
+		offset := base.p+base.drag-app.vec_rot_pivot_mm
+		app.draw.preview = base
+		app.draw.preview.angle += applied_deg
+		app.draw.preview.drag += rotate_vec2_cw_deg(offset,applied_deg)-offset
 		return
 	}
 	for &it in app.vector_space.items {
@@ -539,12 +597,7 @@ app_apply_vector_rotation_delta :: proc(app: ^App_State, applied_deg: f64, updat
 app_begin_rot_edge_align :: proc(app: ^App_State) {
 	app_materialize_preview(app)
 	if !app.vec_transform_active || app.vec_transform_mode != .Rotate { return }
-	for &it in app.vector_space.items {
-		if it.in_transform {
-			it.sub_origin_mm = it.pos_mm
-			it.sub_origin_deg = it.rot_deg
-		}
-	}
+	app_rebase_transform(app)
 	app.vec_rot_accum_rad = 0
 	app.vec_rot_angle_init = false
 	app.vec_rot_snapped_deg = 0
@@ -564,6 +617,17 @@ app_update_rot_edge_align :: proc(app: ^App_State, mouse_pos: Vec2) {
 	found := false
 
 	for &it in app.vector_space.items {
+		if it.kind == .Artwork && it.curve.group == 0 {
+			if app.draw.tool == .Nodes {
+				if it.curve.nodes & 3 != 3 { continue }
+			} else if !it.in_transform { continue }
+			c := path_preview(draw_from_item(&it),app.draw.preview)
+			if c.kind != .Line || draw_len(c.a-c.b) < 1e-3 { continue }
+			if d := point_to_segment_dist2d(cur_mm,c.a,c.b); d <= hit_tol_mm && d < best_dist {
+				best_dist,best_p0,best_p1,found = d,c.a,c.b,true
+			}
+			continue
+		}
 		if !it.in_transform || it.kind != .Part { continue }
 		slot := proj_pool_slot(pp, it.proj_id)
 		if slot < 0 { continue }
@@ -619,12 +683,7 @@ app_end_rot_edge_align :: proc(app: ^App_State) {
 	if app.vec_rot_align.has_edge {
 		app_apply_vector_rotation_delta(app, app.vec_rot_align.delta_deg)
 	}
-	for &it in app.vector_space.items {
-		if it.in_transform {
-			it.sub_origin_mm = it.pos_mm
-			it.sub_origin_deg = it.rot_deg
-		}
-	}
+	app_rebase_transform(app)
 	app.vec_rot_accum_rad = 0
 	app.vec_rot_angle_init = false
 	app.vec_rot_snapped_deg = 0
@@ -767,8 +826,7 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 		}
 		raw_deg := app.vec_rot_accum_rad * (180.0 / math.PI)
 		inc :: f64(15.0)
-		smooth := app.draw.tool == .Nodes ? !shift_held : shift_held
-		applied_deg := smooth ? raw_deg : (math.round(raw_deg / inc) * inc)
+		applied_deg := shift_held ? raw_deg : (math.round(raw_deg / inc) * inc)
 		if app.gpu_preview { app.vec_rot_snapped_deg = applied_deg; return }
 		app_apply_vector_rotation_delta(app, applied_deg)
 		return
@@ -781,20 +839,20 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 		axis := shift_held ? app.vec_shift_lock : app.vec_axis_lock
 		if app.draw.tool == .Nodes {
 			app.draw.snapped = false
-			if !free && !use_exact {
+			if app.draw.dragging && !free && !use_exact {
 				// Snap the picked control, preserving its grab offset and all relative positions.
 				anchor := app.vec_transform_start_mm
 				best := f64(1e30)
 				for &it in app.vector_space.items {
 					if it.kind != .Artwork || it.curve.nodes == 0 { continue }
-					c := draw_from_item(&it)
+					c := path_preview(draw_from_item(&it),app.vec_edit_base)
 					for pt,j in draw_points(c) {
 						if c.nodes & (u8(1)<<uint(j)) == 0 { continue }
 						if d := draw_len(pt-app.vec_transform_start_mm); d < best { best,anchor = d,pt }
 					}
 				}
 				to := anchor+delta_mm
-				snap := draw_snap(&app.vector_space,to,true)
+				snap := draw_snap(&app.vector_space,to,true,&app.vector_cache.artwork)
 				if snap != to {
 					delta_mm = snap-anchor
 					if axis == .X { snap.y = anchor.y }
@@ -806,7 +864,8 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 		if axis == .X { delta_mm.y = 0 }
 		if axis == .Y { delta_mm.x = 0 }
 		if app.draw.tool == .Nodes {
-			app.draw.preview = {action=.Transform,drag=delta_mm,scale=1}
+			app.draw.preview = app.vec_edit_base
+			app.draw.preview.drag += delta_mm
 			return
 		}
 		if app.gpu_preview { app.preview_delta = delta_mm; return }
@@ -902,7 +961,10 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 		return
 	}
 	if app.vec_transform_active && (app.draw.tool == .Nodes || app.draw.preview.whole) {
-		for &it in app.vector_space.items { it.in_transform = false }
+		if app.vec_rot_align.active { app_end_rot_edge_align(app) }
+		app.vec_snap = {}
+		for &it in app.vector_space.items { it.in_transform,it.ephemeral,it.prev_selected = false,false,false }
+		app.vec_transform_ephemeral = false
 		app.vec_transform_active,app.vec_transform_rotating,app.vec_transform_standalone_rot = false,false,false
 		app.vec_mode_key,app.vec_transform_mode,app.vec_axis_lock = 0,.Move,.None
 		if app.draw.preview.action == .Transform { _ = app_execute_command(app,app.draw.preview) }
@@ -911,6 +973,8 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	}
 	// Rigid transforms preserve containment when all sheets and parts move together.
 	whole_move := app.gpu_preview && app.vec_transform_mode != .Spacing && !app.vec_transform_ephemeral
+	art_cache := &app.vector_cache.artwork
+	keep_sources := app.gpu_preview && !app.vec_transform_ephemeral && !art_cache.moving_art && draw_retained_valid(art_cache,&app.vector_space)
 	app_materialize_preview(app, true)
 	if !app.vec_transform_active { return }
 	app.vec_mode_key = 0
@@ -940,6 +1004,7 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	} else {
 		vector_space_recompute_ids(&app.vector_space)
 	}
+	if keep_sources { art_cache.revision = app.vector_space.revision }
 	app_push_undo_snapshot(app)
 	app_set_status(app, "Confirmed transform")
 }
@@ -969,6 +1034,8 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 				app.vector_space.selected_item = it.id
 			}
 		}
+		draw_adopt_strokes(app)
+		vector_index_items(&app.vector_space)
 		app_set_status(app, "Cancelled")
 	} else {
 		for &it in app.vector_space.items {
@@ -1020,7 +1087,8 @@ app_begin_vector_align :: proc(app: ^App_State, mouse_pos: Vec2, center_mode: bo
 		ref_b,ok = b,n >= 2
 	}
 	if !ok {
-		app_set_status(app, "Align: select 2+ items or a Part/Label inside a parent/Sheet")
+		if app.draw.tool == .Nodes { app_set_status(app,"Select two or more points to align") }
+		else { app_set_status(app, "Align: select 2+ items or a Part/Label inside a parent/Sheet") }
 		return
 	}
 	for &it in app.vector_space.items {
@@ -1567,10 +1635,6 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 
 	for ki in 0 ..< input.key_count {
 		ev := input.keys[ki]
-		if app.eagle.active {
-			if ev.vk == VK_ESCAPE { _ = app_execute_command(app, Cmd_End_Eagle{cancel = true}) }
-			continue
-		}
 
 		// 1. Unified Palette captures input when open (reuses shared UI_Text_Input schema)
 		if app.palette.kind != .None {
@@ -1807,17 +1871,16 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 					app.vec_rot_accum_rad += math.PI
 					app.vec_rot_snapped_deg += 180
 					if !app.gpu_preview { app_apply_vector_rotation_delta(app, app.vec_rot_snapped_deg) }
-				} else if app.vec_transform_mode == .Move && app.draw.tool != .Nodes {
+				} else if app.vec_transform_mode == .Move {
 					// Rotate the move baseline so subsequent mouse motion keeps the flip.
+					if app.draw.tool == .Nodes { app.draw.preview = app.vec_edit_base }
 					for &it in app.vector_space.items {
 						if it.in_transform { it.pos_mm = it.sub_origin_mm }
 					}
-					if mid, ok := vector_space_selected_midpoint_mm(&app.vector_space); ok {
+					if mid, ok := app_transform_midpoint(app); ok {
 						app.vec_rot_pivot_mm = mid
 						app_apply_vector_rotation_delta(app, 180, false)
-						for &it in app.vector_space.items {
-							if it.in_transform { it.sub_origin_mm, it.sub_origin_deg = it.pos_mm, it.rot_deg }
-						}
+						app_rebase_transform(app)
 						app.renderer.vectors_valid = false
 					}
 					app_update_vector_transform(app, input.mouse_pos, ev.shift, false)
@@ -1829,8 +1892,8 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 				}
 			case 'Q':
 				if app.vec_transform_mode == .Move && !ev.ctrl && !ev.alt {
-					if mid, ok := vector_space_selected_midpoint_mm(&app.vector_space); ok {
-						for &it in app.vector_space.items { if it.in_transform { it.sub_origin_mm = it.pos_mm } }
+					if mid, ok := app_transform_midpoint(app); ok {
+						app_rebase_transform(app)
 						app.vec_transform_start_mm = mid
 						app.vec_axis_lock = .None
 						app.vec_snap = {}
@@ -1838,7 +1901,11 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 					}
 				}
 			case 'C':
-				if app.draw.tool != .Nodes && app.vec_transform_mode != .Spacing && app.vec_snap.stage == .Off {
+				if app.vec_transform_mode != .Spacing && app.vec_snap.stage == .Off && !app.vec_rot_align.active {
+					if app.draw.tool == .Nodes {
+						app.draw.preview,app.draw.snapped = {},false
+						app.vec_edit_base = {action=.Transform,scale=1}
+					}
 					app.preview_delta = {}
 					app.vec_rot_snapped_deg = 0
 					app.vec_snap = {stage = .Origin, reset_poses = true}
@@ -1847,6 +1914,7 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 				}
 			case 'A':
 				if app.vec_snap.stage == .Pivot {
+					if app.draw.tool == .Nodes { app.draw.preview = {} }
 					app.vec_align.suppressed_until_up = true
 					app.vec_rot_snapped_deg = 0
 					app.vec_snap.stage = .Reference
@@ -1925,13 +1993,21 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 			continue
 		}
 
+		if ev.ctrl && !ev.alt && ev.vk == 'A' && app.draw.tool == .Nodes {
+			_ = app_execute_command(app,Cmd_Draw{action=.All})
+			continue
+		}
 		if !ev.ctrl && !ev.alt && (app_vector_pane_active(app,input.mouse_pos) || app.draw.tool != .Off) {
 			if ev.vk == VK_TAB {
 				_ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=app.draw.tool == .Off ? .Nodes : .Off})
 				continue
 			}
 			if ev.vk == VK_ESCAPE && app.draw.tool != .Off {
-				_ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=.Nodes})
+				if app.vec_lmb_down {
+					app.vec_lmb_down,app.ui.box_select.active = false,false
+				} else {
+					_ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=.Nodes})
+				}
 				continue
 			}
 			if ev.vk == 'Q' {
@@ -1946,6 +2022,14 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 				}
 				tool := draw_tool_key(int(ev.vk))
 				_ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=tool == .Off ? .Nodes : tool})
+				continue
+			}
+			if ev.vk == 'V' && app.draw.tool != .Off {
+				_ = app_execute_command(app,Cmd_Draw{action=app.draw.tool == .Nodes ? .Mode : .Tool,mode=1,tool=.Nodes})
+				continue
+			}
+			if app.draw.tool == .Nodes && ev.vk >= '0' && ev.vk <= '4' {
+				_ = app_execute_command(app,Cmd_Draw{action=.Mode,mode=EDIT_KEYS[ev.vk-'0']})
 				continue
 			}
 			if app.draw.tool != .Off && ev.vk >= '1' && ev.vk <= '3' {
@@ -1991,6 +2075,8 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 				app_push_command(app, Cmd_Redo{})
 			case 'S':
 				app_push_command(app, Cmd_Save_Project{force_dialog = ev.shift})
+			case 'N':
+				app_push_command(app, Cmd_New_Project{})
 			case 'O':
 				app_push_command(app, Cmd_Load_Project{})
 			case 'T':
@@ -2138,7 +2224,9 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 						closed_search = true
 					}
 				}
-				if !closed_search {
+				if !closed_search && app.eagle.active {
+					_ = app_execute_command(app, Cmd_End_Eagle{cancel = true})
+				} else if !closed_search {
 					app_push_command(app, Cmd_Clear_Selection{})
 				}
 			}

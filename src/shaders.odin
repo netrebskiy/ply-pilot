@@ -6,6 +6,11 @@ UI_SHADER_HLSL :: `
 cbuffer UI_Globals : register(b0) {
 	float2 viewport_size;
 	float2 _pad;
+	float4 _vector_data[3];
+	float2 stroke_pan;
+	float stroke_scale;
+	uint stroke_start;
+	uint stroke_count;
 };
 
 struct UI_Quad_GPU {
@@ -19,6 +24,7 @@ struct UI_Quad_GPU {
 };
 
 StructuredBuffer<UI_Quad_GPU> g_quads : register(t0);
+StructuredBuffer<UI_Quad_GPU> g_strokes : register(t2);
 Texture2D<float>              g_font  : register(t1);
 SamplerState                  g_samp  : register(s0);
 
@@ -55,7 +61,28 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 		float2(0.0, 1.0),
 	};
 
-	UI_Quad_GPU q = g_quads[iid];
+	UI_Quad_GPU q;
+	if (iid >= stroke_start && iid < stroke_start + stroke_count) {
+		q = g_strokes[iid-stroke_start];
+		float4 offset = stroke_pan.xyxy;
+		if (q.flags_border == 0u || q.flags_border == (16u << 16)) {
+			float2 center = round(q.uv_rect.xy*stroke_scale + stroke_pan);
+			q.rect = center.xyxy + float4(-3,-3,3,3);
+		} else if (q.flags_border == 16u) {
+			q.uv_rect = q.uv_rect*stroke_scale + offset;
+			q.rect = float4(min(q.uv_rect.xy,q.uv_rect.zw)-2,max(q.uv_rect.xy,q.uv_rect.zw)+2);
+		} else if (q.flags_border == 32u) {
+			q.uv_rect.xy = q.uv_rect.xy*stroke_scale + stroke_pan;
+			q.corner_radius *= stroke_scale;
+			q.rect = q.uv_rect.xyxy + float4(-1,-1,1,1)*(q.corner_radius+2);
+		} else {
+			q.rect = q.rect*stroke_scale + offset;
+			q.uv_rect = q.uv_rect*stroke_scale + offset;
+		}
+	} else {
+		if (iid >= stroke_start) iid -= stroke_count;
+		q = g_quads[iid];
+	}
 	float2 t = CORNERS[vid];
 	float2 px = lerp(q.rect.xy, q.rect.zw, t);
 	if (q.flags_border == 256u) px = -2.0; // Fill edge record. No rasterized triangles.
@@ -74,6 +101,12 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 	o.pos = float4(ndc, 0.0, 1.0);
 	o.px_pos = px;
 	o.uv = lerp(q.uv_rect.xy, q.uv_rect.zw, t);
+	if (q.flags_border == 640u) {
+		// Inverse similarity transform. Interpolate the original screen
+		// position across the fill quad, keeping stationary edges in place.
+		float4 inversePose = g_quads[iid-1].rect;
+		o.uv = inversePose.xy + px.x * inversePose.zw + px.y * float2(-inversePose.w,inversePose.z);
+	}
 	o.rect = q.rect;
 	o.clip_rect = q.clip_rect;
 	o.color = unpack_rgba8(q.color);
@@ -241,6 +274,12 @@ bool fill_inside(float2 p, uint first, uint last) {
 	bool parity = false;
 	[loop] for (uint j=first; j<last; j++) {
 		UI_Quad_GPU e = g_quads[j];
+		uint run = e.color >> 2;
+		if (run && (p.y < asfloat(e.border_color) || p.y >= e.clip_rect.w)) {
+			j += run - 1;
+			continue;
+		}
+		e.color &= 3u;
 		if (p.y < e.clip_rect.x || p.y >= e.clip_rect.y || p.x >= e.clip_rect.z) continue;
 		if (e.color == 0u) {
 			parity = parity != fill_cross(p,e.rect.xy,e.rect.zw);
@@ -279,7 +318,12 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 
 	if ((i.flags & 128u) != 0u) {
 		uint4 span = uint4(i.uv_rect);
-		if (!fill_inside(i.px_pos,span.x,span.y)) discard;
+		bool inside = fill_inside(i.px_pos,span.x,span.y);
+		if ((i.flags & 512u) != 0u) {
+			if (inside == fill_inside(i.uv,span.y,span.z)) discard;
+			return i.color;
+		}
+		if (!inside) discard;
 		if (span.w > span.z && !fill_inside(i.px_pos,span.z,span.w)) discard;
 		return i.color;
 	}

@@ -27,12 +27,16 @@ draw select 0
 draw qs
 draw 2
 draw free 20 46
-draw expect 6
+draw expect 8
+draw expect_curve 4 10 46 40 46
+export_selection_svg open_outline.svg
 draw qr
 draw 2
 draw free 95 40
+draw expect 12
+draw expect_curve 8 180 46 150 46
+undo
 draw expect 8
-draw expect_curve 6 180 46 150 46
 draw qg
 draw 3
 draw free 25 110
@@ -116,6 +120,26 @@ draw expect_projection 16 2
 export_selection_svg projected_rotated.svg
 undo
 render_png drawing_parts.png 1440 820
+
+# Retained preview with distant artwork. Both copies must keep the live projection.
+draw clear
+draw select 0
+pattern_flats 16 500 0 16 0 500
+draw clear
+select_flat 19
+select_flat 27 add
+preview_spacing 1.3 y
+render_png drawing_retained.png 1440 820
+cancel_spacing
+render_png artwork_camera_start.png 1440 820
+vector_view 140 80 2
+render_png artwork_camera_zoom.png 1440 820
+vector_view -140 -80 0
+vector_view 0 0 -2
+render_png artwork_camera_return.png 1440 820
+undo
+draw expect 17
+draw expect_projection 16 2
 
 draw clear
 draw qg
@@ -367,6 +391,30 @@ export_selection_dxf multiline.dxf
 save_project multiline.plyp
 load_project multiline.plyp
 copy_selection_svg multiline.svg
+draw text_align center
+frame_arrange
+export_selection_svg center_text.svg
+render_png center_text.png 1440 820
+draw text_align right
+export_selection_svg right_text.svg
+undo
+copy_selection_svg center_text.svg
+redo
+copy_selection_svg right_text.svg
+save_project aligned_text.plyp
+load_project aligned_text.plyp
+copy_selection_svg right_text.svg
+draw font_menu
+render_png stroke_fonts.png 1440 820
+draw font Stroke Mono
+draw text Test\nWide text
+frame_arrange
+export_selection_svg stroke_right.svg
+render_png stroke_right.png 1440 820
+draw text_align left
+export_selection_svg stroke_left.svg
+draw font Stroke
+draw expect_style 0
 draw tab
 draw clear
 draw frame_source 73
@@ -377,3 +425,132 @@ draw pattern_preview
 render_png artwork_pattern.png 1440 820
 draw pattern_cancel
 draw expect 79
+draw clear
+draw qg
+draw free -1500 0
+draw free -1450 40
+draw qs
+draw round
+draw free -1480 -5
+draw expect 91
+export_selection_svg round_offset.svg
+undo
+draw clear
+draw select 79
+draw qs
+draw bevel
+draw free -1480 -5
+draw expect 91
+export_selection_svg bevel_offset.svg
+undo
+draw qw
+draw free -1475 -10
+draw free -1475 50
+draw qp
+draw point -1490 10
+draw expect 88
+export_selection_svg profile.svg
+undo
+draw expect 84
+redo
+draw expect 88
+# The original imported cubic, SVG arc and DXF bulge remain editable.
+draw clear
+draw select 34
+draw qs
+draw round
+draw free 50 3
+export_selection_svg offset_cubic.svg
+undo
+draw expect 88
+draw clear
+draw select 37
+draw qs
+draw 2
+draw free 65 23
+draw expect 92
+export_selection_dxf offset_arc.dxf
+undo
+draw clear
+draw select 37
+draw qs
+draw free 65 32
+draw expect 91
+export_selection_svg offset_collapsed_arc.svg
+undo
+draw clear
+draw select 40
+draw qs
+draw round
+draw free 170 18
+export_selection_svg offset_bulge.svg
+undo
+draw expect 88
+# Reusing the same edges must not confuse the profile walk.
+draw qp
+draw free -1490 10
+draw expect 92
+undo
+draw qp
+draw free -440 -500
+draw expect 90
+export_selection_svg annular_profile.svg
+undo
+draw expect 88
+
+# Auto window and connected selection act on the same path. Segment
+# dragging carries both shared anchors. Deleting it opens the outline.
+new_project
+load_sample cabinet_v1
+draw qg
+draw free 10 10
+draw free 110 80
+draw esc
+draw frame_source 0
+draw clear
+box_select_mm 0 0 120 90 4
+translate_flats 10 0
+draw expect_curve 0 20 10 120 10
+draw connected 0
+rotate_flats 180
+draw expect_curve 0 120 80 20 80
+rotate_flats 180
+translate_flats -10 0
+draw expect_curve 0 10 10 110 10
+draw 4
+draw free 60 10 0 5
+draw expect_curve 0 10 15 110 15
+draw expect_curve 1 110 15 110 80
+draw expect_curve 3 10 80 10 15
+render_png edit_segment.png 1440 820
+draw x
+draw expect 3
+undo
+draw expect 4
+draw x
+draw expect 3
+draw 5
+draw all
+draw x
+draw expect 0
+
+# Outline the entire branched drawing on A. B holds the LightBurn reference.
+load_project tests/golden/offset-objects.plyp
+draw clear
+draw expect 3202
+draw qp
+draw point 174.37 15
+draw expect 3208
+export_selection_svg sample_profile.svg
+undo
+draw expect 3202
+draw tab
+draw clear
+box_select_mm 137 9 196 77 538
+draw qs
+draw round
+draw distance 0.2
+draw point 135 30
+export_selection_svg sample_offset.svg
+undo
+draw expect 3202

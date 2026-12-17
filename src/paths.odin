@@ -1,6 +1,5 @@
 package main
 
-import "core:math"
 import "core:slice"
 import "core:strings"
 
@@ -92,7 +91,7 @@ path_ids :: proc(art: []Draw_Curve) -> []int {
 		}
 		if c.kind == .Circle { continue }
 		for pt in ([2]Vec2_f64{c.a,c.b}) {
-			key := [4]i64{i64(math.round(pt.x*1e6)),i64(math.round(pt.y*1e6)),i64(c.group),i64(c.island)}
+			key := draw_end_key(c,pt)
 			if j,ok := ends[key]; ok {
 				x,y := path_root(ids,i),path_root(ids,j)
 				ids[max(x,y)] = min(x,y)
@@ -124,13 +123,13 @@ path_scale_active :: proc(vs: ^Vector_Space_State) -> bool {
 	return found
 }
 
-path_preview :: proc(c: Draw_Curve,cmd: Cmd_Draw) -> Draw_Curve {
-	if !cmd.whole { return draw_edit_curve(c,cmd) }
+path_preview :: proc(c: Draw_Curve,cmd: Cmd_Draw,invalid: ^bool = nil) -> Draw_Curve {
+	if !cmd.whole { return draw_edit_curve(c,cmd,invalid) }
 	if !c.selected || c.group != 0 { return c }
 	r := c
 	r.nodes = c.kind == .Cubic ? 15 : 3
 	if c.kind == .Circle || c.kind == .Arc { r.nodes = 7 }
-	r = draw_edit_curve(r,cmd)
+	r = draw_edit_curve(r,cmd,invalid)
 	r.nodes = 0
 	return r
 }
@@ -138,12 +137,20 @@ path_preview :: proc(c: Draw_Curve,cmd: Cmd_Draw) -> Draw_Curve {
 Path_Op :: enum { Union, Intersect, Subtract, Reverse_Subtract, Exclude, Divide, Cut, Combine, Break_Apart, Join, Close }
 
 // Split in curve parameter space so circles and cubics stay analytic.
-path_splits :: proc(c: Draw_Curve,fences: []Draw_Curve,skip := -1) -> []f64 {
+path_splits :: proc(c: Draw_Curve,fences: []Draw_Curve,skip := -1,boxes: []BBox2_f64 = nil) -> []f64 {
 	ts := make([dynamic]f64,0,8,context.temp_allocator)
 	raw := make([dynamic]f64,0,8,context.temp_allocator)
 	append(&ts,0,1)
+	// Preserve coincident endpoint handling below, including its tolerance.
+	b: BBox2_f64
+	if len(boxes) > 0 {
+		b = draw_bounds(c)
+		b.min -= {1e-7,1e-7}
+		b.max += {1e-7,1e-7}
+	}
 	for f,i in fences {
 		if i == skip { continue }
+		if len(boxes) > 0 && !draw_overlaps(b,boxes[i]) { continue }
 		clear(&raw)
 		draw_roots(c,f,0,1,&raw)
 		append(&ts,..raw[:])
@@ -352,7 +359,9 @@ Path_Piece :: struct {
 	source, target, origin: int,
 }
 
-path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_export := false) -> []Path_Piece {
+path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_export := false,profile: ^Profile_Sample = nil,retained := false,parallel_parts := false) -> []Path_Piece {
+	begin := timer_start()
+	defer { if profile != nil { profile.projection += timer_elapsed_ms(begin) } }
 	art := draw_collect(vs)
 	if preview.action == .Transform { for &c in art { c = path_preview(c,preview) } }
 	if len(art) == 0 { return nil }
@@ -360,7 +369,9 @@ path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_exp
 	bounds := make([]BBox2_f64,len(art),context.temp_allocator)
 	indices := make([]int,len(art),context.temp_allocator)
 	n := 0
+	parts := 0
 	for it,i in vs.items {
+		if it.kind == .Part && it.diff_kind != .Removed { parts += 1 }
 		if it.kind != .Artwork { continue }
 		indices[n],bounds[n] = i,draw_bounds(art[n])
 		n += 1
@@ -375,29 +386,89 @@ path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_exp
 		next[k],first[group] = first[group],k+1
 	}
 	edges := make([dynamic]Draw_Curve,context.temp_allocator)
+	boxes := make([dynamic]BBox2_f64,context.temp_allocator)
+	index := make([dynamic]Draw_Extent,context.temp_allocator)
+	near := make([dynamic]int,context.temp_allocator)
+	fences := make([dynamic]Draw_Curve,context.temp_allocator)
+	lo,hi := 0,parts
+	if parallel_parts { lo,hi = lane_range(parts) }
+	part_idx := -1
 	for &part,j in vs.items {
 		if part.kind != .Part || part.diff_kind == .Removed { continue }
+		part_idx += 1
+		if part_idx < lo || part_idx >= hi { continue }
 		group := part.part_group_id
 		has_copies := group != 0 && !part.detached && (first[group] != j+1 || next[j] != 0)
 		export_part := selection_export && part.selected
 		box,valid := flat_item_world_bbox_mm(vs,&part)
 		if !valid { continue }
 		clear(&edges)
+		clear(&index)
+		complete := retained
 		for c,i in art {
 			if c.group == 0 && !has_copies && !export_part { continue }
 			b := bounds[i]
 			if c.group == 0 && (b.min.x > box.max.x || b.min.y > box.max.y || b.max.x < box.min.x || b.max.y < box.min.y) { continue }
 			if c.group != 0 && !draw_match(&part,c.group) { continue }
-			if len(edges) == 0 { draw_contours(vs,&part,&edges,true) }
+			if len(edges) == 0 {
+				t := timer_start()
+				draw_contours(vs,&part,&edges,true,complete=&complete)
+				clear(&boxes)
+				if retained { for edge in edges { append(&boxes,draw_bounds(edge)) } }
+				if retained && len(edges) >= 128 && len(art) >= 16 {
+					resize(&index,len(edges))
+					for bounds_e,k in boxes { index[k] = {box=bounds_e,slot=k} }
+					draw_extent_order(index[:])
+					draw_extent_build(index[:])
+				}
+				if profile != nil {
+					profile.contour += timer_elapsed_ms(t)
+					profile.affected_parts += 1
+				}
+			}
 			if len(edges) == 0 { continue }
 			world := c.group == 0 ? c : draw_pose(vs,&part,c)
-			ts := path_splits(world,edges[:])
+			ts: []f64
+			if len(index) > 0 {
+				b = draw_bounds(world)
+				b.min -= {1e-7,1e-7}
+				b.max += {1e-7,1e-7}
+				clear(&near)
+				draw_extent_query(index[:],b,nil,&near)
+				slice.sort(near[:])
+				resize(&fences,len(near))
+				for e,k in near { fences[k] = edges[e] }
+				ts = path_splits(world,fences[:])
+			} else { ts = path_splits(world,edges[:],boxes=boxes[:]) }
 			for k in 1 ..< len(ts) {
 				r := path_interval(world,ts[k-1],ts[k])
 				if !draw_valid(r) { continue }
 				p := draw_eval(r,0.5)
 				dist := f64(1e-6)
-				inside := part_contour_hit(vs,&part,{p,p},true,true,&dist)
+				inside := false
+				if complete {
+					q := Contour_Query{box={p,p},point=true,nearest=&dist}
+					count := len(edges)
+					if len(index) > 0 {
+						clear(&near)
+						draw_extent_query(index[:],{p-{dist,dist},{max(p.x,index[len(index)/2].subtree.max.x)+dist,p.y+dist}},nil,&near)
+						slice.sort(near[:])
+						count = len(near)
+					}
+					for candidate in 0 ..< count {
+						e := len(index) > 0 ? near[candidate] : candidate
+						bb := boxes[e]
+						if bb.max.x < p.x-dist || bb.max.y < p.y-dist || bb.min.y > p.y+dist { continue }
+						edge := edges[e]
+						if edge.kind == .Circle {
+							radius := draw_len(edge.a-edge.u)
+							_ = contour_ellipse(&q,edge.u,{radius,0},{0,radius})
+						} else { path_parity(&q,edge) }
+					}
+					inside = q.inside
+				} else {
+					inside = part_contour_hit(vs,&part,{p,p},true,true,&dist)
+				}
 				if !inside && dist >= 1e-6 { continue }
 				r.group = 0
 				// A part-only export needs the material span even at the source placement.
@@ -405,6 +476,8 @@ path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_exp
 					append(&out,Path_Piece{r,indices[i],j,-1})
 				}
 				if c.group != 0 || !has_copies { continue }
+				t: Timer
+				if profile != nil { t = timer_start() }
 				local := draw_pose(vs,&part,r,true)
 				for link := first[part.part_group_id]; link != 0; link = next[link-1] {
 					m := link-1
@@ -413,21 +486,23 @@ path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_exp
 					if copy_item.proj_id != part.proj_id && copy_item.source_face_id != part.source_face_id { continue }
 					append(&out,Path_Piece{draw_pose(vs,copy_item,local),indices[i],m,j})
 				}
+				if profile != nil { profile.replication += timer_elapsed_ms(t) }
 			}
 		}
 	}
 	// Emit the complete editable source exactly once, above any coincident copies.
+	if parallel_parts && lane_idx() != lane_count()-1 { return out[:] }
 	for c,i in art {
 		if c.group == 0 { append(&out,Path_Piece{c,indices[i],-1,-1}) }
 	}
 	return out[:]
 }
 
-path_display :: proc(vs: ^Vector_Space_State) -> []Path_Piece {
+path_display :: proc(vs: ^Vector_Space_State,profile: ^Profile_Sample = nil) -> []Path_Piece {
 	if vs.path_revision != vs.revision || vs.pieces == nil {
 		if vs.pieces == nil { vs.pieces = make([dynamic]Path_Piece,vs.allocator) }
 		clear(&vs.pieces)
-		append(&vs.pieces,..path_project(vs))
+		append(&vs.pieces,..path_project(vs,profile=profile))
 		vs.path_revision = vs.revision
 	}
 	return vs.pieces[:]
