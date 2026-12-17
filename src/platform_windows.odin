@@ -1,11 +1,17 @@
 #+build windows
 package main
 
+import "base:intrinsics"
 import "base:runtime"
+import "core:thread"
 import "core:mem"
+import "core:math"
+import "core:mem/virtual"
 import "core:sys/windows"
 import "core:time"
 import "core:testing"
+import stbi "vendor:stb/image"
+import "core:c"
 
 WM_APP_WAKE :: windows.WM_APP + 1
 MODAL_RESIZE_TIMER_ID :: windows.UINT_PTR(1)
@@ -27,6 +33,7 @@ Win32_Platform :: struct {
 	height:          u32,
 	running:         bool,
 	needs_redraw:    bool,
+	recovery_failed: bool,
 	high_surrogate:  rune,
 	in_size_move:    bool,
 
@@ -302,8 +309,9 @@ win32_wndproc :: proc "system" (
 			win.height = h
 			if win.app != nil {
 				win.app.ui.window_maximized = bool(windows.IsZoomed(hwnd))
-				if win.app.renderer.initialized {
-					render_resize(&win.app.renderer, w, h)
+				r := &win.app.renderer
+				if r.initialized && !r.rebuild_pending && !render_resize(r, w, h) {
+					r.rebuild_pending = true
 				}
 			}
 			win.needs_redraw = true
@@ -526,6 +534,23 @@ win32_wrap_arrange :: proc(win: ^Win32_Platform) {
 }
 
 win32_pump_frame :: proc(win: ^Win32_Platform) {
+	// A driver reset invalidates every GPU cache. Keep the project and CPU font atlas.
+	r := &win.app.renderer
+	recovering := r.rebuild_pending
+	if recovering {
+		render_destroy(r)
+		defer free_all(context.temp_allocator)
+		if !render_create_device(r, software = true) ||
+		   !render_init_windowed(r, win.hwnd, win.width, win.height) ||
+		   !render_upload_font_atlas(r, &win.app.ui.font) || !render_init_geometry(r) {
+			log_msg(.Error, "Failed to restore D3D11 renderer")
+			render_destroy(r)
+			r.rebuild_pending = true
+			win.recovery_failed = true
+			return
+		}
+		win.recovery_failed = false
+	}
 	now := time.tick_now()
 	dt := f32(time.duration_seconds(time.tick_diff(win.last_tick, now)))
 	win.last_tick = now
@@ -581,6 +606,11 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 	win.needs_redraw = false
 
 	app_gui_frame(win.app, input)
+	if r.rebuild_pending {
+		// Retry once immediately. A failing software device must not spin.
+		win.needs_redraw = !recovering
+		win.recovery_failed = recovering
+	}
 
 	// Capture fast crossings even when the panel touches the window border.
 	if win32_arrange_move(win) {
@@ -614,7 +644,245 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 	free_all(context.temp_allocator)
 }
 
+// Render the blank sheet from the same UI list and glyph atlas. A short
+// top-down DIB strip avoids a second full-resolution window surface.
+win32_blank_pixel :: #force_inline proc(dst: ^u32, c: u32, alpha: u32) {
+	a := (c>>24)*alpha/255
+	if a == 0 { return }
+	rgb := ((c&255)<<16) | (c&0xff00) | ((c>>16)&255)
+	if a == 255 { dst^ = rgb; return }
+	a += 1
+	rb := ((rgb&0xff00ff)*a + (dst^&0xff00ff)*(256-a))>>8
+	g := ((rgb&0xff00)*a + (dst^&0xff00)*(256-a))>>8
+	dst^ = (rb&0xff00ff) | (g&0xff00)
+}
+
+win32_draw_empty :: proc(app: ^App_State, lines: ^Vector_2D_Draw_List) {
+	win := g_win32_platform
+	if win == nil || win.app != app { return }
+	dc := windows.GetDC(win.hwnd)
+	if dc == nil { return }
+	defer windows.ReleaseDC(win.hwnd, dc)
+	w,h := int(win.width),int(win.height)
+	if w <= 0 || h <= 0 { return }
+	ui := &app.ui
+	font := &ui.font
+	dl := &ui.draw_list
+	height := max(1,32768/w)
+	pixels := make([]u32,w*height,context.temp_allocator)
+	info := windows.BITMAPINFO{bmiHeader = {
+		biSize = size_of(windows.BITMAPINFOHEADER), biWidth = i32(w), biPlanes = 1, biBitCount = 32,
+	}}
+	for y0 := 0; y0 < h; y0 += height {
+		y1 := min(h,y0+height)
+		for &pixel in pixels[:w*(y1-y0)] { pixel = 0x09090a }
+		vr := ui.vector_rect
+		for i := 0; i+1 < lines.count; i += 2 {
+			a,b := lines.verts[i],lines.verts[i+1]
+			x := max(0,int(vr.x0),int(min(a.pos.x,b.pos.x)))
+			y := max(y0,int(vr.y0),int(min(a.pos.y,b.pos.y)))
+			right := min(w,int(vr.x1),int(max(a.pos.x,b.pos.x))+1)
+			bottom := min(y1,int(vr.y1),int(max(a.pos.y,b.pos.y))+1)
+			if x >= right || y >= bottom { continue }
+			if a.pos.x != b.pos.x && a.pos.y != b.pos.y {
+				d := b.pos-a.pos
+				steps := int(max(math.abs(d.x),math.abs(d.y),1))
+				for j in 0..=steps {
+					pt := a.pos+d*(f32(j)/f32(steps))
+					px,py := int(pt.x),int(pt.y)
+					if px >= x && px < right && py >= y && py < bottom {
+						win32_blank_pixel(&pixels[(py-y0)*w+px],a.color,255)
+					}
+				}
+				continue
+			}
+			for row in y..<bottom {
+				for col in x..<right { win32_blank_pixel(&pixels[(row-y0)*w+col],a.color,255) }
+			}
+		}
+		for &q in dl.quads[:dl.count] {
+			r,c := q.rect,q.clip_rect
+			top := max(y0,int(r[1]),int(c[1]))
+			bot := min(y1,int(r[3]),int(c[3]))
+			if top >= bot { continue }
+			left := max(0,int(r[0]),int(c[0]))
+			right := min(w,int(r[2]),int(c[2]))
+			if left >= right { continue }
+			uv := q.uv_rect
+			flags := q.flags_border & 0xffff
+			if flags == 4 {
+				step := max(6,uv[2])
+				gy := uv[1]+math.ceil((f32(top)-uv[1]-1)/step)*step
+				gx := uv[0]+math.ceil((f32(left)-uv[0]-1)/step)*step
+				for py := gy; py < f32(bot)+1; py += step {
+					for px := gx; px < f32(right)+1; px += step {
+						for y in max(top,int(py)-1)..<min(bot,int(py)+2) {
+							for x in max(left,int(px)-1)..<min(right,int(px)+2) {
+								dx,dy := f32(x)+0.5-px,f32(y)+0.5-py
+								cov := clamp(uv[3]+0.5-math.sqrt(dx*dx+dy*dy),0,1)
+								win32_blank_pixel(&pixels[(y-y0)*w+x],q.color,u32(255*cov))
+							}
+						}
+					}
+				}
+				continue
+			}
+			border := int((q.flags_border+8)>>16)
+			color := q.color
+			opaque := (color>>24) == 255
+			bgr := ((color&255)<<16) | (color&0xff00) | ((color>>16)&255)
+			for y in top..<bot {
+				row := pixels[(y-y0)*w:][:w]
+				if flags == 1 {
+					ty := int(math.round(uv[1]*f32(font.atlas_h)))+y-int(r[1])
+					tx := int(math.round(uv[0]*f32(font.atlas_w)))-int(r[0])
+					if ty < 0 || ty >= font.atlas_h { continue }
+					for x in left..<right {
+						if tx+x < 0 || tx+x >= font.atlas_w { continue }
+						win32_blank_pixel(&row[x],color,u32(font.atlas_pixels[ty*font.atlas_w+tx+x]))
+					}
+					continue
+				}
+				if flags == 8 {
+					cx,cy := int(r[0]+r[2])/2,int(r[1]+r[3])/2
+					for x in left..<right {
+						dx,dy := x-cx,y-cy
+						on := false
+						#partial switch UI_Icon(int(uv[0])) {
+						case .Chevron_Right: on = abs(dy) <= 3 && dx == 1-abs(dy)
+						case .Chevron_Down: on = abs(dx) <= 3 && dy == 1-abs(dx)
+						case .Plus: on = dx == 0 && abs(dy) <= 3 || dy == 0 && abs(dx) <= 3
+						case .Minus: on = dy == 0 && abs(dx) <= 3
+						case .Check: on = abs(dx) <= 3 && dy == 2-abs(dx+1)
+						case .Tag: on = abs(dy) <= 3 && (abs(dy)==3 && dx >= -4 && dx <= 1 || dx == -4 || dx == 4-abs(dy) || dy == 0 && dx == -2)
+						case .Flat_Part: on = abs(dx) <= 4 && abs(dy) <= 3 && (abs(dx)==4 || abs(dy)==3 || max(abs(dx+1),abs(dy))==1)
+						case .Cube: on = abs(dx) <= 4 && (abs(dy) == 5-abs(dx)/2 || abs(dx)==4 && abs(dy)<=3 || dy == -abs(dx)/2 || dx==0 && dy>=0 && dy<=5)
+						case .Assembly: on = max(abs(dx+1),abs(dy-1)) == 3 || max(abs(dx-1),abs(dy+1)) == 3
+						case .Sheet: on = abs(dx) <= 3 && abs(dy) <= 4 && (abs(dx)==3 || abs(dy)==4)
+						case: on = max(abs(dx),abs(dy)) == 3
+						}
+						if on { win32_blank_pixel(&row[x],color,255) }
+					}
+					continue
+				}
+				if flags != 0 { continue }
+				edge := y < int(r[1])+border || y >= int(r[3])-border
+				x0 := edge ? right : clamp(int(r[0])+border,left,right)
+				x1 := edge ? right : clamp(int(r[2])-border,x0,right)
+				for x in left..<x0 { win32_blank_pixel(&row[x],q.border_color,255) }
+				for x in x1..<right { win32_blank_pixel(&row[x],q.border_color,255) }
+				if opaque {
+					for &pixel in row[x0:x1] { pixel = bgr }
+				} else if color>>24 != 0 {
+					for x in x0..<x1 { win32_blank_pixel(&row[x],color,255) }
+				}
+			}
+		}
+		n := i32(y1-y0)
+		info.bmiHeader.biHeight = -n
+		windows.StretchDIBits(dc,0,i32(y0),i32(w),n,0,0,i32(w),n,raw_data(pixels),&info,windows.DIB_RGB_COLORS,windows.SRCCOPY)
+	}
+	if startup.enabled && app.renderer.profile.frame == 0 { startup_mark("present") }
+	app.renderer.profile.frame += 1
+}
+
+Startup_Job :: struct {
+	app: ^App_State,
+	hwnd: windows.HWND,
+	ready, graphics: bool,
+	last: [260]u8,
+	last_len: int,
+}
+
+startup_prepare :: proc(t: ^thread.Thread) {
+	job := cast(^Startup_Job)t.data
+	scratch: virtual.Arena
+	if arena_init(&scratch, 2*mem.Megabyte) != .None {
+		intrinsics.atomic_store_explicit(&job.ready, true, .Release)
+		platform_wake_window(rawptr(job.hwnd))
+		return
+	}
+	defer arena_destroy(&scratch)
+	context.temp_allocator = arena_allocator(&scratch)
+	ui := &job.app.ui
+	if len(ui.font.atlas_pixels) == 0 {
+		ui_font_init(&ui.font, arena_allocator(&ui.persist_arena), ui.font_size)
+		if !job.graphics && !startup.benchmark {
+			if path, ok := app_load_last_project_path(); ok && len(path) <= len(job.last) {
+				job.last_len = copy(job.last[:], transmute([]u8)path)
+				job.graphics = true
+			}
+		}
+	}
+	if job.graphics { _ = render_create_device(&job.app.renderer) }
+	intrinsics.atomic_store_explicit(&job.ready, true, .Release)
+	platform_wake_window(rawptr(job.hwnd))
+}
+
+// Pump messages during device startup, including when a blank workspace
+// receives its first project. No worker touches the immediate context.
+win32_prepare :: proc(win: ^Win32_Platform, job: ^Startup_Job, first: bool) -> bool {
+	worker := thread.create(startup_prepare)
+	if worker == nil { return false }
+	worker.data = job
+	thread.start(worker)
+	defer thread.destroy(worker)
+	defer thread.join(worker)
+	if first {
+		windows.ShowWindow(win.hwnd, windows.SW_SHOW)
+		startup_mark("shown")
+	}
+	for !intrinsics.atomic_load_explicit(&job.ready, .Acquire) {
+		msg: windows.MSG
+		if windows.GetMessageW(&msg, nil, 0, 0) <= 0 { return false }
+		windows.TranslateMessage(&msg)
+		windows.DispatchMessageW(&msg)
+		if !win.running { return false }
+	}
+	app := job.app
+	app.ui.window_maximized = bool(windows.IsZoomed(win.hwnd))
+	if len(app.ui.font.atlas_pixels) == 0 { return false }
+	if !job.graphics { return true }
+	startup_mark("device_and_font")
+	if app.renderer.device == nil || !render_init_windowed(&app.renderer, win.hwnd, win.width, win.height) {
+		log_msg(.Error, "Failed to initialize D3D11 windowed renderer")
+		return false
+	}
+	startup_mark("renderer")
+	if !render_upload_font_atlas(&app.renderer, &app.ui.font) { return false }
+	startup_mark("font_uploaded")
+	return true
+}
+
+// The bundled ICO has PNG entries. Decode the 32px entry with our existing
+// decoder to avoid loading the Windows image codec stack for a single icon.
+win32_app_icon :: proc(instance: windows.HINSTANCE) -> windows.HICON {
+	ico := transmute([]u8)#load("../assets/ply-pilot.ico", string)
+	for i in 0..<int(ico[4]) {
+		at := 6+16*i
+		if ico[at] != 32 || ico[at+1] != 32 { continue }
+		offset := int(ico[at+12]) | int(ico[at+13])<<8 | int(ico[at+14])<<16 | int(ico[at+15])<<24
+		w,h,channels: c.int
+		data := stbi.load_from_memory(&ico[offset], c.int(len(ico)-offset), &w,&h,&channels,4)
+		if data == nil { break }
+		defer stbi.image_free(data)
+		if w != 32 || h != 32 { break }
+		mask: [128]u8
+		for j in 0..<32*32 {
+			p := data[j*4:j*4+4]
+			p[0],p[2] = p[2],p[0]
+			for &v in p[:3] { v = u8(u32(v)*u32(p[3])/255) }
+		}
+		return windows.CreateIcon(instance,32,32,1,32,windows.PBYTE(&mask[0]),windows.PBYTE(&data[0]))
+	}
+	return nil
+}
+
 run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
+	frame_scratch: virtual.Arena
+	if arena_init(&frame_scratch, mem.Megabyte) != .None { return 1 }
+	defer arena_destroy(&frame_scratch)
+	context.temp_allocator = arena_allocator(&frame_scratch)
 	windows.SetProcessDpiAwarenessContext(windows.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
 
 	hinst := windows.HINSTANCE(windows.GetModuleHandleW(nil))
@@ -622,7 +890,8 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 	title := windows.utf8_to_wstring("Ply-Pilot", context.temp_allocator)
 
 	cur_arrow := windows.LoadCursorW(nil, transmute(windows.LPCWSTR)uintptr(32512)) // IDC_ARROW
-	app_icon := windows.LoadIconW(hinst, transmute(windows.LPCWSTR)uintptr(1))
+	app_icon := win32_app_icon(hinst)
+	defer if app_icon != nil { windows.DestroyIcon(app_icon) }
 	wc := windows.WNDCLASSEXW{
 		cbSize        = size_of(windows.WNDCLASSEXW),
 		style         = windows.CS_HREDRAW | windows.CS_VREDRAW | windows.CS_DBLCLKS,
@@ -675,9 +944,9 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		return 1
 	}
 	win.hwnd = hwnd
+	startup_mark("window")
 	// Force WM_NCCALCSIZE before showing so the native title bar never flashes
 	windows.SetWindowPos(hwnd, nil, 0, 0, 0, 0, windows.SWP_FRAMECHANGED | windows.SWP_NOMOVE | windows.SWP_NOSIZE | windows.SWP_NOZORDER | windows.SWP_NOACTIVATE)
-	windows.ShowWindow(hwnd, windows.SW_SHOW)
 
 	cr: windows.RECT
 	windows.GetClientRect(hwnd, &cr)
@@ -685,31 +954,43 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 	win.height = u32(max(i32(1), cr.bottom - cr.top))
 
 	app: App_State
-	if !app_init(&app, false, port, platform_wake_window, rawptr(hwnd)) {
+	if !app_init(&app, false, port, platform_wake_window, rawptr(hwnd), defer_font = true) {
 		log_msg(.Error, "Failed to initialize App_State")
 		return 1
 	}
 	defer app_destroy(&app)
-	app.dialog_ctx = rawptr(hwnd)
-	app.save_dialog_fn = platform_dialog_save_plyp
-	app.open_dialog_fn = platform_dialog_open_plyp
-	app.ui.window_maximized = bool(windows.IsZoomed(hwnd))
-
-	if !render_init_windowed(&app.renderer, hwnd, win.width, win.height, &app.ui.font) {
-		log_msg(.Error, "Failed to initialize D3D11 windowed renderer")
-		return 1
+	defer startup_footprint(&app)
+	// A benchmark must not replace the user's last-project preference.
+	if !startup.benchmark {
+		app.dialog_ctx = rawptr(hwnd)
+		app.save_dialog_fn = platform_dialog_save_plyp
+		app.open_dialog_fn = platform_dialog_open_plyp
 	}
 
+	job := Startup_Job{app = &app, hwnd = hwnd, graphics = len(initial_project_path) > 0}
+	if !win32_prepare(&win, &job, true) { return win.running ? 1 : 0 }
 	win.app = &app
 
 	// Present Frame 1 immediately (empty panes), then load CLI project or latest valid project
 	win32_pump_frame(&win)
+	startup_mark("frame")
+	if job.graphics && !render_init_geometry(&app.renderer) {
+		log_msg(.Error, "Failed to initialize 3D renderer")
+		return 1
+	}
+	startup_mark("ready")
+	when #config(TEST_DEVICE_LOSS, false) {
+		app.renderer.rebuild_pending = true
+		win.needs_redraw = true
+	}
+	if startup.benchmark && len(initial_project_path) == 0 { return 0 }
 	if len(initial_project_path) > 0 {
 		app_push_command(&app, Cmd_Load_Project{path = initial_project_path})
-	} else {
-		_ = app_dispatch_async_load(&app, .Project, "")
+	} else if job.last_len > 0 {
+		_ = app_dispatch_async_load(&app, .Project, string(job.last[:job.last_len]))
 	}
 
+	input_pending, load_pending := startup.enabled, startup.enabled
 	// Idle-friendly main loop: 0.0% idle CPU via WaitMessage()
 	msg: windows.MSG
 	for win.running {
@@ -718,7 +999,7 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		has_async_ready := app_has_completed_async_load(&app) || app_has_completed_async_save(&app)
 		should_sleep := !app.ui.animating && !app.needs_redraw && !active && !win.needs_redraw && !has_pending_ingest && !has_async_ready && len(app.cmd_queue) == 0
 
-		if should_sleep {
+		if should_sleep || win.recovery_failed {
 			if windows.WaitMessage() == false {
 				break
 			}
@@ -737,7 +1018,26 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 			break
 		}
 
+		if !app.renderer.initialized && (!app_empty_workspace(&app) || ingest_server_has_pending(&app.server) ||
+		                                app.async_load.in_flight || len(app.cmd_queue) > 0) {
+			// Suppress reentrant resize frames while startup owns the device.
+			win.app = nil
+			device := Startup_Job{app = &app, hwnd = hwnd, graphics = true}
+			if !win32_prepare(&win, &device, false) { return win.running ? 1 : 0 }
+			if !render_init_geometry(&app.renderer) { return 1 }
+			win.app = &app
+		}
+		had_input := input_pending && (win.key_count > 0 || win.mouse_left_dn || win.mouse_right_dn || win.mouse_middle_dn)
 		win32_pump_frame(&win)
+		if had_input {
+			startup_mark("input_frame")
+			input_pending = false
+		}
+		if load_pending && !app_is_loading(&app) && len(app.cmd_queue) == 0 {
+			startup_mark("load_finished")
+			load_pending = false
+			if startup.benchmark { return app.project_path_len > 0 ? 0 : 1 }
+		}
 	}
 
 	return 0

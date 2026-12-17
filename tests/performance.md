@@ -6,6 +6,51 @@ Run from the repository root on the same laptop, power mode, display refresh rat
 2. Run `.\tests\performance.ps1 -Enforce144` and repeat with `-Items 1000000`. This isolates 1200 × 1100 offscreen rendering with all score lines visible. Check 18 delayed GPU timestamps per mode, selection, snap and three pixels on a control above the canvas. PNG readbacks drain the queue between batches. These samples exclude presentation and cannot certify interactive FPS.
 3. Record separate continuous interactions in the app. Run `.\tests\performance.ps1 -Profile build/logs/<capture>.csv -Enforce144` for each. Keep cold transitions, commit and undo in the recording. Record idle gaps separately. Fail any measured interval above 6.9444 ms. Match GPU work by gpu_frame. Inspect post_ui_ms and late_commands_ms for stalls after UI construction.
 
+The runner compares exact PNG hashes for overlapping engraving rings and for both explicit and GPU-generated handles against the ordinary UI shader. The dense test enters edit mode through the command dispatcher and checks that zoom and tool changes preserve the stroke generation. The fast switch applies to cached line-only drawings without active selections, linked parts or engraving fills.
+
+Use `.\tests\performance.ps1 -EngraveProject build/dragon.plyp` when that local fixture is available. The preview test loads the file into memory, adds generated engraving circles and moves up to 93 at once. It checks worker output against full projection in both modes. It never saves the project. The preview timings measure CPU preparation only. The synthetic 144 Hz gate covers GPU samples only. Cold entry and actual recorded intervals must be reviewed separately.
+
+## Zoom and thread ownership
+
+| Owner | Work |
+| --- | --- |
+| UI thread | Win32 messages, focus, pointer capture, immediate selection feedback, camera and tool state, commands and undo ordering, layout and clipping. Publish a completed generation only if the input still matches. Own the D3D11 immediate context, resource binding, submission and Present. |
+| Worker lane 0 | Combine lane counts and assign output offsets. Prepare material masks, closed fills and copy bounds. Allocate stable output arrays before the encoding barrier. |
+| All worker lanes | Project disjoint ranges of parts, copy results to assigned ranges, then encode independent fill groups, projected strokes and dense originals in camera-independent coordinates. Workers use a private snapshot and never access mutable UI items. |
+| GPU | Apply pan and zoom, expand line anchors, rasterize strokes and evaluate even-odd coverage and material masks. Keep CPU geometry in f64 for snapping, editing and export. |
+
+For asynchronous project opens with at least 128 items and no active diff, the loader owns the new scene until publication. Worker lanes build the spatial index, picks, outliner, engraving contours, stroke and projection buffers and initial undo data. The UI keeps the current scene during loading, then swaps in the completed scene. Workers release the detached project. Input, camera state, layout, D3D11 immediate-context uploads and presentation stay on the UI thread.
+
+The initial scene test saves a generated project under `build/out`, opens it twice through the async command and compares the prepared image with the synchronous reference. Dispatch, publication (commit), first canvas construction and first D3D submission are separate UI timings. Worker time includes file loading and parsing. Submission measures CPU time including uploads, excluding PNG readback. The 144 Hz gate checks sampled dense GPU times or recorded intervals. It does not measure end-to-end latency on project open.
+
+For streams over 2 MiB, workers allocate D3D11 buffers and populate staging resources. The UI queues at most 2 MiB of copies per preparation step and binds both complete streams together. The original buffers remain visible until publication. This increases transient memory use. Device changes discard partial uploads. On allocation failure the renderer can fall back to immediate uploads.
+
+Known artwork transforms record the affected item span and any pending selection span in undo history. Independent strokes and standalone engraving circles can update up to 64 contiguous slots in place. The renderer refits ancestor bounds and affected pick blocks, then updates individual 64-byte GPU records. Stroke draw order follows the document so spatial bucket changes cannot reorder overlapping artwork. Selection changes keep projected copies and masks resident. The zoom replay changes selection during projection and checks the retained generation again after publication.
+
+After an edit requiring a full rebuild or an undo in a retained scene of at least 128 items, the UI snapshots flat items in 1 MiB blocks with a 1.5 ms target per step. String and projection pools are copied at dispatch. Workers rebuild pick blocks, spatial bounds, contours and projections. Normal mode and line-only node mode can also prepare the stroke buffer on workers. The UI displays the preceding canvas while the new generation is pending. Picking validates the current revision. A superseding edit invalidates the previous result.
+
+The first edit test moves a visible engraving ring, requires a one-item history patch and 192 bytes of uploads, and compares its image with a fresh synchronous build. The second edit exercises fallback after undo and interrupts a worker with another undo. The test also checks preview cancellation, commit and a two-ring translation. Record command time, worker time, steps and the slowest UI step separately. Worker waits in the harness exclude intervening frames. These timings exclude interactive presentation.
+
+The UI uses four-vertex triangle strips. The line shader skips short strokes entirely inside the opaque interiors of their two edit handles. The image test compares short and long lines with the ordinary handle renderer. Dense samples include snapping, selected endpoint flags and retained-buffer reuse after an edit.
+
+Small projects, active diffs and synchronous headless loads use the existing fallback. Previews, mixed-curve node handles and camera changes that invalidate cached screen-space quads can still require UI work. The synthetic zoom test directly changes the scene without a command, so its setup time measures synchronous invalidation. Extremely large pan offsets use camera-local conversion to limit precision loss.
+
+The project benchmark adds score lines to reach 79,642 items and replays six zoom values from 3.485938 to 0.053737. It compares the retained stream against CPU camera conversion at two zoom levels and checks that later frames reuse uploaded data. This is a synthetic workload on the fixture, not a reconstruction of the recording. Compare setup, worker duration, publication, first submission, subsequent submissions and GPU samples separately. A PNG readback drains the queue outside the timed sections. The runner rebuilds embedded shaders via `build.bat shaders` before testing.
+
+For interactive recordings, filter negative wheel deltas and correlate GPU results using gpu_frame. projected_bytes and stroke_bytes count new retained data uploaded per frame. projected_instances counts visible-stream records submitted for rasterization before hardware clipping. ui_bytes measures the ordinary UI stream including transient canvas geometry. upload_bytes only counts the separate vector renderer.
+
+## Windowed startup
+
+Run `.\build.bat release` from the repository root. It compiles the HLSL in `src/shaders.odin` into `build/shaders` before Odin embeds the bytecode. Repeat the build after shader changes.
+
+Run `.\tests\startup.ps1` for 50 launches with no project, or `.\tests\startup.ps1 -Project build\out\drawing.plyp` to include restoration. Each run opens a real window and exits automatically. The script records cumulative milliseconds in `build/startup-runs.csv`. Run one benchmark at a time. Keep the display, power mode and background load consistent. Measure the first launch after a reboot separately with `-Runs 1`.
+
+For interactive measurements, launch `.\build\PlyPilot.exe --startup-profile` and close normally to write `build/startup.csv`. Timing starts at Odin main. The empty workspace presents the initial sheet and UI through Win32. A project launch initializes D3D11, and the first face pick creates the one-pixel pick targets. The input_frame marker includes the wait for a key or mouse press. Use a Windows Performance Recorder trace for process creation, loader activity and actual display timing.
+
+Run `.\tests\startup.ps1 -Runs 20 -CheckEmptyMemory` to check both private commit and total working set at the empty window's ready marker against 10 MiB. The CSV also records process peaks, including temporary startup work. Total working set includes shared DLL pages and can vary by machine. For a large project run `.\tests\startup.ps1 -Runs 5 -Project build\dragon.plyp` and compare load_finished, peak commit and peak working set. The final row includes mapped file lengths, owned geometry, snapshot arena usage, undo item bytes, UI storage, estimated render target sizes and worker arena reservation and commit. These are overlapping diagnostic counters. Mapped file length and virtual reservations do not measure resident memory.
+
+For save testing, use a disposable copy. Save over it, reopen it, restore an older geometry version, save and reopen again, then restore the newest geometry. Compare all blob IDs, sizes and SHA-256 hashes. The open document keeps the original read-only mapping alive across atomic replacement until the document closes.
+
 ## Interactive coverage still required
 
 | Fixture | Operations to record |
@@ -18,7 +63,7 @@ Repeat at close zoom, whole drawing and across the cache boundary. Compare hit i
 
 ## Next optimization experiments
 
-1. Move cold index and stroke generation to worker lanes. Publish immutable generations and retain the last valid display during rebuild. Reject stale results after undo. Measure first interaction and peak memory.
+1. Measure undo restoration, first selection, and edits that cross linked part boundaries. Track peak memory and time from input to the first visible updated frame.
 2. Benchmark tiled GPU handle rendering against the existing shader. Preserve draw order, selected colors, six-pixel marks and exact CPU hit testing. Reject any shortcut that hides selectable detail or changes overlap pixels.
-3. Index copy bounds and update only affected families on commit. Compare indexed picks and snap ties against full projection. Time selection through presentation, including the first drag frame.
+3. Use the copy bounds index to update only affected families on commit. Compare indexed picks and snap ties against full projection. Time selection through presentation, including the first drag frame.
 4. Automate the interactive matrix with recorded input and per-frame state and image assertions. Keep exact geometry on the CPU and avoid synchronous GPU readback in the application.

@@ -8,6 +8,36 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:time"
+import "core:sys/windows"
+
+// A project owns a single immutable view. Allow atomic replacement while
+// readers still refer to the original file, but never allow in-place writes.
+Project_View :: struct {
+	data: []u8,
+	mapping: windows.HANDLE,
+}
+
+project_map :: proc(path: string) -> (view: Project_View) {
+	name := windows.utf8_to_wstring(path, context.temp_allocator)
+	f := windows.CreateFileW(name, windows.GENERIC_READ, windows.FILE_SHARE_READ | windows.FILE_SHARE_DELETE,
+	                        nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, nil)
+	if f == windows.INVALID_HANDLE_VALUE { return {} }
+	defer windows.CloseHandle(f)
+	size: windows.LARGE_INTEGER
+	if !windows.GetFileSizeEx(f, &size) || size <= 0 { return {} }
+	m := windows.CreateFileMappingW(f, nil, windows.PAGE_READONLY, 0, 0, nil)
+	if m == nil { return {} }
+	defer { if view.mapping == nil { windows.CloseHandle(m) } }
+	data := ([^]u8)(windows.MapViewOfFile(m, windows.FILE_MAP_READ, 0, 0, 0))
+	if data == nil { return {} }
+	view = {data[:int(size)], m}
+	return
+}
+
+project_unmap :: proc(view: Project_View) {
+	if view.data != nil { windows.UnmapViewOfFile(raw_data(view.data)) }
+	if view.mapping != nil { windows.CloseHandle(view.mapping) }
+}
 
 app_last_project_config_path :: proc(allocator := context.temp_allocator) -> (path: string, ok: bool) {
 	appdata := os.get_env("APPDATA", context.temp_allocator)
@@ -121,7 +151,7 @@ app_prune_unused_resources :: proc(app: ^App_State, compact_proj_always := false
 		}
 		if !used {
 			if len(app.brep_blobs[i].label) > 0 { delete(app.brep_blobs[i].label, app.allocator) }
-			if len(app.brep_blobs[i].bytes) > 0 { mem.free(raw_data(app.brep_blobs[i].bytes), app.allocator) }
+			if !app.brep_blobs[i].mapped && len(app.brep_blobs[i].bytes) > 0 { mem.free(raw_data(app.brep_blobs[i].bytes), app.allocator) }
 			ordered_remove(&app.brep_blobs, i)
 		}
 	}
@@ -154,6 +184,7 @@ app_prune_unused_resources :: proc(app: ^App_State, compact_proj_always := false
 			}
 		}
 		version_store_mark_proj_refs(&app.versions, pp.id_to_slot[:], marks)
+		effect_mark_sources(app,marks)
 
 		dead_cnt := 0
 		for m in marks {
@@ -174,9 +205,11 @@ app_clear_undo_history :: proc(app: ^App_State) {
 	app.saved_entry_gen = 0
 	for b in app.brep_blobs {
 		if len(b.label) > 0 { delete(b.label, app.allocator) }
-		if len(b.bytes) > 0 { mem.free(raw_data(b.bytes), app.allocator) }
+		if !b.mapped && len(b.bytes) > 0 { mem.free(raw_data(b.bytes), app.allocator) }
 	}
 	clear(&app.brep_blobs)
+	project_unmap(app.project_view)
+	app.project_view = {}
 	app.next_blob_id = 0
 	app.curr_blob_id = 0
 	app.prev_blob_id = 0
@@ -201,7 +234,7 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 	stride := (len(app.selected_parts) + 7) / 8
 	masks: []u8
 	sel, hidden := meta.selected_bits[:], meta.hidden_bits[:]
-	if stride > len(sel) {
+	if stride > len(sel) || app.vector_space.effect_id != 0 {
 		masks = make([]u8, 2*stride, context.temp_allocator)
 		sel, hidden = masks[:stride], masks[stride:]
 		meta.external_masks = 1
@@ -213,15 +246,23 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 	if meta.external_masks != 0 {
 		id := str_pool_intern(&app.vector_space.str_pool, string(masks))
 		mem.copy(&meta.selected_bits[0], &id, size_of(id))
+		// External masks leave the remaining inline bytes free for extensions.
+		if app.vector_space.effect_id != 0 {
+			meta.external_masks = 2
+			mem.copy(&meta.selected_bits[4],&app.vector_space.effect_id,4)
+		}
 	}
 	return meta
 }
 
-app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_snap: bool, restore_camera: bool = true) {
+app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_snap: bool, restore_camera: bool = true,prepared_layer: ^Proj_Layer = nil) {
 	editing := app.restoring_undo && app.draw.tool != .Off
 	app.draw = {layer = .Score, mode = 1,tool=editing ? .Nodes : .Off}
-	for it in app.vector_space.items { if it.kind == .Artwork { app.draw.layer = it.curve.layer } }
+	if prepared_layer != nil { app.draw.layer = prepared_layer^ }
+	else { for it in app.vector_space.items { if it.kind == .Artwork { app.draw.layer = it.curve.layer } } }
 	meta := saved
+	app.vector_space.effect_id = effect_meta_id(saved)
+	app.fx = {}
 	app.selected_face = meta.selected_face
 	sel, hidden := meta.selected_bits[:], meta.hidden_bits[:]
 	if meta.external_masks != 0 {
@@ -244,7 +285,9 @@ app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_sn
 	app_set_last_file(app, str_pool_get(&app.vector_space.str_pool, meta.last_file_str_id))
 	app.vector_space.next_item_id = meta.next_item_id
 	// Earlier drawing records were numbered outside the item allocator.
-	for it in app.vector_space.items { app.vector_space.next_item_id = max(app.vector_space.next_item_id,it.id) }
+	if prepared_layer == nil {
+		for it in app.vector_space.items { app.vector_space.next_item_id = max(app.vector_space.next_item_id,it.id) }
+	}
 	app.vector_space.next_part_group_id = meta.next_part_group_id
 	app.vector_space.selected_item = meta.selected_item
 	app.vector_space.hovered_item = FLAT_ITEM_NONE
@@ -282,7 +325,13 @@ app_pack_live_items :: proc(vs: ^Vector_Space_State, allocator := context.alloca
 	return out
 }
 
-// Same-size edits keep only the changed span. Full checkpoints bound replay cost.
+// A patch stores up to two spans in one allocation. Both reconstruction
+// and checkpoint eviction must leave the unchanged middle intact.
+undo_apply_patch :: proc(dst: []Packed_Flat_Item, change: ^Undo_Entry) {
+	copy(dst[change.first:], change.items[:change.split])
+	copy(dst[change.first+change.split+change.gap:], change.items[change.split:])
+}
+
 app_undo_items :: proc(app: ^App_State, index: int) -> []Packed_Flat_Item {
 	base := index
 	for app.undo_stack[base].patch { base -= 1 }
@@ -291,7 +340,7 @@ app_undo_items :: proc(app: ^App_State, index: int) -> []Packed_Flat_Item {
 	out := make([]Packed_Flat_Item, app.undo_stack[index].item_count, context.temp_allocator)
 	copy(out, items)
 	for &change in app.undo_stack[base+1:index+1] {
-		copy(out[change.first:], change.items)
+		undo_apply_patch(out, &change)
 	}
 	return out
 }
@@ -303,8 +352,11 @@ pack_undo_item :: proc(vs: ^Vector_Space_State,i: int) -> Packed_Flat_Item {
 	return p
 }
 
-app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) {
+app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,baseline: []Packed_Flat_Item = nil,pose: [2]int = {}) {
+	app.rebuild_epoch += 1
+	app.rebuild_requested = !set_as_clean_baseline && !app.headless
 	// Discard redo tail if branching from an earlier history point
+	prune := app.undo_cursor+1 < len(app.undo_stack) || len(app.undo_stack) >= MAX_UNDO_ENTRIES
 	if app.undo_cursor + 1 < len(app.undo_stack) {
 		for i := app.undo_cursor + 1; i < len(app.undo_stack); i += 1 {
 			if len(app.undo_stack[i].items) > 0 {
@@ -318,17 +370,46 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) 
 	app.next_undo_gen += 1
 	n := len(app.vector_space.items)
 	first, end := 0, n
-	if app.undo_cursor >= 0 && n > 0 && app.next_undo_gen % 16 != 0 {
+	gap_start, gap_end := 0, 0
+	// Pose commands know their complete write range. The bounded history
+	// already folds deltas into the oldest checkpoint when it evicts one.
+	local := pose.y > pose.x && app.undo_synced && app.undo_revision+1 == app.vector_space.revision &&
+	         app.undo_cursor >= 0 && app.undo_stack[app.undo_cursor].item_count == n
+	if local {
+		first,end = pose.x,pose.y
+		// Selection has no separate undo entry. Include it in the next edit,
+		// without packing a large untouched gap between selection and pose.
+		if s := app.vector_space.undo_selection; s.y > 0 {
+			if s.y < first { gap_start,gap_end = s.y,first }
+			if end < s.x { gap_start,gap_end = end,s.x }
+			first,end = min(first,s.x),max(end,s.y)
+		}
+	} else if app.undo_cursor >= 0 && n > 0 && app.next_undo_gen % 16 != 0 {
 		prev := app_undo_items(app, app.undo_cursor)
 		if len(prev) <= n {
 			for first < len(prev) && pack_undo_item(&app.vector_space, first) == prev[first] { first += 1 }
 			for end > first && len(prev) == n && pack_undo_item(&app.vector_space, end-1) == prev[end-1] { end -= 1 }
+			// Probe the midpoint only for large spans. Dense edits pay one
+			// comparison, distant edits skip packing the intervening run.
+			if len(prev) == n && end-first >= 64 {
+				gap_start = first + (end-first)/2
+				gap_end = gap_start
+				for gap_end < end && pack_undo_item(&app.vector_space, gap_end) == prev[gap_end] { gap_end += 1 }
+				if gap_end > gap_start {
+					for gap_start > first && pack_undo_item(&app.vector_space, gap_start-1) == prev[gap_start-1] { gap_start -= 1 }
+				}
+			}
 		}
 	}
-	packed_items: []Packed_Flat_Item
-	if end > first {
-		packed_items = make([]Packed_Flat_Item, end-first, app.allocator)
-		for i in first ..< end { packed_items[i-first] = pack_undo_item(&app.vector_space, i) }
+	gap := gap_end-gap_start
+	split := gap > 0 ? gap_start-first : end-first
+	packed_items := baseline
+	if baseline != nil {
+		assert(set_as_clean_baseline && app.undo_cursor == -1 && len(baseline) == n)
+	} else if end > first {
+		packed_items = make([]Packed_Flat_Item, end-first-gap, app.allocator)
+		for i in 0 ..< split { packed_items[i] = pack_undo_item(&app.vector_space, first+i) }
+		for i in split ..< len(packed_items) { packed_items[i] = pack_undo_item(&app.vector_space, first+gap+i) }
 	}
 	entry := Undo_Entry{
 		gen               = app.next_undo_gen,
@@ -337,7 +418,9 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) 
 		prev_blob_id      = app.prev_blob_id,
 		active_version_id = app.versions.active_id,
 		items             = packed_items,
-		patch             = end-first < n,
+		patch             = len(packed_items) < n,
+		split             = split,
+		gap               = gap,
 		item_count        = n,
 		first             = first,
 	}
@@ -355,7 +438,7 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) 
 				if len(base) > 0 { delete(base, app.allocator) }
 				base = grown
 			}
-			copy(base[next.first:], next.items)
+			undo_apply_patch(base, next)
 			if len(next.items) > 0 { delete(next.items, app.allocator) }
 			next.items, next.patch, next.first = base, false, 0
 			app.undo_stack[0].items = nil
@@ -372,10 +455,14 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false) 
 	}
 
 	app.undo_cursor = len(app.undo_stack) - 1
+	app.undo_synced,app.undo_revision = true,app.vector_space.revision
+	app.vector_space.undo_selection = {}
 	if set_as_clean_baseline {
 		app.saved_entry_gen = entry.gen
 	}
-	app_prune_unused_resources(app)
+	// A pose cannot orphan a projection or a model blob. Branching and
+	// eviction still need the ordinary resource liveness pass.
+	if !local || prune { app_prune_unused_resources(app) }
 }
 
 app_record_undo_after_model_load :: proc(app: ^App_State) {
@@ -384,7 +471,42 @@ app_record_undo_after_model_load :: proc(app: ^App_State) {
 	app_push_undo_snapshot(app, is_initial)
 }
 
-app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
+// Both version checkout and cross-model undo can fault cold project pages.
+// Borrow the immutable registry until the worker finishes. Pruning is suspended.
+app_dispatch_history :: proc(app: ^App_State, cb,pb: ^BRep_Blob_Entry, slot: int) -> bool {
+	st := &app.async_load
+	if cb != nil && len(cb.bytes) > 0 {
+		st.input_buf = cb.bytes
+		n := min(len(cb.label), len(st.name_buf))
+		if n > 0 { mem.copy(&st.name_buf[0], raw_data(cb.label), n) }
+		st.name_len = n
+	}
+	if pb != nil && len(pb.bytes) > 0 {
+		st.prev_input_buf = pb.bytes
+		n := min(len(pb.label), len(st.prev_name_buf))
+		if n > 0 { mem.copy(&st.prev_name_buf[0], raw_data(pb.label), n) }
+		st.prev_name_len = n
+	}
+	vector_space_init(&st.result_vs, app.allocator)
+	str_pool_destroy(&st.result_vs.str_pool)
+	proj_pool_destroy(&st.result_vs.proj_pool)
+	st.result_vs.str_pool = str_pool_clone(&app.vector_space.str_pool, app.allocator)
+	st.result_vs.proj_pool = proj_pool_clone(&app.vector_space.proj_pool, app.allocator)
+	st.has_result_vs = true
+	if st.undo_target > 0 {
+		clear(&st.result_vs.items)
+		for item in app_undo_items(app, st.undo_target-1) { restore_workspace_item(&st.result_vs, item) }
+	} else {
+		version_store_extract_items(&app.versions, slot, &st.result_vs)
+	}
+	if !worker_pool_dispatch(&app.pool, Job_Request{kind = .Restore_Version, proc_fn = spmd_async_load_job, user_data = st}) {
+		async_load_cleanup_unconsumed(st, app.allocator)
+		return false
+	}
+	return true
+}
+
+app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Async_Load_State = nil) -> bool {
 	if target_idx < 0 || target_idx >= len(app.undo_stack) {
 		return false
 	}
@@ -397,12 +519,26 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
 	new_curr: ^Render_Snapshot = nil
 	new_prev: ^Render_Snapshot = nil
 
-	if blobs_changed {
+	if blobs_changed && prepared != nil {
+		new_curr, new_prev = prepared.result_snap, prepared.result_prev_snap
+		prepared.result_snap, prepared.result_prev_snap = nil, nil
+	} else if blobs_changed && !app.headless {
+		if app_is_loading(app) { return false }
+		cb := app_find_brep_blob(app, entry.curr_blob_id)
+		pb := app_find_brep_blob(app, entry.prev_blob_id)
+		if (entry.curr_blob_id != 0 && cb == nil) || (entry.prev_blob_id != 0 && pb == nil) { return false }
+		app.next_gen += 2
+		app.async_load = {
+			kind = .Restore_Version, in_flight = true, generation = app.next_gen-1,
+			allocator = app.allocator, undo_target = target_idx+1, undo_generation = app.next_undo_gen,
+		}
+		return app_dispatch_history(app, cb, pb, -1)
+	} else if blobs_changed {
 		if entry.curr_blob_id != 0 {
 			cb := app_find_brep_blob(app, entry.curr_blob_id)
 			if cb == nil { return false }
 			app.next_gen += 1
-			s, err := snapshot_create_from_bytes(cb.bytes, app.next_gen, cb.label, &app.pool, app.allocator)
+			s, err := snapshot_create_from_bytes(cb.bytes, app.next_gen, cb.label, &app.pool, app.allocator, borrow = true)
 			if err != .None { return false }
 			new_curr = s
 		}
@@ -413,7 +549,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
 				return false
 			}
 			app.next_gen += 1
-			s, err := snapshot_create_from_bytes(pb.bytes, app.next_gen, pb.label, &app.pool, app.allocator)
+			s, err := snapshot_create_from_bytes(pb.bytes, app.next_gen, pb.label, &app.pool, app.allocator, borrow = true)
 			if err != .None {
 				if new_curr != nil { snapshot_destroy(new_curr, app.allocator) }
 				return false
@@ -449,7 +585,9 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
 		if app.prev_snapshot != nil { snapshot_destroy(app.prev_snapshot, app.allocator) }
 		app.prev_snapshot = new_prev
 		diff_destroy(&app.diff)
-		if new_curr != nil && new_prev != nil {
+		if prepared != nil {
+			app.diff, prepared.result_diff = prepared.result_diff, {}
+		} else if new_curr != nil && new_prev != nil {
 			app.diff = diff_compute(new_prev, new_curr, &app.vector_space, app.allocator)
 		}
 		app.curr_blob_id = entry.curr_blob_id
@@ -483,6 +621,9 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
 	}
 
 	app.undo_cursor = target_idx
+	app.undo_synced = false
+	app.rebuild_epoch += 1
+	app.rebuild_requested = !app.headless
 	app.flat_prompt = Flat_Prompt_State{}
 	app.flat_face_select_active = false
 	app.flat_face_select_dirty = false
@@ -502,6 +643,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int) -> bool {
 }
 
 app_build_sample_bytes :: proc(name: string, allocator := context.temp_allocator) -> []u8 {
+	if name == "tab_slots" { return joint_sample(allocator) }
 	if name == "cabinet_v1" || name == "cabinet" {
 		return brep_build_sample_assembly(1, allocator)
 	} else if name == "cabinet_v2" {
@@ -521,6 +663,7 @@ snapshot_alloc_raw_only :: proc(
 	gen: u64,
 	label: string,
 	allocator := context.allocator,
+	borrow := false,
 ) -> (snap: ^Render_Snapshot, err: BRP0_Load_Error) {
 	if len(raw) == 0 {
 		return nil, .Buffer_Too_Small
@@ -533,14 +676,19 @@ snapshot_alloc_raw_only :: proc(
 		return nil, .Buffer_Too_Small
 	}
 	snap_alloc := arena_allocator(&snap.arena)
-	raw_copy, aerr := mem.alloc_bytes(len(raw), 8, snap_alloc)
-	if aerr != .None {
-		arena_destroy(&snap.arena)
-		free(snap, allocator)
-		return nil, .Buffer_Too_Small
+	// Project blobs outlive their snapshots. Legacy unaligned sections still
+	// need aligned storage, as do transient import and edit buffers.
+	data := raw
+	if !borrow || uintptr(raw_data(raw))%8 != 0 {
+		buf, aerr := mem.alloc_bytes(len(raw), 8, snap_alloc)
+		if aerr != .None {
+			snapshot_destroy(snap, allocator)
+			return nil, .Buffer_Too_Small
+		}
+		mem.copy(raw_data(buf), raw_data(raw), len(raw))
+		data = buf
 	}
-	mem.copy(raw_data(raw_copy), raw_data(raw), len(raw))
-	model, lerr := brep_load_from_bytes(raw_copy)
+	model, lerr := brep_load_from_bytes(data)
 	if lerr != .None {
 		arena_destroy(&snap.arena)
 		free(snap, allocator)
@@ -637,9 +785,8 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 			}
 
 		case .Project:
-			raw, rerr := os.read_entire_file(label, st.allocator)
-			if rerr != nil || len(raw) == 0 {
-				if raw != nil { delete(raw, st.allocator) }
+			raw := project_map(label)
+			if raw.data == nil {
 				st.result_err = .Buffer_Too_Small
 				st.result_ok = false
 			} else {
@@ -648,7 +795,7 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 				st.has_result_vs = true
 				version_store_init(&st.result_versions, st.allocator)
 				st.has_result_versions = true
-				unpack_res, ok_p := plyp_parse_and_unpack(raw, &st.result_vs, &st.result_versions, st.allocator)
+				unpack_res, ok_p := plyp_parse_and_unpack(raw.data, &st.result_vs, &st.result_versions, st.allocator)
 				if !ok_p {
 					st.result_err = .Bad_Magic
 					st.result_ok = false
@@ -661,7 +808,7 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 					ok_snaps := true
 					for b in st.result_blobs {
 						if b.id == st.result_curr_blob_id && len(b.bytes) > 0 {
-							s, lerr := snapshot_alloc_raw_only(b.bytes, st.generation, b.label, st.allocator)
+							s, lerr := snapshot_alloc_raw_only(b.bytes, st.generation, b.label, st.allocator, borrow = true)
 							if lerr != .None {
 								st.result_err = lerr
 								ok_snaps = false
@@ -672,7 +819,7 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 							snap_u64 = u64(uintptr(s))
 						}
 						if b.id == st.result_prev_blob_id && len(b.bytes) > 0 {
-							s, lerr := snapshot_alloc_raw_only(b.bytes, st.generation + 1, b.label, st.allocator)
+							s, lerr := snapshot_alloc_raw_only(b.bytes, st.generation + 1, b.label, st.allocator, borrow = true)
 							if lerr != .None {
 								st.result_err = lerr
 								ok_snaps = false
@@ -697,7 +844,7 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 		case .Restore_Version:
 			ok_snaps := true
 			if len(st.input_buf) > 0 {
-				s, lerr := snapshot_alloc_raw_only(st.input_buf, st.generation, label, st.allocator)
+				s, lerr := snapshot_alloc_raw_only(st.input_buf, st.generation, label, st.allocator, borrow = true)
 				if lerr != .None {
 					st.result_err = lerr
 					ok_snaps = false
@@ -709,7 +856,7 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 			}
 			if ok_snaps && len(st.prev_input_buf) > 0 {
 				prev_lbl := string(st.prev_name_buf[:st.prev_name_len])
-				s, lerr := snapshot_alloc_raw_only(st.prev_input_buf, st.generation + 1, prev_lbl, st.allocator)
+				s, lerr := snapshot_alloc_raw_only(st.prev_input_buf, st.generation + 1, prev_lbl, st.allocator, borrow = true)
 				if lerr != .None {
 					st.result_err = lerr
 					ok_snaps = false
@@ -746,6 +893,9 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 	}
 	lane_sync()
 	if lane_idx() == 0 {
+		if st.result_ok && st.kind == .Project && st.has_result_vs {
+			project_refresh_targets(&st.result_vs,st.result_snap,&st.result_meta)
+		}
 		if st.result_ok && st.kind == .Project && st.remember_path {
 			app_save_last_project_path(string(st.name_buf[:st.name_len]))
 		}
@@ -753,6 +903,37 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 		   st.result_snap != nil && st.result_prev_snap != nil && st.has_result_vs {
 			st.result_diff = diff_compute(st.result_prev_snap, st.result_snap, &st.result_vs, st.allocator)
 		}
+	}
+	lane_sync()
+	if st.result_ok && st.kind == .Project && st.has_result_vs && len(st.result_vs.items) >= 128 &&
+	   (st.result_prev_snap == nil || st.result_meta.diff_active == 0) {
+		vs,cache := &st.result_vs,&st.result_cache
+		if lane_idx() == 0 {
+			vs.pan_mm,vs.zoom = st.result_meta.pan_mm,st.result_meta.zoom
+			vector_space_recompute_ids(vs)
+			st.art_layer = .Score
+			for &it in vs.items {
+				if it.kind == .Artwork { st.art_layer = it.curve.layer }
+				st.result_meta.next_item_id = max(st.result_meta.next_item_id,it.id)
+			}
+			st.result_baseline = make([]Packed_Flat_Item,len(vs.items),st.allocator)
+			st.owned_blobs = make([dynamic]BRep_Blob_Entry,0,len(st.result_blobs),st.allocator)
+			project_copy_blobs(&st.owned_blobs,st.result_blobs[:],st.allocator)
+		}
+		lane_sync()
+		lo,hi := lane_range(len(vs.items))
+		for i in lo ..< hi { st.result_baseline[i] = pack_undo_item(vs,i) }
+		if lane_idx() == 1 || lane_count() == 1 { vector_prepare_pick_blocks(vs,cache) }
+		if lane_idx() == 2 || lane_count() < 3 && lane_idx() == 0 {
+			cache.tree = make([dynamic]Vector_Tree_Row,len(vs.items)+2,st.allocator)
+			copy(cache.tree[:],vector_tree_rows(vs,""))
+			cache.tree_revision,cache.tree_items = vs.revision,raw_data(vs.items)
+		}
+		draw_prepare_scene(vs,cache,st.selection_color)
+		if lane_idx() == 0 { render_allocate_scene(&cache.artwork) }
+	}
+	lane_sync()
+	if lane_idx() == 0 {
 		intrinsics.atomic_store_explicit(&st.done, true, .Release)
 	}
 }
@@ -877,18 +1058,57 @@ app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, s
 	return app_finish_export(app)
 }
 
-project_write_atomic :: proc(path: string, data: []u8) -> os.Error {
+project_write_bytes :: proc(f: ^os.File, data: []u8) -> os.Error {
+	n, err := os.write(f, data)
+	if err != nil { return err }
+	if n != len(data) { return io.Error.Short_Write }
+	return nil
+}
+
+// The copy plan is in file order. Preserve its exact zero padding and read
+// cold blobs through a bounded buffer so saving never faults all history in.
+project_stream :: proc(f: ^os.File, input: ^PLYP2_Serialize_Input, source: Project_View) -> os.Error {
+	hdr, total, tasks := plyp2_build_copy_plan(input)
+	if err := project_write_bytes(f, (^[size_of(hdr)]u8)(&hdr)[:]); err != nil { return err }
+	pos := size_of(hdr)
+	zeros: [8]u8
+	base := uintptr(raw_data(source.data))
+	for t in tasks {
+		if t.dst_offset > pos {
+			if err := project_write_bytes(f, zeros[:t.dst_offset-pos]); err != nil { return err }
+		}
+		data := ([^]u8)(t.src)[:t.size]
+		if uintptr(t.src) >= base && uintptr(t.src)-base < uintptr(len(source.data)) {
+			// Use a short-lived view at Windows allocation granularity so
+			// streaming history does not populate the live project's working set.
+			offset := u64(uintptr(t.src)-base)
+			skip := int(offset%65536)
+			offset -= u64(skip)
+			ptr := windows.MapViewOfFile(source.mapping, windows.FILE_MAP_READ, u32(offset>>32), u32(offset), windows.SIZE_T(skip+t.size))
+			if ptr == nil { return io.Error.Unexpected_EOF }
+			defer windows.UnmapViewOfFile(ptr)
+			data = ([^]u8)(ptr)[skip:skip+t.size]
+			if err := project_write_bytes(f, data); err != nil { return err }
+		} else if err := project_write_bytes(f, data); err != nil { return err }
+		pos = t.dst_offset + t.size
+	}
+	if pos < total { return project_write_bytes(f, zeros[:total-pos]) }
+	return nil
+}
+
+project_write_atomic :: proc(path: string, data: []u8, input: ^PLYP2_Serialize_Input = nil, source := Project_View{}) -> os.Error {
 	dir := filepath.dir(path)
 	if len(dir) == 0 { dir = "." }
 	if dir != "." { _ = os.make_directory_all(dir) }
 	f, err := os.create_temp_file(dir, ".plypilot-*.tmp")
 	if err != nil { return err }
 	tmp := strings.clone(os.name(f), context.temp_allocator)
-	n, werr := os.write(f, data)
-	if werr == nil && n == len(data) { werr = os.flush(f) }
+	werr: os.Error
+	if input != nil { werr = project_stream(f, input, source) }
+	else { werr = project_write_bytes(f, data) }
+	if werr == nil { werr = os.flush(f) }
 	cerr := os.close(f)
 	if werr == nil { werr = cerr }
-	if werr == nil && n != len(data) { werr = io.Error.Short_Write }
 	if werr == nil { werr = os.rename(tmp, path) }
 	if werr != nil { _ = os.remove(tmp) }
 	return werr
@@ -896,28 +1116,17 @@ project_write_atomic :: proc(path: string, data: []u8) -> os.Error {
 
 spmd_async_save_project_job :: proc(user_data: rawptr) {
 	st := cast(^Async_Save_State)user_data
-	plyp2_serialize_spmd_proc(&st.spmd_job)
-	if lane_idx() == 0 {
-		path := string(st.path_buf[:st.path_len])
-		if len(st.spmd_job.out_buf) > 0 {
-			werr := project_write_atomic(path, st.spmd_job.out_buf)
-			if werr == nil {
-				if st.remember_path { app_save_last_project_path(path) }
-				st.result_ok = true
-			} else {
-				st.result_ok = false
-				msg := fmt.tprintf("%v", werr)
-				n := min(len(msg), len(st.err_msg_buf))
-				if n > 0 { mem.copy(&st.err_msg_buf[0], raw_data(msg), n) }
-				st.err_msg_len = n
-			}
-			delete(st.spmd_job.out_buf, st.spmd_job.out_alloc)
-			st.spmd_job.out_buf = nil
-		} else {
-			st.result_ok = false
-		}
-		intrinsics.atomic_store_explicit(&st.done, true, .Release)
+	if lane_idx() != 0 { return }
+	path := string(st.path_buf[:st.path_len])
+	werr := project_write_atomic(path, nil, &st.ser_input, st.source)
+	st.result_ok = werr == nil
+	if st.result_ok {
+		if st.remember_path { app_save_last_project_path(path) }
+	} else {
+		msg := fmt.tprintf("%v", werr)
+		st.err_msg_len = copy(st.err_msg_buf[:], transmute([]u8)msg)
 	}
+	intrinsics.atomic_store_explicit(&st.done, true, .Release)
 }
 
 app_rollback_save :: proc(app: ^App_State, id, parent: u32) {
@@ -980,7 +1189,9 @@ app_finish_rejection :: proc(app: ^App_State, snap: ^Render_Snapshot) {
 		if ch.resolution != .Pending { app_diff_clear_body_flags_for_change(app,ch) }
 	}
 	diff_recompute_counts(&app.diff)
+	effect_restore_sources(&app.vector_space)
 	vector_space_apply_model_diff(&app.vector_space,snap,&app.diff)
+	_ = effect_refresh(app)
 	app_sync_hidden_to_laid(app)
 	snapshot_destroy(old,app.allocator)
 	if i := diff_find_next_unresolved(&app.diff,-1); i >= 0 {
@@ -1070,6 +1281,8 @@ app_dispatch_async_load :: proc(app: ^App_State, kind: Async_Load_Kind, label: s
 		st.operation,st.art_tag = operation,app.vector_space.next_item_id+1
 	}
 	if kind == .Project {
+		st.selection_color = ui_theme_color(&app.ui,.Selection_Outline)
+		render_capture_device(&app.renderer,&st.result_cache.artwork)
 		st.remember_path = app.dialog_ctx != nil
 		app.next_gen += 1
 	}
@@ -1083,6 +1296,7 @@ app_dispatch_async_load :: proc(app: ^App_State, kind: Async_Load_Kind, label: s
 	case .Project: job_kind = .Load_Project
 	}
 	if !worker_pool_dispatch(&app.pool, Job_Request{kind = job_kind, proc_fn = spmd_async_load_job, user_data = st}) {
+		safe_release(&st.result_cache.artwork.upload_device)
 		if owned_buf != nil { delete(owned_buf, app.allocator) }
 		if st.operands != nil { delete(st.operands,app.allocator) }
 		st^ = Async_Load_State{}
@@ -1090,6 +1304,13 @@ app_dispatch_async_load :: proc(app: ^App_State, kind: Async_Load_Kind, label: s
 	}
 	app_set_status(app, "Loading %s...", label)
 	return true
+}
+
+project_copy_blobs :: proc(dst: ^[dynamic]BRep_Blob_Entry,blobs: []PLYP2_Parsed_Blob,allocator: mem.Allocator) {
+	for b in blobs {
+		if len(b.bytes) == 0 { continue }
+		append(dst,BRep_Blob_Entry{id=b.id,hash=b.hash,label=strings.clone(b.label,allocator),bytes=b.bytes,mapped=true})
+	}
 }
 
 app_commit_loaded_project :: proc(
@@ -1105,44 +1326,58 @@ app_commit_loaded_project :: proc(
 	blobs: []PLYP2_Parsed_Blob,
 	diff_computed: Model_Diff,
 	layout: ^PLYP_Layout,
+	view: ^Project_View,
+	prepared: ^Async_Load_State = nil,
 ) {
-	app_clear_undo_history(app)
+	use_prepared := prepared != nil && draw_retained_valid(&prepared.result_cache.artwork,vs)
 	old_curr := intrinsics.atomic_exchange_explicit(&app.snapshot, new_curr, .Acq_Rel)
 	app_resize_body_state(app, new_curr)
-	if old_curr != nil { snapshot_destroy(old_curr, app.allocator) }
-	if app.prev_snapshot != nil { snapshot_destroy(app.prev_snapshot, app.allocator) }
-	app.prev_snapshot = new_prev
-	diff_destroy(&app.diff)
-	app.diff = diff_computed
-
-	max_bid := u32(0)
-	for b in blobs {
-		if len(b.bytes) == 0 { continue }
-		buf, aerr := mem.alloc_bytes(len(b.bytes), 8, app.allocator)
-		if aerr != .None { continue }
-		mem.copy(raw_data(buf), raw_data(b.bytes), len(b.bytes))
-		append(&app.brep_blobs, BRep_Blob_Entry{
-			id    = b.id,
-			hash  = b.hash,
-			label = strings.clone(b.label, app.allocator),
-			bytes = buf,
-		})
-		if b.id > max_bid { max_bid = b.id }
+	if use_prepared {
+		prepared.result_snap,prepared.result_prev_snap = old_curr,app.prev_snapshot
+		prepared.result_diff = app.diff
+		prepared.retired_undo,app.undo_stack = app.undo_stack,make([dynamic]Undo_Entry,0,1,app.allocator)
+		app.undo_cursor,app.saved_entry_gen,app.next_blob_id = -1,0,0
+		app.brep_blobs,prepared.owned_blobs = prepared.owned_blobs,app.brep_blobs
+	} else {
+		app_clear_undo_history(app)
+		if old_curr != nil { snapshot_destroy(old_curr, app.allocator) }
+		if app.prev_snapshot != nil { snapshot_destroy(app.prev_snapshot, app.allocator) }
+		diff_destroy(&app.diff)
+		project_copy_blobs(&app.brep_blobs,blobs,app.allocator)
 	}
-	app.next_blob_id = max_bid
+	app.project_view,view^ = view^,app.project_view
+	app.prev_snapshot,app.diff = new_prev,diff_computed
+	for b in app.brep_blobs { app.next_blob_id = max(app.next_blob_id,b.id) }
 	app.curr_blob_id = curr_blob_id
 	app.prev_blob_id = prev_blob_id
 
-	vector_space_destroy(&app.vector_space)
-	app.vector_space = vs^
-	vs^ = Vector_Space_State{}
+	app.vector_space,vs^ = vs^,app.vector_space
+	app.versions,vstore^ = vstore^,app.versions
+	if use_prepared {
+		prepared.has_result_vs,prepared.has_result_versions = true,true
+	} else {
+		vector_space_destroy(vs)
+		version_store_destroy(vstore)
+	}
 
-	version_store_destroy(&app.versions)
-	app.versions = vstore^
-	vstore^ = Version_Store{}
-
-	app_apply_version_meta(app, meta, new_prev != nil)
-	vector_space_recompute_ids(&app.vector_space)
+	app_apply_version_meta(app, meta, new_prev != nil,prepared_layer=use_prepared ? &prepared.art_layer : nil)
+	baseline: []Packed_Flat_Item
+	if use_prepared {
+		// Never reuse a D3D buffer from a previous document with the same revision.
+		prepared.result_cache.artwork.generation = app.vector_cache.artwork.generation+1
+		prepared.result_cache.artwork.stroke_generation = app.vector_cache.artwork.stroke_generation+1
+		app.vector_cache,prepared.result_cache = prepared.result_cache,app.vector_cache
+		render_publish_scene(&app.renderer,&app.vector_cache.artwork,&prepared.result_cache.artwork)
+		baseline,prepared.result_baseline = prepared.result_baseline,nil
+	} else {
+		vector_space_recompute_ids(&app.vector_space)
+		app.vector_cache.inspector.valid = false
+		app.vector_cache.links_valid = false
+		app.vector_cache.artwork.ready = false
+		app.vector_cache.artwork.last_valid = false
+		clear(&app.vector_cache.artwork.edit_paths)
+	}
+	app.renderer.vectors_valid = false
 	app_collapse_all_outliner_nodes(app)
 	app_reconcile_diff_after_restore(app)
 	if plyp_restore_layout(layout, &app.panels) {
@@ -1177,14 +1412,29 @@ app_commit_loaded_project :: proc(
 	app.hovered_face = max(u32)
 	app.hovered_body = max(u32)
 	app_set_project_path(app, full_path)
-	app_push_undo_snapshot(app, true)
+	app_push_undo_snapshot(app, true,baseline)
 	app.needs_redraw = true
 	app_set_status(app, "Opened project (%d versions) -> %s", len(app.versions.ids), full_path)
 }
 
+// Only detached state crosses this boundary. Shutdown drains the worker pool
+// before destroying the live project or its allocator.
+project_release_previous :: proc(data: rawptr) {
+	if lane_idx() != 0 { return }
+	old := cast(^Async_Load_State)data
+	alloc := old.allocator
+	async_load_cleanup_unconsumed(old,alloc)
+	free(old,alloc)
+}
+
 app_consume_async_load :: proc(app: ^App_State) {
 	if !app_has_completed_async_load(app) { return }
+	if worker_pool_active_job(&app.pool) != .None { return }
 	st := &app.async_load
+	if st.kind == .Project && st.result_ok && !render_stage_scene(&app.renderer,&st.result_cache.artwork) {
+		app.needs_redraw = true
+		return
+	}
 	label := strings.clone(string(st.name_buf[:st.name_len]), context.temp_allocator)
 	snap := st.result_snap
 	prev_snap := st.result_prev_snap
@@ -1241,12 +1491,35 @@ app_consume_async_load :: proc(app: ^App_State) {
 				st.result_blobs[:],
 				diff_tmp,
 				&st.result_layout,
+				&st.result_file_raw,
+				st,
 			)
 		} else {
 			app_set_status(app, "Open failed '%s': %v", label, err)
 		}
-		async_load_cleanup_unconsumed(st, app.allocator)
+		if ok && st.has_result_vs {
+			old := new(Async_Load_State,app.allocator)
+			old^,st^ = st^,{}
+			if !worker_pool_dispatch(&app.pool,{kind=.Custom,proc_fn=project_release_previous,user_data=old}) {
+				async_load_cleanup_unconsumed(old,app.allocator)
+				free(old,app.allocator)
+			}
+		} else { async_load_cleanup_unconsumed(st, app.allocator) }
 		app_prune_unused_resources(app)
+		return
+	}
+
+	if kind == .Restore_Version && st.undo_target > 0 {
+		if ok && app.next_undo_gen == st.undo_generation && app_restore_undo_entry(app, st.undo_target-1, st) {
+			app.renderer.vectors_valid = false
+			app.vector_cache.artwork.ready = false
+			app.vector_cache.inspector.valid = false
+			app.vector_cache.links_valid = false
+			app_set_status(app, "History (%d/%d)", app.undo_cursor+1, len(app.undo_stack))
+		} else {
+			app_set_status(app, "History restore failed or superseded")
+		}
+		async_load_cleanup_unconsumed(st, app.allocator)
 		return
 	}
 
@@ -1278,6 +1551,7 @@ app_consume_async_load :: proc(app: ^App_State) {
 				append(&app.vector_space.items, it)
 			}
 			app.versions.active_id = ver_id
+			project_refresh_targets(&app.vector_space,snap,&meta)
 			app_apply_version_meta(app, meta, app.prev_snapshot != nil)
 			vector_space_recompute_ids(&app.vector_space)
 			app_collapse_all_outliner_nodes(app)
@@ -1327,7 +1601,7 @@ app_consume_async_load :: proc(app: ^App_State) {
 	is_update := app_is_same_design_update(app_get_snapshot(app), snap)
 	if kind == .File { app_set_last_file(app, label) }
 	app_publish_snapshot(app, snap, is_update, is_update)
-	if !is_update { camera_fit_bbox(&app.camera, snap.model.bbox) }
+	if !is_update { camera_fit_bbox(&app.camera, snap.fit_bounds, app.ui.design_rect) }
 	app_clear_part_selection(app)
 	app.hovered_face = max(u32)
 	app.hovered_body = max(u32)
@@ -1415,10 +1689,7 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 			prev_blob_id = app.prev_blob_id,
 			blobs        = st.blobs[:],
 		}
-		st.spmd_job = PLYP2_SPMD_Job{
-			input     = &st.ser_input,
-			out_alloc = app.allocator,
-		}
+		st.source = app.project_view
 		if !worker_pool_dispatch(&app.pool, Job_Request{kind = .Save_Project, proc_fn = spmd_async_save_project_job, user_data = st}) {
 			async_save_cleanup_unconsumed(st, app.allocator)
 			app_rollback_save(app, ver_id, parent)
@@ -1429,7 +1700,7 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 		return true
 	}
 
-	// Headless deterministic synchronous save (using SPMD pool)
+	// Headless saves use the same ordered writer.
 	defer delete(blob_list)
 	packed_items := app_pack_live_items(&app.vector_space, context.temp_allocator)
 	ser_in := PLYP2_Serialize_Input{
@@ -1443,15 +1714,7 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 		prev_blob_id = app.prev_blob_id,
 		blobs        = blob_list[:],
 	}
-	job := PLYP2_SPMD_Job{input = &ser_in, out_alloc = app.allocator}
-	if app.pool.lane_count > 1 && worker_pool_active_job(&app.pool) == .None {
-		worker_pool_dispatch_and_wait(&app.pool, Job_Request{kind = .Save_Project, proc_fn = plyp2_serialize_spmd_proc, user_data = &job})
-	} else {
-		lane_run_inline(plyp2_serialize_spmd_proc, &job)
-	}
-	defer if len(job.out_buf) > 0 { delete(job.out_buf, app.allocator) }
-
-	if werr := project_write_atomic(full_path, job.out_buf); werr != nil {
+	if werr := project_write_atomic(full_path, nil, &ser_in, app.project_view); werr != nil {
 		app_rollback_save(app, ver_id, parent)
 		app_set_status(app, "Failed to save '%s': %v", full_path, werr)
 		return false
@@ -1461,6 +1724,48 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 	app_set_last_export(app, full_path)
 	app_set_status(app, "Saved project v%d -> %s", ver_id, full_path)
 	return true
+}
+
+// Older effect projects have no tip flags. Classify the unmodified sources,
+// then rebuild the links only when a source actually changed.
+project_refresh_targets :: proc(vs: ^Vector_Space_State,snap: ^Render_Snapshot,meta: ^Version_Meta) {
+	vs.effect_id = effect_meta_id(meta^)
+	saved := make([]u32,len(vs.items),context.temp_allocator)
+	for it,i in vs.items { saved[i] = it.proj_id }
+	effect_restore_sources(vs)
+	changed := false
+	if vs.effect_id!=0 {
+		data := str_pool_get(&vs.str_pool,vs.effect_id)
+		changed = strings.has_prefix(data,"PFX1")
+	}
+	// Merge compatible manual overrides on older copies before evaluating
+	// the component. A conflict is resolved in favor of the earlier copy.
+	shared := make(map[u32]u32,context.temp_allocator)
+	for i:=len(vs.items)-1; i>=0; i-=1 {
+		it := &vs.items[i]
+		if it.kind!=.Part { continue }
+		key := component_key(it)
+		id := it.proj_id
+		if other,ok := shared[key]; ok && other!=id {
+			changed = true
+			id = slot_transfer(&vs.proj_pool,id,other)
+		}
+		shared[key] = id
+	}
+	if changed {
+		for &it in vs.items { if it.kind==.Part { it.proj_id = shared[component_key(&it)] } }
+	}
+	vector_refresh_holes(vs,snap,changed=&changed)
+	if vs.effect_id==0 { return }
+	if changed {
+		d := effect_read(vs,vs.effect_id)
+		effect_collect(vs,&d)
+		if effect_evaluate(vs,&d,recover_fit=true) {
+			mem.copy(&meta.selected_bits[4],&vs.effect_id,4)
+			return
+		}
+	}
+	for &it,i in vs.items { it.proj_id = saved[i] }
 }
 
 app_load_project :: proc(app: ^App_State, c: Cmd_Load_Project) -> bool {
@@ -1489,18 +1794,18 @@ app_load_project :: proc(app: ^App_State, c: Cmd_Load_Project) -> bool {
 		return app_dispatch_async_load(app, .Project, full_path)
 	}
 
-	raw, rerr := os.read_entire_file(full_path, app.allocator)
-	if rerr != nil {
-		app_set_status(app, "Failed to open '%s': %v", full_path, rerr)
+	raw := project_map(full_path)
+	if raw.data == nil {
+		app_set_status(app, "Failed to open '%s'", full_path)
 		return false
 	}
-	defer delete(raw, app.allocator)
+	defer { project_unmap(raw) }
 
 	tmp_vs: Vector_Space_State
 	vector_space_init(&tmp_vs, app.vector_space.allocator)
 	tmp_versions: Version_Store
 	version_store_init(&tmp_versions, app.allocator)
-	unpack_res, ok_p := plyp_parse_and_unpack(raw, &tmp_vs, &tmp_versions, app.allocator)
+	unpack_res, ok_p := plyp_parse_and_unpack(raw.data, &tmp_vs, &tmp_versions, app.allocator)
 	if !ok_p {
 		version_store_destroy(&tmp_versions)
 		vector_space_destroy(&tmp_vs)
@@ -1514,7 +1819,7 @@ app_load_project :: proc(app: ^App_State, c: Cmd_Load_Project) -> bool {
 	for b in unpack_res.blobs {
 		if b.id == unpack_res.curr_blob_id && len(b.bytes) > 0 {
 			app.next_gen += 1
-			s, err := snapshot_create_from_bytes(b.bytes, app.next_gen, b.label, &app.pool, app.allocator)
+			s, err := snapshot_create_from_bytes(b.bytes, app.next_gen, b.label, &app.pool, app.allocator, borrow = true)
 			if err != .None {
 				if new_prev != nil { snapshot_destroy(new_prev, app.allocator) }
 				version_store_destroy(&tmp_versions)
@@ -1526,7 +1831,7 @@ app_load_project :: proc(app: ^App_State, c: Cmd_Load_Project) -> bool {
 		}
 		if b.id == unpack_res.prev_blob_id && len(b.bytes) > 0 {
 			app.next_gen += 1
-			s, err := snapshot_create_from_bytes(b.bytes, app.next_gen, b.label, &app.pool, app.allocator)
+			s, err := snapshot_create_from_bytes(b.bytes, app.next_gen, b.label, &app.pool, app.allocator, borrow = true)
 			if err != .None {
 				if new_curr != nil { snapshot_destroy(new_curr, app.allocator) }
 				version_store_destroy(&tmp_versions)
@@ -1538,6 +1843,7 @@ app_load_project :: proc(app: ^App_State, c: Cmd_Load_Project) -> bool {
 		}
 	}
 
+	project_refresh_targets(&tmp_vs,new_curr,&unpack_res.meta)
 	diff_computed: Model_Diff
 	if new_curr != nil && new_prev != nil {
 		diff_computed = diff_compute(new_prev, new_curr, &tmp_vs, app.allocator)
@@ -1555,6 +1861,7 @@ app_load_project :: proc(app: ^App_State, c: Cmd_Load_Project) -> bool {
 		unpack_res.blobs[:],
 		diff_computed,
 		&unpack_res.layout,
+		&raw,
 	)
 	return true
 }
@@ -1572,6 +1879,7 @@ app_restore_version :: proc(app: ^App_State, c: Cmd_Restore_Version) -> bool {
 	if target_curr == app.curr_blob_id && target_prev == app.prev_blob_id {
 		version_store_extract_items(&app.versions, slot, &app.vector_space)
 		app.versions.active_id = c.version_id
+		project_refresh_targets(&app.vector_space,app_get_snapshot(app),&target_meta)
 		app_apply_version_meta(app, target_meta, app.prev_snapshot != nil)
 		vector_space_recompute_ids(&app.vector_space)
 		app_reconcile_diff_after_restore(app)
@@ -1615,33 +1923,7 @@ app_restore_version :: proc(app: ^App_State, c: Cmd_Restore_Version) -> bool {
 			result_prev_blob_id = target_prev,
 			result_version_id   = c.version_id,
 		}
-		if cb != nil && len(cb.bytes) > 0 {
-			buf, _ := mem.alloc_bytes(len(cb.bytes), 8, app.allocator)
-			mem.copy(raw_data(buf), raw_data(cb.bytes), len(cb.bytes))
-			st.input_buf = buf
-			n := min(len(cb.label), len(st.name_buf))
-			if n > 0 { mem.copy(&st.name_buf[0], raw_data(cb.label), n) }
-			st.name_len = n
-		}
-		if pb != nil && len(pb.bytes) > 0 {
-			buf, _ := mem.alloc_bytes(len(pb.bytes), 8, app.allocator)
-			mem.copy(raw_data(buf), raw_data(pb.bytes), len(pb.bytes))
-			st.prev_input_buf = buf
-			n := min(len(pb.label), len(st.prev_name_buf))
-			if n > 0 { mem.copy(&st.prev_name_buf[0], raw_data(pb.label), n) }
-			st.prev_name_len = n
-		}
-		vector_space_init(&st.result_vs, app.allocator)
-		str_pool_destroy(&st.result_vs.str_pool)
-		proj_pool_destroy(&st.result_vs.proj_pool)
-		st.result_vs.str_pool = str_pool_clone(&app.vector_space.str_pool, app.allocator)
-		st.result_vs.proj_pool = proj_pool_clone(&app.vector_space.proj_pool, app.allocator)
-		st.has_result_vs = true
-		version_store_extract_items(&app.versions, slot, &st.result_vs)
-		if !worker_pool_dispatch(&app.pool, Job_Request{kind = .Restore_Version, proc_fn = spmd_async_load_job, user_data = st}) {
-			async_load_cleanup_unconsumed(st, app.allocator)
-			return false
-		}
+		if !app_dispatch_history(app, cb, pb, slot) { return false }
 		app_set_status(app, "Restoring version v%d...", c.version_id)
 		return true
 	}
@@ -1651,13 +1933,13 @@ app_restore_version :: proc(app: ^App_State, c: Cmd_Restore_Version) -> bool {
 	new_prev: ^Render_Snapshot = nil
 	if cb != nil {
 		app.next_gen += 1
-		s, err := snapshot_create_from_bytes(cb.bytes, app.next_gen, cb.label, &app.pool, app.allocator)
+		s, err := snapshot_create_from_bytes(cb.bytes, app.next_gen, cb.label, &app.pool, app.allocator, borrow = true)
 		if err != .None { return false }
 		new_curr = s
 	}
 	if pb != nil {
 		app.next_gen += 1
-		s, err := snapshot_create_from_bytes(pb.bytes, app.next_gen, pb.label, &app.pool, app.allocator)
+		s, err := snapshot_create_from_bytes(pb.bytes, app.next_gen, pb.label, &app.pool, app.allocator, borrow = true)
 		if err != .None {
 			if new_curr != nil { snapshot_destroy(new_curr, app.allocator) }
 			return false
@@ -1680,6 +1962,7 @@ app_restore_version :: proc(app: ^App_State, c: Cmd_Restore_Version) -> bool {
 	if new_curr != nil && new_prev != nil {
 		app.diff = diff_compute(new_prev, new_curr, &app.vector_space, app.allocator)
 	}
+	project_refresh_targets(&app.vector_space,new_curr,&target_meta)
 	app_apply_version_meta(app, target_meta, new_prev != nil)
 	vector_space_recompute_ids(&app.vector_space)
 	app_collapse_all_outliner_nodes(app)

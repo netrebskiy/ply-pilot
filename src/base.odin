@@ -664,7 +664,7 @@ camera_project_point :: proc(vp: Mat4, rect: Rect, pt: Vec3) -> Vec2 {
 	}
 }
 
-camera_fit_bbox :: proc(cam: ^Orbit_Camera, bbox: BBox_f64) {
+camera_fit_bbox :: proc(cam: ^Orbit_Camera, bbox: BBox_f64, viewport: Rect) {
 	center := Vec3{
 		f32((bbox.min.x + bbox.max.x) * 0.5),
 		f32((bbox.min.y + bbox.max.y) * 0.5),
@@ -675,7 +675,18 @@ camera_fit_bbox :: proc(cam: ^Orbit_Camera, bbox: BBox_f64) {
 		f32(bbox.max.y - bbox.min.y),
 		f32(bbox.max.z - bbox.min.z),
 	}
-	radius := max(f32(10.0), length32(ext) * 0.5)
+	aspect := f32(1)
+	if rect_width(viewport) > 0 && rect_height(viewport) > 0 {
+		aspect = rect_width(viewport)/rect_height(viewport)
+	}
+	right, up, fwd := camera_basis(cam^)
+	width, height, depth: f32
+	for k in 0 ..< 3 {
+		width += math.abs(right[k])*ext[k]
+		height += math.abs(up[k])*ext[k]
+		depth += math.abs(fwd[k])*ext[k]
+	}
 	cam.target = center
-	cam.distance = radius * 2.8
+	// Leave 5% on each side and keep the near plane ahead of deep parts.
+	cam.distance = max(f32(5/0.42), max(height, width/aspect)/(2*0.90*0.42), (depth*0.5+2)/6)
 }

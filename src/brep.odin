@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:mem/virtual"
+import "core:slice"
 import "core:strings"
 
 BRP0_MAGIC :: u32(0x30505242) // "BRP0" little-endian
@@ -194,6 +195,7 @@ BRP0_Model :: struct {
 	bodies:       []BRP0_Body,
 	faces:        []BRP0_Face,
 	loops:        []BRP0_Loop,
+	slot_loops:   []bool, // Derived from assembly contacts, never serialized in BRP0.
 	coedges:      []BRP0_CoEdge,
 	edges:        []BRP0_Edge,
 	nurbs_ctrls:  []BRP0_Nurbs_Ctrl,
@@ -249,6 +251,10 @@ Render_Snapshot :: struct {
 	model:         BRP0_Model,
 	edge_verts:    []Edge_Vertex,
 	comp_analysis: []Component_Analysis,
+	tab_tips:      []u32, // Confirmed cap faces in assembly space.
+	body_fit:      []struct { fit, full: BBox_f64, valid: bool },
+	fit_bounds:    BBox_f64,
+	full_bounds:   BBox_f64,
 	source_label:  string,
 }
 
@@ -1064,6 +1070,8 @@ Tessellate_Job_Data :: struct {
 	edge_counts:  []u32,
 	edge_offsets: []u32,
 	edge_faces:   []u32,
+	score_owners: []u32,
+	edge_bounds:  []BBox_f64,
 	total_verts:  u64,
 }
 
@@ -1080,8 +1088,18 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 		lane_progress_set_total(u64(edge_count))
 		alloc := arena_allocator(&snap.arena)
 		jd.edge_counts = make([]u32, edge_count, context.temp_allocator)
+		jd.edge_bounds = make([]BBox_f64, lane_count(), context.temp_allocator)
 		jd.edge_offsets = make([]u32, edge_count, context.temp_allocator)
 		jd.edge_faces = make([]u32, edge_count, context.temp_allocator)
+		// Fusion places free faces in the first display occurrence's frame.
+		jd.score_owners = make([]u32, len(model.components), context.temp_allocator)
+		for &owner in jd.score_owners { owner = max(u32) }
+		for b, bi in model.bodies {
+			if int(b.component_idx) < len(jd.score_owners) && b.flags & BRP0_BODY_FLAG_FLAT_ONLY == 0 &&
+			   jd.score_owners[b.component_idx] == max(u32) {
+				jd.score_owners[b.component_idx] = u32(bi)
+			}
+		}
 		for i in 0 ..< edge_count {
 			jd.edge_faces[i] = max(u32)
 		}
@@ -1105,7 +1123,13 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 	for ei in s0 ..< e0 {
 		face_id := jd.edge_faces[ei]
 		if face_id != max(u32) && int(face_id) < len(model.faces) {
-			if brep_body_is_flat_only(model, model.faces[face_id].body_id) {
+			body_id := model.faces[face_id].body_id
+			if int(body_id) >= len(model.bodies) {
+				jd.edge_counts[ei] = 0
+				continue
+			}
+			b := model.bodies[body_id]
+			if b.flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 && b.flags & BRP0_BODY_FLAG_SURFACE == 0 {
 				jd.edge_counts[ei] = 0
 				continue
 			}
@@ -1143,6 +1167,8 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 	out_verts := (cast([^]Edge_Vertex)uintptr(verts_ptr_u64))[:int(total_verts_u64)]
 
 	// Phase 3: Parallel edge tessellation into disjoint output slices
+	full := snap.full_bounds
+	lane_sync()
 	batch_done: u64 = 0
 	for ei in s0 ..< e0 {
 		if jd.edge_counts[ei] == 0 {
@@ -1162,11 +1188,22 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 				body_id = model.faces[face_id].body_id
 			}
 			edge_flags := body_id
+			if int(body_id) < len(model.bodies) {
+				b := model.bodies[body_id]
+				if b.flags & BRP0_BODY_FLAG_SURFACE != 0 {
+					if int(b.component_idx) < len(jd.score_owners) && jd.score_owners[b.component_idx] != max(u32) {
+						edge_flags = jd.score_owners[b.component_idx]
+					}
+					edge_flags |= 0x80000000
+				}
+			}
 
 			prev_pt := brep_eval_edge(model, edge, 0.0)
+			if fit_point_valid(prev_pt) { full = bbox_union(full, {min = prev_pt, max = prev_pt}) }
 			for s in 1 ..= segs {
 				t := f64(s) / f64(segs)
 				next_pt := brep_eval_edge(model, edge, t)
+				if fit_point_valid(next_pt) { full = bbox_union(full, {min = next_pt, max = next_pt}) }
 				out_verts[base_out + (s - 1) * 2 + 0] = Edge_Vertex{
 					pos     = {f32(prev_pt.x), f32(prev_pt.y), f32(prev_pt.z)},
 					edge_id = u32(ei),
@@ -1191,6 +1228,12 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 	if batch_done > 0 {
 		lane_progress_add(batch_done)
 	}
+	jd.edge_bounds[lane_idx()] = full
+	lane_sync()
+	if lane_idx() == 0 {
+		for box in jd.edge_bounds { snap.full_bounds = bbox_union(snap.full_bounds, box) }
+	}
+	lane_sync()
 }
 
 Snapshot_Prep_Job_Data :: struct {
@@ -1198,10 +1241,122 @@ Snapshot_Prep_Job_Data :: struct {
 	tess_jd: Tessellate_Job_Data,
 }
 
+// Reject invalid points as a unit. A partial point can distort the other axes.
+fit_point_valid :: proc(p: [3]f64) -> bool {
+	for x in p {
+		if !(x >= -1e30 && x <= 1e30) { return false }
+	}
+	return true
+}
+
+brep_body_fit :: proc(m: ^BRP0_Model, body: BRP0_Body) -> (fit, full: BBox_f64, ok: bool) {
+	declared := BBox_f64{min = body.bbox_min, max = body.bbox_max}
+	valid := fit_point_valid(declared.min) && fit_point_valid(declared.max)
+	for k in 0 ..< 3 { valid = valid && declared.min[k] <= declared.max[k] }
+	faces := m.faces[body.face_start:body.face_start+body.face_count]
+	total := 0
+	for f in faces { total += int(f.mesh_index_count) }
+	// Bound scratch and sort cost even on dense curved parts.
+	samples: [3][512]f64
+	stride := max(1, (total+511)/512)
+	n, index := 0, 0
+	for f in faces {
+		for vi in m.mesh_indices[f.mesh_index_start:f.mesh_index_start+f.mesh_index_count] {
+			v := m.mesh_verts[vi].pos
+			p := [3]f64{f64(v.x), f64(v.y), f64(v.z)}
+			index += 1
+			if !fit_point_valid(p) { continue }
+			if !ok { fit = {min = p, max = p} }
+			ok = true
+			for k in 0 ..< 3 {
+				fit.min[k] = min(fit.min[k], p[k])
+				fit.max[k] = max(fit.max[k], p[k])
+			}
+			if (index-1)%stride == 0 {
+				for k in 0 ..< 3 { samples[k][n] = p[k] }
+				n += 1
+			}
+		}
+	}
+	if !ok { return declared, declared, valid }
+	full = valid ? bbox_union(fit, declared) : fit
+	// Percentiles only detect large gaps. Keep exact extrema on ordinary parts.
+	core := fit
+	if n >= 12 {
+		trim := max(1, n/20)
+		for k in 0 ..< 3 {
+			slice.sort(samples[k][:n])
+			core.min[k], core.max[k] = samples[k][trim], samples[k][n-1-trim]
+		}
+	}
+	span := f64(0)
+	for k in 0 ..< 3 { span = max(span, core.max[k]-core.min[k]) }
+	if span <= 0 { return full, full, true }
+	for k in 0 ..< 3 {
+		lo, hi := core.min[k]-8*span, core.max[k]+8*span
+		if fit.min[k] < lo || fit.max[k] > hi {
+			// Recover legitimate extrema between the percentiles and the gap.
+			fit.min[k], fit.max[k] = core.min[k], core.max[k]
+			for f in faces {
+				for vi in m.mesh_indices[f.mesh_index_start:f.mesh_index_start+f.mesh_index_count] {
+					v := m.mesh_verts[vi].pos
+					x := f64(v[k])
+					if x >= lo && x <= hi && fit_point_valid({f64(v.x), f64(v.y), f64(v.z)}) {
+						fit.min[k] = min(fit.min[k], x)
+						fit.max[k] = max(fit.max[k], x)
+					}
+				}
+			}
+		}
+		// Allow for mesh chord error without trusting a loose imported box.
+		margin := max(0.1, span*0.02)
+		if valid && declared.min[k] >= fit.min[k]-margin { fit.min[k] = min(fit.min[k], declared.min[k]) }
+		if valid && declared.max[k] <= fit.max[k]+margin { fit.max[k] = max(fit.max[k], declared.max[k]) }
+	}
+	return
+}
+
+snapshot_selected_bounds :: proc(snap: ^Render_Snapshot, selected: []bool) -> (bounds: BBox_f64, found: bool) {
+	bounds = snap.fit_bounds
+	for b, i in snap.body_fit {
+		if !b.valid || i >= len(selected) || !selected[i] { continue }
+		bounds = found ? bbox_union(bounds, b.fit) : b.fit
+		found = true
+	}
+	return
+}
+
 spmd_analyze_components_job :: proc(snap: ^Render_Snapshot) {
 	if snap == nil { return }
+	bodies := snap.model.bodies
+	if lane_idx() == 0 {
+		snap.body_fit = make(type_of(snap.body_fit), len(bodies), arena_allocator(&snap.arena))
+	}
+	lane_sync()
+	first, end := lane_range(len(bodies))
+	for bi in first ..< end {
+		if bodies[bi].flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 { continue }
+		fit, full, ok := brep_body_fit(&snap.model, bodies[bi])
+		snap.body_fit[bi] = {fit, full, ok}
+	}
+	lane_sync()
+	if lane_idx() == 0 {
+		found := false
+		for b in snap.body_fit {
+			if !b.valid { continue }
+			if !found {
+				snap.fit_bounds, snap.full_bounds = b.fit, b.full
+				found = true
+			} else {
+				snap.fit_bounds = bbox_union(snap.fit_bounds, b.fit)
+				snap.full_bounds = bbox_union(snap.full_bounds, b.full)
+			}
+		}
+	}
+	lane_sync()
 	n := len(snap.model.components)
 	if n == 0 {
+		joint_classify_snapshot(snap)
 		if lane_idx() == 0 {
 			snap.comp_analysis = nil
 		}
@@ -1221,6 +1376,7 @@ spmd_analyze_components_job :: proc(snap: ^Render_Snapshot) {
 		}
 	}
 	lane_sync()
+	joint_classify_snapshot(snap)
 }
 
 spmd_prepare_snapshot_job :: proc(user_data: rawptr) {
@@ -1240,34 +1396,10 @@ snapshot_create_from_bytes :: proc(
 	source_label: string,
 	pool: ^Worker_Pool = nil,
 	allocator := context.allocator,
+	borrow := false,
 ) -> (snap: ^Render_Snapshot, err: BRP0_Load_Error) {
-	snap = new(Render_Snapshot, allocator)
-	snap.generation = generation
-
-	snap_reserve := max(uint(64 * mem.Megabyte), uint(len(raw_input)) * 4)
-	if arena_err := arena_init(&snap.arena, snap_reserve); arena_err != .None {
-		free(snap, allocator)
-		return nil, .Buffer_Too_Small
-	}
-
-	snap_alloc := arena_allocator(&snap.arena)
-	// Copy raw buffer into an 8-byte aligned slice owned by the snapshot's arena
-	raw_copy, aerr := mem.alloc_bytes(len(raw_input), 8, snap_alloc)
-	if aerr != .None {
-		arena_destroy(&snap.arena)
-		free(snap, allocator)
-		return nil, .Buffer_Too_Small
-	}
-	mem.copy(raw_data(raw_copy), raw_data(raw_input), len(raw_input))
-
-	model, load_err := brep_load_from_bytes(raw_copy)
-	if load_err != .None {
-		arena_destroy(&snap.arena)
-		free(snap, allocator)
-		return nil, load_err
-	}
-	snap.model = model
-	snap.source_label = strings.clone(source_label, snap_alloc)
+	snap, err = snapshot_alloc_raw_only(raw_input, generation, source_label, allocator, borrow)
+	if err != .None { return nil, err }
 
 	pd := Snapshot_Prep_Job_Data{snap = snap}
 	if pool != nil && pool.lane_count > 1 && worker_pool_active_job(pool) == .None {

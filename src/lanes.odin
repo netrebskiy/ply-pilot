@@ -216,7 +216,10 @@ worker_pool_init :: proc(
 		pool.lanes[i].idx = i
 		pool.lanes[i].count = count
 		pool.lanes[i].pool = pool
-		err := arena_init(&pool.lanes[i].scratch, 16 * mem.Megabyte)
+		// Reset retains only the first block. Bound idle commit per lane
+		// while keeping large overflow blocks for geometry jobs.
+		pool.lanes[i].scratch.minimum_block_size = 16 * mem.Megabyte
+		err := arena_init(&pool.lanes[i].scratch, mem.Megabyte)
 		if err != .None {
 			log_msg(.Error, "Failed to initialize scratch arena for worker lane %d", i)
 			worker_pool_destroy(pool)

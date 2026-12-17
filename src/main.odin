@@ -10,6 +10,7 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:sys/windows"
 
 DEFAULT_SERVER_PORT :: u16(18490)
 MAX_INGEST_BYTES :: 128 * mem.Megabyte
@@ -45,10 +46,22 @@ Cmd_Reload_Model :: struct {}
 Cmd_Select_Face :: struct { face_id: u32 }
 Cmd_Select_Part :: struct { body_id: u32, additive: bool }
 Cmd_Clear_Selection :: struct {}
+Cmd_Detect_Tab_Slots :: struct { clearance_mm: f64 }
+Cmd_Resize_Part_List :: struct { height_em: f32, field_id: u64 }
+Slot_Ref :: struct { flat_id, loop_index: u32 }
+Cmd_Remove_Slot :: distinct Slot_Ref
+Cmd_Slot_Mode :: struct { active, tabs: bool }
+Cmd_Edit_Slots :: struct {
+	action: enum { Toggle, Add, Remove, Reset },
+	point, end: Vec2_f64,
+	box: bool,
+	tolerance: f64,
+}
 Cmd_Select_All_Parts :: struct {}
 
 Cmd_Draw :: struct {
 	action: Draw_Action,
+	filter: Auto_Select,
 	tool: Draw_Tool,
 	mode: int,
 	p, drag: Vec2_f64,
@@ -128,7 +141,6 @@ Cmd_Export_DXF :: struct { face_id: u32, out_path: string, selection_only: bool 
 
 Cmd_Copy_SVG :: struct { selection_only: bool }
 
-Cmd_Set_Hole :: struct { id: u32, loop: int, slot: bool, tolerance_mm: f64 }
 Cmd_Reject_Changes :: struct { node, change: int }
 Cmd_Review_Branch :: struct { node: int, keep: bool }
 Cmd_Snap_Transform :: struct { origin, reference, target: Vec2_f64, rotate: bool }
@@ -170,7 +182,7 @@ Cmd_Orbit_Camera :: struct { dyaw: f32, dpitch: f32, droll: f32 }
 Cmd_Pan_Camera :: struct { dx_px: f32, dy_px: f32, vp_h: f32 }
 Cmd_Zoom_Camera :: struct { wheel_delta: f32 }
 Cmd_Reset_Camera :: struct {}
-Cmd_Frame_Selection :: struct { arrange, eagle: bool }
+Cmd_Frame_Selection :: struct { arrange, eagle, all_geometry: bool }
 Cmd_End_Eagle :: struct { cursor: Vec2, cancel: bool }
 Cmd_Pan_Zoom_Vector :: struct { dpan_px: Vec2, wheel_delta: f32, has_zoom_pos: bool, zoom_pos: Vec2 }
 Cmd_Set_Font_Size :: struct { delta_px: f32 }
@@ -217,6 +229,12 @@ Command :: union {
 	Cmd_Select_Face,
 	Cmd_Select_Part,
 	Cmd_Clear_Selection,
+	Cmd_Detect_Tab_Slots,
+	Cmd_Resize_Part_List,
+	Cmd_Remove_Slot,
+	Cmd_Effect,
+	Cmd_Slot_Mode,
+	Cmd_Edit_Slots,
 	Cmd_Select_All_Parts,
 	Cmd_Draw,
 	Cmd_Send_Flat,
@@ -244,7 +262,7 @@ Command :: union {
 	Cmd_Export_SVG,
 	Cmd_Export_DXF,
 	Cmd_Copy_SVG,
-	Cmd_Set_Hole, Cmd_Reject_Changes, Cmd_Review_Branch, Cmd_Snap_Transform,
+	Cmd_Reject_Changes, Cmd_Review_Branch, Cmd_Snap_Transform,
 	Cmd_Set_Diff_Mode,
 	Cmd_Select_Diff_Change,
 	Cmd_Next_Diff_Change,
@@ -403,8 +421,13 @@ Async_Load_State :: struct {
 	tess_jd:             Tessellate_Job_Data,
 	prev_tess_jd:        Tessellate_Job_Data,
 	// Project / Restore_Version async outputs
-	result_file_raw:     []u8,
+	result_file_raw:     Project_View,
 	result_vs:           Vector_Space_State,
+	result_cache:        Vector_Cache,
+	result_baseline:     []Packed_Flat_Item,
+	owned_blobs:         [dynamic]BRep_Blob_Entry,
+	retired_undo:        [dynamic]Undo_Entry,
+	selection_color:     u32,
 	result_versions:     Version_Store,
 	result_meta:         Version_Meta,
 	result_layout:       PLYP_Layout,
@@ -413,6 +436,8 @@ Async_Load_State :: struct {
 	result_curr_blob_id: u32,
 	result_prev_blob_id: u32,
 	result_version_id:   u32,
+	undo_target:         int, // one-based, zero denotes version checkout
+	undo_generation:     u64,
 	has_result_vs:       bool,
 	has_result_versions: bool,
 }
@@ -445,7 +470,7 @@ Async_Save_State :: struct {
 	versions:         Version_Store,
 	items:            []Packed_Flat_Item,
 	blobs:            [dynamic]PLYP2_Blob_Input,
-	spmd_job:         PLYP2_SPMD_Job,
+	source:           Project_View,
 	ser_input:        PLYP2_Serialize_Input,
 }
 
@@ -454,6 +479,7 @@ MAX_UNDO_ENTRIES :: 128
 File_Dialog_Proc :: #type proc(ctx: rawptr, default_path: string, allocator: mem.Allocator) -> (path: string, ok: bool)
 
 BRep_Blob_Entry :: struct {
+	mapped: bool,
 	id:    u32,
 	hash:  u64,
 	label: string,
@@ -469,6 +495,7 @@ Undo_Entry :: struct {
 	patch:             bool,
 	item_count:        int,
 	first:             int,
+	split, gap:        int,
 	items:             []Packed_Flat_Item,
 }
 
@@ -525,6 +552,8 @@ App_State :: struct {
 	vector_space:         Vector_Space_State,
 
 	snapshot:             ^Render_Snapshot,
+	tab_slots:            Joint_Results,
+	joint_job:            Joint_Job,
 	prev_snapshot:        ^Render_Snapshot,
 	pending_update:       ^Render_Snapshot,
 	diff:                 Model_Diff,
@@ -538,6 +567,7 @@ App_State :: struct {
 	last_file_len:        int,
 
 	// RAM-backed Undo/Redo history, Version_Store, and deduplicated B-rep blobs
+	project_view:         Project_View,
 	brep_blobs:           [dynamic]BRep_Blob_Entry,
 	next_blob_id:         u32,
 	curr_blob_id:         u32,
@@ -545,6 +575,8 @@ App_State :: struct {
 	versions:             Version_Store,
 	undo_stack:           [dynamic]Undo_Entry,
 	undo_cursor:          int,
+	undo_synced:          bool,
+	undo_revision:        u64,
 	next_undo_gen:        u64,
 	saved_entry_gen:      u64,
 	restoring_undo:       bool,
@@ -568,6 +600,7 @@ App_State :: struct {
 	selected_parts:       []bool,
 	hidden_parts:         []bool,
 	visual_mode:          bool,
+	auto_select_pending: bool,
 	w_select:             W_Select_State,
 	selected_face:        u32,
 	hovered_face:           u32,
@@ -591,9 +624,14 @@ App_State :: struct {
 	command_count:        u64,
 	profiler:             Session_Profiler,
 	last_frame_ms:        f64,
-	vector_vertices:      []Vector_2D_Vertex,
+	vector_vertices:      [dynamic]Vector_2D_Vertex,
+	release_workspace:    bool,
 	vector_cache:         Vector_Cache,
+	rebuild:              ^Draw_Rebuild,
+	rebuild_epoch:        u64,
+	rebuild_requested:    bool,
 	gpu_preview:          bool,
+	preview_art_slot:     int, // one-based, only for a single independent stroke
 	preview_delta:        Vec2_f64,
 	last_status:          [256]u8,
 	last_status_len:      int,
@@ -641,6 +679,12 @@ App_State :: struct {
 	vec_rot_align:           Vec_Rot_Align_State,
 	vec_pattern:             Vec_Pattern_State,
 	inspector_edit:          Inspector_Edit_State,
+	list_heights_em:         map[u64]f32,
+	hovered_slot:            Slot_Ref,
+	fx:                      Effect_Editor,
+	slot_mode:               bool,
+	tab_mode:                bool,
+	slot_targets:            [dynamic]Slot_Target,
 	font_menu_item:          u32,
 	font_catalog:            Font_Catalog,
 }
@@ -1087,6 +1131,9 @@ app_w_select_begin_vector :: proc(app: ^App_State) {
 }
 
 app_apply_vector_radius_selection :: proc(app: ^App_State, origin_mm: Vec2_f64, radius_mm: f64) -> int {
+	app.undo_synced = false
+	app.vector_cache.artwork.refresh_selection = true
+	app.rebuild_epoch += 1
 	app.vector_cache.inspector.valid = false
 	app.vector_cache.links_valid = false
 	vs := &app.vector_space
@@ -1231,9 +1278,11 @@ app_publish_snapshot :: proc(
 		_ = app_create_version_entry(app, .Pre_Fusion_Update, lbl)
 	}
 	app.flat_prompt = Flat_Prompt_State{}
+	app.fx = {}
 	app.flat_face_select_active = false
 	app.flat_face_select_dirty = false
 	app.visual_mode = false
+	app.auto_select_pending = false
 	app.w_select = W_Select_State{}
 	old := intrinsics.atomic_exchange_explicit(&app.snapshot, new_snap, .Acq_Rel)
 	app_resize_body_state(app, new_snap)
@@ -1256,7 +1305,9 @@ app_publish_snapshot :: proc(
 		app.prev_snapshot = old
 		diff_destroy(&app.diff)
 		app.diff = diff_compute(app.prev_snapshot, new_snap, &app.vector_space, app.allocator)
+		effect_restore_sources(&app.vector_space)
 		vector_space_apply_model_diff(&app.vector_space, new_snap, &app.diff)
+		_ = effect_refresh(app)
 		app_sync_hidden_to_laid(app)
 		if app.diff.active && app.diff.active_change >= 0 && app.diff.active_change < len(app.diff.changes) {
 			app_focus_diff_change(app, app.diff.active_change)
@@ -1331,7 +1382,7 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 		return app.headless
 	case Cmd_Ingest_Buffer:
 		return app.headless && app.pending_update == nil
-	case Cmd_Set_Hole, Cmd_Review_Branch, Cmd_Snap_Transform, Cmd_Accept_Diff, Cmd_Sync_Updated_Flats, Cmd_Offset_Thickness,
+	case Cmd_Review_Branch, Cmd_Snap_Transform, Cmd_Accept_Diff, Cmd_Sync_Updated_Flats, Cmd_Offset_Thickness,
 	     Cmd_Resolve_Diff_Accept, Cmd_Resolve_Diff_Keep_Old, Cmd_Resolve_Diff_Delete_Vector,
 	     Cmd_Resolve_Diff_Keep_Detached, Cmd_Resolve_Diff_Relink, Cmd_Resolve_Diff_Send_Flat:
 		return true
@@ -1351,13 +1402,13 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 	     Cmd_Add_Sheet, Cmd_Resize_Sheet, Cmd_Set_Sheet_Rank,
 	     Cmd_Format_Text, Cmd_Set_Label_Height, Cmd_Set_Label_Anchor, Cmd_Set_Flat_Parent,
 	     Cmd_Edit_Selected, Cmd_Set_Flat_Transform, Cmd_Delete_Selected_Flats, Cmd_Flip_Flat_Side, Cmd_Set_Flat_Face,
-	     Cmd_Align_Selected_Flats, Cmd_Pattern_Selected_Flats,
+	     Cmd_Align_Selected_Flats, Cmd_Pattern_Selected_Flats, Cmd_Remove_Slot, Cmd_Edit_Slots, Cmd_Effect,
 	     Cmd_Toggle_Hide_Selected, Cmd_Isolate_Selection,
 	     Cmd_Show_All, Cmd_Isolate_Laid, Cmd_Isolate_Unlaid:
 		return true
 	case Cmd_Undo, Cmd_Redo, Cmd_Save_Project, Cmd_New_Project, Cmd_Load_Project, Cmd_Create_Version, Cmd_Delete_Version, Cmd_Reload_Model,
-	     Cmd_Save_BRP0, Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Copy_SVG, Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection,
-	     Cmd_Select_All_Parts, Cmd_Select_Component, Cmd_Select_Flat, Cmd_Box_Select,
+	     Cmd_Save_BRP0, Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Copy_SVG, Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection, Cmd_Detect_Tab_Slots,
+	     Cmd_Select_All_Parts, Cmd_Select_Component, Cmd_Select_Flat, Cmd_Box_Select, Cmd_Resize_Part_List, Cmd_Slot_Mode,
 	     Cmd_Set_Diff_Mode, Cmd_Select_Diff_Change, Cmd_Next_Diff_Change, Cmd_Prev_Diff_Change,
 	     Cmd_Begin_Relink_Picker, Cmd_Cancel_Relink_Picker,
 	     Cmd_Split_Panel, Cmd_Close_Panel, Cmd_Resize_Split, Cmd_Select_Tab,
@@ -1386,6 +1437,7 @@ app_init :: proc(
 	wake_ctx: rawptr = nil,
 	out_dir: string = "build/out",
 	allocator := context.allocator,
+	defer_font := false,
 ) -> bool {
 	app^ = App_State{
 		allocator     = allocator,
@@ -1406,6 +1458,7 @@ app_init :: proc(
 	vector_space_init(&app.vector_space, allocator)
 	version_store_init(&app.versions, allocator)
 
+	startup_mark("state")
 	lane_cnt := headless ? 2 : 0
 	if !worker_pool_init(&app.pool, lane_cnt, wake_proc, wake_ctx, allocator) {
 		version_store_destroy(&app.versions)
@@ -1415,7 +1468,8 @@ app_init :: proc(
 		delete(app.cmd_queue)
 		return false
 	}
-	if !ui_init(&app.ui) {
+	startup_mark("workers")
+	if !ui_init(&app.ui, defer_font) {
 		worker_pool_destroy(&app.pool)
 		version_store_destroy(&app.versions)
 		vector_space_destroy(&app.vector_space)
@@ -1424,6 +1478,7 @@ app_init :: proc(
 		delete(app.cmd_queue)
 		return false
 	}
+	startup_mark("ui")
 	if !headless || server_port == 0 {
 		_ = ingest_server_start(&app.server, server_port, wake_proc, wake_ctx, allocator)
 	}
@@ -1433,6 +1488,17 @@ app_init :: proc(
 }
 
 async_load_cleanup_unconsumed :: proc(st: ^Async_Load_State, alloc: mem.Allocator) {
+	vector_cache_destroy(&st.result_cache)
+	if st.result_baseline != nil { delete(st.result_baseline,alloc) }
+	for entry in st.retired_undo {
+		if len(entry.items) > 0 { delete(entry.items,alloc) }
+	}
+	delete(st.retired_undo)
+	for b in st.owned_blobs {
+		if len(b.label) > 0 { delete(b.label,alloc) }
+		if !b.mapped { mem.free(raw_data(b.bytes),alloc) }
+	}
+	delete(st.owned_blobs)
 	if st.artwork != nil { delete(st.artwork,alloc) }
 	if st.operands != nil { delete(st.operands,alloc) }
 	if st.reject_tokens != nil { delete(st.reject_tokens, alloc) }
@@ -1444,18 +1510,15 @@ async_load_cleanup_unconsumed :: proc(st: ^Async_Load_State, alloc: mem.Allocato
 		snapshot_destroy(st.result_prev_snap, alloc)
 		st.result_prev_snap = nil
 	}
-	if st.input_buf != nil {
+	if st.kind != .Restore_Version && st.input_buf != nil {
 		delete(st.input_buf, alloc)
 		st.input_buf = nil
 	}
-	if st.prev_input_buf != nil {
+	if st.kind != .Restore_Version && st.prev_input_buf != nil {
 		delete(st.prev_input_buf, alloc)
 		st.prev_input_buf = nil
 	}
-	if st.result_file_raw != nil {
-		delete(st.result_file_raw, alloc)
-		st.result_file_raw = nil
-	}
+	project_unmap(st.result_file_raw)
 	if st.result_blobs != nil {
 		delete(st.result_blobs)
 		st.result_blobs = nil
@@ -1473,10 +1536,6 @@ async_load_cleanup_unconsumed :: proc(st: ^Async_Load_State, alloc: mem.Allocato
 }
 
 async_save_cleanup_unconsumed :: proc(st: ^Async_Save_State, alloc: mem.Allocator) {
-	if len(st.spmd_job.out_buf) > 0 {
-		delete(st.spmd_job.out_buf, alloc)
-		st.spmd_job.out_buf = nil
-	}
 	if len(st.items) > 0 {
 		delete(st.items, alloc)
 		st.items = nil
@@ -1497,22 +1556,29 @@ async_save_cleanup_unconsumed :: proc(st: ^Async_Save_State, alloc: mem.Allocato
 	st^ = Async_Save_State{}
 }
 
+app_release_workspace :: proc(app: ^App_State) {
+	vector_cache_destroy(&app.vector_cache)
+	delete(app.vector_vertices)
+	app.vector_vertices = nil
+	render_destroy(&app.renderer)
+	app.release_workspace = false
+}
+
 app_destroy :: proc(app: ^App_State) {
+	delete(app.list_heights_em)
+	delete(app.slot_targets)
 	font_catalog_close(&app.font_catalog)
 	profile_finish(&app.profiler, true)
 	ingest_server_stop(&app.server)
 	worker_pool_destroy(&app.pool)
+	joint_clear(&app.tab_slots)
+	if app.rebuild != nil { draw_free_rebuild(app.rebuild) }
 	if app.export_job.in_flight { _ = app_finish_export(app) }
 	delete(app.headless_clipboard, app.allocator)
 	app_clear_flat_job(app)
 	async_load_cleanup_unconsumed(&app.async_load, app.allocator)
 	async_save_cleanup_unconsumed(&app.async_save, app.allocator)
-	delete(app.vector_cache.links)
-	delete(app.vector_cache.runs)
-	delete(app.vector_cache.tree)
-	delete(app.vector_cache.pick)
-	draw_retained_destroy(&app.vector_cache.artwork)
-	render_destroy(&app.renderer)
+	app_release_workspace(app)
 	snapshot_destroy(app.pending_update, app.allocator)
 	app_publish_snapshot(app, nil, false)
 	app_clear_undo_history(app)
@@ -1525,7 +1591,7 @@ app_destroy :: proc(app: ^App_State) {
 }
 
 app_is_loading :: proc(app: ^App_State) -> bool {
-	return app.export_job.in_flight || app.async_load.in_flight || app.async_save.in_flight || worker_pool_active_job(&app.pool) != .None
+	return app.joint_job.model != nil || app.export_job.in_flight || app.async_load.in_flight || app.async_save.in_flight || worker_pool_active_job(&app.pool) != .None
 }
 
 app_has_completed_async_load :: proc(app: ^App_State) -> bool {
@@ -1634,7 +1700,7 @@ app_commit_flat_job :: proc(app: ^App_State) -> bool {
 		} else {
 			already_laid = vector_space_has_active_part_for_body(&app.vector_space, t.body_id)
 		}
-		_ = vector_space_upsert_flat(&app.vector_space, t.body_id, proj.face_id, pname, proj, false, t.comp_idx, tok, qty, false, &cursor)
+		_ = vector_space_upsert_flat(&app.vector_space, t.body_id, proj.face_id, pname, proj, false, t.comp_idx, tok, qty, false, &cursor,jd.snap)
 		// Deselect and hide newly laid parts (do not hide parts that were already laid)
 		if !already_laid {
 			if int(t.comp_idx) < len(hide_components) { hide_components[t.comp_idx] = true }
@@ -1643,6 +1709,7 @@ app_commit_flat_job :: proc(app: ^App_State) -> bool {
 		sent_count += 1
 	}
 	if sent_count == 0 { return false }
+	_ = effect_refresh(app)
 	for body, bi in model.bodies {
 		if hide_bodies[bi] || (int(body.component_idx) < len(hide_components) && hide_components[body.component_idx]) {
 			app.selected_parts[bi], app.hidden_parts[bi] = false, true
@@ -1759,17 +1826,24 @@ Pick_Block :: struct {
 
 PICK_BLOCK_SIZE :: 32
 
-vector_prepare_pick_blocks :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache) {
+vector_prepare_pick_blocks :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache,changed: [2]int = {}) {
 	if (cache.pick_revision != vs.revision || cache.pick_count != len(vs.items) || cache.pick_items != raw_data(vs.items)) {
+		first,end := 0,len(vs.items)
+		if changed.y > 0 {
+			if cache.pick_revision+1 != vs.revision || cache.pick_count != len(vs.items) || cache.pick_items != raw_data(vs.items) { return }
+			first = changed.x/PICK_BLOCK_SIZE*PICK_BLOCK_SIZE
+			end = min((changed.y+PICK_BLOCK_SIZE-1)/PICK_BLOCK_SIZE*PICK_BLOCK_SIZE,end)
+		}
 		if cache.pick.allocator.procedure == nil { cache.pick = make([dynamic]Pick_Block, vs.allocator) }
 		resize(&cache.pick, (len(vs.items)+PICK_BLOCK_SIZE-1)/PICK_BLOCK_SIZE)
-		for &block in cache.pick { block = {} }
-		for &it, i in vs.items {
+		for &block in cache.pick[first/PICK_BLOCK_SIZE:(end+PICK_BLOCK_SIZE-1)/PICK_BLOCK_SIZE] { block = {} }
+		for i in first ..< end {
+			it := &vs.items[i]
 			if it.kind == .Group { cache.pick[i/PICK_BLOCK_SIZE].has_group = true; continue }
 			block := &cache.pick[i/PICK_BLOCK_SIZE]
 			j := it.kind == .Label ? 0 : it.kind == .Part ? 1 : 2
-			pos, rot := flat_item_world_pose(vs, &it)
-			half := flat_item_local_size_mm(vs, &it)*0.5
+			pos, rot := flat_item_world_pose(vs, it)
+			half := flat_item_local_size_mm(vs, it)*0.5
 			extent := half
 			if rot != 0 { extent = {half.x+half.y,half.x+half.y} }
 			bbox2_expand_point(&block.bounds[j], pos+half-extent, &block.valid[j])
@@ -1985,8 +2059,7 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 						bid := snap.model.nodes[ni].display_body_id
 						if bid != max(u32) && int(bid) < len(snap.model.bodies) {
 							app.hovered_body = bid
-							body := snap.model.bodies[bid]
-							camera_fit_bbox(&app.camera, BBox_f64{min = body.bbox_min, max = body.bbox_max})
+							camera_fit_bbox(&app.camera, snap.body_fit[bid].fit, app.ui.design_rect)
 						}
 						if commit {
 							app_push_command(app, Cmd_Select_Node{node_idx = u32(ni), additive = additive})
@@ -2001,8 +2074,7 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 					if !fuzzy_match_ci(brep_body_name(&snap.model, bi), q) { continue }
 					if mi == sel_idx {
 						app.hovered_body = u32(bi)
-						body := snap.model.bodies[bi]
-						camera_fit_bbox(&app.camera, BBox_f64{min = body.bbox_min, max = body.bbox_max})
+						camera_fit_bbox(&app.camera, snap.body_fit[bi].fit, app.ui.design_rect)
 						if commit {
 							app_push_command(app, Cmd_Select_Part{body_id = u32(bi), additive = additive})
 						}
@@ -2043,7 +2115,7 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 			if !fuzzy_match_ci(ch.name, q) { continue }
 			if mi == sel_idx {
 				app.diff.active_change = ci
-				camera_fit_bbox(&app.camera, ch.bbox)
+				camera_fit_bbox(&app.camera, app_diff_fit_bounds(app, ch), app.ui.design_rect)
 				return
 			}
 			mi += 1
@@ -2065,11 +2137,24 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 	}
 }
 
+app_diff_fit_bounds :: proc(app: ^App_State, ch: Diff_Change_Item) -> BBox_f64 {
+	snap := app_get_snapshot(app)
+	prev := app.prev_snapshot
+	b := ch.bbox
+	curr_ok := snap != nil && int(ch.curr_body_id) < len(snap.body_fit) && snap.body_fit[ch.curr_body_id].valid
+	if curr_ok { b = snap.body_fit[ch.curr_body_id].fit }
+	if prev != nil && int(ch.prev_body_id) < len(prev.body_fit) && prev.body_fit[ch.prev_body_id].valid {
+		old := prev.body_fit[ch.prev_body_id].fit
+		b = curr_ok ? bbox_union(b, old) : old
+	}
+	return b
+}
+
 app_focus_diff_change :: proc(app: ^App_State, idx: int) {
 	if !app.diff.active || idx < 0 || idx >= len(app.diff.changes) { return }
 	app.diff.active_change = idx
 	ch := app.diff.changes[idx]
-	camera_fit_bbox(&app.camera, ch.bbox)
+	camera_fit_bbox(&app.camera, app_diff_fit_bounds(app, ch), app.ui.design_rect)
 
 	// Center Vector Space viewport on the affected laid part(s) if present
 	if ch.part_group_id != 0 && app.ui.has_vector_rect {
@@ -2498,18 +2583,29 @@ app_drain_commands :: proc(app: ^App_State) -> int {
 	return n
 }
 
+app_empty_workspace :: proc(app: ^App_State) -> bool {
+	items := app.vector_space.items
+	return app_get_snapshot(app) == nil && app.prev_snapshot == nil && app.draw.tool == .Off &&
+	       !app.vec_pattern.active && !app.vec_transform_active && !app.diff.active &&
+	       (len(items) == 0 || (len(items) <= 2 && items[0].kind == .Sheet && items[0].rot_deg == 0 &&
+	        (len(items) == 1 || (items[1].kind == .Label && items[1].parent_id == items[0].id && items[1].name_str_id == 0))))
+}
+
 app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	input := raw_input
 	frame_timer := timer_start()
 	profile_begin(&app.profiler, frame_timer)
 	app.needs_redraw = false
 
+	joint_consume(app)
 	if app.export_job.in_flight && worker_pool_active_job(&app.pool) == .None { _ = app_finish_export(app) }
 	app_consume_flat_job(app)
 	app_consume_async_save(app)
 	app_consume_async_load(app)
-	app_consume_server_ingest(app)
+	// Leave early Fusion arrivals queued until the first 3D-capable frame.
+	if app.renderer.pick_staging != nil { app_consume_server_ingest(app) }
 	app_process_keyboard(app, input)
+	if app.fx.field != 0 && input.mouse_left_dn && !rect_contains(app.fx.rect,input.mouse_pos) { effect_commit_input(app) }
 	if app.inspector_edit.field == .Label_Text && input.mouse_left_dn && !rect_contains(app.inspector_edit.text_rect,input.mouse_pos) {
 		app_inspector_commit_edit(app)
 	}
@@ -2524,7 +2620,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 
 	overlay_open := app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
 	focused_node: ^Panel_Node = panel_is_leaf(&app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
-	text_editing := (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
+	text_editing := app.slot_mode || app.fx.field != 0 || app.fx.picking || (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
 	if !input.a_held {
 		app.vec_align.suppressed_until_up = false
 	}
@@ -2644,8 +2740,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		}
 	}
 
-	vec_buf := app_vector_vertices(app)
-	vec2d_list := Vector_2D_Draw_List{verts = vec_buf, count = 0}
+	vec2d_list := Vector_2D_Draw_List{verts = app_vector_vertices(app)}
 
 	app.hovered_body = max(u32)
 	app.profiler.sample.input = timer_elapsed_ms(frame_timer)
@@ -2662,7 +2757,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	snap := app_get_snapshot(app)
 	overlay_open = app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
 	focused_node = panel_is_leaf(&app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
-	text_editing = (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
+	text_editing = app.slot_mode || app.fx.field != 0 || app.fx.picking || (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
 	vec_modal_active := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active
 	if app.draw.tool != .Off || !input.w_held || overlay_open || text_editing || vec_modal_active {
 		app.w_select.active = false
@@ -2771,7 +2866,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 				app.design_panning = false
 			}
 		}
-		if in_design && input.mouse_left_dn {
+		if !app.slot_mode && in_design && input.mouse_left_dn {
 			app.design_lmb_down = true
 			app.design_lmb_pos = input.mouse_pos
 		}
@@ -2848,7 +2943,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 				app_push_command(app,Cmd_Draw{action=.Point,p=start,drag=d,free=input.ctrl})
 			}
 			app.vec_lmb_down = false
-		} else if in_vec && input.mouse_left_dbl {
+		} else if !app.slot_mode && !app.fx.picking && in_vec && input.mouse_left_dbl {
 			app.vec_lmb_down = false
 			p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
 			if nodes {
@@ -2884,7 +2979,20 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 				app.ui.box_select = UI_Box_Select{active = true, in_vector = true, start_pos = app.vec_lmb_pos, end_pos = input.mouse_pos}
 			}
 			if app.vec_lmb_down && input.mouse_left_up {
-				if app.ui.box_select.active && app.ui.box_select.in_vector {
+				if app.fx.picking {
+					effect_pick(app,vr,app.vec_lmb_pos,input.mouse_pos,moved,input.ctrl)
+					app.ui.box_select = {}
+				} else if app.slot_mode {
+					c := Cmd_Edit_Slots{
+						point=vector_screen_to_mm(&app.vector_space,vr,app.vec_lmb_pos),
+						end=vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos),
+						box=app.ui.box_select.active && app.ui.box_select.in_vector,
+						tolerance=4/f64(app.vector_space.zoom),
+					}
+					if input.ctrl { c.action = .Remove } else if input.shift || c.box { c.action = .Add }
+					app_push_command(app,c)
+					app.ui.box_select = {}
+				} else if app.ui.box_select.active && app.ui.box_select.in_vector {
 					app_push_command(app, Cmd_Box_Select{
 						in_vector = true,
 						start_pos = app.ui.box_select.start_pos,
@@ -2921,16 +3029,90 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	params_timer := timer_start()
 	rp := app_build_render_params(app, &vec2d_list, &app.ui.draw_list)
 	app.profiler.sample.params = timer_elapsed_ms(params_timer)
-	render_draw_frame(&app.renderer, &rp)
+	if app.renderer.initialized {
+		render_draw_frame(&app.renderer, &rp)
+	} else if !app.headless && app_empty_workspace(app) {
+		win32_draw_empty(app, &vec2d_list)
+	}
 	if invalidate_vectors { app.renderer.vectors_valid = false }
 
 	app.last_frame_ms = timer_elapsed_ms(frame_timer)
 	profile_record(app, input, vec2d_list.reuse)
+	// Late commands may still reference the old streams until submission.
+	if app.release_workspace && !app_is_loading(app) {
+		if app_empty_workspace(app) { app_release_workspace(app) }
+		app.release_workspace = false
+	}
 }
 
 // --- CLI Entry Point ---
 
+startup: struct {
+	start: Timer,
+	enabled, benchmark: bool,
+	count: int,
+	names: [32]string,
+	ms: [32]f64,
+	memory: [32]windows.PROCESS_MEMORY_COUNTERS_EX,
+	blobs, mapped, snapshots, undo, ui, targets: int,
+	worker_reserved, worker_committed: uint,
+}
+
+startup_mark :: proc(name: string) {
+	if !startup.enabled || startup.count >= len(startup.ms) { return }
+	i := startup.count
+	startup.ms[i] = timer_elapsed_ms(startup.start)
+	startup.names[i] = name
+	m := &startup.memory[i]
+	m.cb = size_of(m^)
+	windows.GetProcessMemoryInfo(windows.GetCurrentProcess(), &m.counter, m.cb)
+	startup.count += 1
+}
+
+// Sample only at a quiescent benchmark boundary, never in the frame loop.
+startup_footprint :: proc(app: ^App_State) {
+	if !startup.enabled { return }
+	for b in app.brep_blobs {
+		if b.mapped { startup.mapped += len(b.bytes) } else { startup.blobs += len(b.bytes) }
+	}
+	if worker_pool_active_job(&app.pool) == .None {
+		for &lane in app.pool.lanes[:app.pool.lane_count] {
+			for block := lane.scratch.curr_block; block != nil; block = block.prev {
+				startup.worker_reserved += block.reserved
+				startup.worker_committed += block.committed
+			}
+		}
+	}
+	for s in ([2]^Render_Snapshot{app_get_snapshot(app), app.prev_snapshot}) {
+		if s != nil { startup.snapshots += int(s.arena.total_used) }
+	}
+	for e in app.undo_stack { startup.undo += len(e.items)*size_of(Packed_Flat_Item) }
+	startup.ui = cap(app.vector_vertices)*size_of(Vector_2D_Vertex) + int(app.ui.persist_arena.total_used + app.ui.frame_arena.total_used) + cap(app.ui.draw_storage)*size_of(UI_Quad)
+	r := &app.renderer
+	pixels := int(r.width)*int(r.height)
+	if r.msaa_color_tex != nil { startup.targets += pixels*4*int(MSAA_SAMPLE_COUNT) }
+	if r.msaa_depth_tex != nil { startup.targets += pixels*5*int(MSAA_SAMPLE_COUNT) }
+	if r.pick_tex != nil { startup.targets += 8 }
+}
+
+startup_report :: proc() -> bool {
+	sb: strings.Builder
+	strings.builder_init(&sb, context.temp_allocator)
+	fmt.sbprintln(&sb, "stage,elapsed_ms,private_bytes,resident_bytes,peak_private,peak_resident,owned_blobs,snapshot_used,undo_items,ui_bytes,target_bytes,mapped_blobs,worker_reserved,worker_committed")
+	for i in 0..<startup.count {
+		m := startup.memory[i]
+		fmt.sbprintf(&sb, "%s,%.4f,%d,%d,%d,%d", startup.names[i], startup.ms[i], m.PrivateUsage, m.WorkingSetSize, m.PeakPagefileUsage, m.PeakWorkingSetSize)
+		if i == startup.count-1 {
+			fmt.sbprintf(&sb, ",%d,%d,%d,%d,%d,%d,%d,%d\n", startup.blobs, startup.snapshots, startup.undo, startup.ui, startup.targets, startup.mapped, startup.worker_reserved, startup.worker_committed)
+		} else {
+			fmt.sbprintln(&sb, ",,,,,,,,")
+		}
+	}
+	return os.write_entire_file("build/startup.csv", transmute([]u8)strings.to_string(sb)) == nil
+}
+
 main :: proc() {
+	startup.start = timer_start()
 	args := os.args
 	headless_script := ""
 	dump_state_path := ""
@@ -2953,10 +3135,13 @@ main :: proc() {
 		} else if arg == "--port" && i + 1 < len(args) {
 			i += 1
 			if p, ok := strconv.parse_int(args[i]); ok && p >= 0 && p <= 65535 { port = u16(p) }
+		} else if arg == "--startup-profile" || arg == "--startup-benchmark" {
+			startup.enabled = true
+			startup.benchmark = arg == "--startup-benchmark"
 		} else if arg == "--serve-only" {
 			serve_only = true
 		} else if arg == "--help" || arg == "-h" {
-			fmt.println("Usage: app.exe [PROJECT.plyp] [--port PORT] [--headless SCRIPT.cmd --dump-state STATE.json --out-dir DIR]")
+			fmt.println("Usage: PlyPilot.exe [PROJECT.plyp] [--startup-profile | --startup-benchmark] [--port PORT] [--headless SCRIPT.cmd --dump-state STATE.json --out-dir DIR]")
 			os.exit(0)
 		} else if !strings.has_prefix(arg, "-") && strings.has_suffix(strings.to_lower(arg, context.temp_allocator), ".plyp") {
 			initial_project_path = arg
@@ -2980,7 +3165,9 @@ main :: proc() {
 	}
 
 	when ODIN_OS == .Windows {
+		startup_mark("arguments")
 		code := run_gui_app(port, initial_project_path)
+		if startup.count > 0 && !startup_report() { code = 1 }
 		os.exit(code)
 	} else {
 		fmt.eprintln("GUI mode is Windows-only; use --headless.")

@@ -10,6 +10,8 @@ import "core:strconv"
 import "core:strings"
 
 verify_invariants :: proc(app: ^App_State) -> bool {
+	if !effect_verify(&app.vector_space) { log_msg(.Error,"Invalid effect snapshot"); return false }
+	if !joint_verify(&app.tab_slots, app_get_snapshot(app)) { return false }
 	// 1. Panel Tree invariants (UI_GUIDELINES.md §8)
 	if pt_ok, pt_reason := panel_tree_verify_invariants(&app.panels); !pt_ok {
 		log_msg(.Error, "Invariant violation (Panel_Tree): %s", pt_reason)
@@ -301,9 +303,13 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		}
 	}
 	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, "{\n")
+	effect_dump(&sb,&app.vector_space)
+	if app.tab_slots.valid && snap != nil && app.tab_slots.generation == gen {
+		joint_dump(&sb, &app.tab_slots)
+	}
 	fmt.sbprintf(
 		&sb,
-		"{{\n" +
 		"  \"art_count\": %d,\n" +
 		"  \"command_count\": %d,\n" +
 		"  \"snapshot_generation\": %d,\n" +
@@ -549,6 +555,13 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		if !ok || id < 0 || id >= int(max(u32)) { return false }
 		return app_execute_command(app, Cmd_Select_Component{u32(id)})
 	case "select_flat":
+		if len(toks) == 2 && toks[1] == "all" {
+			if !app_execute_command(app,Cmd_Clear_Selection{}) { return false }
+			for it in app.vector_space.items {
+				if it.kind == .Part && !app_execute_command(app,Cmd_Select_Flat{flat_id=it.id,additive=true}) { return false }
+			}
+			return true
+		}
 		if len(toks) < 2 {
 			log_msg(.Error, "Line %d: select_flat requires <flat_id> [add]", line_num)
 			return false
@@ -561,6 +574,83 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		additive := len(toks) >= 3 && (toks[2] == "add" || toks[2] == "true" || toks[2] == "1")
 		return app_execute_command(app, Cmd_Select_Flat{flat_id = u32(fid), additive = additive})
 
+	case "add_effect","effect_radius","effect_bump_params","effect_name","effect_toggle","effect_delete",
+	     "effect_all","effect_clear","effect_add_selected","effect_remove_selected","effect_reset",
+	     "effect_include","effect_exclude","expect_effect_count","expect_effect_targets","expect_effect_total":
+		return effect_script(app,toks)
+	case "expect_tab_slots":
+		if len(toks) != 2 { return false }
+		if toks[1] == "invalidated" { return !app.tab_slots.valid }
+		n, ok := strconv.parse_int(toks[1])
+		return ok && app.tab_slots.valid && len(app.tab_slots.items) == n
+	case "expect_slot_count","expect_tab_count":
+		if len(toks) != 2 || !app.slot_mode || (toks[0]=="expect_tab_count")!=app.tab_mode { return false }
+		expected,ok := strconv.parse_int(toks[1])
+		if !ok { return false }
+		count := 0
+		pp := &app.vector_space.proj_pool
+		seen := make(map[[2]u32]bool,context.temp_allocator)
+		for t in app.slot_targets {
+			key := [2]u32{component_key(&app.vector_space.items[t.item]),t.ref.loop_index}
+			if seen[key] { continue }
+			seen[key] = true
+			if app.tab_mode {
+				if t.marked { count += 1 }
+				continue
+			}
+			slot := proj_pool_slot(pp,app.vector_space.items[t.item].proj_id)
+			if pp.loops[pp.loop_start[slot]+t.ref.loop_index].is_slot & 1 != 0 { count += 1 }
+		}
+		if count != expected { log_msg(.Error,"%s expected %d, found %d",toks[0],expected,count) }
+		return count == expected
+	case "slot_mode","tab_mode":
+		if len(toks) != 2 || (toks[1] != "on" && toks[1] != "off") { return false }
+		return app_execute_command(app,Cmd_Slot_Mode{toks[1]=="on",toks[0]=="tab_mode"})
+	case "reset_slots","reset_tabs":
+		if (toks[0]=="reset_tabs")!=app.tab_mode { return false }
+		return app_execute_command(app,Cmd_Edit_Slots{action=.Reset})
+	case "slot_pick", "slot_box","tab_pick","tab_box":
+		if strings.has_prefix(toks[0],"tab_")!=app.tab_mode { return false }
+		c := Cmd_Edit_Slots{box=toks[0]=="slot_box" || toks[0]=="tab_box"}
+		if len(toks) != (c.box ? 6 : 4) { return false }
+		switch toks[1] {
+		case "toggle": c.action = .Toggle
+		case "add": c.action = .Add
+		case "remove": c.action = .Remove
+		case: return false
+		}
+		for str,i in toks[2:] {
+			v,ok := strconv.parse_f64(str)
+			if !ok { return false }
+			if i < 2 { c.point[i] = v } else { c.end[i-2] = v }
+		}
+		return app_execute_command(app,c)
+	case "remove_slot":
+		if len(toks) != 3 { return false }
+		id, ok := strconv.parse_int(toks[1])
+		loop, valid := strconv.parse_int(toks[2])
+		if !ok || !valid || id < 0 || loop < 0 || id > int(max(u32)) || loop > int(max(u32)) { return false }
+		return app_execute_command(app,Cmd_Remove_Slot{u32(id),u32(loop)})
+	case "resize_slot_list", "resize_part_list", "resize_effect_list":
+		effect_id: u64
+		if toks[0] == "resize_effect_list" {
+			if len(toks) != 3 { return false }
+			id,valid := strconv.parse_int(toks[1])
+			if !valid || id <= 0 || id > int(max(u32)) { return false }
+			effect_id = u64(id)
+		} else if len(toks) != 2 { return false }
+		v, ok := strconv.parse_f64(toks[len(toks)-1])
+		if !ok || !(v >= 2 && v <= 40) { return false }
+		return app_execute_command(app, Cmd_Resize_Part_List{height_em=f32(v),field_id=effect_id})
+	case "detect_tab_slots":
+		gap := JOINT_DEFAULT_CLEARANCE
+		if len(toks) > 2 { return false }
+		if len(toks) == 2 {
+			v, ok := strconv.parse_f64(toks[1])
+			if !ok { return false }
+			gap = v
+		}
+		return app_execute_command(app, Cmd_Detect_Tab_Slots{gap})
 	case "clear_selection":
 		return app_execute_command(app, Cmd_Clear_Selection{})
 
@@ -905,20 +995,6 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		unres := len(toks) >= 2 && (toks[1] == "unresolved" || toks[1] == "true" || toks[1] == "1")
 		return app_execute_command(app, Cmd_Prev_Diff_Change{unresolved_only = unres})
 
-	case "classify_selected":
-		if len(toks) != 2 { return false }
-		tol, ok := parse_length_mm(toks[1])
-		return ok && app_execute_command(app, Cmd_Set_Hole{id = FLAT_ITEM_NONE, loop = -1, tolerance_mm = tol})
-	case "classify_holes":
-		if len(toks) != 3 { return false }
-		id, ok := strconv.parse_int(toks[1])
-		tol, valid := strconv.parse_f64(toks[2])
-		return ok && valid && id > 0 && app_execute_command(app,Cmd_Set_Hole{id = u32(id),loop = -1,tolerance_mm = tol})
-	case "set_hole":
-		if len(toks) != 4 || (toks[3] != "slot" && toks[3] != "decorative") { return false }
-		id, ok := strconv.parse_int(toks[1])
-		loop, valid := strconv.parse_int(toks[2])
-		return ok && valid && id > 0 && app_execute_command(app,Cmd_Set_Hole{id = u32(id), loop = loop, slot = toks[3] == "slot"})
 	case "reject_branch", "reject_change":
 		if len(toks) != 2 { return false }
 		idx, ok := strconv.parse_int(toks[1])
@@ -1100,6 +1176,10 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return app_execute_command(app, Cmd_Set_Camera{yaw_deg = yaw, pitch_deg = pitch, distance = dist})
 
+	case "fit_all_geometry":
+		return app_execute_command(app, Cmd_Frame_Selection{all_geometry = true})
+	case "frame_3d":
+		return app_execute_command(app, Cmd_Frame_Selection{})
 	case "reset_camera":
 		return app_execute_command(app, Cmd_Reset_Camera{})
 

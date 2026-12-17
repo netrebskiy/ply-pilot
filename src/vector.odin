@@ -108,6 +108,10 @@ str_pool_intern :: proc(sp: ^String_Pool, s: string) -> u32 {
 	return u32(len(sp.hashes))
 }
 
+// Bit 0 is the displayed classification. Bit 1 pins a manual choice.
+// Bit 2 remembers the automatic result for reset without a new CAD scan.
+SLOT_OVERRIDE :: u8(2)
+
 Packed_Proj_Loop :: struct {
 	seg_start: u32,
 	seg_count: u32,
@@ -132,7 +136,8 @@ Packed_Proj_Seg :: struct {
 	pt_count:    u32,
 	kind:        u8, // Proj_Seg_Kind
 	is_ccw:      u8,
-	_pad:        [6]u8,
+	is_tab:      u8, // Outer tip edge, same override encoding as is_slot.
+	_pad:        [5]u8,
 }
 #assert(size_of(Packed_Proj_Seg) == 120)
 
@@ -274,7 +279,7 @@ proj_pool_bbox :: proc(pp: ^Proj_Pool, id: u32) -> (b: BBox2_f64, ok: bool) {
 	return pp.bboxes[slot], true
 }
 
-proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D) -> u32 {
+proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D, snap: ^Render_Snapshot = nil) -> u32 {
 	if len(p.loops) == 0 {
 		return PROJ_ID_NONE
 	}
@@ -320,39 +325,169 @@ proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D) -> u32 {
 		rel_seg += u32(len(lp.segments))
 	}
 
+	if snap != nil {
+		for lp in tmp_loops {
+			if !tab_outer(lp) { continue }
+			segs := tmp_segs[lp.seg_start:][:lp.seg_count]
+			for idx,flag in tab_classify(snap,p.face_id,p.basis,segs) { segs[idx].is_tab = flag }
+		}
+	}
 	return proj_pool_intern_packed(pp,p.face_id,p.basis,p.bbox,tmp_loops[:],tmp_segs[:],tmp_px[:],tmp_py[:])
 }
 
-// Class edits produce a new pool entry so duplicates and undo retain their old layer.
-proj_pool_set_hole :: proc(pp: ^Proj_Pool, id: u32, loop_idx: int, slot_hole: bool, thickness,tolerance: f64) -> u32 {
-	slot := proj_pool_slot(pp,id)
-	if slot < 0 || loop_idx < -1 || loop_idx >= int(pp.loop_count[slot]) { return PROJ_ID_NONE }
-	ls := pp.loop_start[slot]
-	loops := make([]Packed_Proj_Loop,pp.loop_count[slot],context.temp_allocator)
-	copy(loops,pp.loops[ls:ls+pp.loop_count[slot]])
-	for &lp,i in loops {
-		if loop_idx >= 0 && loop_idx != i { continue }
-		if lp.is_outer != 0 || lp.is_open != 0 || Proj_Layer(lp.layer) != .Cut {
-			if loop_idx >= 0 { return PROJ_ID_NONE }
+
+// Copies and patterns share a persistent part group. Ungrouped legacy parts
+// have no reliable component identity and must not all share group zero.
+component_key :: proc(it: ^Flat_Item) -> u32 {
+	return it.part_group_id!=0 ? it.part_group_id : (it.id | 0x80000000)
+}
+
+component_set_projection :: proc(vs: ^Vector_Space_State,it: ^Flat_Item,id: u32) {
+	group := component_key(it)
+	for &copy_item in vs.items {
+		if copy_item.kind==.Part && component_key(&copy_item)==group { copy_item.proj_id = id }
+	}
+}
+
+// Saved projections may carry legacy manual flags. Only replace the layer
+// bytes for a linked face. The original pool entry can still belong to history.
+vector_refresh_holes :: proc(vs: ^Vector_Space_State, snap: ^Render_Snapshot, targets: []bool = nil, model: ^BRP0_Model = nil, changed: ^bool = nil) {
+	if snap == nil { return }
+	m := model != nil ? model : &snap.model
+	pp := &vs.proj_pool
+	updated := make(map[[2]u32]u32, context.temp_allocator)
+	for &it,item_idx in vs.items {
+		if targets != nil && (item_idx >= len(targets) || !targets[item_idx]) { continue }
+		if it.kind != .Part || it.detached || it.stale || flat_item_has_pending_proj(&it) { continue }
+		fid := it.source_face_id
+		// Face indices can shift when an unrelated component is regenerated.
+		// Recover the cut side of a linked component using its persistent token.
+		if int(fid) >= len(m.faces) || int(m.faces[fid].body_id) >= len(m.bodies) ||
+		   m.bodies[m.faces[fid].body_id].component_idx != it.source_comp_idx {
+			ci := it.source_comp_idx
+			if int(ci) >= len(snap.comp_analysis) || !snap.comp_analysis[ci].lay_flattable { continue }
+			token := flat_item_token(vs,&it)
+			if len(token) == 0 || brep_component_token(m,int(ci)) != token { continue }
+			ca := snap.comp_analysis[ci]
+			fid = it.flipped_side ? ca.default_front_face : ca.default_back_face
+		}
+		if int(fid) >= len(m.faces) { continue }
+		f := m.faces[fid]
+		if int(f.body_id) >= len(m.bodies) || m.bodies[f.body_id].component_idx != it.source_comp_idx { continue }
+		key := [2]u32{it.proj_id,fid}
+		if id,ok := updated[key]; ok { it.proj_id = id; continue }
+		slot := proj_pool_slot(pp,it.proj_id)
+		if slot < 0 || f.loop_count > pp.loop_count[slot] { continue }
+		ls := pp.loop_start[slot]
+		if u64(ls)+u64(pp.loop_count[slot]) > u64(len(pp.loops)) { continue }
+		src := pp.loops[ls:][:pp.loop_count[slot]]
+		loops: []Packed_Proj_Loop
+		for lp,i in src[:f.loop_count] {
+			lid := f.loop_start+u32(i)
+			if Proj_Layer(lp.layer) != .Cut || lp.is_outer != u8(m.loops[lid].is_outer) { loops = nil; break }
+			flag := u8(int(lid) < len(m.slot_loops) && m.slot_loops[lid])
+			// An explicit scan refills missing detected slots. Passive refreshes
+			// preserve exclusions, and manual additions survive either path.
+			refill := model != nil && flag == 1 && lp.is_slot & 1 == 0
+			if !refill && lp.is_slot & SLOT_OVERRIDE != 0 { flag = (lp.is_slot & 3) | (flag << 2) }
+			if lp.is_slot == flag { continue }
+			if loops == nil { loops = make([]Packed_Proj_Loop,len(src),context.temp_allocator); copy(loops,src) }
+			loops[i].is_slot = flag
+		}
+		tabs := make(map[u32]u8,context.temp_allocator)
+		for lp in src {
+			if !tab_outer(lp) { continue }
+			segs := pp.segs[lp.seg_start:][:lp.seg_count]
+			for idx,flag in tab_classify(snap,fid,pp.bases[slot],segs,model!=nil) {
+				tabs[lp.seg_start+idx] = flag
+			}
+		}
+		if len(tabs)>0 && loops==nil { loops = make([]Packed_Proj_Loop,len(src),context.temp_allocator); copy(loops,src) }
+		if loops != nil { it.proj_id = proj_pool_relayer(pp,slot,it.proj_id,loops,tabs) }
+		if changed != nil && it.proj_id != key[0] { changed^ = true }
+		updated[key] = it.proj_id
+	}
+}
+
+// Match the complete local contour, allowing a different starting coedge.
+// A changed frame or ambiguous correspondence leaves the new automatic result.
+slot_same_loop :: proc(pp: ^Proj_Pool, a,b: Packed_Proj_Loop) -> bool {
+	if !slot_eligible(b) || a.seg_count != b.seg_count { return false }
+	for offset in 0..<a.seg_count {
+		match := true
+		for k in 0..<a.seg_count {
+			x := pp.segs[a.seg_start+k]
+			y := pp.segs[b.seg_start+(k+offset)%a.seg_count]
+			px,py := x.pt_start,y.pt_start
+			x.pt_start,y.pt_start = 0,0
+			if x != y { match = false; break }
+			for j in 0..<x.pt_count {
+				if pp.pts_x[px+j] != pp.pts_x[py+j] || pp.pts_y[px+j] != pp.pts_y[py+j] { match = false; break }
+			}
+			if !match { break }
+		}
+		if match { return true }
+	}
+	return false
+}
+
+slot_transfer :: proc(pp: ^Proj_Pool, before,after: u32) -> u32 {
+	a,b := proj_pool_slot(pp,before),proj_pool_slot(pp,after)
+	if a < 0 || b < 0 || a == b { return after }
+	old := pp.loops[pp.loop_start[a]:][:pp.loop_count[a]]
+	src := pp.loops[pp.loop_start[b]:][:pp.loop_count[b]]
+	loops: []Packed_Proj_Loop
+	flags := make(map[u32]u8,context.temp_allocator)
+	for lp in old {
+		if tab_outer(lp) {
+			for s in pp.segs[lp.seg_start:][:lp.seg_count] {
+				if s.is_tab & SLOT_OVERRIDE == 0 { continue }
+				// Keep only unambiguous overrides on an unchanged local tip.
+				match := -1
+				for dst in src {
+					if !tab_outer(dst) { continue }
+					for y,j in pp.segs[dst.seg_start:][:dst.seg_count] {
+						if y.kind!=0 || !((s.p0==y.p0 && s.p1==y.p1) || (s.p0==y.p1 && s.p1==y.p0)) { continue }
+						if match!=-1 { match = -2; break }
+						match = int(dst.seg_start)+j
+					}
+					if match == -2 { break }
+				}
+				if match>=0 { flags[u32(match)] = (slot_auto(pp.segs[match].is_tab)<<2) | (s.is_tab & 3) }
+			}
 			continue
 		}
-		if loop_idx >= 0 {
-			lp.is_slot = slot_hole ? 1 : 0
-		} else {
-			shape := Proj_Loop{segments = make([dynamic]Proj_Segment,0,int(lp.seg_count),context.temp_allocator)}
-			for seg in pp.segs[lp.seg_start:lp.seg_start+lp.seg_count] {
-				append(&shape.segments,Proj_Segment{kind = Proj_Seg_Kind(seg.kind),p0 = seg.p0,p1 = seg.p1,center = seg.center,radius = seg.radius,start_angle = seg.start_angle,end_angle = seg.end_angle,is_ccw = seg.is_ccw != 0})
-			}
-			lp.is_slot = project_is_slot(&shape,thickness,tolerance) ? 1 : 0
+		if !slot_eligible(lp) || lp.is_slot & SLOT_OVERRIDE == 0 { continue }
+		match := -1
+		for dst,i in src {
+			if !slot_same_loop(pp,lp,dst) { continue }
+			if match >= 0 { match = -1; break }
+			match = i
 		}
+		if match < 0 { continue }
+		for other in old {
+			if other.seg_start != lp.seg_start && slot_same_loop(pp,lp,other) { match = -1; break }
+		}
+		if match < 0 { continue }
+		if loops == nil { loops = make([]Packed_Proj_Loop,len(src),context.temp_allocator); copy(loops,src) }
+		loops[match].is_slot = (slot_auto(src[match].is_slot) << 2) | (lp.is_slot & 3)
 	}
+	if loops==nil && len(flags)==0 { return after }
+	if loops==nil { loops = make([]Packed_Proj_Loop,len(src),context.temp_allocator); copy(loops,src) }
+	return proj_pool_relayer(pp,b,after,loops,flags)
+}
+
+proj_pool_relayer :: proc(pp: ^Proj_Pool, slot: int, id: u32, loops: []Packed_Proj_Loop, tabs: map[u32]u8 = nil) -> u32 {
 	ss := loops[0].seg_start
 	last := loops[len(loops)-1]
+	if last.seg_start < ss || u64(last.seg_start)+u64(last.seg_count) > u64(len(pp.segs)) { return id }
 	segs := make([]Packed_Proj_Seg,last.seg_start+last.seg_count-ss,context.temp_allocator)
-	if len(segs) == 0 { return PROJ_ID_NONE }
+	if len(segs) == 0 { return id }
 	copy(segs,pp.segs[ss:ss+u32(len(segs))])
+	for idx,flag in tabs { segs[idx-ss].is_tab = flag }
 	ps := segs[0].pt_start
 	tail := segs[len(segs)-1]
+	if tail.pt_start < ps || u64(tail.pt_start)+u64(tail.pt_count) > u64(min(len(pp.pts_x),len(pp.pts_y))) { return id }
 	end := tail.pt_start+tail.pt_count
 	for &l in loops { l.seg_start -= ss }
 	for &seg in segs { seg.pt_start -= ps }
@@ -417,7 +552,7 @@ proj_pool_intern_packed :: proc(pp: ^Proj_Pool, face_id: u32, basis: Planar_Basi
 						a := pp.segs[ss + si]
 						b := tmp_segs[si]
 						if (a.pt_start - u32(ps)) != b.pt_start || a.pt_count != b.pt_count ||
-						   a.kind != b.kind || a.is_ccw != b.is_ccw ||
+						   a.kind != b.kind || a.is_ccw != b.is_ccw || a.is_tab != b.is_tab ||
 						   a.p0 != b.p0 || a.p1 != b.p1 || a.c1 != b.c1 || a.c2 != b.c2 ||
 						   a.center != b.center || a.radius != b.radius ||
 						   a.start_angle != b.start_angle || a.end_angle != b.end_angle {
@@ -815,6 +950,8 @@ unpack_flat_item :: proc(p: Packed_Flat_Item) -> Flat_Item {
 }
 
 Vector_Space_State :: struct {
+	effect_id: u32, // Immutable effect definitions and projection links in str_pool.
+	undo_selection,pose_range: [2]int, // half-open item ranges
 	item_slots: map[u32]int,
 	label_count: int,
 	preview_label: ^Proj_Face_2D, // Scoped to the selected item's canvas draw.
@@ -1473,7 +1610,7 @@ flat_item_world_bbox_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, rotated
 	return {pos + it.bounds_local.min, pos + it.bounds_local.max}, true
 }
 
-flat_part_rotated_bounds :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, slot: int, rot: f64) -> (b: BBox2_f64) {
+flat_part_rotated_bounds :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, slot: int, rot: f64, only_loop := -1) -> (b: BBox2_f64) {
 	pp := &vs.proj_pool
 	pb := pp.bboxes[slot]
 	pos := Vec2_f64{}
@@ -1481,7 +1618,7 @@ flat_part_rotated_bounds :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, slot: 
 	init := false
 	ls := int(pp.loop_start[slot])
 	lc := int(pp.loop_count[slot])
-	for li in 0 ..< lc {
+	for li in max(0,only_loop) ..< (only_loop < 0 ? lc : only_loop+1) {
 		lp := pp.loops[ls + li]
 		ss := int(lp.seg_start)
 		for si in 0 ..< int(lp.seg_count) {
@@ -1651,7 +1788,7 @@ contour_cubic :: proc(q: ^Contour_Query, a, u, v, b: Vec2_f64, depth := 0) -> bo
 	return contour_cubic(q, a, au, l, mid, depth+1) || contour_cubic(q, mid, h, vb, b, depth+1)
 }
 
-part_contour_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, box: BBox2_f64, point: bool, cuts_only := false, nearest: ^f64 = nil) -> bool {
+part_contour_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, box: BBox2_f64, point: bool, cuts_only := false, nearest: ^f64 = nil, only_loop := -1) -> bool {
 	pp := &vs.proj_pool
 	slot := proj_pool_slot(pp, it.proj_id)
 	if slot < 0 { return false }
@@ -1660,7 +1797,9 @@ part_contour_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, box: BBox2_f64
 	theta := rot * (math.PI / 180.0)
 	q := Contour_Query{box = box, point = point, nearest = nearest}
 	start := pp.loop_start[slot]
-	for lp in pp.loops[start : start + pp.loop_count[slot]] {
+	count := pp.loop_count[slot]
+	if only_loop >= 0 { start += u32(only_loop); count = 1 }
+	for lp in pp.loops[start : start + count] {
 		if (point || cuts_only) && (lp.is_open != 0 || Proj_Layer(lp.layer) != .Cut) { continue }
 		for seg in pp.segs[lp.seg_start : lp.seg_start + lp.seg_count] {
 			kind := Proj_Seg_Kind(seg.kind)
@@ -1879,10 +2018,6 @@ vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 			append(&groups, Group_Entry{min_item_id = it.id, first = -1})
 		}
 		g := &groups[gi]
-		// Older projects could store a different hole assignment on each copy.
-		if g.first >= 0 && it.part_group_id != 0 {
-			it.proj_id = vs.items[g.first].proj_id
-		}
 		g.min_item_id = min(g.min_item_id, it.id)
 		next[i] = g.first
 		g.first = i
@@ -2063,9 +2198,7 @@ vector_space_init :: proc(vs: ^Vector_Space_State, allocator := context.allocato
 }
 
 vector_space_destroy :: proc(vs: ^Vector_Space_State) {
-	for &it in vs.items {
-		flat_item_destroy(&it, vs.allocator)
-	}
+	// Flat items own no allocations. Their projections and strings live in the pools.
 	delete(vs.items)
 	delete(vs.pieces)
 	for &cache in vs.offset_cache { delete(cache.source); delete(cache.result) }
@@ -2080,6 +2213,7 @@ vector_space_destroy :: proc(vs: ^Vector_Space_State) {
 }
 
 vector_space_clear :: proc(vs: ^Vector_Space_State, keep_history_pools := false) {
+	vs.effect_id = 0
 	vs.revision += 1
 	for &it in vs.items {
 		flat_item_destroy(&it, vs.allocator)
@@ -2115,8 +2249,9 @@ vector_space_upsert_flat :: proc(
 	qty: u32 = 1,
 	flipped_side: bool = false,
 	batch_cursor: ^Vec2_f64 = nil,
+	snap: ^Render_Snapshot = nil,
 ) -> u32 {
-	new_proj_id := proj_pool_intern(&vs.proj_pool, proj)
+	new_proj_id := proj_pool_intern(&vs.proj_pool, proj,snap)
 	tok_id := str_pool_intern(&vs.str_pool, component_token)
 	name_id := str_pool_intern(&vs.str_pool, part_name)
 	// Update ALL existing Part instances sharing component_token (or source_body_id when tokenless)
@@ -2320,7 +2455,6 @@ vector_space_collect_free_sheet_ranks :: proc(vs: ^Vector_Space_State, needed: i
 }
 
 flat_item_clone_for_vs :: proc(vs: ^Vector_Space_State, src: ^Flat_Item, new_id: u32, selected_flag: bool, ephemeral_flag: bool) -> Flat_Item {
-	_ = vs
 	clone := src^
 	clone.id = new_id
 	clone.selected = selected_flag
@@ -2836,6 +2970,7 @@ vector_space_pattern_selected :: proc(
 }
 
 proj_face_rotate_90_cw_2d :: proc(p: ^Proj_Face_2D) {
+	p.basis.u,p.basis.v = p.basis.v,-p.basis.u
 	rot_pt :: proc(v: Vec2_f64) -> Vec2_f64 { return {v.y, -v.x} }
 	bbox_init := false
 	p.bbox = BBox2_f64{}
@@ -2962,6 +3097,7 @@ vector_space_apply_model_diff :: proc(vs: ^Vector_Space_State, curr_snap: ^Rende
 
 		matched_comp := gmatches[gi].matched_comp_idx
 		matched_body := gmatches[gi].matched_body_idx
+		same_component := matched_comp >= 0 && len(it_tok) > 0 && brep_component_token(cm,matched_comp) == it_tok
 		if matched_comp < 0 && matched_body < 0 {
 			it.pending_proj_id = PROJ_ID_NONE
 			it.diff_kind = .Removed
@@ -3032,7 +3168,8 @@ vector_space_apply_model_diff :: proc(vs: ^Vector_Space_State, curr_snap: ^Rende
 					new_h = new_proj.bbox.max.y - new_proj.bbox.min.y
 				}
 				// Non-destructive: keep accepted old geometry in it.proj_id, store proposed geometry in it.pending_proj_id
-				it.pending_proj_id = proj_pool_intern(&vs.proj_pool, new_proj)
+				it.pending_proj_id = proj_pool_intern(&vs.proj_pool, new_proj,curr_snap)
+				if same_component { it.pending_proj_id = slot_transfer(&vs.proj_pool,it.proj_id,it.pending_proj_id) }
 				it.source_face_id = new_proj.face_id
 				it.diff_kind = .Modified
 				it.stale = true
@@ -3050,6 +3187,7 @@ vector_space_apply_model_diff :: proc(vs: ^Vector_Space_State, curr_snap: ^Rende
 		case .Added_Part:
 		}
 	}
+	vector_refresh_holes(vs,curr_snap)
 	vector_space_recompute_ids(vs)
 }
 
@@ -3117,8 +3255,14 @@ vector_space_selected_count :: proc(vs: ^Vector_Space_State) -> int {
 	return cnt
 }
 
+vector_include_slot :: proc(span: ^[2]int,i: int) {
+	span.x = span.y == 0 ? i : min(span.x,i)
+	span.y = max(span.y,i+1)
+}
+
 vector_space_clear_selection :: proc(vs: ^Vector_Space_State) {
-	for &it in vs.items {
+	for &it,i in vs.items {
+		if it.selected { vector_include_slot(&vs.undo_selection,i) }
 		it.selected = false
 	}
 	vs.selected_item = FLAT_ITEM_NONE
@@ -3352,7 +3496,7 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 				if lp.is_outer != 0 {
 					fmt.sbprint(&sb, "      <path data-loop=\"outer\" d=\"")
 				} else {
-					fmt.sbprintf(&sb, "      <path data-loop=\"inner\" data-layer=\"%s\" stroke=\"%s\" d=\"", lp.is_slot != 0 ? "SLOT" : "DECORATIVE", lp.is_slot != 0 ? "#FFD600" : "#FF8000")
+					fmt.sbprintf(&sb, "      <path data-loop=\"inner\" data-layer=\"%s\" stroke=\"%s\" d=\"", lp.is_slot & 1 != 0 ? "SLOT" : "DECORATIVE", lp.is_slot & 1 != 0 ? "#FFD600" : "#FF8000")
 				}
 				append_pool_loop_svg_d(&sb, pp, lp, pos, rot, pb, sheet_box)
 				fmt.sbprint(&sb, "\" />\n")
@@ -3546,8 +3690,8 @@ export_vector_space_dxf :: proc(vs: ^Vector_Space_State, allocator := context.te
 			switch Proj_Layer(lp.layer) {
 			case .Cut:
 				if lp.is_outer == 0 {
-					layer = lp.is_slot != 0 ? "SLOT" : "DECORATIVE"
-					aci = lp.is_slot != 0 ? 2 : 30
+					layer = lp.is_slot & 1 != 0 ? "SLOT" : "DECORATIVE"
+					aci = lp.is_slot & 1 != 0 ? 2 : 30
 				}
 			case .Score:
 				layer = "SCORE"

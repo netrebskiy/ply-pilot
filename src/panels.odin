@@ -6,6 +6,198 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 
+inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect: ^Effect = nil, corners: []Effect_Corner = nil,tabs := false) -> bool {
+	ui := &app.ui
+	vs := &app.vector_space
+	pp := &vs.proj_pool
+	scope := slot_scope(app)
+	if effect == nil && scope == .None { return false }
+	parts := 0
+	has_tips := false
+	manual := false
+	Row :: struct { item, loop, number: int }
+	rows := make([dynamic]Row,context.temp_allocator)
+	active := app.slot_mode && tabs == app.tab_mode
+	caption := tabs ? "Tabs" : "Slots"
+	if effect != nil {
+		active = app.fx.picking
+		caption = effect.automatic ? "Excluded corners" : "Assigned corners"
+		instances := effect_instances(app)
+		parts = len(instances)
+		for c,i in corners {
+			if c.owner != effect.id || c.excluded != effect.automatic { continue }
+			if items := instances[c.key.group]; len(items)>0 { append(&rows,Row{items[0],i,int(c.segment)+1}) }
+		}
+	} else {
+		sources: map[u32]u32
+		if tabs { sources = effect_sources(vs) }
+		seen := make(map[u32]bool,context.temp_allocator)
+		for &it,i in vs.items {
+			if !slot_receiver(app,&it,scope) { continue }
+			key := component_key(&it)
+			if seen[key] { continue }
+			seen[key] = true
+			base := sources[it.proj_id]
+			slot := proj_pool_slot(pp,base!=0 ? base : it.proj_id)
+			if slot < 0 { continue }
+			parts += 1
+			number := 0
+			for lp,k in pp.loops[pp.loop_start[slot]:][:pp.loop_count[slot]] {
+				if tabs {
+					if !tab_outer(lp) { continue }
+					segs := pp.segs[lp.seg_start:][:lp.seg_count]
+					area := has_tips ? f64(0) : tab_winding(segs)
+					for s,j in segs {
+						if !has_tips { has_tips,_ = tab_candidate(segs,j,area,0) }
+						if s.is_tab & SLOT_OVERRIDE != 0 { manual = true }
+						if s.is_tab & 1 == 0 { continue }
+						number += 1
+						ref := TAB_REF | (lp.seg_start+u32(j)-pp.loops[pp.loop_start[slot]].seg_start)
+						append(&rows,Row{i,int(ref),number})
+					}
+					continue
+				}
+				if !slot_eligible(lp) { continue }
+				number += 1
+				if lp.is_slot & SLOT_OVERRIDE != 0 { manual = true }
+				if lp.is_slot & 1 != 0 { append(&rows,Row{i,k,number}) }
+			}
+		}
+	}
+	count := len(rows)
+	if parts == 0 || (tabs && !has_tips && !manual && count==0) { return false }
+
+	// Zero in the low word identifies Slots. Headless defaults omit the panel.
+	effect_id := effect != nil ? u64(effect.id) : tabs ? u64(TAB_REF) : u64(0)
+	panel := ((u64(panel_id)+1)<<32) | effect_id
+	height := app.list_heights_em[panel]
+	if height == 0 { height = app.list_heights_em[effect_id] }
+	if height == 0 { height = max(2,min(5,f32(count))*1.35+0.25) }
+	field := ui_make_box(ui, fmt.tprintf("###targets_%d",panel), {.Draw_Border,.Draw_Background,.Clickable})
+	field.pref_size = {ui_pct(1,0),ui_em(ui,height+2.5,1)}
+	field.child_layout_axis = .Y
+	field.padding = {1,1}
+	inside := rect_contains(sc.rect,ui.input.mouse_pos)
+	hover := inside && rect_contains(field.rect,ui.input.mouse_pos)
+	field.border_color = active ? ui_theme_color(ui,.Selection_Outline) : ui_theme_color(ui,hover ? .Text : .Text_Muted)
+	field.bg_color = active ? ui_apply_alpha(field.border_color,0.86) : 0
+	if hover || ui.active_key == field.key {
+		if ui_signal_from_box(ui,field).clicked && !active {
+			if effect == nil { app_push_command(app,Cmd_Slot_Mode{true,tabs}) }
+			else { app.fx.picking,app.fx.remove = true,effect.automatic }
+		}
+	}
+	field.border_px = 1
+	ui_push_parent(ui,field)
+	title := ui_make_box(ui, fmt.tprintf("%s (%d)###targets_title_%d",caption,count,panel), {.Draw_Text})
+	title.pref_size = {ui_pct(1,0),ui_em(ui,1.7,1)}
+	title.padding.x = 6
+	list := ui_make_box(ui, fmt.tprintf("###targets_list_%d",panel), {.Clip,.Scroll_Y,.Allow_Overflow_Y})
+	list.pref_size = {ui_pct(1,0),ui_em(ui,height,0)}
+	list.child_layout_axis = .Y
+	_ = ui_signal_from_box(ui,list)
+	ui_push_parent(ui,list)
+	over := inside && rect_contains(list.rect,ui.input.mouse_pos)
+	rh := math.round(ui.font_size*1.35)
+	hover_group: u32
+	if effect==nil && app.hovered_slot.flat_id!=FLAT_ITEM_NONE {
+		if idx := vector_space_find_by_id(vs,app.hovered_slot.flat_id); idx>=0 { hover_group = component_key(&vs.items[idx]) }
+	}
+	if active && !over && hover_group!=0 {
+		for r,i in rows {
+			if component_key(&vs.items[r.item])!=hover_group || u32(r.loop)!=app.hovered_slot.loop_index { continue }
+			y := f32(i)*rh
+			h := max(rh,rect_height(list.rect))
+			list.view_off_target_y = clamp_f32(list.view_off_target_y,y+rh-h,y)
+			if list.view_off_y != list.view_off_target_y { ui.animating = true }
+			break
+		}
+	}
+	if count == 0 {
+		hint := active ? "  Pick holes in Arrange" : "  Click to select slots"
+		if tabs { hint = active ? "  Pick tips in Arrange" : "  Click to select tabs" }
+		if effect != nil { hint = active ? "  Pick or drag in Arrange" : "  Click to select corners" }
+		_ = ui_label(ui,fmt.tprintf("%s###target_hint_%d",hint,panel),true,1.35)
+	}
+	first := max(0,min(count-1,int(list.view_off_y/rh)))
+	end := min(count,first+int(ui.font_size*height/rh)+2)
+	if first > 0 {
+		pad := ui_make_box(ui,fmt.tprintf("###targets_before_%d",panel),{})
+		pad.pref_size = {ui_pct(1,0),ui_px(f32(first)*rh,1)}
+	}
+	for i in first..<end {
+		r := rows[i]
+		it := &vs.items[r.item]
+		ref := Slot_Ref{it.id,u32(r.loop)}
+		code := flat_item_computed_id(it)
+		name := flat_item_name(vs,it)
+		if len(code) > 0 && code[0] != '?' { name = code }
+		else if parts > 1 { name = fmt.tprintf("%s #%d",name,component_key(it)) }
+		row := ui_make_box(ui,fmt.tprintf("###slot_%d_%d",panel,i),{.Draw_Background})
+		row.pref_size = {ui_pct(1,0),ui_px(rh,1)}
+		row.child_layout_axis = .X
+		hot := over && rect_contains(row.rect,ui.input.mouse_pos) && app.palette.kind == .None && !ui.drag_tab.active
+		match := hover_group==component_key(it) && app.hovered_slot.loop_index==ref.loop_index
+		txt := fmt.tprintf("%s%s %d",parts > 1 ? fmt.tprintf("%s   ",name) : "",tabs ? "Tab" : "Slot",r.number)
+		if effect != nil {
+			c := corners[r.loop]
+			match = app.fx.hover == c.key
+			if hot { app.fx.hover = c.key }
+			txt = fmt.tprintf("%s   %s %d / C%d",name,effect.bump ? "Loop" : "Slot",c.key.loop,r.number)
+		} else if hot { app.hovered_slot = ref }
+		row.bg_color = hot || match ? ui_theme_color(ui,.Button_Hot) : 0
+		ui_push_parent(ui,row)
+		label := ui_make_box(ui,fmt.tprintf("%s###slot_label_%d_%d",txt,panel,i),{.Draw_Text,.Clip})
+		label.pref_size = {ui_pct(1,0),ui_pct(1,1)}
+		label.padding.x = 6
+		x := ui_make_box(ui,fmt.tprintf("x###remove_slot_%d_%d_%d",panel,it.id,r.loop),{.Draw_Text,.Clickable,.Draw_Hot_Effects})
+		x.pref_size = {ui_px(rh,1),ui_pct(1,1)}
+		x.text_align_center = true
+		x.text_color = ui_theme_color(ui,.Text_Muted)
+		x.hover_cursor = .Hand
+		if hot || ui.active_key == x.key {
+			if ui_signal_from_box(ui,x).clicked && hot {
+				if effect == nil { app_push_command(app,Cmd_Remove_Slot(ref)) }
+				else { app_push_command(app,Cmd_Effect{action=.Pick,id=effect.id,key=corners[r.loop].key,remove=!effect.automatic}) }
+			}
+		}
+		ui_pop_parent(ui)
+	}
+	if end < count {
+		pad := ui_make_box(ui,fmt.tprintf("###targets_after_%d",panel),{})
+		pad.pref_size = {ui_pct(1,0),ui_px(f32(count-end)*rh,1)}
+	}
+	ui_pop_parent(ui)
+	ui_set_next_cursor(ui,.Size_NS)
+	grip := ui_make_box(ui,fmt.tprintf("###target_grip_%d",panel),{.Clickable,.Draw_Background})
+	grip.pref_size = {ui_pct(1,0),ui_em(ui,0.8,1)}
+	grip.bg_color = 0
+	ui_push_parent(ui,grip)
+	grip.child_layout_axis = .X
+	grip.padding.y = math.round(ui.font_size*0.32)
+	ui_spacer(ui)
+	bar := ui_make_box(ui,fmt.tprintf("###target_handle_%d",panel),{.Draw_Background})
+	bar.pref_size = {ui_em(ui,2.4,1),ui_px(2,1)}
+	bar.bg_color = ui_theme_color(ui,.Text_Muted)
+	ui_spacer(ui)
+	ui_pop_parent(ui)
+	if inside || ui.active_key == grip.key {
+		sig := ui_signal_from_box(ui,grip)
+		if sig.hovering || sig.dragging { bar.bg_color = field.border_color }
+		if sig.pressed { ui.drag_store[0] = height }
+		if sig.dragging { app_push_command(app,Cmd_Resize_Part_List{height_em=ui.drag_store[0]+sig.drag_delta.y/ui.font_size,field_id=panel}) }
+	}
+	ui_pop_parent(ui)
+	reset_hot := false
+	if effect != nil { return over && f32(count)*rh > rect_height(list.rect) }
+	if manual && active {
+		reset := ui_button(ui,fmt.tprintf("Reset to automatic###slot_reset_%d",panel))
+		reset_hot = reset.hovering
+		if reset.clicked && inside { app_push_command(app,Cmd_Edit_Slots{action=.Reset}) }
+	}
+	if active && inside && !hover && !reset_hot && ui.input.mouse_left_dn { app_push_command(app,Cmd_Slot_Mode{}) }
+	return over && f32(count)*rh > rect_height(list.rect)
+}
 // --- Diff Conflict UI Helpers ---
 
 app_removed_rows :: proc(app: ^App_State, t: Diff_Tree, parent, depth: int, panel_id: u32, query: string) {
@@ -940,10 +1132,15 @@ app_build_view_contents :: proc(
 		sc.child_layout_axis = .Y
 		sc.padding = {math.round(ui.font_size * 0.55), math.round(ui.font_size * 0.45)}
 		sc.gap = 6
-		_ = ui_signal_from_box(ui, sc)
 		ui_push_parent(ui, sc)
-
 		draw_inspector(app,panel_id)
+		slot_scroll := false
+		defer {
+			wheel := ui.input.mouse_wheel
+			if slot_scroll { ui.input.mouse_wheel = 0 }
+			_ = ui_signal_from_box(ui,sc)
+			ui.input.mouse_wheel = wheel
+		}
 		if app.draw.tool == .Nodes {
 			ui_pop_parent(ui)
 			break
@@ -1014,7 +1211,7 @@ app_build_view_contents :: proc(
 			row.child_layout_axis = .X
 			row.padding = {math.round(ui.font_size * 0.35), 2}
 			row.gap = 6
-			row.bg_color = ui_theme_color(ui, .Button)
+			row.bg_color = 0
 			row.hot_bg_color = ui_theme_color(ui, .Button_Hot)
 			row.corner_radius = 2.0
 			row.hover_cursor = numeric ? .Size_WE : .Hand
@@ -1201,25 +1398,19 @@ app_build_view_contents :: proc(
 					if refresh {
 						inst_cnt := 0
 						mixed_side, mixed_size := false, false
-						can_classify := snap != nil
 						sz := flat_item_local_size_mm(&app.vector_space, sel_it)
 						for &it2 in app.vector_space.items {
 							if it2.selected {
 								if it2.host_sheet_id != sel_it.host_sheet_id { summary.mixed_host = true }
 								mixed_side = mixed_side || it2.flipped_side != sel_it.flipped_side
 								mixed_size = mixed_size || (it2.proj_id != sel_it.proj_id && flat_item_local_size_mm(&app.vector_space, &it2) != sz)
-								ci := it2.source_comp_idx
-								can_classify = can_classify && !flat_item_has_pending_proj(&it2) &&
-								               int(ci) < len(snap.comp_analysis) && snap.comp_analysis[ci].thickness_mm > 0
 							}
 							if it2.kind == .Part && it2.part_group_id == sel_it.part_group_id { inst_cnt += 1 }
 						}
 						summary.instances, summary.mixed_side, summary.mixed_size = inst_cnt, mixed_side, mixed_size
-						summary.can_classify = can_classify
 					}
 					if summary.mixed_host { host_str = "Mixed" }
 					inst_cnt, mixed_side, mixed_size := summary.instances, summary.mixed_side, summary.mixed_size
-					can_classify := summary.can_classify
 					sz := flat_item_local_size_mm(&app.vector_space, sel_it)
 					score_cnt := 0
 					engr_cnt := 0
@@ -1239,31 +1430,6 @@ app_build_view_contents :: proc(
 						insp_kv_row(ui, fmt.tprintf("###insp_pi_%d", panel_id), "Side", mixed_side ? "Mixed" : (sel_it.flipped_side ? "Flipped (Back)" : "Front"))
 						insp_kv_row(ui, fmt.tprintf("###insp_pb_%d", panel_id), "Size", mixed_size ? "Mixed" : fmt.tprintf("%.1f x %.1f mm", sz.x, sz.y))
 						insp_kv_row(ui, fmt.tprintf("###insp_pl_%d", panel_id), "Layers", !same_group ? "By part" : fmt.tprintf("Cut, Engr:%d, Score:%d", engr_cnt, score_cnt), ui_theme_color(ui, .Text_Muted))
-						holes := 0
-						if slot := proj_pool_slot(&app.vector_space.proj_pool,sel_it.proj_id); same_group && slot >= 0 && !flat_item_has_pending_proj(sel_it) {
-							pp := &app.vector_space.proj_pool
-							ls := pp.loop_start[slot]
-							for lp,i in pp.loops[ls:ls+pp.loop_count[slot]] {
-								if lp.is_outer != 0 || lp.is_open != 0 || Proj_Layer(lp.layer) != .Cut { continue }
-								holes += 1
-								title := lp.is_slot != 0 ? "Slot" : "Decorative"
-								btn := ui_icon_button(ui,fmt.tprintf("Hole %d   %s###hole_%d_%d_%d",i,title,panel_id,sel_it.id,i),.Tag,false,false,true)
-								if btn.clicked { app_push_command(app,Cmd_Set_Hole{id = sel_it.id,loop = i,slot = lp.is_slot == 0}) }
-							}
-						}
-						if can_classify && (holes > 0 || !same_group) {
-							_ = ui_label(ui,fmt.tprintf("Auto slot tolerance (mm)###tol_%d",panel_id),true,1.2)
-							r := ui_make_box(ui,fmt.tprintf("###tols_%d",panel_id),{})
-							r.child_layout_axis = .X
-							r.pref_size = {ui_pct(1,0),ui_children_sum(1)}
-							ui_push_parent(ui,r)
-							for tol,k in ([4]f64{0.05,0.15,0.3,0.5}) {
-								btn := ui_icon_button(ui,fmt.tprintf("%.2f###tol_%d_%d",tol,panel_id,k),.None)
-								btn.box.pref_size[0] = ui_pct(0.25,0)
-								if btn.clicked { app_push_command(app,Cmd_Set_Hole{id = FLAT_ITEM_NONE,loop = -1,tolerance_mm = tol}) }
-							}
-							ui_pop_parent(ui)
-						}
 						if same_group && inst_cnt > 1 {
 							insp_kv_row(ui, fmt.tprintf("###insp_pins_%d", panel_id), "Instances", fmt.tprintf("%d sheets", inst_cnt), ui_theme_color(ui, .Text_Muted))
 						}
@@ -1364,9 +1530,7 @@ app_build_view_contents :: proc(
 					ui_pop_parent(ui)
 				}
 				}
-				ui_divider(ui, fmt.tprintf("###insp_fx_div_%d", panel_id))
-				ui_section_header(ui, fmt.tprintf("insp_fx_hdr_%d", panel_id), "EFFECTS", "0")
-				_ = ui_label(ui, "No effects applied###insp_fx_empty", true, 1.25)
+				if app.draw.tool == .Off { slot_scroll = inspector_slot_list(app,panel_id,sc) }
 			}
 
 		} else {
@@ -1377,9 +1541,9 @@ app_build_view_contents :: proc(
 			stat_row.gap = 4
 			ui_push_parent(ui, stat_row)
 			{
-				make_stat :: proc(ui: ^UI_State, key: string, cnt: int, name: string, icon: UI_Icon, pct: f32) {
+				make_stat :: proc(ui: ^UI_State, key: string, cnt: int, name: string, icon: UI_Icon) {
 					c := ui_card_begin(ui, key)
-					c.pref_size[0] = ui_pct(pct, 0.0)
+					c.pref_size[0] = ui_pct(0.5, 0.0)
 					c.padding = {6, 5}
 					c.gap = 2
 					top := ui_make_box(ui, fmt.tprintf("%s_t", key), {})
@@ -1397,38 +1561,23 @@ app_build_view_contents :: proc(
 					nl.text_color = ui_theme_color(ui, .Text_Muted)
 					ui_pop_parent(ui)
 				}
-				make_stat(ui, fmt.tprintf("###st_sh_%d", panel_id), kind_counts[.Sheet], "Sheets", .Sheet, 0.33)
-				make_stat(ui, fmt.tprintf("###st_pt_%d", panel_id), kind_counts[.Part], "Parts", .Flat_Part, 0.34)
-				make_stat(ui, fmt.tprintf("###st_lb_%d", panel_id), kind_counts[.Label], "Labels", .Tag, 0.33)
+				make_stat(ui, fmt.tprintf("###st_sh_%d", panel_id), kind_counts[.Sheet], "Sheets", .Sheet)
+				make_stat(ui, fmt.tprintf("###st_pt_%d", panel_id), kind_counts[.Part], "Parts", .Flat_Part)
 			}
 			ui_pop_parent(ui)
-
-			if ui_icon_button(ui, fmt.tprintf("Add Sheet (12x12\")###insp_adds_%d", panel_id), .Plus, true, false, true).clicked {
-				app_push_command(app, Cmd_Add_Sheet{size_mm = {DEFAULT_SHEET_MM, DEFAULT_SHEET_MM}})
-			}
 
 			if snap != nil {
 				ui_divider(ui, fmt.tprintf("###insp_3d_div_%d", panel_id))
 				ui_section_header(ui, fmt.tprintf("insp_3d_hdr_%d", panel_id), "3D", fmt.tprintf("%d", len(snap.model.bodies)), .Cube)
 				_ = ui_card_begin(ui, fmt.tprintf("###insp_3d_card_%d", panel_id))
 				insp_kv_row(ui, fmt.tprintf("###insp_3ds_%d", panel_id), "Source", snap.source_label)
-				insp_kv_row(ui, fmt.tprintf("###insp_3d_sel_%d", panel_id), "Selected", fmt.tprintf("%d bodies", app_selected_part_count(app)))
 				ui_pop_parent(ui)
 			}
-
-			ui_divider(ui, fmt.tprintf("###insp_sc_div_%d", panel_id))
-			ui_section_header(ui, fmt.tprintf("insp_sc_hdr_%d", panel_id), "SHORTCUTS", "")
-			_ = ui_card_begin(ui, fmt.tprintf("###insp_sc_card_%d", panel_id))
-			insp_kv_row(ui, fmt.tprintf("###sc_f_%d", panel_id), "Send Flat", "F", ui_theme_color(ui, .Text_Muted))
-			insp_kv_row(ui, fmt.tprintf("###sc_sf_%d", panel_id), "Fit Camera", "Shift+F", ui_theme_color(ui, .Text_Muted))
-			insp_kv_row(ui, fmt.tprintf("###sc_y_%d", panel_id), "Hide / Show", "Y", ui_theme_color(ui, .Text_Muted))
-			insp_kv_row(ui, fmt.tprintf("###sc_v_%d", panel_id), "Visual Mode", "ve / va / vf / vd", ui_theme_color(ui, .Text_Muted))
-			insp_kv_row(ui, fmt.tprintf("###sc_g_%d", panel_id), "Move / Rotate", "G / Alt", ui_theme_color(ui, .Text_Muted))
-			insp_kv_row(ui, fmt.tprintf("###sc_a_%d", panel_id), "Align / Center", "A / A+E", ui_theme_color(ui, .Text_Muted))
-			insp_kv_row(ui, fmt.tprintf("###sc_t_%d", panel_id), "Pattern (1D/2D)", "T", ui_theme_color(ui, .Text_Muted))
-			insp_kv_row(ui, fmt.tprintf("###sc_d_%d", panel_id), "Duplicate", "Shift+D", ui_theme_color(ui, .Text_Muted))
-			insp_kv_row(ui, fmt.tprintf("###sc_l_%d", panel_id), "Add Label", "L", ui_theme_color(ui, .Text_Muted))
-			ui_pop_parent(ui)
+			if app.draw.tool == .Off { slot_scroll = inspector_slot_list(app,panel_id,sc) }
+		}
+		if app.draw.tool == .Off && (app.vector_space.effect_id != 0 || vector_space_count_kind(&app.vector_space,.Part) > 0) {
+			slot_scroll = inspector_slot_list(app,panel_id,sc,tabs=true) || slot_scroll
+			slot_scroll = effect_inspector(app,panel_id,sc) || slot_scroll
 		}
 		ui_pop_parent(ui)
 
@@ -2464,77 +2613,6 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 		ui_pop_parent(ui)
 	}
 
-	// Minimalist Vector Space Mode HUD Pill (Align 'A'/'A+E', Pattern 'T', and Rotate 'R'/'R+A')
-	show_rot_hud := app.vec_transform_active && app.vec_transform_mode == .Rotate
-	if app.palette.kind == .None && app.ui.has_vector_rect && (app.vec_align.active || app.vec_pattern.active || show_rot_hud) {
-		vr := app.ui.vector_rect
-		hud_txt := ""
-		hud_border := ui_theme_color(ui, .Selection_Outline)
-		if app.vec_align.active {
-			if app.vec_align.mode == .None {
-				hud_txt = app.vec_align.center_mode \
-					? "ALIGN CENTER: Flick Up/Down (Horiz) or Left/Right (Vert)" \
-					: "ALIGN: Flick Left / Right / Up / Down   |   Hold E: Center"
-			} else if app.vec_align.center_mode {
-				hud_txt = fmt.tprintf("ALIGN CENTER: %s   |   Release A: Apply", align_mode_label(app.vec_align.mode))
-			} else {
-				hud_txt = fmt.tprintf("ALIGN: %s   |   Hold E: Center   |   Release A: Apply", align_mode_label(app.vec_align.mode))
-			}
-		} else if app.vec_pattern.active {
-			p := &app.vec_pattern
-			mode_tag := p.distribute_mode ? "Dist" : "Step"
-			act_gap := (p.active_axis == 0) ? p.gap_1_mm : p.gap_2_mm
-			if act_gap < -1e-3 {
-				hud_border = ui_theme_color(ui, .Diff_Modified)
-			}
-			buf_str := ""
-			if p.num_len > 0 || p.num_is_count {
-				raw_b := string(p.num_buf[:p.num_len])
-				buf_str = p.num_is_count ? fmt.tprintf("  [*%s_]", raw_b) : fmt.tprintf("  [%s_]", raw_b)
-			}
-			if !p.rectangular {
-				pitch1 := math.hypot(p.step_1_mm.x, p.step_1_mm.y)
-				hud_txt = fmt.tprintf("PATTERN 1D  x%d  |  Gap: %.1f mm (Pitch %.1f)%s  |  T/Tab: Rect  |  D: %s",
-					p.count_1, p.gap_1_mm, pitch1, buf_str, mode_tag)
-			} else {
-				ax_lbl := (p.active_axis == 0) ? "Axis 1" : "Axis 2"
-				hud_txt = fmt.tprintf("PATTERN 2D  %dx%d (%d)  |  %s Gap: %.1f mm%s  |  Tab: Axis  |  D: %s",
-					p.count_1, p.count_2, p.count_1 * p.count_2, ax_lbl, act_gap, buf_str, mode_tag)
-			}
-		} else if show_rot_hud {
-			if app.vec_rot_align.active {
-				if app.vec_rot_align.has_edge {
-					dir_lbl := app.vec_rot_align.target_horiz ? "Horizontal" : "Vertical"
-					hud_txt = fmt.tprintf("ALIGN EDGE  |  %s (%+.1f deg)  |  Release A: Keep", dir_lbl, app.vec_rot_align.delta_deg)
-				} else {
-					hud_txt = "ALIGN EDGE  |  Hover a straight edge to align H/V  |  Release A: Keep"
-				}
-			} else {
-				hud_txt = fmt.tprintf("ROTATE: %.1f deg   |   Shift: Free   |   Hold A: Align Edge", app.vec_rot_snapped_deg)
-			}
-		}
-		if len(hud_txt) > 0 {
-			ui_push_parent(ui, ui.floating_root)
-			hud := ui_make_box(ui, "###vec_mode_hud", {.Floating_X, .Floating_Y, .Draw_Background, .Draw_Border, .Draw_Drop_Shadow})
-			prev_w := rect_width(hud.rect)
-			if prev_w < 10 { prev_w = 340 }
-			hx := clamp(math.round((vr.x0 + vr.x1 - prev_w) * 0.5), vr.x0 + 8, max(vr.x0 + 8, vr.x1 - prev_w - 8))
-			hud.fixed_pos = {hx, math.round(vr.y0 + 10)}
-			hud.pref_size = {ui_children_sum(1.0), ui_children_sum(1.0)}
-			hud.child_layout_axis = .X
-			hud.padding = {10, 4}
-			hud.bg_color = ui_theme_color(ui, .Floating)
-			hud.border_color = hud_border
-			hud.border_px = 1.0
-			hud.corner_radius = 2.0
-			ui_push_parent(ui, hud)
-			hl := ui_label(ui, fmt.tprintf("%s###vec_mode_hud_lbl", hud_txt), false, 1.3)
-			hl.pref_size[0] = ui_text_dim(0, 1.0)
-			ui_pop_parent(ui)
-			ui_pop_parent(ui)
-		}
-	}
-
 	// Floating Cancel / Complete buttons in upper-right corner of Design Space
 	if app.flat_face_select_active && ui.has_design_rect {
 		dr := ui.design_rect
@@ -2844,6 +2922,7 @@ inspector_scrub_command :: proc(ed: ^Inspector_Edit_State) -> Command {
 }
 
 app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Draw_List) {
+	if (app.fx.field > 1 || app.fx.scrub != 0) && effect_preview(app,vr,dl) { return }
 	ed := &app.inspector_edit
 	if app.scaling_text || ed.field == .Label_Text {
 		vs := &app.vector_space
@@ -3078,11 +3157,22 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 	content_box := ui_make_box(ui, "###panel_content", {.Clip})
 	content_box.pref_size = {ui_pct(1.0, 0.0), ui_fill()}
 	app.bom_hover = 0
+	app.hovered_slot = {flat_id=FLAT_ITEM_NONE}
+	app.fx.hover = {}
+	app.fx.scrub = 0
+	if app.slot_mode && rect_contains(ui.vector_rect,input.mouse_pos) && !ui.box_select.active {
+		vs := &app.vector_space
+		app.hovered_slot = slot_pick(app,vector_screen_to_mm(vs,ui.vector_rect,input.mouse_pos),4/f64(vs.zoom))
+	}
 	app_build_panel_tree_ui(app, content_box)
 	// Resolve row hover before drawing Arrange regardless of dock order.
 	if ui.has_vector_rect {
 		section := timer_start()
+		first := ui.draw_list.count
 		app_emit_inspector_preview(app, ui.vector_rect, vec2d_list)
+		if vec2d_list != nil && app.slot_mode {
+			vec2d_list.constants.dim_artwork = {u32(first+1),u32(ui.draw_list.count)}
+		}
 		app.profiler.sample.vector += timer_elapsed_ms(section)
 	}
 
@@ -3129,7 +3219,15 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 		} else if app.vec_align.active {
 			st_txt = fmt.tprintf("Align (%s): Flick Mouse | Hold E=Center | Release A or LMB Confirm | RMB/Esc Cancel###st_msg", align_mode_label(app.vec_align.mode))
 		} else if app.vec_pattern.active {
-			st_txt = "Pattern: Move=Space | Wheel/Up/Down=Count | Type Gap or *Count | T/Tab=Rect/Axis | D=Step/Dist | LMB/Enter=Apply | RMB/Esc=Cancel###st_msg"
+			p := &app.vec_pattern
+			count := p.rectangular ? fmt.tprintf("%dx%d", p.count_1, p.count_2) : fmt.tprintf("%d", p.count_1)
+			gap := p.active_axis == 0 ? p.gap_1_mm : p.gap_2_mm
+			entry := ""
+			if p.num_len > 0 || p.num_is_count {
+				entry = fmt.tprintf("  [%s%s_]", p.num_is_count ? "*" : "", string(p.num_buf[:p.num_len]))
+			}
+			st_txt = fmt.tprintf("Pattern %s  |  %s  |  Axis %d gap %.1f mm%s  |  Enter Apply  |  Esc Cancel###st_msg",
+				count, p.distribute_mode ? "Distribute" : "Step", p.active_axis+1, gap, entry)
 		} else {
 			st_txt = fmt.tprintf("%s###st_msg", app_get_status(app))
 		}

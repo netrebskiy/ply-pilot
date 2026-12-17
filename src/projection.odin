@@ -48,38 +48,6 @@ Proj_Layer :: enum u8 {
 	Score   = 2,
 }
 
-// Measure perpendicular to each straight edge so rotated and round-ended slots work.
-project_is_slot :: proc(lp: ^Proj_Loop, thickness: f64, tolerance := f64(-1)) -> bool {
-	if thickness <= 0 || lp.is_outer || lp.is_open || lp.layer != .Cut { return false }
-	// Automatic fit allows 0.25 mm clearance per side. Explicit tolerances stay symmetric.
-	min_width := thickness - (tolerance < 0 ? 0.15 : tolerance) - 1e-6
-	max_width := thickness + (tolerance < 0 ? 0.50 : tolerance) + 1e-6
-	for edge in lp.segments {
-		if edge.kind != .Line { continue }
-		d := edge.p1-edge.p0
-		length := math.hypot(d.x,d.y)
-		if length < 1e-6 { continue }
-		n := Vec2_f64{-d.y,d.x}/length
-		lo, hi := f64(0), f64(0)
-		for seg in lp.segments {
-			if seg.kind != .Line && seg.kind != .Arc { return false }
-			for p in ([2]Vec2_f64{seg.p0,seg.p1}) {
-				v := (p.x-edge.p0.x)*n.x+(p.y-edge.p0.y)*n.y
-				lo, hi = min(lo,v), max(hi,v)
-			}
-			if seg.kind == .Arc {
-				v := (seg.center.x-edge.p0.x)*n.x+(seg.center.y-edge.p0.y)*n.y
-				ang := math.atan2(n.y,n.x)
-				if angle_in_arc_sweep(seg.start_angle,seg.end_angle,ang,seg.is_ccw) { hi = max(hi,v+seg.radius) }
-				if angle_in_arc_sweep(seg.start_angle,seg.end_angle,ang+math.PI,seg.is_ccw) { lo = min(lo,v-seg.radius) }
-			}
-			if hi-lo > max_width { break }
-		}
-		if min_width <= hi-lo && hi-lo <= max_width { return true }
-	}
-	return false
-}
-
 Proj_Loop :: struct {
 	is_slot: bool,
 	is_outer: bool,
@@ -1094,6 +1062,7 @@ project_face_loops_into_basis :: proc(
 	for li in face.loop_start ..< face.loop_start + face.loop_count {
 		lp := model.loops[li]
 		pl := Proj_Loop{
+			is_slot  = layer == .Cut && lp.is_outer == 0 && int(li) < len(model.slot_loops) && model.slot_loops[li],
 			is_outer = lp.is_outer != 0,
 			layer    = layer,
 			group_id = group_id,
@@ -1312,7 +1281,6 @@ project_component_flat :: proc(
 		return {}, cerr
 	}
 
-	for &lp in proj.loops { lp.is_slot = project_is_slot(&lp, analysis.thickness_mm) }
 
 	// 2. ENGRAVE layer: all front-facing coplanar faces recessed by 0.1 mm from the front plane
 	flat_body := model.bodies[comp.flat_body_id]

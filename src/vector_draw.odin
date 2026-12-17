@@ -6,9 +6,9 @@ import "core:math"
 
 app_vector_vertices :: proc(app: ^App_State) -> []Vector_2D_Vertex {
 	if app.vector_vertices == nil {
-		app.vector_vertices = make([]Vector_2D_Vertex, VEC2D_MAX_VERTS, arena_allocator(&app.ui.persist_arena))
+		app.vector_vertices = make([dynamic]Vector_2D_Vertex, 256, app.allocator)
 	}
-	return app.vector_vertices
+	return app.vector_vertices[:]
 }
 
 vector_mm_to_screen :: proc(vs: ^Vector_Space_State, vr: Rect, p_mm: Vec2_f64) -> Vec2 {
@@ -147,6 +147,7 @@ vector_emit_proj_pool_entry :: proc(
 	dash_mode: u32,
 	score_col: u32 = 0,
 	engrave_col: u32 = 0,
+	only_loop: int = -1,
 ) {
 	pp := &vs.proj_pool
 	slot := proj_pool_slot(pp, proj_id)
@@ -159,10 +160,10 @@ vector_emit_proj_pool_entry :: proc(
 		angle := rotation_deg * (math.PI / 180.0)
 		c, s = f32(math.cos(angle)), f32(math.sin(angle))
 	}
-	if !dl.retained && dl.uses[slot] <= 1 && !dl.pattern_active {
+	if only_loop >= 0 || (!dl.retained && dl.uses[slot] <= 1 && !dl.pattern_active) {
 		// Keep unique parts in the same draw as adjacent uninstanced lines.
 		first := dl.count
-		vector_emit_local_mesh(dl, vs, slot, outer_col, inner_col, dash_mode, score_col, engrave_col)
+		vector_emit_local_mesh(dl, vs, slot, outer_col, inner_col, dash_mode, score_col, engrave_col,only_loop)
 		for &v in dl.verts[first:dl.count] {
 			v.pos = center + Vec2{v.pos.x*c - v.pos.y*s, v.pos.x*s + v.pos.y*c}
 		}
@@ -201,6 +202,7 @@ vector_emit_proj_pool_entry :: proc(
 vector_emit_local_mesh :: proc(
 	dl: ^Vector_2D_Draw_List, vs: ^Vector_Space_State, slot: int,
 	outer_col, inner_col, dash_mode, score_col, engrave_col: u32,
+	only_loop: int = -1,
 ) {
 	pp := &vs.proj_pool
 	b := pp.bboxes[slot]
@@ -211,11 +213,12 @@ vector_emit_local_mesh :: proc(
 
 	ls := int(pp.loop_start[slot])
 	lc := int(pp.loop_count[slot])
-	for li in 0 ..< lc {
+	if only_loop >= lc { return }
+	for li in max(0,only_loop) ..< (only_loop < 0 ? lc : only_loop+1) {
 		lp := pp.loops[ls + li]
 		col := (lp.is_outer != 0) ? outer_col : inner_col
 		if lp.is_outer == 0 && Proj_Layer(lp.layer) == .Cut && dash_mode == 0 && outer_col != inner_col {
-			col = lp.is_slot != 0 ? pack_rgba8(255,214,0,255) : pack_rgba8(255,128,0,255)
+			col = lp.is_slot & 1 != 0 ? pack_rgba8(255,214,0,255) : pack_rgba8(255,128,0,255)
 		}
 		switch Proj_Layer(lp.layer) {
 		case .Cut:
@@ -317,7 +320,7 @@ Inspector_Summary :: struct {
 	count, first, sel_cnt, members, instances: int,
 	kind_counts: [Flat_Item_Kind]int,
 	same_kind, same_group, has_group, mixed_parent, mixed_anchor: bool,
-	mixed_host, mixed_side, mixed_size, can_classify: bool,
+	mixed_host, mixed_side, mixed_size: bool,
 	numbers: [Inspector_Field]struct { ready, mixed: bool, value: f64 },
 }
 
@@ -344,8 +347,20 @@ Vector_Cache :: struct {
 	runs: [dynamic]Vector_Run,
 }
 
+vector_cache_destroy :: proc(cache: ^Vector_Cache) {
+	delete(cache.links)
+	delete(cache.runs)
+	delete(cache.tree)
+	delete(cache.pick)
+	draw_retained_destroy(&cache.artwork)
+	cache^ = {}
+}
+
 app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Draw_List) {
 	if dl == nil || rect_width(vr) < 8 || rect_height(vr) < 8 { return }
+	if app.vector_vertices != nil && raw_data(dl.verts) == raw_data(app.vector_vertices) {
+		dl.storage = &app.vector_vertices
+	}
 	begin := timer_start()
 	defer { app.profiler.sample.geometry += timer_elapsed_ms(begin) }
 	vs := &app.vector_space
@@ -368,7 +383,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	vs_search, vs_search_sel := app_active_pane_search(app, .Vector_Space)
 	mouse_in_vec := rect_contains(vr, ui.input.mouse_pos) && app.palette.kind == .None && !ui.drag_tab.active
 	vec_modal_active := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active
-	if app.draw.tool == .Off && mouse_in_vec && !vec_modal_active && !ui.input.mouse_middle && ui.input.mouse_wheel == 0 {
+	if !app.slot_mode && !app.fx.picking && app.draw.tool == .Off && mouse_in_vec && !vec_modal_active && !ui.input.mouse_middle && ui.input.mouse_wheel == 0 {
 		vs.hovered_item = app_pick_vector_item(vs, vr, ui.input.mouse_pos, app.diff.active, app.diff.mode, &app.vector_cache)
 	} else {
 		vs.hovered_item = FLAT_ITEM_NONE
@@ -502,6 +517,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		if snap != nil { bom = bom_members(&snap.model, app.bom_hover) }
 
 		draw_order := [3]Flat_Item_Kind{.Sheet, .Part, .Label}
+		scope := app.slot_mode ? slot_scope(app) : Slot_Scope.None
 		for kind in draw_order {
 			for &it, idx in vs.items {
 				if it.kind != kind { continue }
@@ -570,6 +586,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 					} else if is_hov || search_hit {
 						col = col_sheet_hov
 					}
+					if app.slot_mode { col = ui_apply_alpha(col_sheet,0.75) }
 					corners := flat_item_world_corners_mm(vs, &it)
 					dist: f32 = 0
 					for k in 0 ..< 4 {
@@ -589,6 +606,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 					} else if is_hov || search_hit {
 						col = col_white
 					}
+					if app.slot_mode { col = ui_apply_alpha(col_label,0.85) }
 					if lp_proj := vector_space_get_label_proj(vs, &it); lp_proj != nil {
 						vector_emit_proj_face(dl, vs, vr, w_pos, w_rot, lp_proj, col, col, 0)
 					}
@@ -597,6 +615,18 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 
 				// .Part (with non-destructive old/new git-diff overlay, focus halo, and live re-link preview)
 				old, current := flat_visible_projections(&it, app.diff.active, app.diff.mode)
+				if app.slot_mode {
+					faint := ui_apply_alpha(col_part,0.85)
+					if old != PROJ_ID_NONE { vector_emit_proj_pool_entry(dl,vs,vr,w_pos,w_rot,old,faint,faint,1) }
+					if current != PROJ_ID_NONE {
+						outer,inner := faint,faint
+						if !app.tab_mode && slot_receiver(app,&it,scope) {
+							outer,inner = ui_apply_alpha(col_part,0.65),pack_rgba8(255,128,0,255)
+						}
+						vector_emit_proj_pool_entry(dl,vs,vr,w_pos,w_rot,current,outer,inner,0,ui_apply_alpha(col_score,0.85),ui_apply_alpha(col_engrave,0.85))
+					}
+					continue
+				}
 				if old != PROJ_ID_NONE {
 					vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, old, col_removed, col_removed, 1)
 				}
@@ -707,6 +737,48 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		app.renderer.vectors_valid = false
 	}
 	defer { if !dl.retained { vec2d_flush_raw(dl) } }
+
+	// Draw the hovered contour as a screen-space guide, outside cached instances.
+	if app.fx.picking || app.fx.hover.group != 0 { effect_markers(app,vr,dl) }
+	if app.tab_mode {
+		for t in app.slot_targets {
+			col := t.marked ? pack_rgba8(255,214,0,255) : pack_rgba8(255,128,0,255)
+			_ = vec2d_push_line(dl,vector_mm_to_screen(vs,vr,t.a),vector_mm_to_screen(vs,vr,t.b),col)
+		}
+	}
+	if ref := app.hovered_slot; ref.flat_id != FLAT_ITEM_NONE {
+		if idx := vector_space_find_by_id(vs,ref.flat_id); idx >= 0 {
+			group := component_key(&vs.items[idx])
+			scope := slot_scope(app)
+			first := dl.count
+			pp := &vs.proj_pool
+			tip: Packed_Proj_Seg
+			if ref.loop_index & TAB_REF != 0 {
+				slot := proj_pool_slot(pp,effect_source(vs,vs.items[idx].proj_id))
+				if slot>=0 { tip = pp.segs[tab_segment(pp,slot,ref.loop_index)] }
+			}
+			for &it in vs.items {
+				if it.kind!=.Part || component_key(&it)!=group || !slot_receiver(app,&it,scope) { continue }
+				pos,rot := flat_item_world_pose(vs,&it)
+				if ref.loop_index & TAB_REF != 0 {
+					b,_ := proj_pool_bbox(pp,it.proj_id)
+					a := flat_map_point_sheet_mm(pos,rot,b,tip.p0)
+					end := flat_map_point_sheet_mm(pos,rot,b,tip.p1)
+					_ = vec2d_push_line(dl,vector_mm_to_screen(vs,vr,a),vector_mm_to_screen(vs,vr,end),col_white)
+				} else {
+					vector_emit_proj_pool_entry(dl,vs,vr,pos,rot,it.proj_id,col_white,col_white,0,only_loop=int(ref.loop_index))
+				}
+			}
+			last := dl.count
+			for i := first; i+1 < last; i += 2 {
+				a,b := dl.verts[i].pos,dl.verts[i+1].pos
+				d := b-a
+				n := Vec2{-d.y,d.x}/max(f32(0.001),math.sqrt(d.x*d.x+d.y*d.y))
+				_ = vec2d_push_line(dl,a+n,b+n,col_white)
+				_ = vec2d_push_line(dl,a-n,b-n,col_white)
+			}
+		}
+	}
 
 	// Spacing moves centers while retaining each profile's size.
 	if s := app.vec_snap; app.vec_transform_active && s.stage != .Off {

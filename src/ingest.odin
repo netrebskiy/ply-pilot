@@ -348,7 +348,7 @@ app_ingest_snapshot :: proc(app: ^App_State, incoming: ^Render_Snapshot, target:
 	if err != .None { return false }
 	is_update := target >= 0 || app_is_same_design_update(base, snap)
 	app_publish_snapshot(app, snap, is_update, is_update)
-	if !is_update { camera_fit_bbox(&app.camera, snap.model.bbox) }
+	if !is_update { camera_fit_bbox(&app.camera, snap.fit_bounds, app.ui.design_rect) }
 	app_clear_part_selection(app)
 	app.hovered_face = max(u32)
 	app.hovered_body = max(u32)

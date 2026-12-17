@@ -51,6 +51,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Delete Selected Points", "X", Cmd_Draw{action=.Delete_Nodes}},
 		Palette_Item{"Bind Artwork to Component", "", Cmd_Draw{action=.Bind}},
 		Palette_Item{"Unbind Artwork", "", Cmd_Draw{action=.Unbind}},
+		Palette_Item{"Detect Tabs and Slots", "0.25 mm", Cmd_Detect_Tab_Slots{JOINT_DEFAULT_CLEARANCE}},
 		Palette_Item{"Send Flat (Selected Parts -> Arrange)", "F", Cmd_Send_Flat{}},
 		Palette_Item{"Select Flat Face", "", Cmd_Begin_Flat_Face_Select{}},
 		Palette_Item{"Flip Front/Back Side (Selected Flat)", "", Cmd_Flip_Flat_Side{item_id = FLAT_ITEM_NONE}},
@@ -109,6 +110,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Reset Layout (4-Pane Default)", "", Cmd_Reset_Layout{}},
 		Palette_Item{"Frame Selection", "Shift+F", Cmd_Frame_Selection{arrange = app_vector_pane_active(app, app.ui.input.mouse_pos)}},
 		Palette_Item{"Reset 3D Camera", "", Cmd_Reset_Camera{}},
+		Palette_Item{"Fit All Geometry", "", Cmd_Frame_Selection{all_geometry = true}},
 		Palette_Item{"Increase UI Font Size", "Ctrl+=", Cmd_Set_Font_Size{delta_px = 1.0}},
 		Palette_Item{"Decrease UI Font Size", "Ctrl+-", Cmd_Set_Font_Size{delta_px = -1.0}},
 	)
@@ -455,8 +457,12 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 		pivot, ok = vector_space_selected_midpoint_mm(&app.vector_space)
 		if !ok { return }
 	}
-	for &it in app.vector_space.items {
+	app.preview_art_slot = 0
+	for &it,i in app.vector_space.items {
 		if it.in_transform {
+			if count == 1 && it.kind == .Artwork && !ephemeral && !nodes && mode != .Spacing {
+				app.preview_art_slot = i+1
+			}
 			it.tx_origin_mm = it.pos_mm
 			it.tx_origin_deg = it.rot_deg
 			it.sub_origin_mm = it.pos_mm
@@ -468,11 +474,15 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 	app.vec_mode_key = 0
 	app.gpu_preview = !nodes && len(app.vector_space.items) >= 128 && app.renderer.initialized && !app.diff.active
 	art_cache := &app.vector_cache.artwork
-	art_cache.partitioned = false
-	if art_cache.selected || art_cache.moving_art { art_cache.ready = false }
+	if !app.gpu_preview || !art_cache.preloaded || art_cache.refresh_selection ||
+	   !draw_retained_valid(art_cache,&app.vector_space) { app.preview_art_slot = 0 }
+	if app.preview_art_slot == 0 {
+		art_cache.partitioned = false
+		if art_cache.selected || art_cache.moving_art { art_cache.ready = false }
+	}
 	if app.gpu_preview {
 		for &it in app.vector_space.items {
-			if it.kind == .Artwork && (it.selected || it.in_transform) { art_cache.ready = false }
+			if app.preview_art_slot == 0 && it.kind == .Artwork && (it.selected || it.in_transform) { art_cache.ready = false }
 			if it.in_transform && (it.kind == .Group || (it.kind == .Artwork && mode == .Spacing) || (it.kind != .Label && flat_item_geometric_parent_idx(&app.vector_space, &it) >= 0)) {
 				app.gpu_preview = false
 				break
@@ -982,8 +992,15 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	if app.vec_rot_align.active {
 		app_end_rot_edge_align(app)
 	}
-	for &it in app.vector_space.items {
+	pose: [2]int
+	art_only := !app.vec_transform_ephemeral
+	for &it,i in app.vector_space.items {
 		if (it.kind == .Part || it.kind == .Sheet) && !it.in_transform { whole_move = false }
+		if it.in_transform {
+			if it.kind != .Artwork { art_only = false }
+			if pose.y == 0 { pose.x = i }
+			pose.y = i+1
+		}
 		it.in_transform = false
 		it.ephemeral = false
 		it.prev_selected = false
@@ -995,7 +1012,8 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = false
 	app.vec_rot_align = Vec_Rot_Align_State{}
-	if whole_move {
+	if !art_only { pose = {} }
+	if whole_move || pose.y > 0 {
 		// A rigid move of the entire layout preserves membership and tree order.
 		cache := &app.vector_cache
 		if cache.tree_revision == app.vector_space.revision { cache.tree_revision += 1 }
@@ -1004,8 +1022,11 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	} else {
 		vector_space_recompute_ids(&app.vector_space)
 	}
-	if keep_sources { art_cache.revision = app.vector_space.revision }
-	app_push_undo_snapshot(app)
+	patched := draw_patch_range(app,pose)
+	if keep_sources && !patched && pose.y == 0 { art_cache.revision = app.vector_space.revision }
+	app.preview_art_slot = 0
+	app_push_undo_snapshot(app,pose=pose)
+	if patched { app.rebuild_requested = false }
 	app_set_status(app, "Confirmed transform")
 }
 
@@ -1036,6 +1057,7 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 		}
 		draw_adopt_strokes(app)
 		vector_index_items(&app.vector_space)
+		if app.vector_space.effect_id != 0 { _ = effect_refresh(app) }
 		app_set_status(app, "Cancelled")
 	} else {
 		for &it in app.vector_space.items {
@@ -1055,6 +1077,10 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 	app.vec_transform_ephemeral = false
 	app.vec_rot_align = Vec_Rot_Align_State{}
 	if !unchanged { vector_space_recompute_ids(&app.vector_space) }
+	if app.preview_art_slot != 0 {
+		if !draw_patch_pose(app,app.preview_art_slot-1,true) { app.vector_cache.artwork.ready = false }
+		app.preview_art_slot = 0
+	}
 }
 
 ALIGN_DEADZONE_PX :: f32(12.0)
@@ -1633,8 +1659,33 @@ font_menu_results :: proc(c: ^Font_Catalog) -> []string {
 app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 	focused_node: ^Panel_Node = panel_is_leaf(&app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
 
+	if app.auto_select_pending && (input.focus_lost || input.mouse_left_dn || input.mouse_right_dn) {
+		app.auto_select_pending = false
+		app_set_status(app,"Auto select cancelled")
+	}
 	for ki in 0 ..< input.key_count {
 		ev := input.keys[ki]
+
+		if app.fx.field != 0 {
+			if ev.vk == VK_ESCAPE { app.fx.field = 0 }
+			else if ev.vk == VK_RETURN { effect_commit_input(app) }
+			else { _,_ = ui_text_input_handle_key(&app.fx.input,ev) }
+			continue
+		}
+		if app.fx.scrub != 0 && ev.vk == VK_ESCAPE { app.ui.active_key = 0; app.fx.scrub = 0; continue }
+		if app.fx.picking && ev.vk == VK_ESCAPE { app.fx.picking = false; continue }
+		if app.slot_mode && app.palette.kind == .None {
+			if ev.vk == VK_ESCAPE {
+				app_push_command(app,Cmd_Slot_Mode{})
+			} else if ev.ctrl && ev.vk == 'Z' && !ev.shift {
+				app_push_command(app,Cmd_Undo{})
+			} else if ev.ctrl && (ev.vk == 'Y' || ev.vk == 'Z') {
+				app_push_command(app,Cmd_Redo{})
+			} else if ev.ctrl && ev.vk == 'S' {
+				app_push_command(app,Cmd_Save_Project{force_dialog=ev.shift})
+			}
+			continue
+		}
 
 		// 1. Unified Palette captures input when open (reuses shared UI_Text_Input schema)
 		if app.palette.kind != .None {
@@ -1993,11 +2044,35 @@ app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
 			continue
 		}
 
+		if app.auto_select_pending {
+			if ev.repeated || ev.vk == 0x10 { continue }
+			app.auto_select_pending = false
+			filter: Auto_Select
+			switch ev.vk {
+			case 'C': filter = .Components
+			case 'S': filter = .Sheets
+			case 'T': filter = .Text
+			case 'N': filter = .Nodes
+			case 'A':
+				filter = .Everything
+				app.vec_align.suppressed_until_up = true
+			case:
+				app_set_status(app,"Auto select cancelled")
+				continue
+			}
+			_ = app_execute_command(app,Cmd_Draw{action=.Auto_Select,filter=filter})
+			continue
+		}
 		if ev.ctrl && !ev.alt && ev.vk == 'A' && app.draw.tool == .Nodes {
 			_ = app_execute_command(app,Cmd_Draw{action=.All})
 			continue
 		}
 		if !ev.ctrl && !ev.alt && (app_vector_pane_active(app,input.mouse_pos) || app.draw.tool != .Off) {
+			if ev.shift && ev.vk == 'G' && !app.vec_lmb_down {
+				app.auto_select_pending = true
+				app_set_status(app,"Auto select   C Components   S Sheets   T Text   N Nodes   A Everything   Esc Cancel")
+				continue
+			}
 			if ev.vk == VK_TAB {
 				_ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=app.draw.tool == .Off ? .Nodes : .Off})
 				continue

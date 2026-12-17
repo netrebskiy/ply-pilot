@@ -11,6 +11,98 @@ import "core:testing"
 // --- Unit Tests ---
 
 @(test)
+test_camera_fit_geometry :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	context.allocator = mem.tracking_allocator(&track)
+	verts: [60]BRP0_Mesh_Vertex
+	indices: [60]u32
+	for &v, i in verts {
+		v.pos = {f32(i%2)*100, f32(i%3)*10, 0}
+		indices[i] = u32(i)
+	}
+	verts[0].pos = {1_000_000, 0, 0}
+	verts[1].pos = {transmute(f32)u32(0x7fc00000), -500_000, 0}
+	verts[2].pos = {101, 0, 0}
+	faces := [1]BRP0_Face{{mesh_index_count = 60}}
+	bodies := [2]BRP0_Body{
+		{face_count = 1, bbox_min = {-400, 0, 0}, bbox_max = {100, 20, 0}},
+		{bbox_min = {9000, 0, 0}, bbox_max = {9010, 20, 0}},
+	}
+	snap: Render_Snapshot
+	testing.expect(t, arena_init(&snap.arena, 1<<20) == .None)
+	defer arena_destroy(&snap.arena)
+	snap.model = {bodies = bodies[:], faces = faces[:], mesh_verts = verts[:], mesh_indices = indices[:]}
+	pd := Snapshot_Prep_Job_Data{snap = &snap}
+	lane_run_inline(spmd_prepare_snapshot_job, &pd)
+	testing.expect_value(t, snap.fit_bounds.max.x, 9010)
+	testing.expect_value(t, snap.full_bounds.max.x, 1_000_000)
+	testing.expect_value(t, snap.full_bounds.min.x, -400)
+	selected := [2]bool{true, false}
+	b, found := snapshot_selected_bounds(&snap, selected[:])
+	testing.expect(t, found && b.min.x == 0 && b.max.x == 101 && b.min.y == 0)
+	cam := camera_default()
+	camera_fit_bbox(&cam, b, {0, 0, 200, 800})
+	vp, _, _, _ := camera_view_proj(cam, 0.25)
+	for x in ([2]f32{0, 101}) {
+		for y in ([2]f32{0, 20}) {
+			p := vp * Vec4{x, y, 0, 1}
+			testing.expect(t, math.abs(p.x) <= 0.901 && math.abs(p.y) <= 0.901 && p.z >= 0 && p.z <= 1)
+		}
+	}
+}
+
+@(test)
+test_sparse_history_and_pick_memory :: proc(t: ^testing.T) {
+	app: App_State
+	if !app_init(&app, true, 0, nil, nil) { testing.expect(t, false); return }
+	defer app_destroy(&app)
+	testing.expect(t, app_empty_workspace(&app))
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name="fusion_v1"}))
+	r := &app.renderer
+	if !render_init_headless(r, 640, 480, &app.ui.font) { testing.expect(t, false); return }
+	testing.expect(t, r.pick_tex == nil && r.msaa_depth_tex == nil && r.vec2d_vb == nil)
+	snap := app_get_snapshot(&app)
+	app.ui.design_rect, app.ui.has_design_rect = {80,40,560,440}, true
+	params := app_build_render_params(&app, nil, nil)
+	render_draw_frame(r, &params)
+	testing.expect(t, r.msaa_depth_tex != nil && r.pick_tex == nil)
+	hits := 0
+	for x in 0..<9 {
+		id, hit := render_pick_face(r, snap, app.camera, app.ui.design_rect, i32(160+x*40), 240, params.curr_body_flags)
+		if hit {
+			testing.expect(t, int(id) < len(snap.model.faces))
+			hits += 1
+		}
+	}
+	testing.expect(t, hits > 0)
+	_, outside := render_pick_face(r, snap, app.camera, app.ui.design_rect, 0, 0, params.curr_body_flags)
+	testing.expect(t, !outside)
+	testing.expect(t, app_execute_command(&app, Cmd_New_Project{}))
+	testing.expect(t, r.device == nil && app.vector_vertices == nil)
+	vs := &app.vector_space
+	for _ in 0..<80 { _, _ = vector_space_add_label(vs, vs.items[0].id) }
+	app_push_undo_snapshot(&app)
+	last := len(vs.items)-1
+	for i in 1..=MAX_UNDO_ENTRIES+2 {
+		vs.items[0].pos_mm.x = f64(i)
+		vs.items[last].pos_mm.x = -f64(i)
+		app_push_undo_snapshot(&app)
+		change := &app.undo_stack[app.undo_cursor]
+		if change.patch { testing.expect_value(t, len(change.items), 2) }
+	}
+	testing.expect(t, app_restore_undo_entry(&app, 0))
+	testing.expect_value(t, vs.items[0].pos_mm.x, 3.0)
+	testing.expect_value(t, vs.items[last].pos_mm.x, -3.0)
+	testing.expect_value(t, vs.items[32].pos_mm.x, 0.0)
+}
+
+@(test)
 test_spmd_worker_pool_prefix_sum :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
@@ -94,27 +186,6 @@ test_brp0_zero_copy_projection_and_exports :: proc(t: ^testing.T) {
 	q.box = {{4, 8}, {6, 9}}
 	testing.expect(t, !contour_cubic(&q, {}, {0, 10}, {10, 10}, {10, 0}), "empty control hull")
 }
-
-@(test)
-test_slot_direction_and_tolerance :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	lp := Proj_Loop{segments = make([dynamic]Proj_Segment,context.temp_allocator)}
-	points := [4]Vec2_f64{{0,0},{40,0},{40,18},{0,18}}
-	for p,i in points {
-		append(&lp.segments,Proj_Segment{kind = .Line,p0 = rotate_vec2_cw_deg(p,33),p1 = rotate_vec2_cw_deg(points[(i+1)%4],33)})
-	}
-	testing.expect(t,project_is_slot(&lp,18.1))
-	testing.expect(t,!project_is_slot(&lp,18.2))
-	testing.expect(t,project_is_slot(&lp,18.2,0.25))
-	for clearance in ([5]f64{0.2,0.3,0.4,0.45,0.5}) {
-		testing.expect(t,project_is_slot(&lp,18-clearance))
-	}
-	testing.expect(t,!project_is_slot(&lp,17.49))
-	testing.expect(t,!project_is_slot(&lp,17.6,0.15))
-	lp.is_outer = true
-	testing.expect(t,!project_is_slot(&lp,18))
-}
-
 @(test)
 test_arc_cardinal_extrema_bbox :: proc(t: ^testing.T) {
 	b: BBox2_f64
@@ -2008,6 +2079,7 @@ test_golden_layflat_valid_brp0 :: proc(t: ^testing.T) {
 
 	leaf_count := 0
 	engrave_comp_count := 0
+	slot_counts, hole_counts: [2]int
 	found_sm := false
 	for ci in 0 ..< len(snap.model.components) {
 		comp := snap.model.components[ci]
@@ -2023,12 +2095,18 @@ test_golden_layflat_valid_brp0 :: proc(t: ^testing.T) {
 			testing.expect(t, brep_body_is_flat_only(&snap.model, 585), "Component124_Flat is flat-only")
 		}
 
-		for flip in ([2]bool{false, true}) {
+		for flip, side in ([2]bool{false, true}) {
 			proj, perr := project_component_flat(&snap.model, ci, ca, flip, context.temp_allocator)
 			testing.expectf(t, perr == .None, "project_component_flat '%s' flip=%v err=%v", cname, flip, perr)
 			testing.expectf(t, proj.bbox.max.x > proj.bbox.min.x && proj.bbox.max.y > proj.bbox.min.y, "valid bbox '%s' flip=%v", cname, flip)
 			cut_cnt, engr_cnt, score_cnt := 0, 0, 0
 			for lp in proj.loops {
+				if lp.is_slot {
+					testing.expect(t,lp.layer == .Cut && !lp.is_outer && !lp.is_open)
+					slot_counts[side] += 1
+				} else if lp.layer == .Cut && !lp.is_outer && !lp.is_open {
+					hole_counts[side] += 1
+				}
 				if !lp.is_open && len(lp.segments) >= 2 {
 					for si in 0 ..< len(lp.segments) {
 						next_si := (si + 1) % len(lp.segments)
@@ -2050,6 +2128,8 @@ test_golden_layflat_valid_brp0 :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t, leaf_count, 79)
+	testing.expectf(t,slot_counts == [2]int{113,85},"slots %v",slot_counts)
+	testing.expectf(t,hole_counts == [2]int{82,102},"holes %v",hole_counts)
 	testing.expect_value(t, engrave_comp_count, 8)
 	testing.expect(t, found_sm, "Component124 sheet metal verified")
 
@@ -3832,13 +3912,19 @@ test_proj_pool_dedup_and_simd_helpers :: proc(t: ^testing.T) {
 			testing.expect(t, int(run.instance + run.copies) <= len(dl.instances), "valid instance range")
 		}
 		testing.expect_value(t, largest_run, u32(10))
-		testing.expect(t,app_execute_command(&app,Cmd_Set_Hole{id = pid,loop = 1,slot = true}))
-		shared := app.vector_space.items[vector_space_find_by_id(&app.vector_space, pid)].proj_id
-		testing.expect(t, shared != ref_proj_id)
-		for it in app.vector_space.items {
-			if it.kind == .Part { testing.expect_value(t, it.proj_id, shared) }
+		// Simulate a legacy manual tag shared by all ten copies.
+		pp := &app.vector_space.proj_pool
+		ls := pp.loop_start[proj_pool_slot(pp,ref_proj_id)]
+		legacy := make([]Packed_Proj_Loop,2,context.temp_allocator)
+		copy(legacy,pp.loops[ls:][:2])
+		legacy[1].is_slot = 1
+		old_id := proj_pool_relayer(pp,proj_pool_slot(pp,ref_proj_id),ref_proj_id,legacy)
+		testing.expect(t,old_id != ref_proj_id)
+		for &it in app.vector_space.items {
+			if it.kind == .Part { it.proj_id = old_id }
 		}
-		testing.expect(t,app_execute_command(&app,Cmd_Set_Hole{id = pid,loop = 1,slot = false}))
+		vector_refresh_holes(&app.vector_space,app_get_snapshot(&app))
+		testing.expect(t,pp.loops[pp.loop_start[proj_pool_slot(pp,old_id)]+1].is_slot == 1)
 		for it in app.vector_space.items {
 			if it.kind == .Part {
 				testing.expect_value(t, it.proj_id, ref_proj_id)
@@ -3887,9 +3973,8 @@ test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
 		testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{}), "duplicate flat")
 		testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 2)
 
-		testing.expect(t, app_execute_command(&app, Cmd_Set_Hole{id = part_id, loop = 1, slot = true}))
 		svg_v1, ok_svg1 := export_vector_space_svg(&app.vector_space, alloc)
-		testing.expect_value(t, strings.count(svg_v1, "data-layer=\"SLOT\""), 2)
+		testing.expect_value(t, strings.count(svg_v1, "data-layer=\"DECORATIVE\""), 2)
 		testing.expect(t, ok_svg1, "export svg_v1")
 		defer delete(svg_v1, alloc)
 
@@ -3920,6 +4005,8 @@ test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(app2.versions.ids), 3)
 		testing.expect_value(t, len(app2.brep_blobs), 2)
 		testing.expect(t, app2.diff.active, "app2 starts on v3 (fusion_v2 diff)")
+		blob := app_find_brep_blob(&app2, app2.curr_blob_id)
+		testing.expect(t, blob != nil && blob.mapped && raw_data(blob.bytes) == raw_data(app_get_snapshot(&app2).model.raw))
 		testing.expect(t, app_get_snapshot(&app2).source_label == "fusion_v2", "app2 snapshot is fusion_v2")
 		testing.expect(t, len(app2.vector_space.proj_pool.ids) <= 2, "Proj_Pool deduplicates shared vectors")
 
@@ -3936,6 +4023,18 @@ test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
 
 		testing.expect(t, app_execute_command(&app2, Cmd_Undo{}), "undo version restore")
 		testing.expect(t, app2.diff.active && app_get_snapshot(&app2).source_label == "fusion_v2", "undo brings back fusion_v2")
+
+		// Replaying a different mapped model in the GUI must go to the worker.
+		app2.headless = false
+		for cmd in ([2]Command{Cmd_Redo{}, Cmd_Undo{}}) {
+			testing.expect(t, app_execute_command(&app2, cmd))
+			testing.expect(t, app2.async_load.undo_target > 0)
+			worker_pool_wait_idle(&app2.pool)
+			app_consume_async_load(&app2)
+			testing.expect(t, verify_invariants(&app2))
+		}
+		app2.headless = true
+		testing.expect(t, app2.diff.active && app_get_snapshot(&app2).source_label == "fusion_v2")
 
 		// 5. Delete versions and verify pruning/invariants
 		v3_id := app2.versions.ids[2]

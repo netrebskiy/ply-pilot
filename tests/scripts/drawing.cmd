@@ -9,6 +9,13 @@ draw free 40 80
 draw free 75 10
 draw free 75 80
 draw expect 3
+clear_selection
+draw auto nodes
+draw expect_edit
+draw expect_selected 3
+draw auto everything
+draw expect_selected 3
+clear_selection
 draw qt
 draw free 60 40
 draw expect 4

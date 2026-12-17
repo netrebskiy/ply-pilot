@@ -10,10 +10,8 @@ select_part 2 add
 send_flat
 # New parts arrive outside sheets. Move them onto A explicitly.
 select_flat 3
-set_hole 3 1 slot
 export_sheet_svg slot.svg
 export_sheet_dxf slot.dxf
-undo
 select_flat 3
 snap_move 0 0 10 20
 snap_rotate 0 0 0 1 1 0
@@ -25,6 +23,24 @@ select_flat 4
 translate_flats -320.8 12
 
 # Outside left edge and inside material.
+clear_selection
+draw auto components
+draw expect_selected 2
+draw auto sheets
+draw expect_selected 0
+draw auto everything
+draw expect_selected 4
+draw auto text
+draw expect_selected 1
+clear_selection
+select_flat 3
+draw auto everything
+draw auto components
+draw expect_selected 1
+clear_selection
+draw auto sheets
+draw expect_selected 1
+clear_selection
 expect_pick_mm 11 40 3
 expect_pick_mm 40 40 3
 

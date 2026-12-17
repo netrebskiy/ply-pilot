@@ -1032,15 +1032,6 @@ PLYP2_Copy_Task :: struct {
 	size:       int,
 }
 
-PLYP2_SPMD_Job :: struct {
-	input:     ^PLYP2_Serialize_Input,
-	out_alloc: mem.Allocator,
-	out_buf:   []u8,
-	tasks_ptr: uintptr,
-	task_cnt:  int,
-	buf_ptr:   uintptr,
-}
-
 plyp2_plan_slice :: proc(tasks: ^[dynamic]PLYP2_Copy_Task, cursor: ^int, s: []$T) {
 	if len(s) == 0 { return }
 	byte_len := len(s) * size_of(T)
@@ -1168,7 +1159,7 @@ plyp2_build_copy_plan :: proc(
 	plyp2_plan_slice(&task_list, &cursor, vs.items.text_height_mm[:])
 	ver_size := cursor - ver_off
 
-	// 5. Deduplicated B-Rep Blobs section (chunked for parallel multi-core memcpy)
+	// 5. Deduplicated B-Rep Blobs section (bounded reads from the original project)
 	blobs_off := cursor
 	n_blobs := len(inp.blobs)
 	descs: []PLYP2_Blob_Desc
@@ -1178,7 +1169,7 @@ plyp2_build_copy_plan :: proc(
 		append(&task_list, PLYP2_Copy_Task{dst_offset = cursor, src = raw_data(descs), size = desc_bytes})
 		cursor += align_up_int(desc_bytes, 8)
 
-		CHUNK_BYTES :: 256 * 1024
+		CHUNK_BYTES :: 4 * 1024 * 1024
 		for b, bi in inp.blobs {
 			lbl_rel := u64(cursor - blobs_off)
 			if len(b.label) > 0 {
@@ -1241,32 +1232,6 @@ plyp2_build_copy_plan :: proc(
 		blobs_size         = u64(blobs_size),
 	}
 	return hdr, cursor, task_list[:]
-}
-
-plyp2_serialize_spmd_proc :: proc(user_data: rawptr) {
-	job := cast(^PLYP2_SPMD_Job)user_data
-	if lane_idx() == 0 {
-		hdr, total_bytes, tasks := plyp2_build_copy_plan(job.input, context.temp_allocator)
-		buf := make([]u8, total_bytes, job.out_alloc)
-		mem.copy(raw_data(buf), &hdr, size_of(PLYP2_Header))
-		job.out_buf = buf
-		job.buf_ptr = uintptr(raw_data(buf))
-		job.tasks_ptr = uintptr(raw_data(tasks))
-		job.task_cnt = len(tasks)
-	}
-	lane_sync()
-	if job.task_cnt > 0 && job.buf_ptr != 0 && job.tasks_ptr != 0 {
-		out := ([^]u8)(job.buf_ptr)
-		tasks := ([^]PLYP2_Copy_Task)(job.tasks_ptr)[:job.task_cnt]
-		s, e := lane_range(job.task_cnt)
-		for ti in s ..< e {
-			t := tasks[ti]
-			if t.size > 0 && t.src != nil {
-				mem.copy(&out[t.dst_offset], t.src, t.size)
-			}
-		}
-	}
-	lane_sync()
 }
 
 PLYP_Unpack_Result :: struct {
@@ -1431,21 +1396,24 @@ plyp_parse_and_unpack :: proc(
 	{
 		scr := Bin_Reader{data = raw[hdr.scene_offset : hdr.scene_offset + hdr.scene_size]}
 		shdr, ok_sc := bin_read_val(&scr, PLYP2_Scene_Hdr)
-		if !ok_sc || shdr.item_count > 262144 || int(shdr.meta.diff_mode) > int(max(Diff_Mode)) {
+		if !ok_sc || shdr.item_count > 4_000_000 || int(shdr.meta.diff_mode) > int(max(Diff_Mode)) {
 			delete(res.blobs)
 			return {}, false
 		}
 		bin_read_align8(&scr)
-		packed := make([dynamic]Packed_Flat_Item, 0, int(shdr.item_count), context.temp_allocator)
-		if !bin_read_dyn_slice(&scr, &packed, int(shdr.item_count)) {
+		// Validate the complete section before reserving the expanded scene.
+		// Decode directly from the file without another scene-sized scratch array.
+		count := int(shdr.item_count)
+		if scr.pos > len(scr.data) || count > (len(scr.data)-scr.pos)/size_of(Packed_Flat_Item) {
 			delete(res.blobs)
 			return {}, false
 		}
 		clear(&vs.items)
-		reserve(&vs.items, len(packed))
-		for p in packed {
+		reserve(&vs.items, count)
+		for _ in 0 ..< count {
+			p,ok_item := bin_read_val(&scr,Packed_Flat_Item)
 			alignment := p.label_anchor & TEXT_ALIGN_MASK
-			if !draw_record_valid(p) || p.diff_kind > u8(Diff_Kind.Moved) ||
+			if !ok_item || !draw_record_valid(p) || p.diff_kind > u8(Diff_Kind.Moved) ||
 			   (p.label_anchor &~ TEXT_ALIGN_MASK) > u8(Label_Anchor.Bottom_Right) ||
 			   alignment > TEXT_RIGHT || (alignment != 0 && p.kind != u8(Flat_Item_Kind.Label)) {
 				delete(res.blobs)

@@ -14,4 +14,7 @@ redo
 restore_version 3
 load_project versioning_test.plyp
 restore_version 3
+save_project versioning_test.plyp
+load_project versioning_test.plyp
+restore_version 3
 export_sheet_svg versioning_test.svg

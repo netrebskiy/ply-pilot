@@ -6,7 +6,6 @@ import "core:os"
 import "core:strings"
 import "core:sys/windows"
 import d3d11 "vendor:directx/d3d11"
-import d3dc "vendor:directx/d3d_compiler"
 import dxgi "vendor:directx/dxgi"
 import stbi "vendor:stb/image"
 
@@ -43,10 +42,15 @@ UI_Globals_CB :: struct #align(16) {
 	rotation, spacing: Vec2,
 	hover:         u32,
 	zoom_delta:    f32,
-	_pad:          [2]u32,
+	dim_artwork:   [2]u32,
 	stroke_pan: Vec2,
 	stroke_scale: f32,
-	stroke_start, stroke_count: u32,
+	stroke_start, stroke_count, stroke_anchors: u32,
+	projected_start, projected_count: u32,
+	projected_pan: Vec2,
+	projected_scale: f32,
+	projected_first: u32,
+	projected_clip: Rect,
 }
 
 SSAO_Globals_CB :: struct #align(16) {
@@ -99,11 +103,12 @@ Vector_2D_Draw_List :: struct {
 	runs: [dynamic]Vector_Run,
 	raw_start: int,
 	verts: []Vector_2D_Vertex,
+	storage: ^[dynamic]Vector_2D_Vertex,
 	count: int,
 }
 
 #assert(size_of(Scene_Globals_CB) == 112)
-#assert(size_of(UI_Globals_CB) == 96)
+#assert(size_of(UI_Globals_CB) == 128)
 #assert(size_of(SSAO_Globals_CB) == 32)
 #assert(size_of(Outline_Globals_CB) == 32)
 #assert(size_of(Vector_2D_Vertex) == 20)
@@ -149,6 +154,7 @@ Frame_Profile :: struct {
 	gpu_ms, present_ms, ui_ms, submit_ms: f64,
 	design_submit_ms, vector_submit_ms: f64,
 	vector_bytes, vector_draws: int,
+	projected_bytes, stroke_bytes, ui_bytes, projected_instances: int,
 }
 
 // Sample completed frames only. Never flush or spin waiting for a timestamp.
@@ -193,6 +199,7 @@ D3D11_Renderer :: struct {
 	pick_pending, pick_valid: bool,
 	pick_id: u32,
 	initialized:           bool,
+	rebuild_pending:       bool,
 	headless:              bool,
 	width:                 u32,
 	height:                u32,
@@ -230,8 +237,11 @@ D3D11_Renderer :: struct {
 	ui_quad_capacity:      int,
 	stroke_buf: ^d3d11.IBuffer,
 	stroke_srv: ^d3d11.IShaderResourceView,
-	stroke_capacity: int,
 	stroke_generation: u64,
+	staged_bytes: [2]int,
+	projected_buf: ^d3d11.IBuffer,
+	projected_srv: ^d3d11.IShaderResourceView,
+	projected_generation: u64,
 	ui_quad_srv:           ^d3d11.IShaderResourceView,
 	font_tex:              ^d3d11.ITexture2D,
 	font_srv:              ^d3d11.IShaderResourceView,
@@ -252,6 +262,7 @@ D3D11_Renderer :: struct {
 	vec2d_ps:              ^d3d11.IPixelShader,
 	vec2d_layout:          ^d3d11.IInputLayout,
 	vec2d_vb:              ^d3d11.IBuffer,
+	vec2d_capacity:        int,
 	batch_vs:              ^d3d11.IVertexShader,
 	batch_layout:          ^d3d11.IInputLayout,
 	line_words:            ^d3d11.IShaderResourceView,
@@ -327,8 +338,11 @@ vec2d_flush_raw :: proc(dl: ^Vector_2D_Draw_List) {
 }
 
 vec2d_push_line :: proc(dl: ^Vector_2D_Draw_List, p0, p1: Vec2, color: u32, dash_mode: u32 = 0, start_dist: f32 = 0) -> f32 {
-	if dl == nil || dl.count + 2 > len(dl.verts) {
-		return start_dist
+	if dl == nil { return start_dist }
+	if dl.count + 2 > len(dl.verts) {
+		if dl.storage == nil || dl.count+2 > VEC2D_MAX_VERTS { return start_dist }
+		resize(dl.storage, min(VEC2D_MAX_VERTS, max(dl.count+2, 2*len(dl.verts))))
+		dl.verts = dl.storage^[:]
 	}
 	dx := p1.x - p0.x
 	dy := p1.y - p0.y
@@ -340,26 +354,6 @@ vec2d_push_line :: proc(dl: ^Vector_2D_Draw_List, p0, p1: Vec2, color: u32, dash
 	dl.verts[dl.count + 1] = Vector_2D_Vertex{pos = p1, color = color, dash_dist = start_dist + seg_len, dash_mode = dash_mode}
 	dl.count += 2
 	return start_dist + seg_len
-}
-
-compile_hlsl :: proc(source: string, entry: cstring, target: cstring) -> (blob: ^d3d11.IBlob, ok: bool) {
-	err_blob: ^d3d11.IBlob
-	hr := d3dc.Compile(
-		raw_data(source), len(source), nil, nil, nil,
-		entry, target, 0, 0, &blob, &err_blob,
-	)
-	if err_blob != nil {
-		defer err_blob->Release()
-		if hr < 0 {
-			msg_ptr := cast([^]u8)err_blob->GetBufferPointer()
-			msg_len := int(err_blob->GetBufferSize())
-			log_msg(.Error, "HLSL compile error (%s): %s", target, string(msg_ptr[:msg_len]))
-		}
-	}
-	if hr < 0 || blob == nil {
-		return nil, false
-	}
-	return blob, true
 }
 
 render_release_size_targets :: proc(r: ^D3D11_Renderer) {
@@ -419,6 +413,10 @@ render_create_size_targets :: proc(r: ^D3D11_Renderer, w, h: u32) -> bool {
 	if r.device->CreateTexture2D(&mc_desc, nil, &r.msaa_color_tex) < 0 { return false }
 	if r.device->CreateRenderTargetView(r.msaa_color_tex, nil, &r.msaa_rtv) < 0 { return false }
 
+	return true
+}
+
+render_create_design_targets :: proc(r: ^D3D11_Renderer) -> bool {
 	// The solid pass writes coverage for the translucent selection overlay.
 	ms_desc := d3d11.TEXTURE2D_DESC{
 		Width      = r.width,
@@ -463,10 +461,14 @@ render_create_size_targets :: proc(r: ^D3D11_Renderer, w, h: u32) -> bool {
 	}
 	if r.device->CreateShaderResourceView(r.msaa_depth_tex, &srv_desc, &r.msaa_depth_srv) < 0 { return false }
 
+	return true
+}
+
+render_create_pick_targets :: proc(r: ^D3D11_Renderer) -> bool {
 	// 1x Depth + Face-ID picking target (R32_UINT)
 	pd_desc := d3d11.TEXTURE2D_DESC{
-		Width      = r.width,
-		Height     = r.height,
+		Width      = 1,
+		Height     = 1,
 		MipLevels  = 1,
 		ArraySize  = 1,
 		Format     = .D32_FLOAT,
@@ -478,8 +480,8 @@ render_create_size_targets :: proc(r: ^D3D11_Renderer, w, h: u32) -> bool {
 	if r.device->CreateDepthStencilView(r.pick_depth_tex, nil, &r.pick_dsv) < 0 { return false }
 
 	pdesc := d3d11.TEXTURE2D_DESC{
-		Width      = r.width,
-		Height     = r.height,
+		Width      = 1,
+		Height     = 1,
 		MipLevels  = 1,
 		ArraySize  = 1,
 		Format     = .R32_UINT,
@@ -522,15 +524,112 @@ render_upload_font_atlas :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	return true
 }
 
-render_reserve_quads :: proc(r: ^D3D11_Renderer,needed: int,strokes := false) -> bool {
-	capacity := strokes ? r.stroke_capacity : r.ui_quad_capacity
-	if needed <= capacity { return true }
+Upload_Device :: ^d3d11.IDevice
+
+render_capture_device :: proc(r: ^D3D11_Renderer,c: ^Draw_Retained) {
+	c.upload_device = r.device
+	if c.upload_device != nil { c.upload_device->AddRef() }
+}
+
+// The device is multithreaded. Only the main thread touches its immediate context.
+render_allocate_scene :: proc(c: ^Draw_Retained) {
+	if c.upload_device == nil || len(c.strokes)+len(c.projected) <= SCENE_BATCH { return }
+	r := D3D11_Renderer{device=c.upload_device}
+	for src,i in ([2][]UI_Quad{c.strokes[:],c.projected[:]}) {
+		u := &c.upload[i]
+		if len(src) == 0 || !render_reserve_quads(&r,len(src),src,stage=u) { continue }
+		desc := d3d11.BUFFER_DESC{ByteWidth=u32(len(src)*size_of(UI_Quad)),Usage=.STAGING,CPUAccessFlags={.WRITE}}
+		data := d3d11.SUBRESOURCE_DATA{pSysMem=raw_data(src)}
+		_ = r.device->CreateBuffer(&desc,&data,&u.source)
+	}
+}
+
+Quad_Upload :: struct {
+	source: ^d3d11.IBuffer,
+	buf: ^d3d11.IBuffer,
+	srv: ^d3d11.IShaderResourceView,
+	cursor: int,
+}
+
+render_drop_upload :: proc(u: ^Quad_Upload) {
+	safe_release(&u.source)
+	safe_release(&u.srv)
+	safe_release(&u.buf)
+	u^ = {}
+}
+
+// Keep the displayed generation intact until both streams are complete.
+SCENE_BATCH :: (2 << 20)/size_of(UI_Quad)
+render_stage_scene :: proc(r: ^D3D11_Renderer,c: ^Draw_Retained) -> bool {
+	if c.upload_device != r.device {
+		for &part in c.upload { render_drop_upload(&part) }
+		safe_release(&c.upload_device)
+		render_capture_device(r,c)
+	}
+	if r.device == nil || len(c.strokes)+len(c.projected) <= SCENE_BATCH { return true }
+	left := SCENE_BATCH
+	for src,i in ([2][]UI_Quad{c.strokes[:],c.projected[:]}) {
+		u := &c.upload[i]
+		if len(src) == u.cursor { continue }
+		if left == 0 { return false }
+		if u.buf == nil && !render_reserve_quads(r,len(src),src,stage=u) {
+			// Fall back to the normal per-generation upload on allocation failure.
+			for &part in c.upload { render_drop_upload(&part) }
+			return true
+		}
+		n := min(left,len(src)-u.cursor)
+		box := d3d11.BOX{left=u32(u.cursor*size_of(UI_Quad)),right=u32((u.cursor+n)*size_of(UI_Quad)),bottom=1,back=1}
+		if u.source != nil {
+			r.ctx->CopySubresourceRegion(u.buf,0,box.left,0,0,u.source,0,&box)
+		} else { r.ctx->UpdateSubresource(u.buf,0,&box,&src[u.cursor],0,0) }
+		u.cursor += n
+		r.staged_bytes[i] += n*size_of(UI_Quad)
+		left -= n
+		if u.cursor < len(src) { return false }
+	}
+	return true
+}
+
+render_publish_scene :: proc(r: ^D3D11_Renderer,c,retired: ^Draw_Retained) {
+	safe_release(&c.upload_device)
+	for &u,i in c.upload {
+		if u.buf == nil { continue }
+		if i == 0 {
+			r.stroke_buf,u.buf = u.buf,r.stroke_buf
+			r.stroke_srv,u.srv = u.srv,r.stroke_srv
+			r.stroke_generation = c.stroke_generation
+		} else {
+			r.projected_buf,u.buf = u.buf,r.projected_buf
+			r.projected_srv,u.srv = u.srv,r.projected_srv
+			r.projected_generation = c.generation
+		}
+		retired.upload[i],u = u,{}
+	}
+}
+
+render_patch_quad :: proc(r: ^D3D11_Renderer,c: ^Draw_Retained,index: int,projected := false) {
+	if r.ctx == nil { return }
+	buf,src,channel := r.stroke_buf,c.strokes[:],0
+	if projected {
+		if r.projected_generation != c.generation { return }
+		buf,src,channel = r.projected_buf,c.projected[:],1
+	} else if r.stroke_generation != c.stroke_generation { return }
+	if buf == nil { return }
+	offset := u32(index*size_of(UI_Quad))
+	box := d3d11.BOX{left=offset,right=offset+size_of(UI_Quad),bottom=1,back=1}
+	r.ctx->UpdateSubresource(buf,0,&box,&src[index],0,0)
+	r.staged_bytes[channel] += size_of(UI_Quad)
+}
+
+render_reserve_quads :: proc(r: ^D3D11_Renderer,needed: int,initial: []UI_Quad = nil,projected := false,stage: ^Quad_Upload = nil) -> bool {
+	retained := len(initial) > 0
+	if !retained && needed <= r.ui_quad_capacity { return true }
 	// Fill references are absolute, integer-valued f32 indices.
 	if needed > 1<<24 { return false }
-	count := min(1<<24,max(needed,2*capacity))
+	count := retained ? needed : min(1<<24,max(needed,2*r.ui_quad_capacity))
 	buf: ^d3d11.IBuffer
 	srv: ^d3d11.IShaderResourceView
-	// Dynamic StructuredBuffer<UI_Quad>
+	// UI changes every frame. Retained buffers accept sparse pose updates.
 	quad_buf_desc := d3d11.BUFFER_DESC{
 		ByteWidth           = u32(count * size_of(UI_Quad)),
 		Usage               = .DYNAMIC,
@@ -539,14 +638,27 @@ render_reserve_quads :: proc(r: ^D3D11_Renderer,needed: int,strokes := false) ->
 		MiscFlags           = {.BUFFER_STRUCTURED},
 		StructureByteStride = size_of(UI_Quad),
 	}
-	if r.device->CreateBuffer(&quad_buf_desc, nil, &buf) < 0 { return false }
+	// Retained streams change once per generation. Let D3D stage the
+	// contiguous source instead of copying into write-combined mapped memory.
+	data := d3d11.SUBRESOURCE_DATA{pSysMem=raw_data(initial)}
+	if retained {
+		assert(len(initial) == needed)
+		quad_buf_desc.Usage,quad_buf_desc.CPUAccessFlags = .DEFAULT,{}
+	}
+	if r.device->CreateBuffer(&quad_buf_desc, retained && stage == nil ? &data : nil, &buf) < 0 { return false }
 	quad_srv_desc := d3d11.SHADER_RESOURCE_VIEW_DESC{Format = .UNKNOWN, ViewDimension = .BUFFER}
 	quad_srv_desc.Buffer.NumElements = u32(count)
 	if r.device->CreateShaderResourceView(buf, &quad_srv_desc, &srv) < 0 { buf->Release(); return false }
-	if strokes {
+	if stage != nil {
+		stage.buf,stage.srv = buf,srv
+	} else if projected {
+		safe_release(&r.projected_srv)
+		safe_release(&r.projected_buf)
+		r.projected_buf,r.projected_srv = buf,srv
+	} else if retained {
 		safe_release(&r.stroke_srv)
 		safe_release(&r.stroke_buf)
-		r.stroke_buf,r.stroke_srv,r.stroke_capacity = buf,srv,count
+		r.stroke_buf,r.stroke_srv = buf,srv
 	} else {
 		safe_release(&r.ui_quad_srv)
 		safe_release(&r.ui_quad_buf)
@@ -555,7 +667,8 @@ render_reserve_quads :: proc(r: ^D3D11_Renderer,needed: int,strokes := false) ->
 	return true
 }
 
-render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
+// Empty panes already draw vector guides. Only 3D and picking can wait.
+render_init_geometry :: proc(r: ^D3D11_Renderer) -> bool {
 	sdesc := d3d11.TEXTURE2D_DESC{
 		Width          = 1,
 		Height         = 1,
@@ -568,45 +681,67 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	}
 	if r.device->CreateTexture2D(&sdesc, nil, &r.pick_staging) < 0 { return false }
 
-	// UI shaders
-	ui_vs_blob, ok_uvs := compile_hlsl(UI_SHADER_HLSL, "vs_main", "vs_5_0")
-	if !ok_uvs { return false }
-	defer ui_vs_blob->Release()
-	if r.device->CreateVertexShader(ui_vs_blob->GetBufferPointer(), ui_vs_blob->GetBufferSize(), nil, &r.ui_vs) < 0 { return false }
-	ui_ps_blob, ok_ups := compile_hlsl(UI_SHADER_HLSL, "ps_main", "ps_5_0")
-	if !ok_ups { return false }
-	defer ui_ps_blob->Release()
-	if r.device->CreatePixelShader(ui_ps_blob->GetBufferPointer(), ui_ps_blob->GetBufferSize(), nil, &r.ui_ps) < 0 { return false }
-
-	// GPU SSAO shaders
-	clear_blob, clear_ok := compile_hlsl(SSAO_SHADER_HLSL, "clear_vector", "ps_5_0")
-	if !clear_ok { return false }
-	defer clear_blob->Release()
-	if r.device->CreatePixelShader(clear_blob->GetBufferPointer(), clear_blob->GetBufferSize(), nil, &r.clear_vector_ps) < 0 { return false }
-	ssao_vs_blob, ok_svs := compile_hlsl(SSAO_SHADER_HLSL, "vs_main", "vs_5_0")
-	if !ok_svs { return false }
-	defer ssao_vs_blob->Release()
-	if r.device->CreateVertexShader(ssao_vs_blob->GetBufferPointer(), ssao_vs_blob->GetBufferSize(), nil, &r.ssao_vs) < 0 { return false }
-	ssao_ps_blob, ok_sps := compile_hlsl(SSAO_SHADER_HLSL, "ps_main", "ps_5_0")
-	if !ok_sps { return false }
-	defer ssao_ps_blob->Release()
-	if r.device->CreatePixelShader(ssao_ps_blob->GetBufferPointer(), ssao_ps_blob->GetBufferSize(), nil, &r.ssao_ps) < 0 { return false }
+	ssao_ps_blob :: #load("../build/shaders/ssao_ps_blob.cso")
+	if r.device->CreatePixelShader(raw_data(ssao_ps_blob), len(ssao_ps_blob), nil, &r.ssao_ps) < 0 { return false }
 
 	// GPU Selection Outline shaders
-	out_vs_blob, ok_ovs := compile_hlsl(OUTLINE_SHADER_HLSL, "vs_main", "vs_5_0")
-	if !ok_ovs { return false }
-	defer out_vs_blob->Release()
-	if r.device->CreateVertexShader(out_vs_blob->GetBufferPointer(), out_vs_blob->GetBufferSize(), nil, &r.outline_vs) < 0 { return false }
-	out_ps_blob, ok_ops := compile_hlsl(OUTLINE_SHADER_HLSL, "ps_main", "ps_5_0")
-	if !ok_ops { return false }
-	defer out_ps_blob->Release()
-	if r.device->CreatePixelShader(out_ps_blob->GetBufferPointer(), out_ps_blob->GetBufferSize(), nil, &r.outline_ps) < 0 { return false }
+	out_vs_blob :: #load("../build/shaders/out_vs_blob.cso")
+	if r.device->CreateVertexShader(raw_data(out_vs_blob), len(out_vs_blob), nil, &r.outline_vs) < 0 { return false }
+	out_ps_blob :: #load("../build/shaders/out_ps_blob.cso")
+	if r.device->CreatePixelShader(raw_data(out_ps_blob), len(out_ps_blob), nil, &r.outline_ps) < 0 { return false }
+
+	// B-rep mesh shaders
+	mesh_vs_blob :: #load("../build/shaders/mesh_vs_blob.cso")
+	if r.device->CreateVertexShader(raw_data(mesh_vs_blob), len(mesh_vs_blob), nil, &r.mesh_vs) < 0 { return false }
+	mesh_elems := [4]d3d11.INPUT_ELEMENT_DESC{
+		{SemanticName = "POSITION", Format = .R32G32B32_FLOAT, AlignedByteOffset = 0, InputSlotClass = .VERTEX_DATA},
+		{SemanticName = "NORMAL", Format = .R32G32B32_FLOAT, AlignedByteOffset = 12, InputSlotClass = .VERTEX_DATA},
+		{SemanticName = "TEXCOORD", SemanticIndex = 0, Format = .R32_UINT, AlignedByteOffset = 24, InputSlotClass = .VERTEX_DATA},
+		{SemanticName = "TEXCOORD", SemanticIndex = 1, Format = .R32_UINT, AlignedByteOffset = 28, InputSlotClass = .VERTEX_DATA},
+	}
+	if r.device->CreateInputLayout(&mesh_elems[0], u32(len(mesh_elems)), raw_data(mesh_vs_blob), len(mesh_vs_blob), &r.mesh_layout) < 0 { return false }
+	mesh_ps_blob :: #load("../build/shaders/mesh_ps_blob.cso")
+	if r.device->CreatePixelShader(raw_data(mesh_ps_blob), len(mesh_ps_blob), nil, &r.mesh_ps) < 0 { return false }
+
+	// Face-ID picking shaders
+	pick_vs_blob :: #load("../build/shaders/pick_vs_blob.cso")
+	if r.device->CreateVertexShader(raw_data(pick_vs_blob), len(pick_vs_blob), nil, &r.pick_vs) < 0 { return false }
+	pick_ps_blob :: #load("../build/shaders/pick_ps_blob.cso")
+	if r.device->CreatePixelShader(raw_data(pick_ps_blob), len(pick_ps_blob), nil, &r.pick_ps) < 0 { return false }
+
+	// Edge shaders
+	edge_vs_blob :: #load("../build/shaders/edge_vs_blob.cso")
+	if r.device->CreateVertexShader(raw_data(edge_vs_blob), len(edge_vs_blob), nil, &r.edge_vs) < 0 { return false }
+	edge_elems := [4]d3d11.INPUT_ELEMENT_DESC{
+		{SemanticName = "POSITION", Format = .R32G32B32_FLOAT, AlignedByteOffset = 0, InputSlotClass = .VERTEX_DATA},
+		{SemanticName = "TEXCOORD", SemanticIndex = 0, Format = .R32_UINT, AlignedByteOffset = 12, InputSlotClass = .VERTEX_DATA},
+		{SemanticName = "TEXCOORD", SemanticIndex = 1, Format = .R32_UINT, AlignedByteOffset = 16, InputSlotClass = .VERTEX_DATA},
+		{SemanticName = "TEXCOORD", SemanticIndex = 2, Format = .R32_UINT, AlignedByteOffset = 20, InputSlotClass = .VERTEX_DATA},
+	}
+	if r.device->CreateInputLayout(&edge_elems[0], u32(len(edge_elems)), raw_data(edge_vs_blob), len(edge_vs_blob), &r.edge_layout) < 0 { return false }
+	edge_ps_blob :: #load("../build/shaders/edge_ps_blob.cso")
+	if r.device->CreatePixelShader(raw_data(edge_ps_blob), len(edge_ps_blob), nil, &r.edge_ps) < 0 { return false }
+	return true
+}
+
+render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
+
+	startup_mark("targets")
+	// UI shaders
+	ui_vs_blob :: #load("../build/shaders/ui_vs_blob.cso")
+	if r.device->CreateVertexShader(raw_data(ui_vs_blob), len(ui_vs_blob), nil, &r.ui_vs) < 0 { return false }
+	ui_ps_blob :: #load("../build/shaders/ui_ps_blob.cso")
+	if r.device->CreatePixelShader(raw_data(ui_ps_blob), len(ui_ps_blob), nil, &r.ui_ps) < 0 { return false }
+
+	// GPU SSAO shaders
+	clear_blob :: #load("../build/shaders/clear_blob.cso")
+	if r.device->CreatePixelShader(raw_data(clear_blob), len(clear_blob), nil, &r.clear_vector_ps) < 0 { return false }
+	ssao_vs_blob :: #load("../build/shaders/ssao_vs_blob.cso")
+	if r.device->CreateVertexShader(raw_data(ssao_vs_blob), len(ssao_vs_blob), nil, &r.ssao_vs) < 0 { return false }
 
 	// 2D Vector Space shaders
-	v2_vs_blob, ok_v2vs := compile_hlsl(VECTOR_2D_SHADER_HLSL, "vs_main", "vs_5_0")
-	if !ok_v2vs { return false }
-	defer v2_vs_blob->Release()
-	if r.device->CreateVertexShader(v2_vs_blob->GetBufferPointer(), v2_vs_blob->GetBufferSize(), nil, &r.vec2d_vs) < 0 { return false }
+	v2_vs_blob :: #load("../build/shaders/v2_vs_blob.cso")
+	if r.device->CreateVertexShader(raw_data(v2_vs_blob), len(v2_vs_blob), nil, &r.vec2d_vs) < 0 { return false }
 	v2_elems := [6]d3d11.INPUT_ELEMENT_DESC{
 		{SemanticName = "POSITION", Format = .R32G32_FLOAT, AlignedByteOffset = 0, InputSlotClass = .VERTEX_DATA},
 		{SemanticName = "COLOR", SemanticIndex = 0, Format = .R32_UINT, AlignedByteOffset = 8, InputSlotClass = .VERTEX_DATA},
@@ -615,63 +750,15 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 		{SemanticName = "TEXCOORD", SemanticIndex = 2, Format = .R32G32B32A32_FLOAT, InputSlot = 1, InputSlotClass = .INSTANCE_DATA, InstanceDataStepRate = 1},
 		{SemanticName = "TEXCOORD", SemanticIndex = 3, Format = .R32G32_UINT, InputSlot = 1, AlignedByteOffset = 16, InputSlotClass = .INSTANCE_DATA, InstanceDataStepRate = 1},
 	}
-	if r.device->CreateInputLayout(&v2_elems[0], u32(len(v2_elems)), v2_vs_blob->GetBufferPointer(), v2_vs_blob->GetBufferSize(), &r.vec2d_layout) < 0 { return false }
-	batch, batch_ok := compile_hlsl(VECTOR_2D_SHADER_HLSL, "vs_batch", "vs_5_0")
-	if !batch_ok { return false }
-	defer batch->Release()
-	if r.device->CreateVertexShader(batch->GetBufferPointer(), batch->GetBufferSize(), nil, &r.batch_vs) < 0 { return false }
+	if r.device->CreateInputLayout(&v2_elems[0], u32(len(v2_elems)), raw_data(v2_vs_blob), len(v2_vs_blob), &r.vec2d_layout) < 0 { return false }
+	batch :: #load("../build/shaders/batch.cso")
+	if r.device->CreateVertexShader(raw_data(batch), len(batch), nil, &r.batch_vs) < 0 { return false }
 	elems := [3]d3d11.INPUT_ELEMENT_DESC{v2_elems[4], v2_elems[5], v2_elems[5]}
 	elems[2].SemanticIndex = 4
 	elems[2].AlignedByteOffset = 24
-	if r.device->CreateInputLayout(&elems[0], 3, batch->GetBufferPointer(), batch->GetBufferSize(), &r.batch_layout) < 0 { return false }
-	v2_ps_blob, ok_v2ps := compile_hlsl(VECTOR_2D_SHADER_HLSL, "ps_main", "ps_5_0")
-	if !ok_v2ps { return false }
-	defer v2_ps_blob->Release()
-	if r.device->CreatePixelShader(v2_ps_blob->GetBufferPointer(), v2_ps_blob->GetBufferSize(), nil, &r.vec2d_ps) < 0 { return false }
-
-	// B-rep mesh shaders
-	mesh_vs_blob, ok_mvs := compile_hlsl(BREP_MESH_SHADER_HLSL, "vs_main", "vs_5_0")
-	if !ok_mvs { return false }
-	defer mesh_vs_blob->Release()
-	if r.device->CreateVertexShader(mesh_vs_blob->GetBufferPointer(), mesh_vs_blob->GetBufferSize(), nil, &r.mesh_vs) < 0 { return false }
-	mesh_elems := [4]d3d11.INPUT_ELEMENT_DESC{
-		{SemanticName = "POSITION", Format = .R32G32B32_FLOAT, AlignedByteOffset = 0, InputSlotClass = .VERTEX_DATA},
-		{SemanticName = "NORMAL", Format = .R32G32B32_FLOAT, AlignedByteOffset = 12, InputSlotClass = .VERTEX_DATA},
-		{SemanticName = "TEXCOORD", SemanticIndex = 0, Format = .R32_UINT, AlignedByteOffset = 24, InputSlotClass = .VERTEX_DATA},
-		{SemanticName = "TEXCOORD", SemanticIndex = 1, Format = .R32_UINT, AlignedByteOffset = 28, InputSlotClass = .VERTEX_DATA},
-	}
-	if r.device->CreateInputLayout(&mesh_elems[0], u32(len(mesh_elems)), mesh_vs_blob->GetBufferPointer(), mesh_vs_blob->GetBufferSize(), &r.mesh_layout) < 0 { return false }
-	mesh_ps_blob, ok_mps := compile_hlsl(BREP_MESH_SHADER_HLSL, "ps_main", "ps_5_0")
-	if !ok_mps { return false }
-	defer mesh_ps_blob->Release()
-	if r.device->CreatePixelShader(mesh_ps_blob->GetBufferPointer(), mesh_ps_blob->GetBufferSize(), nil, &r.mesh_ps) < 0 { return false }
-
-	// Face-ID picking shaders
-	pick_vs_blob, ok_pvs := compile_hlsl(BREP_PICK_SHADER_HLSL, "vs_main", "vs_5_0")
-	if !ok_pvs { return false }
-	defer pick_vs_blob->Release()
-	if r.device->CreateVertexShader(pick_vs_blob->GetBufferPointer(), pick_vs_blob->GetBufferSize(), nil, &r.pick_vs) < 0 { return false }
-	pick_ps_blob, ok_pps := compile_hlsl(BREP_PICK_SHADER_HLSL, "ps_main", "ps_5_0")
-	if !ok_pps { return false }
-	defer pick_ps_blob->Release()
-	if r.device->CreatePixelShader(pick_ps_blob->GetBufferPointer(), pick_ps_blob->GetBufferSize(), nil, &r.pick_ps) < 0 { return false }
-
-	// Edge shaders
-	edge_vs_blob, ok_evs := compile_hlsl(BREP_EDGE_SHADER_HLSL, "vs_main", "vs_5_0")
-	if !ok_evs { return false }
-	defer edge_vs_blob->Release()
-	if r.device->CreateVertexShader(edge_vs_blob->GetBufferPointer(), edge_vs_blob->GetBufferSize(), nil, &r.edge_vs) < 0 { return false }
-	edge_elems := [4]d3d11.INPUT_ELEMENT_DESC{
-		{SemanticName = "POSITION", Format = .R32G32B32_FLOAT, AlignedByteOffset = 0, InputSlotClass = .VERTEX_DATA},
-		{SemanticName = "TEXCOORD", SemanticIndex = 0, Format = .R32_UINT, AlignedByteOffset = 12, InputSlotClass = .VERTEX_DATA},
-		{SemanticName = "TEXCOORD", SemanticIndex = 1, Format = .R32_UINT, AlignedByteOffset = 16, InputSlotClass = .VERTEX_DATA},
-		{SemanticName = "TEXCOORD", SemanticIndex = 2, Format = .R32_UINT, AlignedByteOffset = 20, InputSlotClass = .VERTEX_DATA},
-	}
-	if r.device->CreateInputLayout(&edge_elems[0], u32(len(edge_elems)), edge_vs_blob->GetBufferPointer(), edge_vs_blob->GetBufferSize(), &r.edge_layout) < 0 { return false }
-	edge_ps_blob, ok_eps := compile_hlsl(BREP_EDGE_SHADER_HLSL, "ps_main", "ps_5_0")
-	if !ok_eps { return false }
-	defer edge_ps_blob->Release()
-	if r.device->CreatePixelShader(edge_ps_blob->GetBufferPointer(), edge_ps_blob->GetBufferSize(), nil, &r.edge_ps) < 0 { return false }
+	if r.device->CreateInputLayout(&elems[0], 3, raw_data(batch), len(batch), &r.batch_layout) < 0 { return false }
+	v2_ps_blob :: #load("../build/shaders/v2_ps_blob.cso")
+	if r.device->CreatePixelShader(raw_data(v2_ps_blob), len(v2_ps_blob), nil, &r.vec2d_ps) < 0 { return false }
 
 	// Constant buffers
 	cb_desc :: proc(bytes: u32) -> d3d11.BUFFER_DESC {
@@ -691,24 +778,14 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	ocb := cb_desc(size_of(Outline_Globals_CB))
 	if r.device->CreateBuffer(&ocb, nil, &r.outline_cb) < 0 { return false }
 
-	if !render_reserve_quads(r,UI_INITIAL_QUADS) { return false }
-
-	// Dynamic 2D Vector Space line vertex buffer
 	v2_vb_desc := d3d11.BUFFER_DESC{
-		ByteWidth      = u32(VEC2D_MAX_VERTS * size_of(Vector_2D_Vertex)),
+		ByteWidth      = 4096 * size_of(Vector_2D_Vertex),
 		Usage          = .DYNAMIC,
 		BindFlags      = {.VERTEX_BUFFER},
 		CPUAccessFlags = {.WRITE},
 	}
-	v2_vb_desc.BindFlags += {.SHADER_RESOURCE}
-	if r.device->CreateBuffer(&v2_vb_desc, nil, &r.vec2d_vb) < 0 { return false }
-	words := d3d11.SHADER_RESOURCE_VIEW_DESC{Format = .R32_UINT, ViewDimension = .BUFFER}
-	words.Buffer.NumElements = v2_vb_desc.ByteWidth/4
-	if r.device->CreateShaderResourceView(r.vec2d_vb, &words, &r.line_words) < 0 { return false }
-	v2_vb_desc.BindFlags = {.VERTEX_BUFFER}
-
-	v2_vb_desc.ByteWidth = 4096 * size_of(Vector_2D_Vertex)
 	if r.device->CreateBuffer(&v2_vb_desc, nil, &r.guide_vb) < 0 { return false }
+	startup_mark("pipelines")
 	if !render_upload_font_atlas(r, font) { return false }
 
 	samp_desc := d3d11.SAMPLER_DESC{
@@ -811,8 +888,23 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	return true
 }
 
-render_init_windowed :: proc(r: ^D3D11_Renderer, hwnd: windows.HWND, w, h: u32, font: ^UI_Font) -> bool {
-	r^ = D3D11_Renderer{headless = false}
+render_create_device :: proc(r: ^D3D11_Renderer, software := false) -> bool {
+	levels := [2]d3d11.FEATURE_LEVEL{._11_1, ._11_0}
+	out_level: d3d11.FEATURE_LEVEL
+
+	hr := d3d11.CreateDevice(nil, software ? .WARP : .HARDWARE, nil, {}, &levels[0], u32(len(levels)), d3d11.SDK_VERSION, &r.device, &out_level, &r.ctx)
+	if hr < 0 && !software {
+		hr = d3d11.CreateDevice(nil, .WARP, nil, {}, &levels[0], u32(len(levels)), d3d11.SDK_VERSION, &r.device, &out_level, &r.ctx)
+	}
+	if hr < 0 {
+		log_msg(.Error, "D3D11 CreateDevice failed: 0x%x", u32(hr))
+		return false
+	}
+
+	return true
+}
+
+render_init_windowed :: proc(r: ^D3D11_Renderer, hwnd: windows.HWND, w, h: u32) -> bool {
 	sc_desc := dxgi.SWAP_CHAIN_DESC{
 		BufferDesc   = {Width = max(w, 1), Height = max(h, 1), Format = .R8G8B8A8_UNORM},
 		SampleDesc   = {Count = 1, Quality = 0},
@@ -822,47 +914,27 @@ render_init_windowed :: proc(r: ^D3D11_Renderer, hwnd: windows.HWND, w, h: u32, 
 		Windowed     = true,
 		SwapEffect   = .DISCARD,
 	}
-	levels := [2]d3d11.FEATURE_LEVEL{._11_1, ._11_0}
-	out_level: d3d11.FEATURE_LEVEL
-
-	hr := d3d11.CreateDeviceAndSwapChain(
-		nil, .HARDWARE, nil, {},
-		&levels[0], u32(len(levels)), d3d11.SDK_VERSION,
-		&sc_desc, &r.swapchain, &r.device, &out_level, &r.ctx,
-	)
-	if hr < 0 {
-		hr = d3d11.CreateDeviceAndSwapChain(
-			nil, .WARP, nil, {},
-			&levels[0], u32(len(levels)), d3d11.SDK_VERSION,
-			&sc_desc, &r.swapchain, &r.device, &out_level, &r.ctx,
-		)
-	}
-	if hr < 0 {
-		log_msg(.Error, "D3D11 CreateDeviceAndSwapChain failed: 0x%x", u32(hr))
-		return false
-	}
-
-	if !render_create_size_targets(r, w, h) { render_destroy(r); return false }
-	if !render_init_common(r, font) { render_destroy(r); return false }
-	return true
+	device: ^dxgi.IDevice
+	if r.device->QueryInterface(dxgi.IDevice_UUID, (^rawptr)(&device)) < 0 { return false }
+	defer device->Release()
+	adapter: ^dxgi.IAdapter
+	if device->GetAdapter(&adapter) < 0 { return false }
+	defer adapter->Release()
+	factory: ^dxgi.IFactory
+	if adapter->GetParent(dxgi.IFactory_UUID, (^rawptr)(&factory)) < 0 { return false }
+	defer factory->Release()
+	if factory->CreateSwapChain(cast(^dxgi.IUnknown)r.device, &sc_desc, &r.swapchain) < 0 { return false }
+	startup_mark("swapchain")
+	if !render_create_size_targets(r, w, h) { return false }
+	return render_init_common(r, nil)
 }
 
 render_init_headless :: proc(r: ^D3D11_Renderer, w, h: u32, font: ^UI_Font = nil) -> bool {
 	r^ = D3D11_Renderer{headless = true}
-	levels := [2]d3d11.FEATURE_LEVEL{._11_1, ._11_0}
-	out_level: d3d11.FEATURE_LEVEL
-
-	hr := d3d11.CreateDevice(nil, .HARDWARE, nil, {}, &levels[0], u32(len(levels)), d3d11.SDK_VERSION, &r.device, &out_level, &r.ctx)
-	if hr < 0 {
-		hr = d3d11.CreateDevice(nil, .WARP, nil, {}, &levels[0], u32(len(levels)), d3d11.SDK_VERSION, &r.device, &out_level, &r.ctx)
-	}
-	if hr < 0 {
-		log_msg(.Error, "D3D11 CreateDevice (headless) failed: 0x%x", u32(hr))
-		return false
-	}
+	if !render_create_device(r) { return false }
 
 	if !render_create_size_targets(r, w, h) { render_destroy(r); return false }
-	if !render_init_common(r, font) { render_destroy(r); return false }
+	if !render_init_common(r, font) || !render_init_geometry(r) { render_destroy(r); return false }
 	return true
 }
 
@@ -942,6 +1014,8 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.ui_quad_buf)
 	safe_release(&r.stroke_srv)
 	safe_release(&r.stroke_buf)
+	safe_release(&r.projected_srv)
+	safe_release(&r.projected_buf)
 	safe_release(&r.ui_cb)
 	safe_release(&r.ui_ps)
 	safe_release(&r.ui_vs)
@@ -1135,6 +1209,25 @@ render_draw_brep_edges :: proc(r: ^D3D11_Renderer, edge_vb: ^d3d11.IBuffer, edge
 	}
 }
 
+render_reserve_vectors :: proc(r: ^D3D11_Renderer, count: int) -> bool {
+	if r.vec2d_vb != nil && count <= r.vec2d_capacity { return true }
+	capacity := max(256, count, min(VEC2D_MAX_VERTS, 2*r.vec2d_capacity))
+	desc := d3d11.BUFFER_DESC{
+		ByteWidth = u32(capacity*size_of(Vector_2D_Vertex)),
+		Usage = .DYNAMIC, BindFlags = {.VERTEX_BUFFER, .SHADER_RESOURCE}, CPUAccessFlags = {.WRITE},
+	}
+	buf: ^d3d11.IBuffer
+	if r.device->CreateBuffer(&desc, nil, &buf) < 0 { return false }
+	words := d3d11.SHADER_RESOURCE_VIEW_DESC{Format = .R32_UINT, ViewDimension = .BUFFER}
+	words.Buffer.NumElements = desc.ByteWidth/4
+	srv: ^d3d11.IShaderResourceView
+	if r.device->CreateShaderResourceView(buf, &words, &srv) < 0 { buf->Release(); return false }
+	safe_release(&r.line_words)
+	safe_release(&r.vec2d_vb)
+	r.vec2d_vb, r.line_words, r.vec2d_capacity = buf, srv, capacity
+	return true
+}
+
 render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	if !r.initialized || p == nil {
 		return
@@ -1145,6 +1238,8 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	r.profile.gpu_frame = 0
 	timer := gpu_timer_begin(r)
 	r.profile.vector_bytes, r.profile.vector_draws = 0, 0
+	r.profile.projected_bytes,r.profile.stroke_bytes,r.profile.ui_bytes,r.profile.projected_instances = r.staged_bytes.y,r.staged_bytes.x,0,0
+	r.staged_bytes = {}
 	render_upload_brep_buffers(
 		r, p.curr_snap, &r.uploaded_gen,
 		&r.mesh_vb, &r.mesh_ib, &r.mesh_index_count,
@@ -1156,6 +1251,11 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		&r.prev_edge_vb, &r.prev_edge_vert_count,
 	)
 
+	design := p.has_design_rect && (p.curr_snap != nil || p.prev_snap != nil)
+	if design && r.msaa_dsv == nil && !render_create_design_targets(r) {
+		r.rebuild_pending = true
+		return
+	}
 	// Deep black canvas clear on 4x MSAA target
 	clear_col := [4]f32{0.035, 0.035, 0.040, 1.0}
 	r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, r.msaa_dsv)
@@ -1171,11 +1271,11 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	r.design_key, r.design_valid = key, true
 	if !reuse {
 		r.ctx->ClearRenderTargetView(r.msaa_rtv, &clear_col)
-		r.ctx->ClearDepthStencilView(r.msaa_dsv, {.DEPTH}, 1.0, 0)
+		if design { r.ctx->ClearDepthStencilView(r.msaa_dsv, {.DEPTH}, 1.0, 0) }
 	}
 
 	// --- Pass 1A: 3D Orthographic Design Space (4x MSAA + GPU SSAO + Analytic Edges + Ghost Pass) ---
-	if !reuse && p.has_design_rect && rect_width(p.design_rect) >= 4 && rect_height(p.design_rect) >= 4 {
+	if !reuse && design && rect_width(p.design_rect) >= 4 && rect_height(p.design_rect) >= 4 {
 		vw := max(f32(1), rect_width(p.design_rect))
 		vh := max(f32(1), rect_height(p.design_rect))
 		vp := d3d11.VIEWPORT{
@@ -1202,12 +1302,6 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			}
 		}
 		if p.draw_curr_3d && p.curr_snap != nil && r.mesh_index_count > 0 {
-			if r.msaa_sel_mask_rtv != nil {
-				zero_mask := [4]f32{0, 0, 0, 0}
-				r.ctx->ClearRenderTargetView(r.msaa_sel_mask_rtv, &zero_mask)
-				rtvs := [2]^d3d11.IRenderTargetView{r.msaa_rtv, r.msaa_sel_mask_rtv}
-				r.ctx->OMSetRenderTargets(2, &rtvs[0], r.msaa_dsv)
-			}
 			zn, zf = render_update_scene_cb(r, p.cam, vw / vh, p.selected_face, p.hovered_face, 0, p.diff_active, p.curr_body_flags)
 			r.ctx->OMSetDepthStencilState(r.ds_3d, 0)
 			r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
@@ -1257,8 +1351,30 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			render_draw_brep_edges(r, r.edge_vb, r.edge_vert_count)
 		}
 
-		// Tint visible selected surfaces and their edges together after shading.
+		// Git-diff previous snapshot ghost / old-only pass
+		if p.draw_prev_ghost && p.prev_snap != nil && (r.prev_mesh_index_count > 0 || r.prev_edge_vert_count > 0) {
+			ghost := !p.prev_solid_mode
+			_, _ = render_update_scene_cb(r, p.cam, vw / vh, max(u32), max(u32), ghost ? 1 : 0, p.diff_active, p.prev_body_flags)
+			if ghost {
+				r.ctx->OMSetDepthStencilState(r.ds_3d_ro, 0)
+				r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
+			} else {
+				r.ctx->OMSetDepthStencilState(r.ds_3d, 0)
+				r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
+			}
+			render_draw_brep_meshes(r, r.prev_mesh_vb, r.prev_mesh_ib, r.prev_mesh_index_count, ghost)
+			render_draw_brep_edges(r, r.prev_edge_vb, r.prev_edge_vert_count)
+		}
+
+		// Union selected triangles without scene depth so overlapping faces tint only once.
 		if drew_solid && has_3d_selection && r.msaa_sel_mask_srv != nil {
+			_, _ = render_update_scene_cb(r, p.cam, vw / vh, p.selected_face, p.hovered_face, 3, p.diff_active, p.curr_body_flags)
+			zero_mask := [4]f32{}
+			r.ctx->ClearRenderTargetView(r.msaa_sel_mask_rtv, &zero_mask)
+			r.ctx->OMSetRenderTargets(1, &r.msaa_sel_mask_rtv, nil)
+			r.ctx->OMSetDepthStencilState(r.ds_ui, 0)
+			r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
+			render_draw_brep_meshes(r, r.mesh_vb, r.mesh_ib, r.mesh_index_count)
 			r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, nil)
 			out_col := p.outline_color
 			if out_col[3] <= 0.01 {
@@ -1289,21 +1405,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, r.msaa_dsv)
 			r.ctx->VSSetConstantBuffers(0, 1, &r.scene_cb)
 			r.ctx->PSSetConstantBuffers(0, 1, &r.scene_cb)
-		}
-
-		// Git-diff previous snapshot ghost / old-only pass
-		if p.draw_prev_ghost && p.prev_snap != nil && (r.prev_mesh_index_count > 0 || r.prev_edge_vert_count > 0) {
-			ghost := !p.prev_solid_mode
-			_, _ = render_update_scene_cb(r, p.cam, vw / vh, max(u32), max(u32), ghost ? 1 : 0, p.diff_active, p.prev_body_flags)
-			if ghost {
-				r.ctx->OMSetDepthStencilState(r.ds_3d_ro, 0)
-				r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
-			} else {
-				r.ctx->OMSetDepthStencilState(r.ds_3d, 0)
-				r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
-			}
-			render_draw_brep_meshes(r, r.prev_mesh_vb, r.prev_mesh_ib, r.prev_mesh_index_count, ghost)
-			render_draw_brep_edges(r, r.prev_edge_vb, r.prev_edge_vert_count)
+			render_draw_brep_edges(r, r.edge_vb, r.edge_vert_count)
 		}
 	}
 
@@ -1342,17 +1444,23 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->Draw(3, 0)
 	}
 
+	projected_count := 0
+	if dl := p.ui_draw_list; dl != nil && len(dl.projected) > 0 {
+		if r.projected_generation != dl.projected_generation && render_reserve_quads(r,len(dl.projected),dl.projected,projected=true) {
+			r.projected_generation = dl.projected_generation
+			r.profile.projected_bytes += len(dl.projected)*size_of(UI_Quad)
+		}
+		if r.projected_generation == dl.projected_generation { projected_count = len(dl.projected)-dl.projected_first }
+		r.profile.projected_instances = projected_count
+	}
 	stroke_count := 0
 	if dl := p.ui_draw_list; dl != nil && len(dl.strokes) > 0 {
-		if r.stroke_generation != dl.stroke_generation && render_reserve_quads(r,len(dl.strokes),true) {
-			mapped: d3d11.MAPPED_SUBRESOURCE
-			if r.ctx->Map(r.stroke_buf,0,.WRITE_DISCARD,{},&mapped) >= 0 {
-				mem.copy(mapped.pData,raw_data(dl.strokes),len(dl.strokes)*size_of(UI_Quad))
-				r.ctx->Unmap(r.stroke_buf,0)
-				r.stroke_generation = dl.stroke_generation
-			}
+		if r.stroke_generation != dl.stroke_generation && render_reserve_quads(r,len(dl.strokes),dl.strokes) {
+			r.stroke_generation = dl.stroke_generation
+			r.profile.stroke_bytes += len(dl.strokes)*size_of(UI_Quad)
 		}
 		if r.stroke_generation == dl.stroke_generation { stroke_count = len(dl.strokes) }
+		if dl.stroke_anchors { stroke_count *= 3 }
 	}
 	mapped_cb: d3d11.MAPPED_SUBRESOURCE
 	if r.ctx->Map(r.ui_cb, 0, .WRITE_DISCARD, {}, &mapped_cb) >= 0 {
@@ -1360,10 +1468,18 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		ucb^ = {}
 		if p.vec2d_list != nil { ucb^ = p.vec2d_list.constants }
 		ucb.viewport_size = {f32(r.width), f32(r.height)}
+		if projected_count > 0 {
+			dl := p.ui_draw_list
+			ucb.projected_start,ucb.projected_count = u32(dl.projected_start),u32(projected_count)
+			ucb.projected_pan,ucb.projected_scale = dl.projected_pan,dl.projected_scale
+			ucb.projected_first,ucb.projected_clip = u32(dl.projected_first),dl.projected_clip
+		}
 		if stroke_count > 0 {
 			dl := p.ui_draw_list
 			ucb.stroke_pan,ucb.stroke_scale = dl.stroke_pan,dl.stroke_scale
 			ucb.stroke_start,ucb.stroke_count = u32(dl.stroke_start),u32(stroke_count)
+			ucb.stroke_anchors = u32(dl.stroke_anchors)
+			ucb.projected_clip = dl.projected_clip
 		}
 		r.ctx->Unmap(r.ui_cb, 0)
 	}
@@ -1373,6 +1489,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	if !keep_vectors && p.has_vector_rect && p.vec2d_list != nil && p.vec2d_list.count > 0 {
 		dl := p.vec2d_list
 		v_count := dl.retained ? dl.base_count : min(dl.count, VEC2D_MAX_VERTS)
+		if !render_reserve_vectors(r, v_count) { r.rebuild_pending = true; return }
 		mapped_v2: d3d11.MAPPED_SUBRESOURCE
 		r.vectors_valid = dl.reuse
 		if !dl.reuse && r.ctx->Map(r.vec2d_vb, 0, .WRITE_DISCARD, {}, &mapped_v2) >= 0 {
@@ -1505,7 +1622,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 
 	// --- Pass 2: Single-Draw-Call Pixel-Snapped UI Overlay ---
 	r.ctx->OMSetRenderTargets(1, &r.rtv, nil)
-	if p.ui_draw_list != nil && p.ui_draw_list.count+stroke_count > 0 {
+	if p.ui_draw_list != nil && p.ui_draw_list.count+stroke_count+projected_count > 0 {
 		dl := p.ui_draw_list
 		first := 0
 		if !render_reserve_quads(r,dl.count) {
@@ -1516,6 +1633,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		mapped_q: d3d11.MAPPED_SUBRESOURCE
 		if r.ctx->Map(r.ui_quad_buf, 0, .WRITE_DISCARD, {}, &mapped_q) >= 0 {
 			mem.copy(mapped_q.pData, raw_data(dl.quads[first:]), q_count * size_of(UI_Quad))
+			r.profile.ui_bytes = q_count*size_of(UI_Quad)
 			r.ctx->Unmap(r.ui_quad_buf, 0)
 		}
 
@@ -1523,7 +1641,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->OMSetDepthStencilState(r.ds_ui, 0)
 		r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
 		r.ctx->IASetInputLayout(nil)
-		r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
+		r.ctx->IASetPrimitiveTopology(.TRIANGLESTRIP)
 		r.ctx->VSSetShader(r.ui_vs, nil, 0)
 		r.ctx->PSSetShader(r.ui_ps, nil, 0)
 		r.ctx->VSSetConstantBuffers(0, 1, &r.ui_cb)
@@ -1535,11 +1653,15 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->PSSetSamplers(0, 1, &r.font_samp)
 
 		r.ctx->VSSetShaderResources(2, 1, &r.stroke_srv)
-		r.ctx->DrawInstanced(6, u32(q_count+stroke_count), 0, 0)
+		r.ctx->VSSetShaderResources(3, 1, &r.projected_srv)
+		r.ctx->PSSetShaderResources(3, 1, &r.projected_srv)
+		r.ctx->DrawInstanced(4, u32(q_count+stroke_count+projected_count), 0, 0)
 
 		null_srv: ^d3d11.IShaderResourceView = nil
 		r.ctx->VSSetShaderResources(0, 1, &null_srv)
 		r.ctx->VSSetShaderResources(2, 1, &null_srv)
+		r.ctx->VSSetShaderResources(3, 1, &null_srv)
+		r.ctx->PSSetShaderResources(3, 1, &null_srv)
 		r.ctx->PSSetShaderResources(0, 1, &null_srv)
 	}
 
@@ -1552,7 +1674,12 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	r.profile.present_ms = 0
 	if !r.headless && r.swapchain != nil {
 		wait := timer_start()
-		_ = r.swapchain->Present(1, {})
+		if r.profile.frame == 1 { startup_mark("submit") }
+		if hr := r.swapchain->Present(1, {}); hr < 0 {
+			log_msg(.Error, "Present failed 0x%x, device status 0x%x", u32(hr), u32(r.device->GetDeviceRemovedReason()))
+			r.rebuild_pending = true
+		}
+		if r.profile.frame == 1 { startup_mark("present") }
 		r.profile.present_ms = timer_elapsed_ms(wait)
 	}
 }
@@ -1575,6 +1702,10 @@ render_pick_face :: proc(
 		return max(u32), false
 	}
 
+	if r.pick_rtv == nil && !render_create_pick_targets(r) {
+		r.rebuild_pending = true
+		return max(u32), false
+	}
 	key := Pick_Key{snap.generation, hash_bytes_simd(transmute([]u8)body_flags), cam, vp_rect, px, py}
 	if r.pick_key == key {
 		if r.pick_valid { return r.pick_id, r.pick_id != max(u32) }
@@ -1592,8 +1723,9 @@ render_pick_face :: proc(
 	vw := max(f32(1), rect_width(vp_rect))
 	vh := max(f32(1), rect_height(vp_rect))
 	vp := d3d11.VIEWPORT{
-		TopLeftX = vp_rect.x0,
-		TopLeftY = vp_rect.y0,
+		// Translate the queried pixel to the origin without changing projection.
+		TopLeftX = vp_rect.x0 - f32(px),
+		TopLeftY = vp_rect.y0 - f32(py),
 		Width    = vw,
 		Height   = vh,
 		MinDepth = 0.0,
@@ -1624,11 +1756,7 @@ render_pick_face :: proc(
 	r.ctx->PSSetShader(r.pick_ps, nil, 0)
 	r.ctx->DrawIndexed(r.mesh_index_count, 0, 0)
 
-	box := d3d11.BOX{
-		left = u32(px), top = u32(py), front = 0,
-		right = u32(px) + 1, bottom = u32(py) + 1, back = 1,
-	}
-	r.ctx->CopySubresourceRegion(r.pick_staging, 0, 0, 0, 0, r.pick_tex, 0, &box)
+	r.ctx->CopyResource(r.pick_staging, r.pick_tex)
 
 	r.pick_pending = true
 	if hover { return max(u32), false }

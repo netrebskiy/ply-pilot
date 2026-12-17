@@ -72,15 +72,17 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	// Save borrows immutable arrays. Detach only when an overlapping edit can change them.
 	if app.async_save.in_flight && !app.async_save.owns_pools {
 		#partial switch _ in cmd {
-		case Cmd_Set_Hole, Cmd_Create_Version, Cmd_Delete_Version, Cmd_Ingest_Buffer, Cmd_Offset_Thickness,
+		case Cmd_Create_Version, Cmd_Delete_Version, Cmd_Ingest_Buffer, Cmd_Offset_Thickness,
 		     Cmd_Reload_Model, Cmd_Flip_Flat_Side, Cmd_Set_Flat_Face, Cmd_Resolve_Diff_Relink,
-		     Cmd_Resolve_Diff_Send_Flat, Cmd_Sync_Updated_Flats, Cmd_Accept_Diff, Cmd_Stop_Flat_Face_Select:
+		     Cmd_Resolve_Diff_Send_Flat, Cmd_Sync_Updated_Flats, Cmd_Accept_Diff, Cmd_Stop_Flat_Face_Select, Cmd_Remove_Slot, Cmd_Edit_Slots,
+		     Cmd_Effect, Cmd_Detect_Tab_Slots, Cmd_Duplicate_Selected_Flats, Cmd_Pattern_Selected_Flats,
+		     Cmd_Remove_Flat, Cmd_Delete_Selected_Flats, Cmd_Resolve_Diff_Delete_Vector, Cmd_Resolve_Diff_Accept:
 			app.vector_space.proj_pool = proj_pool_clone(&app.vector_space.proj_pool, app.allocator)
 			app.versions = version_store_clone(&app.versions, app.allocator)
 			app.async_save.owns_pools = true
 		}
 	}
-	if app.flat_job.snap != nil || app.export_job.in_flight {
+	if app.flat_job.snap != nil || app.export_job.in_flight || app.joint_job.model != nil {
 		#partial switch _ in cmd {
 		case Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera, Cmd_Pan_Zoom_Vector,
 		     Cmd_Reset_Camera, Cmd_Frame_Selection, Cmd_End_Eagle, Cmd_Set_Camera, Cmd_Set_Font_Size,
@@ -91,25 +93,116 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			return false
 		}
 	}
+	if app.slot_mode {
+		#partial switch _ in cmd {
+		case Cmd_Slot_Mode, Cmd_Edit_Slots, Cmd_Remove_Slot, Cmd_Resize_Part_List, Cmd_Pan_Zoom_Vector,
+		     Cmd_Focus_Panel, Cmd_Render_PNG, Cmd_Save_Project, Cmd_Undo, Cmd_Redo, Cmd_Resize_Split, Cmd_Profiler:
+		case Cmd_Select_Part, Cmd_Select_Flat, Cmd_Select_Face, Cmd_Select_Node, Cmd_Select_Component,
+		     Cmd_Select_All_Parts, Cmd_Clear_Selection, Cmd_Box_Select, Cmd_Select_Radius, Cmd_Hierarchy_Select_Step:
+			return false
+		case:
+			slot_set_mode(app,false)
+		}
+	}
 	app.command_count += 1
+	app.vector_space.pose_range = {}
+	// Undo can restore a snapshot from before the receiver was selected.
+	// Keep the editing scope while the same assembly and flat items exist.
+	frozen: []bool
+	bodies: []bool
+	face,selected := app.selected_face,app.vector_space.selected_item
+	snapshot := app_get_snapshot(app)
+	if app.slot_mode {
+		#partial switch _ in cmd {
+		case Cmd_Undo, Cmd_Redo:
+			frozen = make([]bool,len(app.vector_space.items),context.temp_allocator)
+			for it,i in app.vector_space.items { frozen[i] = it.selected }
+			bodies = make([]bool,len(app.selected_parts),context.temp_allocator)
+			copy(bodies,app.selected_parts[:])
+		}
+	}
 	ok := app_execute_command_inner(app, cmd)
+	if ok && app.vector_space.effect_id != 0 {
+		#partial switch _ in cmd {
+		case Cmd_Flip_Flat_Side, Cmd_Set_Flat_Face, Cmd_Remove_Slot, Cmd_Edit_Slots, Cmd_Resolve_Diff_Accept,
+		     Cmd_Sync_Updated_Flats, Cmd_Accept_Diff, Cmd_Resolve_Diff_Send_Flat, Cmd_Resolve_Diff_Relink,
+		     Cmd_Duplicate_Selected_Flats, Cmd_Pattern_Selected_Flats, Cmd_Remove_Flat,
+		     Cmd_Delete_Selected_Flats, Cmd_Resolve_Diff_Delete_Vector:
+			_ = effect_refresh(app)
+		}
+	}
+	if ok && app.tab_mode {
+		#partial switch _ in cmd {
+		case Cmd_Edit_Slots, Cmd_Remove_Slot: slot_set_mode(app,true,true)
+		}
+	}
+	if ok && frozen != nil {
+		keep := !app.async_load.in_flight && snapshot == app_get_snapshot(app) && len(frozen) == len(app.vector_space.items)
+		for t in app.slot_targets {
+			if !keep || app.vector_space.items[t.item].id != t.ref.flat_id { keep = false; break }
+		}
+		if keep {
+			for &it,i in app.vector_space.items { it.selected = frozen[i] }
+			copy(app.selected_parts[:],bodies)
+			app.selected_face,app.vector_space.selected_item = face,selected
+		}
+		slot_set_mode(app,keep,app.tab_mode)
+	}
+	pose: [2]int
+	selection := false
+	tracked_selection := false
 	if ok {
+		#partial switch c in cmd {
+		case Cmd_Set_Flat_Transform:
+			vs := &app.vector_space
+			i := vector_space_find_by_id(vs,c.item_id)
+			if i >= 0 && vs.items[i].kind == .Artwork { pose = {i,i+1} }
+		case Cmd_Select_Flat, Cmd_Clear_Selection:
+			selection,tracked_selection = true,true
+		case Cmd_Translate_Selected_Flats,Cmd_Rotate_Selected_Flats:
+			pose = app.vector_space.pose_range
+		case Cmd_Box_Select, Cmd_Select_Component,
+		     Cmd_Select_Radius, Cmd_Select_Face, Cmd_Select_Part, Cmd_Select_Node, Cmd_Select_All_Parts:
+			selection = true
+		case Cmd_Draw:
+			selection = !app.draw.changed && (c.action in bit_set[Draw_Action]{.Auto_Select,.Select,.Frame_Source,.Connected,.All,.Box} ||
+			            c.action == .Point && app.draw.tool == .Nodes)
+			tracked_selection = selection
+			if c.action == .Transform && app.draw.tool == .Nodes { pose = app.vector_space.pose_range }
+		}
+	}
+	patched := draw_patch_range(app,pose)
+	if app.tab_slots.valid {
+		snap := app_get_snapshot(app)
+		if snap == nil || snap.generation != app.tab_slots.generation { joint_clear(&app.tab_slots) }
+	}
+	_,opening_project := cmd.(Cmd_Load_Project)
+	if ok && !(opening_project && app.async_load.in_flight) {
 		#partial switch _ in cmd {
 		case Cmd_Pan_Zoom_Vector, Cmd_Profiler, Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera,
 		     Cmd_Reset_Camera, Cmd_End_Eagle, Cmd_Set_Camera, Cmd_Focus_Panel, Cmd_Focus_Panel_Cycle, Cmd_Focus_Panel_Dir,
-		     Cmd_Resize_Split, Cmd_Open_Palette, Cmd_Select_Tab, Cmd_Toggle_Zoom_Panel:
+		     Cmd_Resize_Split, Cmd_Resize_Part_List, Cmd_Open_Palette, Cmd_Select_Tab, Cmd_Toggle_Zoom_Panel:
 			// No edit to the vector layer. Its cache key covers viewport changes.
 		case:
+			if pose.y == 0 && !tracked_selection { app.undo_synced = false }
+			app.rebuild_epoch += 1
 			app.renderer.vectors_valid = false
 			app.vector_cache.inspector.valid = false
 			clear(&app.vector_cache.artwork.edit_paths)
-			if !app.vec_transform_active { app.vector_cache.artwork.ready = false }
+			draw,is_draw := cmd.(Cmd_Draw)
+			if !patched && !app.vec_transform_active && !(is_draw && draw_line_tool_reuse(app,draw)) {
+				cache := &app.vector_cache.artwork
+				if selection && !cache.dragging {
+					cache.refresh_selection = true
+				} else { cache.ready = false }
+			}
 			app.vector_cache.links_valid = false
 		}
 	}
 	if ok && !app.restoring_undo && app_command_should_record_undo(app, cmd) {
 		is_initial := len(app.undo_stack) == 0 && (app_is_model_load_command(cmd) || len(app.vector_space.items) == 0)
-		app_push_undo_snapshot(app, is_initial)
+		app_push_undo_snapshot(app, is_initial,pose=pose)
+		if patched { app.rebuild_requested = false }
 	}
 	if app.flat_face_select_active && !app_has_selected_flat_part(app) {
 		_, is_del := cmd.(Cmd_Delete_Selected_Flats)
@@ -141,7 +234,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		}
 		is_update := app_is_same_design_update(app_get_snapshot(app), snap)
 		app_publish_snapshot(app, snap, is_update, is_update)
-		if !is_update { camera_fit_bbox(&app.camera, snap.model.bbox) }
+		if !is_update { camera_fit_bbox(&app.camera, snap.fit_bounds, app.ui.design_rect) }
 		app_clear_part_selection(app)
 		app.hovered_face = max(u32)
 		app.hovered_body = max(u32)
@@ -170,7 +263,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		is_update := app_is_same_design_update(app_get_snapshot(app), snap)
 		app_set_last_file(app, c.path)
 		app_publish_snapshot(app, snap, is_update, is_update)
-		if !is_update { camera_fit_bbox(&app.camera, snap.model.bbox) }
+		if !is_update { camera_fit_bbox(&app.camera, snap.fit_bounds, app.ui.design_rect) }
 		app_clear_part_selection(app)
 		app.hovered_face = max(u32)
 		app.hovered_body = max(u32)
@@ -256,6 +349,41 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_set_status(app, "Selected %d part(s)", app_selected_part_count(app))
 		return true
 
+	case Cmd_Slot_Mode:
+		app.fx.picking = false
+		slot_set_mode(app,c.active,c.tabs)
+		return app.slot_mode == c.active
+	case Cmd_Edit_Slots:
+		return slot_edit(app,c)
+	case Cmd_Effect:
+		return effect_execute(app,c)
+	case Cmd_Remove_Slot:
+		vs := &app.vector_space
+		idx := vector_space_find_by_id(vs,c.flat_id)
+		if idx < 0 || vs.items[idx].kind != .Part { return false }
+		it := &vs.items[idx]
+		pp := &vs.proj_pool
+		base := effect_source(vs,it.proj_id)
+		slot := proj_pool_slot(pp,base)
+		if c.loop_index & TAB_REF != 0 { return tab_remove(vs,it,slot,base,c.loop_index & ~TAB_REF) }
+		if slot < 0 || c.loop_index >= pp.loop_count[slot] { return false }
+		src := pp.loops[pp.loop_start[slot]:][:pp.loop_count[slot]]
+		if src[c.loop_index].is_slot & 1 == 0 { return false }
+		loops := make([]Packed_Proj_Loop,len(src),context.temp_allocator)
+		copy(loops,src)
+		loops[c.loop_index].is_slot = SLOT_OVERRIDE | (slot_auto(src[c.loop_index].is_slot) << 2)
+		id := proj_pool_relayer(pp,slot,base,loops)
+		if id == base { return false }
+		component_set_projection(vs,it,id)
+		vs.revision += 1
+		app_set_status(app,"Slot marked as a hole")
+		return true
+	case Cmd_Resize_Part_List:
+		if app.list_heights_em == nil { app.list_heights_em = make(map[u64]f32,app.allocator) }
+		app.list_heights_em[c.field_id] = clamp_f32(c.height_em, 2, 40)
+		return true
+	case Cmd_Detect_Tab_Slots:
+		return joint_detect(app, c.clearance_mm)
 	case Cmd_Clear_Selection:
 		app_clear_part_selection(app)
 		if app.draw.tool == .Nodes { _ = draw_execute(app,{action=.Select,index=-1}) }
@@ -532,7 +660,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		new_flipped := !src.flipped_side
 		new_proj, perr := project_component_flat(model, comp_idx, snap.comp_analysis[comp_idx], new_flipped, context.temp_allocator)
 		if perr != .None { return false }
-		new_proj_id := proj_pool_intern(&app.vector_space.proj_pool, new_proj)
+		new_proj_id := proj_pool_intern(&app.vector_space.proj_pool, new_proj,snap)
 		grp := src.part_group_id
 		for &it in app.vector_space.items {
 			if it.kind != .Part || it.part_group_id != grp { continue }
@@ -579,23 +707,8 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 
 		sel_bodies := make([]bool, len(snap.model.bodies), context.temp_allocator)
 		app_fill_selected_flat_targets(app, &snap.model, sel_bodies)
-		framed := false
-		b: BBox_f64
-		for bi in 0 ..< len(snap.model.bodies) {
-			if brep_body_is_flat_only(&snap.model, u32(bi)) || !sel_bodies[bi] { continue }
-			body := snap.model.bodies[bi]
-			if !framed {
-				b = BBox_f64{min = body.bbox_min, max = body.bbox_max}
-				framed = true
-			} else {
-				for k in 0 ..< 3 {
-					b.min[k] = min(b.min[k], body.bbox_min[k])
-					b.max[k] = max(b.max[k], body.bbox_max[k])
-				}
-			}
-		}
-		if framed {
-			camera_fit_bbox(&app.camera, b)
+		if b, ok := snapshot_selected_bounds(snap, sel_bodies); ok {
+			camera_fit_bbox(&app.camera, b, app.ui.design_rect)
 		}
 		app_set_status(app, "Flat face selection: click a planar face (Enter: Complete, Esc: Cancel)")
 		return true
@@ -659,6 +772,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 	case Cmd_Select_Flat:
 		idx := vector_space_find_by_id(&app.vector_space, c.flat_id)
 		if idx < 0 { return false }
+		vector_include_slot(&app.vector_space.undo_selection,idx)
 		it := &app.vector_space.items[idx]
 		if it.kind == .Artwork {
 			n := 0
@@ -695,8 +809,11 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 	case Cmd_Translate_Selected_Flats:
 		if app.draw.tool == .Nodes { return draw_execute(app,{action=.Transform,drag=c.delta_mm,scale=1}) }
 		if app_compute_transform_participants(&app.vector_space) == 0 { return true }
-		for &it in app.vector_space.items {
+		art_only := true
+		for &it,i in app.vector_space.items {
 			if !it.in_transform { continue }
+			if it.kind != .Artwork { art_only = false }
+			vector_include_slot(&app.vector_space.pose_range,i)
 			if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
 				_, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
 				it.pos_mm += rotate_vec2_cw_deg(c.delta_mm, -p_rot)
@@ -704,7 +821,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 				it.pos_mm += c.delta_mm
 			}
 		}
-		vector_space_recompute_ids(&app.vector_space)
+		if art_only { app.vector_space.revision += 1 } else {
+			app.vector_space.pose_range = {}
+			vector_space_recompute_ids(&app.vector_space)
+		}
 		return true
 
 	case Cmd_Rotate_Selected_Flats:
@@ -715,8 +835,11 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if app_compute_transform_participants(&app.vector_space) == 0 { return true }
 		if pivot, ok := vector_space_selected_midpoint_mm(&app.vector_space); ok {
 			if c.custom { pivot = c.pivot }
-			for &it in app.vector_space.items {
+			art_only := true
+			for &it,i in app.vector_space.items {
 				if !it.in_transform { continue }
+				if it.kind != .Artwork { art_only = false }
+				vector_include_slot(&app.vector_space.pose_range,i)
 				if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
 					p_pos, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
 					p_center := p_pos + flat_item_local_size_mm(&app.vector_space, &app.vector_space.items[pidx]) * 0.5
@@ -728,7 +851,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 					flat_apply_rotation_around_pivot(&app.vector_space, &it, it.pos_mm, it.rot_deg, pivot, c.delta_deg)
 				}
 			}
-			vector_space_recompute_ids(&app.vector_space)
+			if art_only { app.vector_space.revision += 1 } else {
+				app.vector_space.pose_range = {}
+				vector_space_recompute_ids(&app.vector_space)
+			}
 		}
 		return true
 
@@ -914,7 +1040,9 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if it.kind == .Label && it.label_anchor == .Bottom_Right {
 			it.label_anchor = .Free
 		}
-		vector_space_recompute_ids(&app.vector_space)
+		// Artwork poses cannot change sheet membership, item slots or part IDs.
+		if it.kind == .Artwork { app.vector_space.revision += 1 }
+		else { vector_space_recompute_ids(&app.vector_space) }
 		return true
 
 	case Cmd_Duplicate_Selected_Flats:
@@ -1103,31 +1231,6 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		}
 		vector_space_recompute_ids(vs)
 		return true
-	case Cmd_Set_Hole:
-		vs := &app.vector_space
-		snap := app_get_snapshot(app)
-		// Different parts have unrelated loop indices. Only automatic classification spans groups.
-		if c.id == FLAT_ITEM_NONE && c.loop != -1 { return false }
-		updates := make(map[u32]u32, context.temp_allocator)
-		for &it in vs.items {
-			if !(c.id == FLAT_ITEM_NONE ? it.selected : it.id == c.id) { continue }
-			if it.kind != .Part || flat_item_has_pending_proj(&it) || it.part_group_id == 0 { return false }
-			if it.part_group_id in updates { continue }
-			thickness := f64(0)
-			if c.loop == -1 {
-				ci := it.source_comp_idx
-				if snap == nil || int(ci) >= len(snap.comp_analysis) || c.tolerance_mm < 0 { return false }
-				thickness = snap.comp_analysis[ci].thickness_mm
-				if thickness <= 0 { return false }
-			}
-			id := proj_pool_set_hole(&vs.proj_pool, it.proj_id, c.loop, c.slot, thickness, c.tolerance_mm)
-			if id == PROJ_ID_NONE { return false }
-			updates[it.part_group_id] = id
-		}
-		for &it in vs.items {
-			if id, found := updates[it.part_group_id]; found && it.kind == .Part { it.proj_id = id }
-		}
-		return len(updates) > 0
 	case Cmd_Snap_Transform:
 		if !c.rotate {
 			return app_execute_command_inner(app, Cmd_Translate_Selected_Flats{delta_mm = c.target-c.origin})
@@ -1336,7 +1439,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app_set_status(app, "Cannot send '%s' flat: non-planar", ch.name)
 			return false
 		}
-		_ = vector_space_upsert_flat(&app.vector_space, bid, proj.face_id, pname, proj, false, cidx, tok, qty, false)
+		_ = vector_space_upsert_flat(&app.vector_space, bid, proj.face_id, pname, proj, false, cidx, tok, qty, false,snap=snap)
 		for b, bi in model.bodies {
 			if bi >= len(app.selected_parts) { break }
 			if (cidx != max(u32) && b.component_idx == cidx) || u32(bi) == bid {
@@ -1497,7 +1600,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 	case Cmd_Reset_Camera:
 		snap := app_get_snapshot(app)
 		app.camera = camera_default()
-		if snap != nil { camera_fit_bbox(&app.camera, snap.model.bbox) }
+		if snap != nil { camera_fit_bbox(&app.camera, snap.fit_bounds, app.ui.design_rect) }
 		return true
 
 	case Cmd_End_Eagle:
@@ -1556,28 +1659,15 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			dr := app.ui.design_rect
 			if rect_width(dr) <= 0 || rect_height(dr) <= 0 { return true }
 			app.eagle = {active = true, camera = app.camera}
-			camera_fit_bbox(&app.camera, snap.model.bbox)
-			aspect := rect_width(dr)/rect_height(dr)
-			app.camera.distance = max(app.eagle.camera.distance, app.camera.distance/(2.8*0.42*0.70*min(aspect, 1)))
+			camera_fit_bbox(&app.camera, snap.fit_bounds, dr)
+			app.camera.distance = max(app.eagle.camera.distance, app.camera.distance*(0.90/0.70))
 			return true
 		}
-		framed := false
-		b: BBox_f64
-		limit := len(snap.model.bodies)
-		for bi in 0 ..< limit {
-			if !app.selected_parts[bi] { continue }
-			body := snap.model.bodies[bi]
-			if !framed {
-				b = BBox_f64{min = body.bbox_min, max = body.bbox_max}
-				framed = true
-			} else {
-				for k in 0 ..< 3 {
-					b.min[k] = min(b.min[k], body.bbox_min[k])
-					b.max[k] = max(b.max[k], body.bbox_max[k])
-				}
-			}
+		b := snap.full_bounds
+		if !c.all_geometry {
+			b, _ = snapshot_selected_bounds(snap, app.selected_parts[:])
 		}
-		camera_fit_bbox(&app.camera, framed ? b : snap.model.bbox)
+		camera_fit_bbox(&app.camera, b, app.ui.design_rect)
 		return true
 
 	case Cmd_Pan_Zoom_Vector:
@@ -1652,7 +1742,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app.ui.ui_anim_snap = true
 		defer app.ui.ui_anim_snap = prev_snap_anim
 		app_build_ui(app, headless_in, &vec_dl)
-		vec_dl = Vector_2D_Draw_List{verts = vec_buf}
+		vec_dl = Vector_2D_Draw_List{verts = app_vector_vertices(app)}
 		app_build_ui(app, headless_in, &vec_dl)
 
 		if app.ui.font.unicode_dirty {
@@ -1741,6 +1831,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app.vec_pattern = {}
 		app_push_undo_snapshot(app, true)
 		app.needs_redraw = true
+		if app.headless { app_release_workspace(app) } else { app.release_workspace = true }
 		app_set_status(app, "New project")
 		return true
 
@@ -2177,7 +2268,7 @@ app_set_flat_face :: proc(app: ^App_State, c: Cmd_Set_Flat_Face) -> bool {
 		new_proj, perr = project_planar_face(model, c.face_id, context.temp_allocator)
 	}
 	if perr != .None { return false }
-	new_proj_id := proj_pool_intern(&app.vector_space.proj_pool, new_proj)
+	new_proj_id := proj_pool_intern(&app.vector_space.proj_pool, new_proj,snap)
 	grp := src.part_group_id
 	for &it in app.vector_space.items {
 		if it.kind != .Part || it.part_group_id != grp { continue }
@@ -2418,7 +2509,7 @@ app_resolve_diff_relink :: proc(app: ^App_State, c: Cmd_Resolve_Diff_Relink) -> 
 			osz := flat_item_local_size_mm(&app.vector_space, &it)
 			old_w = osz.x
 			old_h = osz.y
-			geom_identical = proj_pool_equals_proj(&app.vector_space.proj_pool, it.proj_id, &new_proj)
+			geom_identical = proj_pool_equals_proj(&app.vector_space.proj_pool, effect_source(&app.vector_space,it.proj_id), &new_proj)
 			break
 		}
 	}
@@ -2431,7 +2522,7 @@ app_resolve_diff_relink :: proc(app: ^App_State, c: Cmd_Resolve_Diff_Relink) -> 
 		new_h = new_proj.bbox.max.y - new_proj.bbox.min.y
 		for &it in app.vector_space.items {
 			if it.kind == .Part && it.part_group_id == ch.part_group_id {
-				geom_identical = proj_pool_equals_proj(&app.vector_space.proj_pool, it.proj_id, &new_proj)
+				geom_identical = proj_pool_equals_proj(&app.vector_space.proj_pool, effect_source(&app.vector_space,it.proj_id), &new_proj)
 				break
 			}
 		}
@@ -2439,7 +2530,7 @@ app_resolve_diff_relink :: proc(app: ^App_State, c: Cmd_Resolve_Diff_Relink) -> 
 
 	t_tok_id := str_pool_intern(&app.vector_space.str_pool, t_tok)
 	t_name_id := str_pool_intern(&app.vector_space.str_pool, t_name)
-	pend_pid := geom_identical ? PROJ_ID_NONE : proj_pool_intern(&app.vector_space.proj_pool, new_proj)
+	pend_pid := geom_identical ? PROJ_ID_NONE : proj_pool_intern(&app.vector_space.proj_pool, new_proj,snap)
 	for &it in app.vector_space.items {
 		if it.kind != .Part || it.part_group_id != ch.part_group_id { continue }
 		it.token_str_id = t_tok_id

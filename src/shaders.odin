@@ -6,11 +6,19 @@ UI_SHADER_HLSL :: `
 cbuffer UI_Globals : register(b0) {
 	float2 viewport_size;
 	float2 _pad;
-	float4 _vector_data[3];
+	float4 _vector_data[2];
+	float2 _vector_tail;
+	uint2 dim_artwork;
 	float2 stroke_pan;
 	float stroke_scale;
 	uint stroke_start;
 	uint stroke_count;
+	uint stroke_anchors;
+	uint projected_start, projected_count;
+	float2 projected_pan;
+	float projected_scale;
+	uint projected_first;
+	float4 projected_clip;
 };
 
 struct UI_Quad_GPU {
@@ -25,6 +33,7 @@ struct UI_Quad_GPU {
 
 StructuredBuffer<UI_Quad_GPU> g_quads : register(t0);
 StructuredBuffer<UI_Quad_GPU> g_strokes : register(t2);
+StructuredBuffer<UI_Quad_GPU> g_projected : register(t3);
 Texture2D<float>              g_font  : register(t1);
 SamplerState                  g_samp  : register(s0);
 
@@ -52,32 +61,60 @@ float4 unpack_rgba8(uint c) {
 }
 
 VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
-	static const float2 CORNERS[6] = {
-		float2(0.0, 0.0),
+	// Strip uses the same diagonal and winding as the original two triangles.
+	static const float2 CORNERS[4] = {
 		float2(1.0, 0.0),
 		float2(1.0, 1.0),
 		float2(0.0, 0.0),
-		float2(1.0, 1.0),
 		float2(0.0, 1.0),
 	};
 
 	UI_Quad_GPU q;
-	if (iid >= stroke_start && iid < stroke_start + stroke_count) {
-		q = g_strokes[iid-stroke_start];
-		float4 offset = stroke_pan.xyxy;
-		if (q.flags_border == 0u || q.flags_border == (16u << 16)) {
+	bool projected = iid >= projected_start && iid < projected_start + projected_count;
+	if (iid >= projected_start + projected_count) iid -= projected_count;
+	bool retained = projected || (iid >= stroke_start && iid < stroke_start + stroke_count);
+	if (retained) {
+		uint index = iid-stroke_start;
+		uint anchor = !projected && stroke_anchors ? index%3 : 0;
+		if (projected) {
+			q = g_projected[projected_first+iid-projected_start];
+		} else q = g_strokes[stroke_anchors ? index/3 : index];
+		if (projected_clip.z > projected_clip.x) q.clip_rect = projected_clip;
+		if (anchor) {
+			bool selected = (q.border_color & anchor) != 0;
+			q.uv_rect.xy = anchor == 1 ? q.uv_rect.xy : q.uv_rect.zw;
+			q.color = selected ? 0xff40b4ffu : 0xff231b16u;
+			q.border_color = selected ? 0u : 0xfff4c494u;
+			q.flags_border = selected ? 0u : (16u << 16);
+		}
+		float2 pan = projected ? projected_pan : stroke_pan;
+		float scale = projected ? projected_scale : stroke_scale;
+		float4 offset = pan.xyxy;
+		if (q.flags_border == 128u) {
+			q.rect = q.rect*scale + offset;
+			q.flags_border |= 2048u;
+		} else if (q.flags_border == 0u || q.flags_border == (16u << 16)) {
 			float2 center = round(q.uv_rect.xy*stroke_scale + stroke_pan);
 			q.rect = center.xyxy + float4(-3,-3,3,3);
+			if (q.corner_radius == 0) q.flags_border |= 1024u;
 		} else if (q.flags_border == 16u) {
-			q.uv_rect = q.uv_rect*stroke_scale + offset;
-			q.rect = float4(min(q.uv_rect.xy,q.uv_rect.zw)-2,max(q.uv_rect.xy,q.uv_rect.zw)+2);
+			q.uv_rect = q.uv_rect*scale + offset;
+			q.rect = float4(min(q.uv_rect.xy,q.uv_rect.zw)-1.25,max(q.uv_rect.xy,q.uv_rect.zw)+1.25);
+			// Skip a line only when opaque handle interiors cover its entire
+			// raster footprint. The translucent outer pixel must still blend.
+			if (!projected && stroke_anchors) {
+				float2 a = round(q.uv_rect.xy), b = round(q.uv_rect.zw);
+				float2 span = abs(q.uv_rect.xy - q.uv_rect.zw);
+				if (all(span < 1.45) && (a.x == b.x || a.y == b.y))
+					q.rect = -2.0;
+			}
 		} else if (q.flags_border == 32u) {
-			q.uv_rect.xy = q.uv_rect.xy*stroke_scale + stroke_pan;
-			q.corner_radius *= stroke_scale;
+			q.uv_rect.xy = q.uv_rect.xy*scale + pan;
+			q.corner_radius *= scale;
 			q.rect = q.uv_rect.xyxy + float4(-1,-1,1,1)*(q.corner_radius+2);
 		} else {
-			q.rect = q.rect*stroke_scale + offset;
-			q.uv_rect = q.uv_rect*stroke_scale + offset;
+			q.rect = q.rect*scale + offset;
+			q.uv_rect = q.uv_rect*scale + offset;
 		}
 	} else {
 		if (iid >= stroke_start) iid -= stroke_count;
@@ -101,6 +138,7 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 	o.pos = float4(ndc, 0.0, 1.0);
 	o.px_pos = px;
 	o.uv = lerp(q.uv_rect.xy, q.uv_rect.zw, t);
+	if (projected) o.uv = (px - projected_pan) / projected_scale;
 	if (q.flags_border == 640u) {
 		// Inverse similarity transform. Interpolate the original screen
 		// position across the fill quad, keeping stationary edges in place.
@@ -110,6 +148,7 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 	o.rect = q.rect;
 	o.clip_rect = q.clip_rect;
 	o.color = unpack_rgba8(q.color);
+	if (dim_artwork.x && (retained || (iid+1 >= dim_artwork.x && iid < dim_artwork.y))) o.color.a *= 0.15;
 	o.border_color = unpack_rgba8(q.border_color);
 	o.corner_radius = q.corner_radius;
 	o.border_px = float((q.flags_border >> 16u) & 0xFFFFu) / 16.0;
@@ -270,10 +309,12 @@ bool fill_cross(float2 p, float2 a, float2 b) {
 }
 
 // Even-odd coverage. The second span, when present, is the component mask.
-bool fill_inside(float2 p, uint first, uint last) {
+bool fill_inside(float2 p, uint first, uint last, bool projected) {
 	bool parity = false;
 	[loop] for (uint j=first; j<last; j++) {
-		UI_Quad_GPU e = g_quads[j];
+		UI_Quad_GPU e;
+		if (projected) e = g_projected[j];
+		else e = g_quads[j];
 		uint run = e.color >> 2;
 		if (run && (p.y < asfloat(e.border_color) || p.y >= e.clip_rect.w)) {
 			j += run - 1;
@@ -316,15 +357,27 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 		discard;
 	}
 
+	if ((i.flags & 1024u) != 0u) {
+		// Six-pixel square handles are snapped to integer coordinates.
+		// At pixel centers the generic box SDF has only three possible values.
+		float2 delta = abs(i.px_pos - (i.rect.xy + 3));
+		float d = max(delta.x,delta.y);
+		float border = d > 2 ? 25.0/27 : (d > 1 ? 2.0/27 : 0);
+		float4 col = lerp(i.color,i.border_color,border*i.border_color.a);
+		col.a *= d > 2 ? 25.0/27 : 1;
+		return col;
+	}
 	if ((i.flags & 128u) != 0u) {
 		uint4 span = uint4(i.uv_rect);
-		bool inside = fill_inside(i.px_pos,span.x,span.y);
+		bool projected = (i.flags & 2048u) != 0;
+		float2 pointPos = projected ? i.uv : i.px_pos;
+		bool inside = fill_inside(pointPos,span.x,span.y,projected);
 		if ((i.flags & 512u) != 0u) {
-			if (inside == fill_inside(i.uv,span.y,span.z)) discard;
+			if (inside == fill_inside(i.uv,span.y,span.z,false)) discard;
 			return i.color;
 		}
 		if (!inside) discard;
-		if (span.w > span.z && !fill_inside(i.px_pos,span.z,span.w)) discard;
+		if (span.w > span.z && !fill_inside(pointPos,span.z,span.w,projected)) discard;
 		return i.color;
 	}
 	if ((i.flags & 1u) != 0u) {
@@ -477,6 +530,13 @@ PS_Out ps_main(VS_Out i) {
 		discard;
 	}
 
+	if (ghost_pass == 3u) {
+		if ((bf & 257u) == 0u && i.face_id != selected_face) discard;
+		PS_Out mask;
+		mask.color = 1.0;
+		mask.sel_mask = 1.0;
+		return mask;
+	}
 	float3 n = normalize(i.normal);
 	float3 v = normalize(eye_pos - i.world_pos);
 	float3 l1 = normalize(light_dir);
@@ -614,7 +674,7 @@ struct VS_In {
 	float3 pos     : POSITION;
 	uint   edge_id : TEXCOORD0;
 	uint   face_id : TEXCOORD1;
-	uint   flags   : TEXCOORD2; // high 16 bits = body_id
+	uint   flags   : TEXCOORD2; // bit 31 marks a score, remaining bits identify its owner
 };
 
 struct VS_Out {
@@ -632,10 +692,17 @@ VS_Out vs_main(VS_In i) {
 }
 
 float4 ps_main(VS_Out i) : SV_TARGET {
-	uint bf = get_body_flag(i.body_id);
+	bool score = (i.body_id & 0x80000000u) != 0u;
+	uint bf = get_body_flag(i.body_id & 0x7fffffffu);
 	if ((bf & 128u) != 0u) {
 		discard;
 	}
+	if (ghost_pass == 3u) {
+		if ((bf & 257u) == 0u && i.face_id != selected_face) discard;
+		if (score) return float4(0.06, 0.06, 0.08, 1.0);
+		return (bf & 256u) ? float4(1.0, 0.90, 0.34, 0.12) : float4(0.55, 0.85, 1.0, 0.12);
+	}
+	if (score && ghost_pass == 0u) return float4(0.06, 0.06, 0.08, 1.0);
 	if (ghost_pass == 2u) {
 		return float4(0.54, 0.66, 0.84, 0.28);
 	}

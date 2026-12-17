@@ -5,7 +5,6 @@ import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:mem/virtual"
-import "core:os"
 import "core:strings"
 import "core:unicode/utf8"
 import stbtt "vendor:stb/truetype"
@@ -162,7 +161,14 @@ UI_Draw_List :: struct {
 	storage: ^[dynamic]UI_Quad,
 	offset, chrome_start: int,
 	strokes: []UI_Quad,
+	projected: []UI_Quad,
+	projected_first, projected_start: int,
+	projected_generation: u64,
+	projected_pan: Vec2,
+	projected_scale: f32,
+	projected_clip: Rect,
 	stroke_start: int,
+	stroke_anchors: bool,
 	stroke_generation: u64,
 	stroke_pan: Vec2,
 	stroke_scale: f32,
@@ -643,8 +649,10 @@ ui_font_init :: proc(font: ^UI_Font, allocator: mem.Allocator, pixel_height: f32
 
 	baked := false
 	for path in candidates {
-		ttf_data, err := os.read_entire_file(path, context.temp_allocator)
-		if err != nil || len(ttf_data) < 64 {
+		view := project_map(path)
+		defer project_unmap(view)
+		ttf_data := view.data
+		if len(ttf_data) < 64 {
 			continue
 		}
 		baked_chars: [UI_FONT_NUM_CHARS]stbtt.bakedchar
@@ -654,7 +662,7 @@ ui_font_init :: proc(font: ^UI_Font, allocator: mem.Allocator, pixel_height: f32
 			font.pixel_height,
 			raw_data(font.atlas_pixels),
 			c.int(font.atlas_w),
-			c.int(font.atlas_h),
+			128, // ASCII only. Unicode glyphs occupy separate rows starting at 512.
 			c.int(UI_FONT_FIRST_CHAR),
 			c.int(UI_FONT_NUM_CHARS),
 			raw_data(baked_chars[:]),
@@ -732,7 +740,7 @@ ui_measure_text :: proc(font: ^UI_Font, text: string) -> Vec2 {
 
 // --- UI Lifecycle & Box Cache with Pruning ---
 
-ui_init :: proc(ui: ^UI_State) -> bool {
+ui_init :: proc(ui: ^UI_State, defer_font := false) -> bool {
 	ui^ = UI_State{}
 	if arena_init(&ui.persist_arena, 16 * mem.Megabyte) != .None {
 		return false
@@ -742,9 +750,9 @@ ui_init :: proc(ui: ^UI_State) -> bool {
 		return false
 	}
 	ui.theme = ui_default_theme()
-	ui.draw_storage = make([dynamic]UI_Quad,UI_INITIAL_QUADS,context.allocator)
+	ui.draw_storage = make([dynamic]UI_Quad,1024,context.allocator)
 	ui.font_size = 15.0
-	ui_font_init(&ui.font, arena_allocator(&ui.persist_arena), ui.font_size)
+	if !defer_font { ui_font_init(&ui.font, arena_allocator(&ui.persist_arena), ui.font_size) }
 	return true
 }
 
