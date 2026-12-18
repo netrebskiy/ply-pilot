@@ -214,13 +214,15 @@ draw_collect :: proc(vs: ^Vector_Space_State) -> [dynamic]Draw_Curve {
 	return out
 }
 
-draw_commit :: proc(vs: ^Vector_Space_State,art: []Draw_Curve) {
+draw_commit :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,span: [2]int = {}) {
 	j := 0
-	for &it,i in vs.items {
+	end := span.y > 0 ? span.y : len(vs.items)
+	for i in span.x ..< end {
+		it := &vs.items[i]
 		if it.kind != .Artwork { continue }
 		c := art[j]
 		j += 1
-		old := draw_from_item(&it)
+		old := draw_from_item(it)
 		if old == c { continue }
 		vector_include_slot(&vs.undo_selection,i)
 		if !c.selected && vs.selected_item == it.id { vs.selected_item = FLAT_ITEM_NONE }
@@ -234,7 +236,7 @@ draw_commit :: proc(vs: ^Vector_Space_State,art: []Draw_Curve) {
 		}
 		parent := it.parent_id
 		vector_include_slot(&vs.pose_range,i)
-		it = draw_item(c,it.id)
+		it^ = draw_item(c,it.id)
 		it.parent_id = parent
 	}
 	for c in art[j:] {
@@ -265,7 +267,7 @@ draw_pick :: proc(vs: ^Vector_Space_State,p: Vec2_f64,cache: ^Draw_Retained = ni
 		box := BBox2_f64{p-pad,p+pad}
 		near := make([dynamic]Path_Piece,context.temp_allocator)
 		visible := make([dynamic]int,context.temp_allocator)
-		if len(cache.replica_bounds) > 0 {
+		if !cache.holding_projection && len(cache.replica_bounds) > 0 {
 			draw_extent_query(cache.replica_bounds[:],box,nil,&visible)
 			for i in visible {
 				ref := cache.replica_slots[i]
@@ -277,7 +279,7 @@ draw_pick :: proc(vs: ^Vector_Space_State,p: Vec2_f64,cache: ^Draw_Retained = ni
 		slice.sort(visible[:])
 		for i in visible { append(&near,Path_Piece{curve=draw_from_item(&vs.items[i]),source=i,target= -1}) }
 		candidates = near[:]
-	} else if len(vs.items) >= 256 {
+	} else if len(vs.items) >= 256 || cache != nil && cache.last_valid {
 		pad := Vec2_f64{best,best}
 		box := BBox2_f64{p-pad,p+pad}
 		near := make([dynamic]Path_Piece,context.temp_allocator)
@@ -391,18 +393,21 @@ draw_snap :: proc(vs: ^Vector_Space_State,p: Vec2_f64,editing := false,cache: ^D
 	pad := Vec2_f64{best,best}
 	box := BBox2_f64{p-pad,p+pad}
 	slots := make([dynamic]int,context.temp_allocator)
-	indexed := editing && cache != nil && cache.nodes && cache.partitioned && draw_retained_valid(cache,vs)
+	// Repartitioning for a drag does not invalidate the committed snap index.
+	indexed := editing && cache != nil && cache.revision == vs.revision &&
+	           cache.items == raw_data(vs.items) && cache.length == len(vs.items)
 	if vs.warp.owner == 0 {
 		if indexed {
 			draw_extent_query(cache.extents[:],box,nil,&slots)
 			append(&slots,..cache.slots[:])
 			slice.sort(slots[:])
 			copies := make([dynamic]int,context.temp_allocator)
-			draw_extent_query(cache.replica_bounds[:],box,nil,&copies)
+			if !cache.holding_projection { draw_extent_query(cache.replica_bounds[:],box,nil,&copies) }
 			for i in copies {
-				if vs.items[cache.replica_slots[i].x].curve.nodes == 0 { append(&curves,cache.replicas[i]) }
+				slot := cache.replica_slots[i].x
+				if slot < len(vs.items) && vs.items[slot].curve.nodes == 0 { append(&curves,cache.replicas[i]) }
 			}
-		} else {
+		} else if !editing || cache == nil {
 			for piece in path_display(vs) {
 				if editing && (vs.items[piece.source].curve.nodes != 0 || piece.origin == piece.target) { continue }
 				append(&curves,piece.curve)
@@ -1718,7 +1723,7 @@ draw_profile :: proc(src: []Draw_Curve,p: Vec2_f64,cancel: ^bool = nil) -> []Dra
 @(test)
 test_lightburn_artwork :: proc(t: ^testing.T) {
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	if !app_execute_command(&app,Cmd_Load_Project{path="tests/golden/offset-objects.plyp"}) {
 		testing.expect(t,false,"load offset reference")
@@ -2017,7 +2022,7 @@ draw_edit_select :: proc(art: []Draw_Curve,mode: int,cmd: Cmd_Draw,i := -1,j := 
 	draw_resolve_edit(art,cmd.additive || cmd.subtract || !(paths || auto_window || cmd.action == .All))
 }
 
-draw_node_bounds :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{}) -> (count: int,b: BBox2_f64,ok: bool) {
+draw_node_bounds :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},span: [2]int = {},gesture: ^[2]int = nil) -> (count: int,b: BBox2_f64,ok: bool) {
 	if warp_has_selected(&vs.warp) {
 		for i in 0 ..< warp_count(&vs.warp.mesh) {
 			if !vs.warp.selected[i] { continue }
@@ -2026,8 +2031,13 @@ draw_node_bounds :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{}) -> (coun
 		}
 		return
 	}
-	for &it in vs.items {
+	end := span.y > 0 ? span.y : len(vs.items)
+	for &it in vs.items[span.x:end] {
 		if it.kind != .Artwork || it.curve.nodes == 0 { continue }
+		if gesture != nil {
+			if gesture.x == 0 { gesture.y = int(it.id) }
+			gesture.x += 1
+		}
 		c := path_preview(draw_from_item(&it),preview)
 		for p,i in draw_points(c) {
 			if c.nodes & (u8(1)<<uint(i)) == 0 { continue }
@@ -2314,12 +2324,17 @@ draw_selected_source :: proc(vs: ^Vector_Space_State) -> []Draw_Curve {
 	return src[:]
 }
 
-draw_line_tool_reuse :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
+// A filter has nothing to resolve when no source or control is selected.
+// Linked parts and mixed curves do not change that fact.
+draw_reuse_selection :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 	c := &app.vector_cache.artwork
-	return cmd.action == .Tool && (cmd.tool == .Nodes || cmd.tool == .Off) &&
-	       c.lines_only && !c.selected && !c.has_targets && !c.dragging && !c.refresh_selection &&
-	       len(c.extents) >= UI_INITIAL_QUADS && len(c.slots) == 0 && !c.other_selected &&
-	       draw_retained_valid(c,&app.vector_space)
+	#partial switch cmd.action {
+	case .Mode: if app.draw.tool != .Nodes { return false }
+	case .Tool: if cmd.tool != .Nodes && cmd.tool != .Off { return false }
+	case: return false
+	}
+	return !c.selected && !c.has_targets && !c.other_selected && !c.dragging && !c.refresh_selection &&
+	       app.vector_space.warp.owner == 0 && !app.diff.active && draw_retained_valid(c,&app.vector_space)
 }
 
 draw_auto_select :: proc(app: ^App_State, filter: Auto_Select) {
@@ -2382,33 +2397,101 @@ draw_clear_artwork_selection :: proc(vs: ^Vector_Space_State) {
 	}
 }
 
-// With an empty selection, only endpoints inside the pick radius (plus
-// the shared-end rounding tolerance) can change. Keep document tie order.
-draw_first_line_point :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
+// A standalone stroke layer has no material masks or placement dependencies.
+// Only trust the span while the cache describes this exact document.
+draw_local_nodes :: proc(app: ^App_State) -> bool {
 	vs,c := &app.vector_space,&app.vector_cache.artwork
-	if !c.nodes || app.draw.mode >= 3 || !c.lines_only || !c.all_strokes || c.dragging ||
-	   c.selected || c.has_targets || c.refresh_selection || c.awaiting_projection ||
-	   c.other_selected || len(c.extents) != c.count || len(c.strokes) != c.count ||
-	   len(c.extents) < UI_INITIAL_QUADS || !draw_retained_valid(c,vs) { return false }
-	r := 8.0/f64(max(vs.zoom,0.01))+0.000002
+	return c.local_art && c.partitioned && !c.dragging && !c.other_selected &&
+	       !c.awaiting_projection && !c.holding_projection && app.rebuild == nil &&
+	       (!c.refresh_selection || c.point_epoch != 0 && c.point_epoch == app.rebuild_epoch) &&
+	       vs.warp_group_count == 0 && vs.warp.owner == 0 && !app.diff.active &&
+	       len(vs.items) >= 128 && draw_retained_valid(c,vs)
+}
+
+draw_node_range :: proc(app: ^App_State) -> [2]int {
+	c := &app.vector_cache.artwork
+	if c.nodes && c.node_span.y > 0 && draw_local_nodes(app) { return c.node_span }
+	return {0,len(app.vector_space.items)}
+}
+
+draw_clear_node_span :: proc(app: ^App_State) {
+	vs,c := &app.vector_space,&app.vector_cache.artwork
+	for i in c.node_span.x ..< c.node_span.y {
+		it := &vs.items[i]
+		if it.kind != .Artwork || it.curve.nodes == 0 && it.curve.targets == 0 { continue }
+		vector_include_slot(&vs.undo_selection,i)
+		it.curve.nodes,it.curve.targets = 0,0
+		vector_include_slot(&c.point_range,draw_stroke_index(c,i))
+	}
+	c.node_span,c.has_targets = {},false
+	c.point_epoch = app.rebuild_epoch+1
+}
+
+// Replacement and modifier clicks affect the prior selection and all
+// coincident endpoints in the pick radius. Keep the original tie order.
+draw_local_selection :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
+	vs,c := &app.vector_space,&app.vector_cache.artwork
+	enter := cmd.action == .Tool
+	if !draw_local_nodes(app) || c.node_span.y-c.node_span.x > 512 { return false }
+	if enter {
+		if c.nodes || !c.selected || c.has_targets { return false }
+	} else if !c.nodes || app.draw.mode >= 4 { return false }
 	slots := make([dynamic]int,context.temp_allocator)
-	draw_extent_query(c.extents[:],{cmd.p-{r,r},cmd.p+{r,r}},nil,&slots)
-	if len(slots) == 0 || len(slots) > 512 { return false }
+	if !enter {
+		r := 8.0/f64(max(vs.zoom,0.01))+0.000002+c.node_reach
+		draw_extent_query(c.extents[:],{cmd.p-{r,r},cmd.p+{r,r}},nil,&slots)
+		if len(slots) > 512 { return false }
+	}
+	for k in c.node_span.x ..< c.node_span.y {
+		it := &vs.items[k]
+		if it.kind != .Artwork || !it.selected && it.curve.nodes == 0 && it.curve.targets == 0 { continue }
+		append(&slots,k)
+		// A previous move may have landed on another endpoint since the
+		// last selection. Modifier clicks resolve these neighbours too.
+		if (enter || cmd.additive || cmd.subtract) && it.curve.kind != .Circle {
+			curve := draw_from_item(it)
+			for p,j in ([2]Vec2_f64{curve.a,curve.b}) {
+				if !it.selected && curve.targets & (u8(1)<<uint(j)) == 0 { continue }
+				e := Vec2_f64{0.000002,0.000002}
+				draw_extent_query(c.extents[:],{p-e,p+e},nil,&slots)
+				if len(slots) > 1024 { return false }
+			}
+		}
+	}
 	slice.sort(slots[:])
-	art := make([]Draw_Curve,len(slots),context.temp_allocator)
-	for slot,k in slots { art[k] = draw_from_item(&vs.items[slot]) }
-	i,j := draw_edit_hit(art,cmd.p,vs.zoom,app.draw.mode)
-	if j < 0 { return false }
-	draw_edit_select(art,app.draw.mode,cmd,i,j)
+	n := 0
+	for slot in slots {
+		if n == 0 || slots[n-1] != slot { slots[n] = slot; n += 1 }
+	}
+	art := make([]Draw_Curve,n,context.temp_allocator)
+	for slot,k in slots[:n] { art[k] = draw_from_item(&vs.items[slot]) }
+	if enter {
+		for &curve in art { if curve.selected { curve.targets = EDIT_STROKE } }
+		draw_resolve_edit(art)
+	} else {
+		i,j := draw_edit_hit(art,cmd.p,vs.zoom,app.draw.mode)
+		if j < 0 && (i >= 0 || cmd.mode == 1) { return false }
+		draw_edit_select(art,app.draw.mode,cmd,i,j)
+	}
 	changed: [2]int
+	if c.refresh_selection { changed = c.point_range }
+	c.node_span = {}
+	c.selected = false
+	vs.selected_item = FLAT_ITEM_NONE
 	for curve,k in art {
-		if curve.nodes == 0 { continue }
 		slot := slots[k]
+		it := &vs.items[slot]
+		if curve.selected {
+			if !c.selected { c.layer = curve.layer }
+			c.selected,vs.selected_item = true,it.id
+		}
+		if curve.nodes != 0 || curve.targets != 0 { vector_include_slot(&c.node_span,slot) }
+		if it.curve.nodes == curve.nodes && it.curve.targets == curve.targets && it.selected == curve.selected { continue }
 		vector_include_slot(&vs.undo_selection,slot)
 		vector_include_slot(&changed,draw_stroke_index(c,slot))
-		vs.items[slot].curve.nodes,vs.items[slot].curve.targets = curve.nodes,curve.targets
+		it.curve.nodes,it.curve.targets,it.selected = curve.nodes,curve.targets,curve.selected
 	}
-	vs.selected_item = FLAT_ITEM_NONE
+	c.has_targets = c.node_span.y > 0
 	app.draw.pressed,app.draw.pending = false,false
 	// Dispatch advances the epoch once. Another command before paint must
 	// invalidate this hint, including a second selection on the same revision.
@@ -2433,7 +2516,7 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 		else { app.inspector_edit.field = .None; vs.warp = {} }
 	}
 	if cmd.action == .Tool && cmd.parts_only {
-		if !draw_line_tool_reuse(app,cmd) { draw_clear_artwork_selection(vs) }
+		if !draw_reuse_selection(app,cmd) { draw_clear_artwork_selection(vs) }
 		s^ = {layer=s.layer,join=s.join,mode=1,parts_only=true}
 		app_set_status(app,"Arrange  /  Part")
 		return true
@@ -2527,10 +2610,24 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 		return ok
 	}
 	if cmd.action == .Point && cmd.tool == .Off && s.tool == .Nodes && cmd.drag == {} &&
-	   vs.warp.owner == 0 && draw_first_line_point(app,cmd) { return true }
-	reuse := draw_line_tool_reuse(app,cmd)
+	   vs.warp.owner == 0 && draw_local_selection(app,cmd) { return true }
+	span: [2]int
+	if s.tool == .Nodes && draw_local_nodes(app) {
+		c := &app.vector_cache.artwork
+		if c.has_targets && c.node_span.y-c.node_span.x <= 512 {
+			if cmd.action == .Transform && !cmd.whole { span = c.node_span }
+			if cmd.action == .Tool && cmd.tool == .Off && !c.selected && !cmd.parts_only {
+				draw_clear_node_span(app)
+			}
+		}
+	}
+	reuse := draw_reuse_selection(app,cmd)
+	entered := !reuse && cmd.action == .Tool && cmd.tool == .Nodes && s.tool == .Off && draw_local_selection(app,cmd)
 	art: [dynamic]Draw_Curve
-	if !reuse { art = draw_collect(vs) }
+	if span.y > 0 {
+		art = make([dynamic]Draw_Curve,0,span.y-span.x,context.temp_allocator)
+		for &it in vs.items[span.x:span.y] { if it.kind == .Artwork { append(&art,draw_from_item(&it)) } }
+	} else if !reuse && !entered { art = draw_collect(vs) }
 	if cmd.action == .Delete_Nodes || cmd.action == .Delete && s.tool == .Nodes {
 		if s.tool != .Nodes { app_set_status(app,"Press V to select geometry before deleting"); return false }
 		strokes,points := false,false
@@ -2563,10 +2660,10 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 		if invalid {
 			s.changed = false
 			app_set_status(app,"Transform would collapse a curve")
-		} else if cmd.action != .Delete && !reuse {
+		} else if cmd.action != .Delete && !reuse && !entered {
 			if s.tool != .Nodes && s.changed { for &c in art { c.targets = 0 } }
 			if s.tool != .Nodes && (s.changed || cmd.action == .Tool && s.tool == .Off) { path_expand(art[:]) }
-			draw_commit(vs,art[:])
+			draw_commit(vs,art[:],span)
 		}
 	}
 	switch cmd.action {
@@ -2593,7 +2690,7 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 		draw_edit_select(art[:],s.mode,cmd,roots=roots)
 	case .Transform:
 		if s.tool == .Nodes {
-			_,_,ok := draw_node_bounds(vs)
+			_,_,ok := draw_node_bounds(vs,span=span)
 			if !ok { app_set_status(app,"Select geometry to transform"); return false }
 		}
 		for &c in art {
@@ -2616,7 +2713,7 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 		}
 		if reuse {
 			if cmd.tool == .Nodes { vs.selected_item = FLAT_ITEM_NONE }
-		} else if cmd.tool == .Nodes {
+		} else if cmd.tool == .Nodes && !entered {
 			vector_space_clear_selection(vs)
 			draw_resolve_edit(art[:])
 		}
@@ -3529,7 +3626,7 @@ draw_curve_quad :: proc(vr: Rect,c: Draw_Curve,a,b,u,v: Vec2,col: u32,zoom: f32)
 	return q
 }
 
-draw_curve_ui :: proc(app: ^App_State,vr: Rect,c: Draw_Curve,preview := false,projected := false,offset := Vec2_f64{},preview_color: u32 = 0) {
+draw_curve_ui :: proc(app: ^App_State,vr: Rect,c: Draw_Curve,preview := false,projected := false,offset := Vec2_f64{},preview_color: u32 = 0, stroke := true, controls := true) {
 	ui,vs := &app.ui,&app.vector_space
 	a,b := vector_mm_to_screen(vs,vr,c.a+offset),vector_mm_to_screen(vs,vr,c.b+offset)
 	u,v := vector_mm_to_screen(vs,vr,c.u+offset),vector_mm_to_screen(vs,vr,c.v+offset)
@@ -3538,12 +3635,12 @@ draw_curve_ui :: proc(app: ^App_State,vr: Rect,c: Draw_Curve,preview := false,pr
 	if projected && app.draw.tool != .Off { col = (col & 0x00ffffff) | 0x55000000 }
 	if preview { col = preview_color != 0 ? preview_color : pack_rgba8(244,244,250,220) }
 	q := draw_curve_quad(vr,c,a,b,u,v,col,vs.zoom)
-	ui_push_quad(&ui.draw_list,q)
-	if app.draw.tool != .Off && app.draw.tool != .Contours && app.draw.tool != .Profile && !preview && !projected && c.group == 0 && !c.warp_output {
-		if c.kind == .Cubic {
+	if stroke { ui_push_quad(&ui.draw_list,q) }
+	if controls && app.draw.tool != .Off && app.draw.tool != .Contours && app.draw.tool != .Profile && !preview && !projected && c.group == 0 && !c.warp_output {
+		if c.kind == .Cubic && (app.draw.tool != .Nodes || app.draw.mode == 1 || app.draw.mode == 3) {
 			draw_segment_quad(ui,vr,a,u,pack_rgba8(130,155,185,180))
 			draw_segment_quad(ui,vr,b,v,pack_rgba8(130,155,185,180))
-			}
+		}
 		for pt,j in ([4]Vec2{a,b,u,v}) {
 			if !draw_node_allowed(c,j,app.draw.tool == .Nodes ? app.draw.mode : 1) { continue }
 			selected := c.nodes & (u8(1)<<uint(j)) != 0
@@ -3590,7 +3687,6 @@ Draw_Part_Fill :: struct {
 Draw_Projection_Job :: struct {
 	baked: ^Draw_Retained,
 	load_source: ^Vector_Space_State,
-	encode_static: bool,
 	originals: [dynamic]Draw_Curve,
 	selection_color: u32,
 	slots: [dynamic]int,
@@ -3638,7 +3734,7 @@ draw_prepare_scene :: proc(vs: ^Vector_Space_State,cache: ^Vector_Cache,selectio
 		if c.dragging {
 			view = {items=view.items,allocator=alloc,zoom=vs.zoom,pan_mm=vs.pan_mm,proj_pool=vs.proj_pool}
 		}
-		job^ = {view=view,baked=c,load_source=c.dragging ? nil : vs,encode_static=!c.nodes || !c.dragging,selection_color=selection_color,
+		job^ = {view=view,baked=c,load_source=c.dragging ? nil : vs,selection_color=selection_color,
 		        active_count=len(active),slots=make([dynamic]int,0,len(view.items),alloc),
 		        result=make([dynamic]Path_Piece,alloc)}
 		append(&job.slots,..active)
@@ -3652,10 +3748,10 @@ draw_prepare_scene :: proc(vs: ^Vector_Space_State,cache: ^Vector_Cache,selectio
 		c.partitioned = true
 		if c.dragging {
 			job.baked = nil
-			c.projection_pose = rebuild.pose
+			c.projection_pose,c.visible_pose = rebuild.pose,rebuild.pose
 			// Transfer the private pool after all projection lanes have finished.
 			vs.proj_pool = {}
-			// Encode the camera-specific fills and node handles in worker scratch.
+			// Encode the camera-specific fills and stationary strokes in worker scratch.
 			preview.vector_cache.artwork = c^
 			preview.ui.theme.colors[.Selection_Outline] = selection_color
 			if c.nodes { preview.draw.tool,preview.draw.mode = .Nodes,c.node_mode }
@@ -3667,6 +3763,7 @@ draw_prepare_scene :: proc(vs: ^Vector_Space_State,cache: ^Vector_Cache,selectio
 
 draw_project_worker :: proc(data: rawptr) {
 	job := cast(^Draw_Projection_Job)data
+	when ODIN_TEST { arrange_wait_gate(nil) }
 	start := timer_start()
 	i := lane_idx()
 	pieces := path_project(&job.view,retained=true,parallel_parts=true)
@@ -3703,6 +3800,18 @@ draw_project_worker :: proc(data: rawptr) {
 draw_bake_projection :: proc(job: ^Draw_Projection_Job) {
 	b := job.baked
 	draw_fills(nil,{},job.result[:],&job.view,false,b,job.slots[:job.active_count])
+	// A partial edit can open or close a loop. Resolve the affected free
+	// contours from this same immutable pose, together with the replicas.
+	clear(&b.moving_closed)
+	if b.moving_fill {
+		moving := make([dynamic]Draw_Curve,context.temp_allocator)
+		for &it in job.view.items[:job.active_count] {
+			if it.kind == .Artwork && it.curve.group == 0 && it.curve.layer == .Engrave {
+				append(&moving,draw_from_item(&it))
+			}
+		}
+		append(&b.moving_closed,..draw_closed_edges(moving[:]))
+	}
 	clear(&b.replicas)
 	clear(&b.replica_slots)
 	clear(&b.replica_bounds)
@@ -3722,12 +3831,12 @@ draw_bake_projection :: proc(job: ^Draw_Projection_Job) {
 	clear(&b.projected)
 	clear(&b.strokes)
 	b.projected_first = len(b.edges)+len(b.groups)
-	b.preloaded = job.load_source != nil && (!b.nodes || (b.lines_only && len(b.slots) == 0))
-	if b.nodes && !b.preloaded { job.encode_static = false }
+	b.preloaded = job.load_source != nil
+	b.projected_free = b.preloaded && len(b.engrave) > 0
 	if b.preloaded && len(b.engrave) > 0 { b.projected_first += len(b.engrave)+1 }
 	total := b.projected_first+len(b.groups)+len(b.replicas)
 	if b.preloaded && len(b.engrave) > 0 { total += 1 }
-	if job.encode_static && (b.preloaded || total >= 2048 || len(b.groups) > 0) && total <= 1<<24 {
+	if (b.preloaded || total >= 2048 || len(b.groups) > 0) && total <= 1<<24 {
 		resize(&b.projected,total)
 		resize(&b.strokes,len(job.originals))
 		// Projected quads use the viewport clip constant. Keep a one-based
@@ -3802,15 +3911,15 @@ draw_encode_projection :: proc(job: ^Draw_Projection_Job) {
 }
 
 Draw_Retained :: struct {
-	last_quads: [dynamic]UI_Quad,
-	last_start,last_stroke,last_projected: int,
-	last_valid,last_anchors: bool,
-	last_has_strokes,holding_projection: bool,
+	last_valid,holding_projection: bool,
+	projection_queued, projected_free: bool,
+	moving_closed: [dynamic]Draw_Curve,
 	last_generation: u64,
+	pending_source_revision: u64,
 	upload: [2]Quad_Upload,
 	upload_device: Upload_Device,
 	projection: Draw_Projection_Job,
-	projection_pose: Cmd_Draw,
+	projection_pose,visible_pose: Cmd_Draw,
 	refreshing_pose, project_drag: bool,
 	generation: u64,
 	awaiting_projection: bool,
@@ -3821,6 +3930,12 @@ Draw_Retained :: struct {
 	refresh_selection: bool,
 	point_epoch: u64,
 	point_range: [2]int,
+	node_span: [2]int,
+	node_reach: f64,
+	local_art: bool,
+	node_preview: bool,
+	node_resident: [2]int,
+	node_edit_gen: u64,
 	selection_changed_in_flight: bool,
 	extent_index: [dynamic]int,
 	stroke_slots: [dynamic]int,
@@ -3867,7 +3982,6 @@ Draw_Retained :: struct {
 }
 
 draw_retained_destroy :: proc(c: ^Draw_Retained) {
-	delete(c.last_quads)
 	safe_release(&c.upload_device)
 	for &u in c.upload { render_drop_upload(&u) }
 	if b := c.projection.baked; b != nil { draw_retained_destroy(b); free(b) }
@@ -3911,6 +4025,7 @@ draw_retained_destroy :: proc(c: ^Draw_Retained) {
 	delete(c.replicas)
 	delete(c.replica_slots)
 	delete(c.engrave)
+	delete(c.moving_closed)
 	delete(c.engrave_bounds)
 	delete(c.replica_bounds)
 	c^ = {}
@@ -4009,6 +4124,7 @@ draw_extent_query :: proc(a: []Draw_Extent,b: BBox2_f64,roots: ^map[int]bool,vis
 }
 
 draw_begin_selection :: proc(vs: ^Vector_Space_State,c: ^Draw_Retained) {
+	c.node_span = {}
 	c.lines_only,c.has_targets = true,false
 	c.other_selected = false
 	c.selected,c.moving_fill,c.count = false,false,0
@@ -4022,8 +4138,12 @@ draw_track_selection :: #force_inline proc(c: ^Draw_Retained,it: ^Flat_Item,i: i
 	if it.kind != .Artwork { return }
 	c.count += 1
 	if it.curve.kind != .Line || it.curve.layer == .Engrave || it.curve.warp_output { c.lines_only = false }
-	if it.curve.targets != 0 || it.curve.nodes != 0 { c.has_targets = true }
+	if it.curve.targets != 0 || it.curve.nodes != 0 {
+		c.has_targets = true
+		vector_include_slot(&c.node_span,i)
+	}
 	if it.selected {
+		vector_include_slot(&c.node_span,i)
 		if !c.selected { c.layer = it.curve.layer }
 		c.selected = true
 	}
@@ -4038,17 +4158,18 @@ draw_update_selection :: proc(vs: ^Vector_Space_State,c: ^Draw_Retained) {
 	for &it,i in vs.items { draw_track_selection(c,&it,i) }
 }
 
-draw_expand_node_bounds :: proc(vs: ^Vector_Space_State,c: ^Draw_Retained) {
-	if !c.nodes || c.lines_only { return }
-	for &e in c.extents {
-		curve := draw_from_item(&vs.items[e.slot])
-		valid := true
-		if curve.kind != .Line { bbox2_expand_point(&e.box,curve.u,&valid) }
-		if curve.kind == .Cubic { bbox2_expand_point(&e.box,curve.v,&valid) }
+STROKE_BLOCK :: 1024 // Even boundaries preserve the shader's adjacent handle pairs.
+
+draw_track_controls :: proc(c: ^Draw_Retained,curve: Draw_Curve) {
+	if !c.local_art || curve.kind == .Line { return }
+	// Include controls outside the analytic bounds, even after rotation.
+	d := curve.u-curve.a
+	c.node_reach = max(c.node_reach,abs(d.x)+abs(d.y))
+	if curve.kind == .Cubic {
+		d = curve.v-curve.b
+		c.node_reach = max(c.node_reach,abs(d.x)+abs(d.y))
 	}
 }
-
-STROKE_BLOCK :: 1024 // Even boundaries preserve the shader's adjacent handle pairs.
 
 draw_retain_sources :: proc(vs: ^Vector_Space_State,c: ^Draw_Retained,profile: ^Profile_Sample = nil,worker := false) {
 	if c.extents.allocator.procedure == nil {
@@ -4074,20 +4195,26 @@ draw_retain_sources :: proc(vs: ^Vector_Space_State,c: ^Draw_Retained,profile: ^
 		c.replicas = make([dynamic]Draw_Curve,vs.allocator)
 		c.replica_slots = make([dynamic][2]int,vs.allocator)
 		c.engrave = make([dynamic]Draw_Curve,vs.allocator)
+		c.moving_closed = make([dynamic]Draw_Curve,vs.allocator)
 		c.engrave_bounds = make([dynamic]BBox2_f64,vs.allocator)
 		c.replica_bounds = make([dynamic]Draw_Extent,vs.allocator)
 	}
 	clear(&c.extents)
+	c.node_preview = false
+	c.node_resident = {}
+	c.node_edit_gen,c.point_epoch = 0,0
 	c.point_range = {}
 	clear(&c.slots)
 	clear(&c.closed)
 	clear(&c.engrave)
+	clear(&c.moving_closed)
 	clear(&c.engrave_bounds)
 	clear(&c.engrave_slots)
 	c.partitioned,c.moving_art = false,false
 	draw_begin_selection(vs,c)
 	resize(&c.links,len(vs.items))
 	c.max_line_span = 0
+	c.local_art,c.node_reach = true,0
 	// Estimate density from a bounded prefix. Projects often start with a
 	// sheet or part even when nearly all remaining items are strokes.
 	sample := min(256,len(vs.items))
@@ -4100,6 +4227,10 @@ draw_retain_sources :: proc(vs: ^Vector_Space_State,c: ^Draw_Retained,profile: ^
 	slots := make([dynamic]int,context.temp_allocator)
 	for &it,i in vs.items {
 		draw_track_selection(c,&it,i)
+		if it.kind == .Part || it.kind == .Artwork && (it.curve.group != 0 || it.curve.warp_output || it.curve.layer == .Engrave) {
+			c.local_art = false
+		}
+		if it.kind == .Artwork && it.curve.kind != .Line { draw_track_controls(c,it.curve) }
 		if it.kind != .Artwork || it.curve.group != 0 {
 			if it.kind == .Part || it.kind == .Artwork { append(&c.slots,i) }
 			continue
@@ -4129,11 +4260,13 @@ draw_retain_sources :: proc(vs: ^Vector_Space_State,c: ^Draw_Retained,profile: ^
 			for j in 0 ..< len(ids) {
 				if c.moving[slots[j]] {
 					append(&c.slots,slots[j])
+					append(&c.moving_closed,engrave[j])
 					continue
 				}
 				engrave[n],slots[n] = engrave[j],slots[j]
 				n += 1
 			}
+			resize(&c.moving_closed,len(draw_closed_edges(c.moving_closed[:])))
 			resize(&engrave,n)
 			resize(&slots,n)
 			ids = path_ids(engrave[:])
@@ -4155,7 +4288,6 @@ draw_retain_sources :: proc(vs: ^Vector_Space_State,c: ^Draw_Retained,profile: ^
 		append(&c.engrave,..closed)
 		for id in ids[:len(closed)] { append(&c.engrave_bounds,boxes[id]) }
 	}
-	draw_expand_node_bounds(vs,c)
 	resize(&c.extent_index,len(vs.items))
 	for &i in c.extent_index { i = -1 }
 	// Spatial buckets change as items move. Draw in document order, like
@@ -4234,14 +4366,20 @@ draw_projection_inputs :: proc(vs: ^Vector_Space_State,c: ^Draw_Retained,active:
 	return view,hits[:]
 }
 
-draw_can_hold :: proc(c: ^Draw_Retained,vs: ^Vector_Space_State,vr: Rect) -> bool {
-	return c.last_valid && (len(c.last_quads) == 0 || (c.vr == vr && c.pan == vs.pan_mm && c.zoom == vs.zoom))
-}
-
 draw_projection_pose :: proc(app: ^App_State) -> Cmd_Draw {
 	if app.draw.tool == .Nodes { return app.draw.preview }
 	return {mode=int(app.vec_transform_mode),p=app.vec_rot_pivot_mm,drag=app.preview_delta,
 	        angle=app.vec_rot_snapped_deg,scale=app.vec_spacing_scale,axis=app.vec_axis_lock}
+}
+
+// Accept progress along a continuous drag, but never advance past the
+// pointer after it has reversed. Release and Cancel change the partition.
+draw_pose_reversed :: proc(visible,submitted,current: Cmd_Draw) -> bool {
+	a,b := submitted.drag-visible.drag,current.drag-submitted.drag
+	if a.x*b.x+a.y*b.y < 0 { return true }
+	if (submitted.angle-visible.angle)*(current.angle-submitted.angle) < 0 { return true }
+	base := visible.scale == 0 ? 1 : visible.scale
+	return (submitted.scale-base)*(current.scale-submitted.scale) < 0
 }
 
 draw_projection_batch :: proc(app: ^App_State,vr: Rect,slots: []int,cache: ^Draw_Retained = nil,base := -1) {
@@ -4250,20 +4388,11 @@ draw_projection_batch :: proc(app: ^App_State,vr: Rect,slots: []int,cache: ^Draw
 	strokes := cache == nil && c.strokes_only
 	// The worker owns clipped copies. Draw the moving originals at pointer
 	// speed, including partial contours the rigid fill shader cannot express.
-	interactive := !app.headless && len(vs.items) >= 128 && c.count > 0
+	interactive := !app.headless && c.count > 0
 	if cache == nil && interactive && c.dragging {
 		if c.moving_fill && !draw_preview_fill(app,vr) {
-			moving := make([dynamic]Draw_Curve,context.temp_allocator)
-			for i in slots {
-				it := vs.items[i]
-				if it.kind != .Artwork || it.curve.group != 0 || it.curve.layer != .Engrave { continue }
-				if !c.nodes { draw_preview_pose(app,&it) }
-				curve := draw_from_item(&it)
-				if c.nodes { curve = path_preview(curve,app.draw.preview) }
-				append(&moving,curve)
-			}
 			n := len(c.closed)
-			append(&c.closed,..draw_closed_edges(moving[:]))
+			append(&c.closed,..c.moving_closed[:])
 			_ = draw_fill(app,vr,c.closed[:],pack_rgba8(176,101,246,98))
 			resize(&c.closed,n)
 		}
@@ -4311,6 +4440,10 @@ draw_projection_batch :: proc(app: ^App_State,vr: Rect,slots: []int,cache: ^Draw
 	// and compact placement order remain valid throughout this drag.
 	reuse := cache != nil && interactive && c.refreshing_pose && c.free_preview &&
 	         c.projection.active_count == len(active) && len(active) > 0 && worker_pool_active_job(&app.pool) == .None
+	if cache != nil && interactive && worker_pool_active_job(&app.pool) != .None {
+		c.projection_queued = true
+		return
+	}
 	view: Vector_Space_State
 	hits: []int
 	if !reuse { view,hits = draw_projection_inputs(vs,c,active,app,base) }
@@ -4338,14 +4471,12 @@ draw_projection_batch :: proc(app: ^App_State,vr: Rect,slots: []int,cache: ^Draw
 				b.replica_slots = make([dynamic][2]int,app.allocator)
 				b.replica_bounds = make([dynamic]Draw_Extent,app.allocator)
 				b.part_fills = make([dynamic]Draw_Part_Fill,app.allocator)
+				b.moving_closed = make([dynamic]Draw_Curve,app.allocator)
 			}
-			job.baked.free_preview = c.free_preview
-			// Projected fills and strokes share the same world-space stream
-			// during a move. Node mode needs its separate tint ordering.
-			job.encode_static = !c.nodes
+			job.baked.free_preview,job.baked.moving_fill = c.free_preview,c.moving_fill
 			job.baked.projected_origin = -vs.pan_mm
 			clear(&job.originals)
-			if job.encode_static && !c.dragging && len(c.extents) >= UI_INITIAL_QUADS {
+			if !c.dragging && len(c.extents) >= UI_INITIAL_QUADS {
 				// Never let a worker borrow items that an edit or undo can replace.
 				// Keep the same document order as the UI path.
 				job.selection_color = ui_theme_color(&app.ui,.Selection_Outline)
@@ -4387,15 +4518,9 @@ draw_projection_batch :: proc(app: ^App_State,vr: Rect,slots: []int,cache: ^Draw
 				c.projection_pose = draw_projection_pose(app)
 				dispatched = true
 			}
-		} else {
-			dispatched = true
 		}
-		c.awaiting_projection = dispatched
-		// A held frame already has its masks. The worker builds the next set.
-		if dispatched && (c.refreshing_pose || draw_can_hold(c,vs,vr)) { return }
-		if !dispatched {
-			pieces = path_project(&view,profile=app.profiler.recording ? &app.profiler.sample : nil,retained=true)
-		}
+		c.awaiting_projection,c.projection_queued = dispatched,!dispatched
+		return
 	} else {
 		pieces = path_project(&view,profile=app.profiler.recording ? &app.profiler.sample : nil,retained=true)
 	}
@@ -4433,8 +4558,8 @@ draw_projection_batch :: proc(app: ^App_State,vr: Rect,slots: []int,cache: ^Draw
 	if cache != nil && len(cache.replica_bounds) > 0 { draw_extent_build(cache.replica_bounds[:]) }
 }
 
-// Cache complete closed loops once per camera. Partial node edits can change
-// closure and stay on the exact CPU path, as do material-clipped copies.
+// Cache a rigid preview once per camera. Other edits keep the last
+// complete coverage while the worker resolves the current boundaries.
 draw_cache_preview_fill :: proc(app: ^App_State,vr: Rect) {
 	c,dl := &app.vector_cache.artwork,&app.ui.draw_list
 	clear(&c.preview_edges)
@@ -4526,7 +4651,7 @@ draw_refresh_camera :: proc(app: ^App_State,vr: Rect) {
 		}
 	}
 	draw_cache_preview_fill(app,vr)
-	if !c.moving_fill && !c.nodes { _ = draw_fill(app,vr,c.closed[:],pack_rgba8(176,101,246,98)) }
+	if !c.moving_fill { _ = draw_fill(app,vr,c.closed[:],pack_rgba8(176,101,246,98)) }
 	visible := make([dynamic]int,context.temp_allocator)
 	if c.preloaded || len(c.extents) >= UI_INITIAL_QUADS {
 		// Keep a guard band around the view. Rebase from f64 on large
@@ -4546,11 +4671,12 @@ draw_refresh_camera :: proc(app: ^App_State,vr: Rect) {
 			ui_reserve_quads(dl,len(visible))
 			for i in visible {
 				curve := draw_from_item(&vs.items[i])
+				if c.node_preview && curve.nodes != 0 { continue }
 				if c.lines_only {
 					col := curve.selected ? ui_theme_color(&app.ui,.Selection_Outline) : arrange_layer_color(curve.layer)
 					draw_segment_quad(&app.ui,vr,vector_mm_to_screen(vs,vr,curve.a),vector_mm_to_screen(vs,vr,curve.b),col)
 					dl.quads[dl.count-1].border_color = u32(curve.nodes & 3)
-				} else { draw_curve_ui(app,vr,curve) }
+				} else { draw_curve_ui(app,vr,curve,controls=false) }
 			}
 			resize(&c.strokes,dl.count)
 			dl^ = source
@@ -4561,7 +4687,8 @@ draw_refresh_camera :: proc(app: ^App_State,vr: Rect) {
 		slice.sort(visible[:])
 	}
 	for i in visible {
-		draw_curve_ui(app,vr,draw_from_item(&vs.items[i]))
+		if c.node_preview && vs.items[i].curve.nodes != 0 { continue }
+		draw_curve_ui(app,vr,draw_from_item(&vs.items[i]),controls=false)
 	}
 	c.source_count = dl.count
 	if c.use_projected {
@@ -4580,10 +4707,6 @@ draw_refresh_camera :: proc(app: ^App_State,vr: Rect) {
 		masks[i+1] = span
 		if span.y > 0 { append(&c.fills,span.y) }
 	}
-	if c.nodes && !c.moving_fill {
-		span := draw_fill(app,vr,c.closed[:],pack_rgba8(176,101,246,98))
-		if span.y > 0 { append(&c.fills,span.y) }
-	}
 	c.fill_count = dl.count
 	clear(&visible)
 	draw_extent_query(c.replica_bounds[:],window,nil,&visible)
@@ -4592,6 +4715,7 @@ draw_refresh_camera :: proc(app: ^App_State,vr: Rect) {
 }
 
 draw_edit_tint :: proc(app: ^App_State,vr: Rect) {
+	if app.draw.tool == .Nodes { app.profiler.sample.filter = app.draw.mode }
 	ui_push_quad(&app.ui.draw_list,UI_Quad{rect={vr.x0,vr.y0,vr.x1,vr.y1},clip_rect={vr.x0,vr.y0,vr.x1,vr.y1},color=pack_rgba8(9,9,11,152)})
 }
 
@@ -4683,16 +4807,16 @@ draw_patch_ring :: proc(app: ^App_State,k: int,curve: Draw_Curve,box: BBox2_f64)
 // The spatial tree keeps its draw order. Refit just the modified leaf and
 // its ancestors. A linked placement or a possible topology change needs the
 // full projection path instead.
-draw_patch_range :: proc(app: ^App_State,pose: [2]int) -> bool {
+draw_patch_range :: proc(app: ^App_State,pose: [2]int,node_edit := false) -> bool {
 	if pose.y <= pose.x || pose.y-pose.x > 512 { return false }
 	// Validate the entire range before changing any resident data.
 	if pose.y-pose.x > 1 {
 		for i in pose.x ..< pose.y {
-			if !draw_patch_pose(app,i,check=true) { return false }
+			if !draw_patch_pose(app,i,check=true,node_edit=node_edit) { return false }
 		}
 	}
 	for i in pose.x ..< pose.y {
-		if !draw_patch_pose(app,i) { return false }
+		if !draw_patch_pose(app,i,node_edit=node_edit) { return false }
 	}
 	app.vector_cache.artwork.revision = app.vector_space.revision
 	vector_prepare_pick_blocks(&app.vector_space,&app.vector_cache,pose)
@@ -4708,22 +4832,68 @@ draw_stroke_index :: proc(c: ^Draw_Retained,slot: int) -> int {
 	return lo
 }
 
-draw_patch_pose :: proc(app: ^App_State,slot: int,preview := false,check := false) -> bool {
+// An exact one-item history delta can keep the original stroke current
+// during a rebuild. It says nothing about masks or spatial bounds, so
+// keep their revision unchanged and never use this hint for hit testing.
+draw_patch_pending_source :: proc(app: ^App_State,previous: u64,index: int) {
+	vs,c := &app.vector_space,&app.vector_cache.artwork
+	if index < 0 || index >= len(app.undo_stack) || app.undo_revision != vs.revision ||
+	   !c.preloaded || !c.all_strokes || c.dragging || c.refresh_selection || c.nodes ||
+	   c.items != raw_data(vs.items) || c.length != len(vs.items) || len(c.strokes) != len(c.stroke_slots) ||
+	   previous != c.revision && previous != c.pending_source_revision { return }
+	entry := &app.undo_stack[index]
+	slot := entry.first
+	if !entry.patch || entry.gap != 0 || len(entry.items) != 1 || entry.item_count != c.length || slot >= c.length ||
+	   entry.items[0].kind != PACKED_ART || entry.items[0].part_group_id != 0 { return }
+	it := &vs.items[slot]
+	if it.kind != .Artwork || it.id != entry.items[0].id || it.curve.group != 0 { return }
+	i := draw_stroke_index(c,slot)
+	if i >= len(c.stroke_slots) || c.stroke_slots[i] != slot { return }
+	curve := draw_from_item(it)
+	if len(c.stroke_blocks) > 0 {
+		box := draw_bounds(curve)
+		block := &c.stroke_blocks[i/STROKE_BLOCK]
+		valid := true
+		bbox2_expand_point(block,box.min,&valid)
+		bbox2_expand_point(block,box.max,&valid)
+	}
+	c.strokes[i].color = it.selected ? ui_theme_color(&app.ui,.Selection_Outline) : arrange_layer_color(curve.layer)
+	draw_patch_stroke(app,i,curve)
+	c.pending_source_revision = vs.revision
+}
+
+draw_patch_stroke :: proc(app: ^App_State,i: int,curve: Draw_Curve) {
+	c := &app.vector_cache.artwork
+	view := Vector_Space_State{zoom=c.stroke_zoom,pan_mm=c.stroke_origin}
+	vr := c.stroke_rect
+	q := draw_curve_quad(vr,curve,vector_mm_to_screen(&view,vr,curve.a),vector_mm_to_screen(&view,vr,curve.b),
+	                     vector_mm_to_screen(&view,vr,curve.u),vector_mm_to_screen(&view,vr,curve.v),c.strokes[i].color,view.zoom)
+	q.border_color = c.strokes[i].border_color
+	c.strokes[i] = q
+	render_patch_quad(&app.renderer,c,i)
+}
+
+draw_patch_pose :: proc(app: ^App_State,slot: int,preview := false,check := false,node_edit := false) -> bool {
 	vs,c := &app.vector_space,&app.vector_cache.artwork
 	if !c.ready || !c.partitioned || c.dragging || c.refresh_selection || c.awaiting_projection ||
 	   app.rebuild != nil || c.revision+u64(!preview) != vs.revision || c.items != raw_data(vs.items) ||
 	   c.length != len(vs.items) || len(c.extent_index) != c.length || slot >= c.length { return false }
 	it := vs.items[slot]
-	if it.kind != .Artwork || it.curve.group != 0 || (c.nodes && it.curve.kind != .Line) { return false }
+	local := node_edit && c.local_art && len(c.slots) == 0 && it.curve.layer != .Engrave
+	if it.kind != .Artwork || it.curve.group != 0 || (c.nodes && !local && it.curve.kind != .Line) { return false }
 	i := c.extent_index[slot]
 	if i < 0 || i >= len(c.extents) || c.extents[i].slot != slot { return false }
 	stream := c.preloaded || len(c.extents) >= UI_INITIAL_QUADS
+	// Partial streams and curve handles have no one-to-one GPU slot.
+	// Re-encode the camera window after refitting the existing spatial tree.
+	if local && (!c.lines_only || !c.all_strokes || c.node_preview && c.node_resident.y == 0) { stream = false }
 	if stream && (!c.all_strokes || len(c.strokes) != len(c.extents)) { return false }
 	if preview {
-		if vs.zoom > 4*c.stroke_zoom || !c.preloaded { return false }
+		if vs.zoom > 4*c.stroke_zoom || !c.preloaded && !node_edit { return false }
 		if app.gpu_preview { draw_preview_pose(app,&it) }
 	}
 	curve := draw_from_item(&it)
+	if preview && node_edit { curve = path_preview(curve,app.draw.preview) }
 	box := draw_bounds(curve)
 	// Only families whose material bounds intersect either pose can gain
 	// or lose a projected copy. Let the worker handle those changes.
@@ -4744,13 +4914,16 @@ draw_patch_pose :: proc(app: ^App_State,slot: int,preview := false,check := fals
 		if !check { draw_patch_ring(app,lo,curve,box) }
 	}
 	if check { return true }
+	if local && !stream { c.stroke_zoom = 0 }
+	if c.local_art { draw_track_controls(c,curve) }
 	span := box.max-box.min
 	c.max_line_span = max(c.max_line_span,span.x,span.y)
 	if !preview {
 		c.extents[i].box = box
 		_ = draw_extent_build(c.extents[:],i)
 	}
-	if stream {
+	// Even a partial camera window may later reuse the full block bounds.
+	if stream || local && len(c.stroke_blocks) > 0 {
 		lo := draw_stroke_index(c,slot)
 		if lo >= len(c.stroke_slots) || c.stroke_slots[lo] != slot { return false }
 		i = lo
@@ -4760,14 +4933,8 @@ draw_patch_pose :: proc(app: ^App_State,slot: int,preview := false,check := fals
 			bbox2_expand_point(b,box.min,&valid)
 			bbox2_expand_point(b,box.max,&valid)
 		}
-		view := Vector_Space_State{zoom=c.stroke_zoom,pan_mm=c.stroke_origin}
-		vr := c.stroke_rect
-		q := draw_curve_quad(vr,curve,vector_mm_to_screen(&view,vr,curve.a),vector_mm_to_screen(&view,vr,curve.b),
-		                     vector_mm_to_screen(&view,vr,curve.u),vector_mm_to_screen(&view,vr,curve.v),c.strokes[i].color,view.zoom)
-		q.border_color = c.strokes[i].border_color
-		c.strokes[i] = q
-		render_patch_quad(&app.renderer,c,i)
 	}
+	if stream { draw_patch_stroke(app,i,curve) }
 	if !stream || !c.preloaded && curve.layer == .Engrave || c.preloaded && !c.use_projected { c.zoom = 0 }
 	return true
 }
@@ -4820,7 +4987,7 @@ draw_copy_snapshot :: proc(j: ^Draw_Rebuild,vs: ^Vector_Space_State) -> bool {
 }
 
 draw_large_projection :: proc(vs: ^Vector_Space_State) -> bool {
-	return len(vs.items) >= 128 && len(vs.proj_pool.segs) >= 4096
+	return len(vs.proj_pool.segs) >= 4096
 }
 
 draw_rebuild_step :: proc(app: ^App_State,vr: Rect) -> bool {
@@ -4830,13 +4997,13 @@ draw_rebuild_step :: proc(app: ^App_State,vr: Rect) -> bool {
 	drag := app.gpu_preview || nodes && app.vec_transform_active
 	large := draw_large_projection(vs)
 	can_wait := app.rebuild_requested && !app.headless && (!app.vec_transform_active || large && drag) &&
-	            !app.async_load.in_flight && !app.diff.active && len(vs.items) >= 128 &&
-	            draw_can_hold(c,vs,vr) && (large || !nodes || c.nodes && c.node_mode == app.draw.mode)
+	            !app.async_load.in_flight && !app.diff.active && c.last_valid
 	if !can_wait { app.rebuild_requested = false }
 	// Never inspect worker-owned results until the pool's release store.
 	if worker_pool_active_job(&app.pool) != .None { return can_wait }
 	if j != nil && (!can_wait || j.epoch != app.rebuild_epoch || j.vs.revision != vs.revision ||
-	   j.cache.artwork.dragging != drag || j.cache.artwork.nodes != nodes || (nodes && j.cache.artwork.node_mode != app.draw.mode) ||
+	   drag && j.dispatched && draw_pose_reversed(c.visible_pose,j.pose,draw_projection_pose(app)) ||
+	   j.cache.artwork.dragging != drag || drag && j.cache.artwork.nodes != nodes ||
 	   j.source != raw_data(vs.items) || len(j.vs.items) != len(vs.items)) {
 		draw_retire_rebuild(app)
 		return can_wait
@@ -4867,6 +5034,7 @@ draw_rebuild_step :: proc(app: ^App_State,vr: Rect) -> bool {
 	b.items = raw_data(vs.items)
 	b.generation,b.stroke_generation = c.generation+1,c.stroke_generation+1
 	if b.dragging { b.projection.generation,b.projection.elapsed = b.generation,j.elapsed }
+	if !drag && c.refresh_selection { b.refresh_selection = true }
 	b.solve,c.solve = c.solve,b.solve
 	cache := &app.vector_cache
 	cache.pick,j.cache.pick = j.cache.pick,cache.pick
@@ -4909,14 +5077,75 @@ draw_bind_part_poses :: proc(app: ^App_State,vr: Rect,held: bool) {
 	}
 }
 
-draw_retained_canvas :: proc(app: ^App_State,vr: Rect) -> bool {
+// Mixed curves have one stationary stroke record. Their handles are
+// resolved from the live filter, including controls outside curve bounds.
+draw_visible_controls :: proc(app: ^App_State,vr: Rect) {
+	vs,c := &app.vector_space,&app.vector_cache.artwork
+	if app.draw.mode >= 4 || app.draw.mode == 3 && c.lines_only { return }
+	pad := Vec2_f64{c.node_reach,c.node_reach}
+	box := BBox2_f64{vector_screen_to_mm(vs,vr,{vr.x0-6,vr.y0-6})-pad,vector_screen_to_mm(vs,vr,{vr.x1+6,vr.y1+6})+pad}
+	visible := make([dynamic]int,context.temp_allocator)
+	draw_extent_query(c.extents[:],box,nil,&visible)
+	slice.sort(visible[:])
+	for i in visible {
+		if c.node_preview && vs.items[i].curve.nodes != 0 { continue }
+		draw_curve_ui(app,vr,draw_from_item(&vs.items[i]),stroke=false)
+	}
+}
+
+// During a staged rebuild even the source index can belong to an old
+// document revision. Keep the world-space material stream, never the UI.
+draw_pending_scene :: proc(app: ^App_State,vr: Rect) {
 	vs,c,dl := &app.vector_space,&app.vector_cache.artwork,&app.ui.draw_list
-	start := dl.count
-	// An invalidated stationary canvas can also follow a mode switch or
-	// bulk insertion without an undo entry. Reuse the snapshot pipeline
-	// instead of rebuilding its spatial tree on the first zoom frame.
-	if !app.headless && app.draw.tool == .Off && !app.vec_transform_active && !app.gpu_preview &&
-	   len(vs.items) >= UI_INITIAL_QUADS && !draw_retained_valid(c,vs) && draw_can_hold(c,vs,vr) {
+	if len(c.projected) > 0 {
+		dl.projected,dl.projected_first,dl.projected_start = c.projected[:],c.projected_first,dl.count
+		dl.projected_generation = c.last_generation
+		dl.projected_pan = vector_mm_to_screen(vs,vr,c.projected_origin)
+		dl.projected_scale,dl.projected_clip = vs.zoom,vr
+	} else {
+		masks := make([][2]int,len(c.groups)+1,context.temp_allocator)
+		for g,i in c.groups {
+			if g.mask == 0 || masks[g.mask].y != 0 { masks[i+1] = draw_fill(app,vr,c.edges[g.first:g.last],g.color,masks[g.mask]) }
+		}
+		for curve in c.replicas { draw_curve_ui(app,vr,curve,false,true) }
+	}
+	if !c.projected_free || len(c.projected) == 0 {
+		n := len(c.closed)
+		append(&c.closed,..c.moving_closed[:])
+		_ = draw_fill(app,vr,c.closed[:],pack_rgba8(176,101,246,98))
+		resize(&c.closed,n)
+	}
+	nodes := app.draw.tool == .Nodes
+	if nodes { draw_edit_tint(app,vr) }
+	if nodes && app.ui.box_select.active && app.ui.box_select.in_vector { return }
+	if !app.vec_transform_active && !c.dragging && c.all_strokes && !c.refresh_selection && c.node_resident.y == 0 &&
+	   c.items == raw_data(vs.items) && c.length == len(vs.items) &&
+	   (c.revision == vs.revision || !nodes && c.pending_source_revision == vs.revision) {
+		draw_bind_strokes(dl,c,vs,vr,dl.count,nodes && c.lines_only && app.draw.mode <= 2)
+		if nodes && !c.lines_only { draw_visible_controls(app,vr) }
+		return
+	}
+	window := BBox2_f64{vector_screen_to_mm(vs,vr,{vr.x0-7,vr.y0-7}),vector_screen_to_mm(vs,vr,{vr.x1+7,vr.y1+7})}
+	for &item in vs.items {
+		if item.kind != .Artwork || item.curve.group != 0 { continue }
+		it := item
+		if app.gpu_preview && it.in_transform { draw_preview_pose(app,&it) }
+		if it.rot_deg == 0 && (!nodes || it.curve.kind == .Line && it.curve.nodes == 0) &&
+		   !draw_overlaps(window,{it.pos_mm,it.pos_mm+it.size_mm}) { continue }
+		curve := draw_from_item(&it)
+		if nodes && app.vec_transform_active && curve.nodes != 0 {
+			draw_curve_ui(app,vr,curve,true,false,{},pack_rgba8(142,155,175,100))
+			curve = path_preview(curve,app.draw.preview)
+		}
+		draw_curve_ui(app,vr,curve)
+	}
+}
+
+draw_retained_canvas :: proc(app: ^App_State,vr: Rect) -> bool {
+	vs,c := &app.vector_space,&app.vector_cache.artwork
+	// Bulk insertion can invalidate the spatial tree without an undo entry.
+	if !app.headless && !app.vec_transform_active && !app.gpu_preview &&
+	   len(vs.items) >= UI_INITIAL_QUADS && !draw_retained_valid(c,vs) && c.last_valid {
 		app.rebuild_requested = true
 	}
 	drag := app.gpu_preview || app.draw.tool == .Nodes && app.vec_transform_active
@@ -4928,59 +5157,27 @@ draw_retained_canvas :: proc(app: ^App_State,vr: Rect) -> bool {
 			c.ready = false
 		}
 	}
-	if !app.headless && draw_large_projection(vs) && draw_can_hold(c,vs,vr) &&
-	   (!draw_retained_valid(c,vs) || drag != c.dragging || c.nodes != (app.draw.tool == .Nodes) ||
-	    c.nodes && c.node_mode != app.draw.mode) {
+	if !app.headless && draw_large_projection(vs) && c.last_valid &&
+	   (!draw_retained_valid(c,vs) || drag != c.dragging || drag && c.nodes != (app.draw.tool == .Nodes)) {
 		app.rebuild_requested = true
 	}
 	rebuilding := (app.rebuild_requested || app.rebuild != nil) && draw_rebuild_step(app,vr)
 	if !rebuilding { draw_build_canvas(app,vr,drag) }
 	defer draw_bind_part_poses(app,vr,rebuilding || c.holding_projection)
-	if rebuilding || c.holding_projection {
-		// Reuse only draw data. Hit tests continue to validate the live revision.
+	if rebuilding {
 		app.needs_redraw = true
 		app.profiler.sample.projection_pending = true
 		app.profiler.sample.retained_canvas = true
-		ui_append_quads(dl,c.last_quads[:])
-		// Menus and tool changes can move the canvas within the UI stream.
-		// Fill and mask offsets are absolute, including the preview split.
-		if start != c.last_start {
-			d := f32(start-c.last_start)
-			for &q in dl.quads[start:dl.count] {
-				if q.flags_border != 128 && q.flags_border != 640 { continue }
-				q.uv_rect.x += d
-				q.uv_rect.y += d
-				if q.flags_border == 640 { q.uv_rect.z += d }
-				else if q.uv_rect.w > 0 { q.uv_rect.z += d; q.uv_rect.w += d }
-			}
-		}
-		if c.use_projected {
-			dl.projected,dl.projected_first,dl.projected_start = c.projected[:],c.projected_first,start+c.last_projected
-			dl.projected_generation = c.last_generation
-			dl.projected_pan = vector_mm_to_screen(vs,vr,c.projected_origin)
-			dl.projected_scale,dl.projected_clip = vs.zoom,vr
-		}
-		if c.last_has_strokes {
-			draw_bind_strokes(dl,c,vs,vr,start+c.last_stroke,c.last_anchors)
-		}
+		draw_pending_scene(app,vr)
 		return true
 	}
-	c.last_valid = !app.headless && (!c.awaiting_projection || c.refreshing_pose) && len(vs.items) >= 128 &&
-	               (dl.count-start <= UI_INITIAL_QUADS || len(c.replicas) > 0) && !app.ui.box_select.active
-	if c.last_valid {
-		c.last_generation,c.last_has_strokes = c.generation,len(dl.strokes) > 0
-		c.last_start,c.last_stroke,c.last_projected = start,dl.stroke_start-start,dl.projected_start-start
-		c.last_anchors = dl.stroke_anchors
-		if c.last_quads.allocator.procedure == nil { c.last_quads = make([dynamic]UI_Quad,app.allocator) }
-		clear(&c.last_quads)
-		append(&c.last_quads,..dl.quads[start:dl.count])
-	}
+	if !c.awaiting_projection && !c.projection_queued { c.last_valid = !app.headless }
 	return false
 }
 
 draw_patch_highlights :: proc(app: ^App_State,span: [2]int) -> bool {
 	c := &app.vector_cache.artwork
-	if !c.all_strokes || len(c.strokes) != len(c.stroke_slots) || c.nodes && !c.lines_only { return false }
+	if !c.all_strokes || len(c.strokes) != len(c.stroke_slots) { return false }
 	highlight := ui_theme_color(&app.ui,.Selection_Outline)
 	changed: [512]int
 	n := 0
@@ -4988,7 +5185,7 @@ draw_patch_highlights :: proc(app: ^App_State,span: [2]int) -> bool {
 		slot := c.stroke_slots[i]
 		it := &app.vector_space.items[slot]
 		color := it.selected ? highlight : arrange_layer_color(it.curve.layer)
-		bits := c.nodes ? u32(it.curve.nodes & 3) : 0
+		bits := c.nodes && c.lines_only ? u32(it.curve.nodes & 3) : 0
 		q := &c.strokes[i]
 		if q.color == color && q.border_color == bits { continue }
 		if n == len(changed) { return false }
@@ -5034,29 +5231,61 @@ draw_partition :: proc(vs: ^Vector_Space_State,c: ^Draw_Retained,interactive: bo
 		if c.moving_art || moving[group] { append(&c.dynamic_slots,i) }
 		else { append(&static_slots,i) }
 	}
-	c.project_drag = dragging && interactive && len(vs.items) >= 128 && c.count > 0 &&
-	                 (!c.free_preview || len(static_slots) > 0)
+	c.project_drag = dragging && interactive && c.count > 0 &&
+	                 (!c.free_preview || c.moving_fill || len(static_slots) > 0)
 	if c.project_drag {
 		// Include moving families and their stationary neighbours in the
 		// same parity calculation. The dynamic pass emits originals only.
 		static_slots = c.slots
 	}
-	if len(static_slots) == 0 { draw_keep_materials(c,0) }
-	clear(&c.replicas)
-	clear(&c.replica_slots)
-	clear(&c.replica_bounds)
+	if len(static_slots) == 0 || !interactive {
+		if len(static_slots) == 0 { draw_keep_materials(c,0) }
+		clear(&c.replicas)
+		clear(&c.replica_slots)
+		clear(&c.replica_bounds)
+	}
 	return static_slots[:]
 }
 
-draw_build_canvas :: proc(app: ^App_State,vr: Rect,dragging: bool) {
+// With one record per line a gesture can patch the existing GPU stream.
+// Restore from the document on cancel and from the new pose on commit.
+draw_resident_nodes :: proc(app: ^App_State,span: [2]int) -> bool {
+	c,vs := &app.vector_cache.artwork,&app.vector_space
+	if !c.lines_only || !c.all_strokes || c.refresh_selection || len(c.strokes) != len(c.extents) ||
+	   vs.zoom > 4*c.stroke_zoom || !draw_retained_valid(c,vs) { return false }
+	for i in span.x ..< span.y {
+		if vs.items[i].kind == .Artwork && !draw_patch_pose(app,i,preview=true,node_edit=true) { return false }
+	}
+	return true
+}
+
+draw_build_canvas :: proc(app: ^App_State,vr: Rect,active_drag: bool) {
+	dragging := active_drag
 	vs,c := &app.vector_space,&app.vector_cache.artwork
 	app.profiler.sample.retained_canvas = true
 	nodes := app.draw.tool == .Nodes
+	local := (nodes || c.nodes) && draw_local_nodes(app)
 	if c.nodes != nodes || (nodes && c.node_mode != app.draw.mode) {
-		// A pure line scene can enter edit mode by changing a single GPU constant.
-		if !c.lines_only || c.selected || c.has_targets || c.dragging || len(c.slots) != 0 || len(c.extents) < UI_INITIAL_QUADS { c.ready = false }
+		// Filters only affect the live controls. Keep the spatial partition.
+		if c.point_range.y > 0 && c.point_epoch == app.rebuild_epoch { c.refresh_selection = true }
 		c.nodes,c.node_mode = nodes,app.draw.mode
 	}
+	// In a standalone layer there is no projection to repartition. Exclude
+	// only the edited strokes from the stationary stream for the gesture.
+	preview := local && nodes && dragging && c.has_targets && c.node_span.y-c.node_span.x <= 512
+	if c.node_resident.y > 0 && (!preview || c.node_span != c.node_resident) {
+		if !draw_resident_nodes(app,c.node_resident) { c.zoom,c.stroke_zoom = 0,0 }
+		c.node_resident = {}
+		c.node_preview = false
+	}
+	if preview && (!c.node_preview || c.node_resident.y > 0) && draw_resident_nodes(app,c.node_span) {
+		c.node_resident = c.node_span
+	} else if c.node_preview != preview || c.node_resident.y > 0 {
+		c.node_resident = {}
+		c.zoom,c.stroke_zoom = 0,0
+	}
+	c.node_preview = preview
+	if preview { dragging = false }
 	if c.dragging != dragging {
 		c.partitioned = false
 		if c.moving_art || nodes { c.ready = false }
@@ -5065,18 +5294,18 @@ draw_build_canvas :: proc(app: ^App_State,vr: Rect,dragging: bool) {
 	if c.refresh_selection && draw_retained_valid(c,vs) && c.partitioned && !dragging {
 		// Copies and masks are independent of the selection. Only the
 		// original stroke colors and node marks can change.
-		was_selected := c.selected
+		was_selected := c.selected || c.has_targets
 		span := [2]int{0,len(c.stroke_slots)}
-		if c.point_epoch == app.rebuild_epoch && c.point_range.y > 0 && c.nodes && c.point_range.y <= len(c.stroke_slots) {
+		if c.point_epoch != 0 && c.point_epoch == app.rebuild_epoch && c.point_range.y <= len(c.stroke_slots) {
 			span = c.point_range
-			c.has_targets = true
+			c.has_targets = c.node_span.y > 0
 		} else {
 			draw_update_selection(vs,c)
-			draw_expand_node_bounds(vs,c)
 		}
 		c.point_range = {}
-		if c.nodes || was_selected || c.selected {
-			if !c.holding_projection && !draw_patch_highlights(app,span) { c.stroke_zoom,c.zoom = 0,0 }
+		c.point_epoch = 0
+		if was_selected || c.selected || c.has_targets || c.lines_only && span.y > span.x {
+			if !draw_patch_highlights(app,span) { c.stroke_zoom,c.zoom = 0,0 }
 			c.selection_changed_in_flight = c.awaiting_projection
 		}
 		c.refresh_selection = false
@@ -5091,15 +5320,26 @@ draw_build_canvas :: proc(app: ^App_State,vr: Rect,dragging: bool) {
 		c.refreshing_pose = false
 		c.selection_changed_in_flight = false
 		c.generation += 1
-		c.awaiting_projection = false
-	} else if c.awaiting_projection && worker_pool_active_job(&app.pool) == .None {
+		c.awaiting_projection,c.projection_queued = false,false
+	} else if (c.awaiting_projection || c.projection_queued) && worker_pool_active_job(&app.pool) == .None {
 		// Acquire the completed job before reading its result. A later edit
 		// increments generation and can never publish the old placements.
 		c.partitioned = false
 	}
 	job := &c.projection
 	published := !c.partitioned && c.awaiting_projection && job.generation == c.generation
+	if published && dragging && draw_pose_reversed(c.visible_pose,c.projection_pose,draw_projection_pose(app)) {
+		published,c.awaiting_projection = false,false
+		if c.refreshing_pose {
+			// Only the pose changed. Keep the complete partition and its GPU
+			// generation while the same worker input is updated and resubmitted.
+			c.partitioned = true
+			draw_projection_batch(app,vr,c.slots[:],c)
+		} else { c.generation += 1 }
+	}
+	if !c.partitioned { c.projection_queued = false }
 	if published {
+		c.visible_pose = dragging ? c.projection_pose : Cmd_Draw{}
 		if c.refreshing_pose || c.generation == app.renderer.projected_generation {
 			c.generation += 1
 			job.generation = c.generation
@@ -5109,6 +5349,8 @@ draw_build_canvas :: proc(app: ^App_State,vr: Rect,dragging: bool) {
 		c.groups,b.groups = b.groups,c.groups
 		c.projected,b.projected = b.projected,c.projected
 		c.projected_first,c.projected_origin = b.projected_first,b.projected_origin
+		c.projected_free = b.projected_free
+		c.moving_closed,b.moving_closed = b.moving_closed,c.moving_closed
 		c.edges,b.edges = b.edges,c.edges
 		c.replicas,b.replicas = b.replicas,c.replicas
 		c.replica_slots,b.replica_slots = b.replica_slots,c.replica_slots
@@ -5116,9 +5358,6 @@ draw_build_canvas :: proc(app: ^App_State,vr: Rect,dragging: bool) {
 		c.part_fills,b.part_fills = b.part_fills,c.part_fills
 		app.profiler.sample.background_projection = job.elapsed
 		c.awaiting_projection = false
-		// The held stream belongs to the previous partition. Re-encode the
-		// originals unless the worker supplied their replacements too.
-		if c.holding_projection { c.stroke_zoom,c.all_strokes = 0,false }
 		if len(b.strokes) > 0 && !c.selection_changed_in_flight && !c.all_strokes && b.stroke_rect == vr && vs.zoom <= 4 {
 			c.strokes,b.strokes = b.strokes,c.strokes
 			c.stroke_generation += 1
@@ -5130,17 +5369,11 @@ draw_build_canvas :: proc(app: ^App_State,vr: Rect,dragging: bool) {
 		static_slots := draw_partition(vs,c,!app.headless)
 		draw_projection_batch(app,vr,static_slots[:],c)
 	}
-	// Never combine a new moving batch with old stationary copies. Keep
-	// both streams intact through superseding edits and busy-pool retries.
-	was_holding := c.holding_projection
-	c.holding_projection = c.awaiting_projection && !c.refreshing_pose && draw_can_hold(c,vs,vr)
-	if c.holding_projection {
-		c.partitioned = true
-		return
-	}
-	if !published && !c.refreshing_pose && (!c.partitioned || was_holding) {
+	// Only derived data is held. Recompose originals for the current
+	// partition and camera even while the pool is serving an older edit.
+	c.holding_projection = (c.awaiting_projection || c.projection_queued) && !c.refreshing_pose && c.last_valid
+	if !published && !c.refreshing_pose && !c.partitioned && !c.holding_projection {
 		clear(&c.projected)
-		if was_holding { c.stroke_zoom = 0 }
 	}
 	// Switching between move and rotate materializes the previous baseline.
 	if published || !c.partitioned || c.vr != vr || c.pan != vs.pan_mm || c.zoom != vs.zoom ||
@@ -5153,20 +5386,24 @@ draw_build_canvas :: proc(app: ^App_State,vr: Rect,dragging: bool) {
 	// Bound artwork is rigid in its placement. Only free artwork can
 	// change intersections as the placement moves under the pointer.
 	if c.project_drag && dragging && !app.headless && (c.moving_art || len(c.extents) > 0) &&
-	   !c.awaiting_projection && len(c.slots) > 0 && c.projection_pose != draw_projection_pose(app) {
+	   !c.awaiting_projection && !c.projection_queued && len(c.slots) > 0 && c.projection_pose != draw_projection_pose(app) {
 		app.needs_redraw = true
 		if worker_pool_active_job(&app.pool) == .None {
 			c.refreshing_pose = true
 			draw_projection_batch(app,vr,c.slots[:],c)
 		}
 	}
-	app.profiler.sample.projection_pending = c.awaiting_projection
+	app.profiler.sample.projection_pending = c.awaiting_projection || c.projection_queued
 	if !c.free_preview { draw_projection_batch(app,vr,c.dynamic_slots[:]) }
 	start := dl.count
 	end := c.source_count+c.fill_count
 	if c.use_projected {
 		dl.projected,dl.projected_first,dl.projected_start = c.projected[:],c.projected_first,start
-		dl.projected_generation = c.generation
+		// A preloaded generation carries a final free-fill instance. After
+		// repartition the camera stream already contains that coverage.
+		if c.projected_free && !c.preloaded { dl.projected = dl.projected[:len(dl.projected)-1] }
+		dl.projected_generation = c.holding_projection ? c.last_generation : c.generation
+		if !c.holding_projection { c.last_generation = c.generation }
 		dl.projected_pan = vector_mm_to_screen(vs,vr,c.projected_origin)
 		dl.projected_scale,dl.projected_clip = vs.zoom,vr
 	}
@@ -5194,13 +5431,16 @@ draw_build_canvas :: proc(app: ^App_State,vr: Rect,dragging: bool) {
 		if q.flags_border == 128 { q.uv_rect.x += f32(first); q.uv_rect.y += f32(first); break }
 		if q.flags_border != 256 { break }
 	}
+	if c.nodes && (!c.lines_only || len(dl.strokes) == 0) {
+		draw_visible_controls(app,vr)
+	}
 }
 
 @(test)
 test_auto_select_keys :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
 	app.ui.has_vector_rect,app.ui.vector_rect = true,{0,0,200,200}
@@ -5227,7 +5467,7 @@ test_auto_select_keys :: proc(t: ^testing.T) {
 test_drag_free_stroke :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
 	testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
@@ -5291,7 +5531,7 @@ draw_bind_strokes :: proc(dl: ^UI_Draw_List,c: ^Draw_Retained,vs: ^Vector_Space_
 test_dense_canvas :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	count :: #config(DENSE_ITEMS,79642)
 	vs := &app.vector_space
@@ -5324,7 +5564,7 @@ test_dense_canvas :: proc(t: ^testing.T) {
 	params := Render_Scene_Params{ui_draw_list=dl}
 	render_draw_frame(&app.renderer,&params)
 	testing.expect(t,app.renderer.ui_quad_capacity >= dl.count)
-	testing.expect(t,render_save_png(&app.renderer,"build/out/dense.png",""))
+	testing.expect(t,render_save_png(&app.renderer,".build/out/dense.png",""))
 	cache := &app.vector_cache.artwork
 	if cache.all_strokes {
 		generation,zoom,pan := cache.stroke_generation,vs.zoom,vs.pan_mm
@@ -5363,7 +5603,7 @@ test_dense_canvas :: proc(t: ^testing.T) {
 			}
 			render_draw_frame(&app.renderer,&params)
 			// Drain outside the GPU timestamps so the six query slots can recycle.
-			if frame%6 == 5 { testing.expect(t,render_save_png(&app.renderer,"build/out/dense-timing.png","")) }
+			if frame%6 == 5 { testing.expect(t,render_save_png(&app.renderer,".build/out/dense-timing.png","")) }
 			r := app.renderer.profile
 			if frame >= 6 && r.gpu_frame != 0 {
 				append(&times,r.gpu_ms)
@@ -5420,8 +5660,8 @@ test_dense_canvas :: proc(t: ^testing.T) {
 					testing.expect_value(t,cache.stroke_generation,generation)
 					testing.expect_value(t,app.renderer.profile.stroke_bytes,0)
 					if frame%6 == 5 {
-						ref := "build/out/pan-full.png"
-						testing.expect(t,render_save_png(&app.renderer,trim ? "build/out/pan-trim.png" : ref,trim && frame == 17 ? ref : ""))
+						ref := ".build/out/pan-full.png"
+						testing.expect(t,render_save_png(&app.renderer,trim ? ".build/out/pan-trim.png" : ref,trim && frame == 17 ? ref : ""))
 					}
 					r := app.renderer.profile
 					if frame >= 6 && r.gpu_frame != 0 { append(&times,r.gpu_ms) }
@@ -5464,7 +5704,7 @@ test_dense_canvas :: proc(t: ^testing.T) {
 test_engraving_gpu :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	if !render_init_headless(&app.renderer,256,192,&app.ui.font) { testing.expect(t,false); return }
 	ui_begin_frame(&app.ui,UI_Input{viewport_w=256,viewport_h=192})
@@ -5480,18 +5720,18 @@ test_engraving_gpu :: proc(t: ^testing.T) {
 	}
 	handles := Render_Scene_Params{ui_draw_list=dl}
 	render_draw_frame(&app.renderer,&handles)
-	testing.expect(t,render_save_png(&app.renderer,"build/out/handles-reference.png",""))
+	testing.expect(t,render_save_png(&app.renderer,".build/out/handles-reference.png",""))
 	dl.strokes,dl.stroke_generation,dl.stroke_scale = dl.quads[:dl.count],1,1
 	dl.count = 0
 	render_draw_frame(&app.renderer,&handles)
-	testing.expect(t,render_save_png(&app.renderer,"build/out/handles.png","build/out/handles-reference.png"))
+	testing.expect(t,render_save_png(&app.renderer,".build/out/handles.png",".build/out/handles-reference.png"))
 	for i in 0 ..< 93 {
 		dl.quads[i] = dl.quads[i*3]
 		dl.quads[i].border_color = u32(i%4)
 	}
 	dl.strokes,dl.stroke_generation,dl.stroke_anchors = dl.quads[:93],2,true
 	render_draw_frame(&app.renderer,&handles)
-	testing.expect(t,render_save_png(&app.renderer,"build/out/handles-instanced.png","build/out/handles-reference.png"))
+	testing.expect(t,render_save_png(&app.renderer,".build/out/handles-instanced.png",".build/out/handles-reference.png"))
 	// The compact path must also blend coincident and diagonally adjacent
 	// selected/unselected endpoints in exactly the original drawing order.
 	for &q,i in dl.strokes {
@@ -5501,7 +5741,7 @@ test_engraving_gpu :: proc(t: ^testing.T) {
 	}
 	dl.stroke_generation = 3
 	render_draw_frame(&app.renderer,&handles)
-	testing.expect(t,render_save_png(&app.renderer,"build/out/pairs-reference.png",""))
+	testing.expect(t,render_save_png(&app.renderer,".build/out/pairs-reference.png",""))
 	before := make([]u8,256*192*3,context.temp_allocator)
 	after := make([]u8,len(before),context.temp_allocator)
 	testing.expect(t,render_read_image(&app.renderer,"","",before))
@@ -5515,7 +5755,7 @@ test_engraving_gpu :: proc(t: ^testing.T) {
 		for v,k in after { worst = max(worst,abs(int(v)-int(before[k]))) }
 		testing.expect(t,worst <= 2)
 	}
-	testing.expect(t,render_save_png(&app.renderer,"build/out/pairs.png","build/out/pairs-reference.png"))
+	testing.expect(t,render_save_png(&app.renderer,".build/out/pairs.png",".build/out/pairs-reference.png"))
 	dl.paired_anchors = false
 	dl.strokes,dl.stroke_anchors,app.draw.tool = nil,false,.Off
 	// Same coverage with and without GPU range skips, including a partial
@@ -5529,7 +5769,7 @@ test_engraving_gpu :: proc(t: ^testing.T) {
 	span := draw_fill(&app,vr,rings,pack_rgba8(176,101,246,98))
 	testing.expect(t,span.y == len(rings) && dl.quads[span.x].color>>2 == 1024)
 	testing.expect_value(t,dl.quads[span.x+1].border_color,u32(len(rings)))
-	for path,mode in ([3]string{"build/out/rings.png","build/out/rings-interval.png","build/out/rings-linear.png"}) {
+	for path,mode in ([3]string{".build/out/rings.png",".build/out/rings-interval.png",".build/out/rings-linear.png"}) {
 		if mode == 1 { dl.quads[span.x+1].border_color = 0 }
 		if mode == 2 {
 			for &q in dl.quads[span.x:span.y] { q.color &= 3 }
@@ -5539,7 +5779,7 @@ test_engraving_gpu :: proc(t: ^testing.T) {
 		for k in 0 ..< 12 {
 			render_draw_frame(&app.renderer,&scene)
 			if k == 5 || k == 11 {
-				ref := "build/out/rings.png"
+				ref := ".build/out/rings.png"
 				testing.expect(t,render_save_png(&app.renderer,path,mode == 0 ? "" : ref))
 			}
 			if k >= 6 { times[k-6] = app.renderer.profile.gpu_ms }
@@ -5565,7 +5805,7 @@ test_engraving_gpu :: proc(t: ^testing.T) {
 		testing.expect(t,found)
 		params := Render_Scene_Params{ui_draw_list=dl}
 		render_draw_frame(&app.renderer,&params)
-		testing.expect(t,render_save_png(&app.renderer,"build/out/engrave_gpu.png",""))
+		testing.expect(t,render_save_png(&app.renderer,".build/out/engrave_gpu.png",""))
 		dl.count = 0
 		moving := vs.items[len(vs.items)-1]
 		draw_preview_pose(&app,&moving)
@@ -5573,7 +5813,7 @@ test_engraving_gpu :: proc(t: ^testing.T) {
 		_ = draw_fill(&app,vr,edges[:],pack_rgba8(176,101,246,98))
 		for edge in edges { draw_curve_ui(&app,vr,edge) }
 		render_draw_frame(&app.renderer,&params)
-		testing.expect(t,render_save_png(&app.renderer,"build/out/engrave_cpu.png","build/out/engrave_gpu.png"))
+		testing.expect(t,render_save_png(&app.renderer,".build/out/engrave_cpu.png",".build/out/engrave_gpu.png"))
 	}
 	// A radius edit changes the geometry. A whole-circle node transform
 	// can instead use the inverse scale and rotation in the shader.
@@ -5593,7 +5833,7 @@ test_engraving_gpu :: proc(t: ^testing.T) {
 test_initial_scene :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
 	vs := &app.vector_space
@@ -5614,7 +5854,7 @@ test_initial_scene :: proc(t: ^testing.T) {
 	}
 	vs.pan_mm,vs.zoom = {},1
 	vector_space_recompute_ids(vs)
-	path :: "build/out/initial-scene.plyp"
+	path :: ".build/out/initial-scene.plyp"
 	testing.expect(t,app_execute_command(&app,Cmd_Save_Project{path=path}))
 	app.headless = false
 	ui_begin_frame(&app.ui,UI_Input{viewport_w=640,viewport_h=256})
@@ -5624,7 +5864,7 @@ test_initial_scene :: proc(t: ^testing.T) {
 	params := Render_Scene_Params{ui_draw_list=dl}
 	draw_retained_canvas(&app,vr)
 	render_draw_frame(&app.renderer,&params)
-	ref :: "build/out/initial-reference.png"
+	ref :: ".build/out/initial-reference.png"
 	testing.expect(t,render_save_png(&app.renderer,ref,""))
 	for pass in 0 ..< 2 {
 		last := app.renderer.stroke_generation
@@ -5669,7 +5909,7 @@ test_initial_scene :: proc(t: ^testing.T) {
 		start = timer_start()
 		render_draw_frame(&app.renderer,&params)
 		submit := timer_elapsed_ms(start)
-		testing.expect(t,render_save_png(&app.renderer,"build/out/initial-prepared.png",ref))
+		testing.expect(t,render_save_png(&app.renderer,".build/out/initial-prepared.png",ref))
 		fmt.printf("Initial %d pass %d dispatch %.3f worker %.3f commit %.3f first canvas %.3f submit %.3f ms\n",n,pass,dispatch,worker,commit,first,submit)
 		if pass == 0 { worker_pool_wait_idle(&app.pool) }
 		free_all(context.temp_allocator)
@@ -5687,13 +5927,20 @@ test_initial_scene :: proc(t: ^testing.T) {
 		steps := 0
 		interrupted := false
 		for app.rebuild_requested && steps < 1024 {
-			dl.count = 0
+			dl.count,dl.strokes,dl.projected = 0,nil,nil
+			dl.stroke_generation = 0
 			start = timer_start()
 			draw_retained_canvas(&app,vr)
 			worst = max(worst,timer_elapsed_ms(start))
 			steps += 1
 			if app.rebuild_requested {
-				testing.expect(t,dl.stroke_generation == last && app.renderer.stroke_generation == last)
+				testing.expect(t,len(dl.strokes) == n && dl.stroke_generation == last && app.renderer.stroke_generation == last)
+				if len(dl.strokes) == n {
+					curve := draw_from_item(&vs.items[len(vs.items)-2])
+					p := vector_mm_to_screen(vs,vr,curve.u)
+					actual := dl.strokes[n-2].uv_rect.xy*dl.stroke_scale+dl.stroke_pan
+					testing.expect(t,abs(actual.x-p.x) < 0.001 && abs(actual.y-p.y) < 0.001)
+				}
 				if j := app.rebuild; j != nil && j.dispatched {
 					if pass == 1 && !interrupted {
 						testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
@@ -5722,18 +5969,18 @@ test_initial_scene :: proc(t: ^testing.T) {
 		if pass == 0 {
 			fmt.printf("Sparse edit uploaded %d stroke bytes and %d fill bytes\n",app.renderer.profile.stroke_bytes,app.renderer.profile.projected_bytes)
 			testing.expect(t,app.renderer.profile.stroke_bytes == size_of(UI_Quad) && app.renderer.profile.projected_bytes == 2*size_of(UI_Quad))
-			testing.expect(t,render_save_png(&app.renderer,"build/out/rebuilt.png",""))
+			testing.expect(t,render_save_png(&app.renderer,".build/out/rebuilt.png",""))
 			app.vector_cache.artwork.ready = false
 			dl.count,dl.strokes,dl.projected = 0,nil,nil
 			draw_retained_canvas(&app,vr)
 			render_draw_frame(&app.renderer,&params)
-			testing.expect(t,render_save_png(&app.renderer,"build/out/rebuilt-reference.png","build/out/rebuilt.png"))
+			testing.expect(t,render_save_png(&app.renderer,".build/out/rebuilt-reference.png",".build/out/rebuilt.png"))
 			testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
 			testing.expect(t,app.undo_synced && app.undo_revision == vs.revision)
 			restored_slot := len(vs.items)-2
 			testing.expect(t,pack_undo_item(vs,restored_slot) == app_undo_items(&app,app.undo_cursor)[restored_slot])
 		} else {
-			testing.expect(t,render_save_png(&app.renderer,"build/out/rebuilt-undo.png",ref))
+			testing.expect(t,render_save_png(&app.renderer,".build/out/rebuilt-undo.png",ref))
 		}
 	}
 	// Exercise interactive drag, cancellation and commit on the same retained
@@ -5806,7 +6053,7 @@ test_engraving_snapshot_budget :: proc(t: ^testing.T) {
 test_engraving_preview :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	project :: #config(ENGRAVE_PROJECT,"")
@@ -5982,7 +6229,7 @@ test_engraving_preview :: proc(t: ^testing.T) {
 		app.ui.draw_list.count = 0
 		draw_canvas(&app,vr)
 		if large { testing.expect(t,cache.generation == previous && app.rebuild_requested) }
-		else { testing.expect(t,cache.generation != previous && cache.awaiting_projection) }
+		else { testing.expect(t,cache.generation != previous && (cache.awaiting_projection || cache.projection_queued)) }
 		for _ in 0 ..< 1024 {
 			worker_pool_wait_idle(&app.pool)
 			app.ui.draw_list.count = 0
@@ -6139,7 +6386,7 @@ test_engraving_preview :: proc(t: ^testing.T) {
 		staged_start := timer_start()
 		render_draw_frame(&app.renderer,&staged)
 		fmt.printf("Initial staged submit %.3f ms\n",timer_elapsed_ms(staged_start))
-		testing.expect(t,render_save_png(&app.renderer,"build/out/zoom-staged.png",""))
+		testing.expect(t,render_save_png(&app.renderer,".build/out/zoom-staged.png",""))
 		// Exercise the unstaged fallback too, as after a device reset.
 		render_destroy(&app.renderer)
 	}
@@ -6153,7 +6400,7 @@ test_engraving_preview :: proc(t: ^testing.T) {
 	ui_push_quad(&warm,{rect={0,0,1,1},clip_rect={0,0,1,1},color=0xffffffff})
 	warm_scene := Render_Scene_Params{ui_draw_list=&warm}
 	render_draw_frame(&app.renderer,&warm_scene)
-	testing.expect(t,render_save_png(&app.renderer,"build/out/zoom-warm.png",""))
+	testing.expect(t,render_save_png(&app.renderer,".build/out/zoom-warm.png",""))
 	for gpu in ([2]bool{true,false}) {
 		if !gpu { cache.projected,cache.stroke_zoom = nil,0 }
 		worst,total := f64(0),f64(0)
@@ -6179,12 +6426,12 @@ test_engraving_preview :: proc(t: ^testing.T) {
 				if k > 0 && cache.all_strokes { testing.expect_value(t,app.renderer.profile.stroke_bytes,0) }
 			}
 			if k == 1 || k == 5 {
-				ref := fmt.tprintf("build/out/zoom-%d.png",k)
+				ref := fmt.tprintf(".build/out/zoom-%d.png",k)
 				golden := gpu ? "" : ref
 				when zoom_items >= UI_INITIAL_QUADS {
-					if gpu && k == 1 { golden = "build/out/zoom-staged.png" }
+					if gpu && k == 1 { golden = ".build/out/zoom-staged.png" }
 				}
-				testing.expect(t,render_save_png(&app.renderer,gpu ? ref : fmt.tprintf("build/out/zoom-cpu-%d.png",k),golden))
+				testing.expect(t,render_save_png(&app.renderer,gpu ? ref : fmt.tprintf(".build/out/zoom-cpu-%d.png",k),golden))
 			}
 			free_all(context.temp_allocator)
 		}
@@ -6199,7 +6446,7 @@ test_engraving_preview :: proc(t: ^testing.T) {
 			}
 		}
 		fmt.printf("Zoom worker stream=%v records=%d CPU mean %.3f max %.3f ms upload %d bytes first submit %.3f later max %.3f GPU n=%d max %.3f ms\n",gpu,len(stream),total/6,worst,uploaded,first_submit,other_submit,samples,gpu_max)
-		testing.expect(t,render_save_png(&app.renderer,"build/out/zoom-drain.png",""))
+		testing.expect(t,render_save_png(&app.renderer,".build/out/zoom-drain.png",""))
 	}
 	cache.projected = stream
 	// Start a drag, supersede it before publication, then finish the drag.
@@ -6213,7 +6460,7 @@ test_engraving_preview :: proc(t: ^testing.T) {
 	draw_retained_canvas(&app,vr)
 	testing.expect(t,len(dl.projected) > 0 && cache.last_valid)
 	render_draw_frame(&app.renderer,&params)
-	before :: "build/out/projection-before.png"
+	before :: ".build/out/projection-before.png"
 	testing.expect(t,render_save_png(&app.renderer,before,""))
 	for nodes in ([2]bool{false,true}) {
 		app.draw.tool = nodes ? .Nodes : .Off
@@ -6222,30 +6469,30 @@ test_engraving_preview :: proc(t: ^testing.T) {
 		moving.in_transform,moving.curve.nodes = !nodes,nodes ? 1 : 0
 		cache.ready = false
 		dl.count,dl.strokes,dl.projected = 0,nil,nil
-		draw_retained_canvas(&app,vr)
-		testing.expect(t,app.rebuild_requested || cache.awaiting_projection && cache.holding_projection)
+		draw_canvas(&app,vr)
+		testing.expect(t,app.rebuild_requested || (cache.awaiting_projection || cache.projection_queued) && cache.holding_projection)
 		testing.expect(t,dl.projected_generation == generation && raw_data(dl.projected) == records)
 		render_draw_frame(&app.renderer,&params)
-		testing.expect(t,render_save_png(&app.renderer,nodes ? "build/out/projection-nodes.png" : "build/out/projection-move.png",before))
+		testing.expect(t,render_save_png(&app.renderer,nodes ? ".build/out/projection-nodes.png" : ".build/out/projection-move.png",nodes ? "" : before))
 	}
 	for _ in 0 ..< 1024 {
 		worker_pool_wait_idle(&app.pool)
 		dl.count,dl.strokes,dl.projected = 0,nil,nil
-		draw_retained_canvas(&app,vr)
-		if !app.rebuild_requested && !cache.awaiting_projection { break }
+		draw_canvas(&app,vr)
+		if !app.rebuild_requested && !cache.awaiting_projection && !cache.projection_queued { break }
 	}
 	testing.expect(t,!app.rebuild_requested && !cache.holding_projection && !cache.awaiting_projection && len(cache.replicas) > 0)
 	render_draw_frame(&app.renderer,&params)
-	edited :: "build/out/projection-edit.png"
-	testing.expect(t,render_save_png(&app.renderer,edited,""))
+	edited :: ".build/out/projection-edit.png"
+	testing.expect(t,render_save_png(&app.renderer,edited,".build/out/projection-nodes.png"))
 	app.draw.tool,app.vec_transform_active,app.draw.preview = .Off,false,{}
 	vs.items[len(vs.items)-1].curve.nodes = 0
 	dl.count,dl.strokes,dl.projected = 0,nil,nil
 	ui_push_quad(dl,{}) // Simulate an extra widget before the cached fills.
 	draw_retained_canvas(&app,vr)
-	testing.expect(t,(app.rebuild_requested || cache.holding_projection) && dl.count == len(cache.last_quads)+1)
+	testing.expect(t,(app.rebuild_requested || cache.holding_projection) && dl.projected_generation != 0)
 	render_draw_frame(&app.renderer,&params)
-	testing.expect(t,render_save_png(&app.renderer,"build/out/projection-release.png",edited))
+	testing.expect(t,render_save_png(&app.renderer,".build/out/projection-release.png",before))
 	for _ in 0 ..< 1024 {
 		worker_pool_wait_idle(&app.pool)
 		dl.count,dl.strokes,dl.projected = 0,nil,nil
@@ -6254,14 +6501,14 @@ test_engraving_preview :: proc(t: ^testing.T) {
 	}
 	testing.expect(t,!app.rebuild_requested && !cache.awaiting_projection && dl.projected_generation != generation && len(dl.projected) > 0)
 	render_draw_frame(&app.renderer,&params)
-	testing.expect(t,render_save_png(&app.renderer,"build/out/projection-restored.png",before))
+	testing.expect(t,render_save_png(&app.renderer,".build/out/projection-restored.png",before))
 }
 
 @(test)
 test_projected_fill_generation_sync :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,4,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,4,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
 	testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
@@ -6317,7 +6564,7 @@ test_projected_fill_generation_sync :: proc(t: ^testing.T) {
 	render_draw_frame(&app.renderer,&params)
 	testing.expect_value(t,app.renderer.projected_generation,cache.generation)
 	testing.expect(t,app.renderer.profile.projected_bytes > 0)
-	gpu_png :: "build/out/fill-sync-gpu.png"
+	gpu_png :: ".build/out/fill-sync-gpu.png"
 	testing.expect(t,render_save_png(&app.renderer,gpu_png,""))
 
 	// Compare against an unprojected reference at the exact same camera.
@@ -6328,7 +6575,7 @@ test_projected_fill_generation_sync :: proc(t: ^testing.T) {
 	draw_canvas(&app,vr)
 	testing.expect_value(t,len(dl.projected),0)
 	render_draw_frame(&app.renderer,&params)
-	testing.expect(t,render_save_png(&app.renderer,"build/out/fill-sync-ref.png",gpu_png))
+	testing.expect(t,render_save_png(&app.renderer,".build/out/fill-sync-ref.png",gpu_png))
 	cache.projected = saved_proj
 	cache.zoom = 0
 	dl.count,dl.strokes,dl.projected = 0,nil,nil
@@ -6360,7 +6607,7 @@ test_projected_fill_generation_sync :: proc(t: ^testing.T) {
 		testing.expect(t,!app.rebuild_requested && !cache.awaiting_projection && cache.use_projected && len(dl.projected) > 0)
 		render_draw_frame(&app.renderer,&params)
 		testing.expect_value(t,app.renderer.projected_generation,cache.generation)
-		confirm_png :: "build/out/fill-confirm-gpu.png"
+		confirm_png :: ".build/out/fill-confirm-gpu.png"
 		testing.expect(t,render_save_png(&app.renderer,confirm_png,""))
 
 		saved_proj = cache.projected
@@ -6369,7 +6616,7 @@ test_projected_fill_generation_sync :: proc(t: ^testing.T) {
 		dl.count,dl.strokes,dl.projected = 0,nil,nil
 		draw_canvas(&app,vr)
 		render_draw_frame(&app.renderer,&params)
-		testing.expect(t,render_save_png(&app.renderer,"build/out/fill-confirm-ref.png",confirm_png))
+		testing.expect(t,render_save_png(&app.renderer,".build/out/fill-confirm-ref.png",confirm_png))
 		cache.projected = saved_proj
 	}
 }
@@ -6408,15 +6655,16 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 	}
 	live := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active || app.inspector_edit.previewing
 	fixed_align := app.vec_align.active || app.vec_rot_align.active
-	if s.tool == .Off && (app.gpu_preview || ((fixed_align || (!live && len(vs.items) >= 128)) && app.renderer.initialized && !app.diff.active)) {
+	if s.tool == .Off && (app.gpu_preview || ((fixed_align || (!live && (!app.headless || len(vs.items) >= 128))) && app.renderer.initialized && !app.diff.active)) {
 		draw_retained_canvas(app,vr)
 		return
 	}
 	pieces: []Path_Piece
-	node_cache := s.tool == .Nodes && len(vs.items) >= 128 && app.renderer.initialized && !app.diff.active &&
+	node_cache := s.tool == .Nodes && (!app.headless || len(vs.items) >= 128) && app.renderer.initialized && !app.diff.active &&
 	              !app.vec_align.active && !app.vec_pattern.active && !app.inspector_edit.previewing
+	staged := false
 	if node_cache {
-		if draw_retained_canvas(app,vr) { return }
+		staged = draw_retained_canvas(app,vr)
 	} else {
 		profile := app.profiler.recording ? &app.profiler.sample : nil
 		if live { pieces = path_project(vs,s.preview,profile=profile) } else { pieces = path_display(vs,profile) }
@@ -6471,20 +6719,34 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 			c := &app.vector_cache.artwork
 			if rect_contains(vr,input.mouse_pos) && !app.ui.mouse_over_ui && app.palette.kind == .None {
 				p := vector_screen_to_mm(vs,vr,input.mouse_pos)
-				r := 8.0/f64(max(vs.zoom,0.01))
+				r := 8.0/f64(max(vs.zoom,0.01))+c.node_reach
 				near := make([dynamic]int,context.temp_allocator)
-				draw_extent_query(c.extents[:],{p-{r,r},p+{r,r}},nil,&near)
-				slice.sort(near[:])
-				for i in near { append(&art,draw_from_item(&vs.items[i])) }
+				if staged {
+					// The old index may contain deleted slots. Pick only live sources.
+					for &it in vs.items {
+						if it.kind != .Artwork || it.curve.group != 0 { continue }
+						if it.curve.kind == .Line && it.rot_deg == 0 && !draw_overlaps({p-{r,r},p+{r,r}},{it.pos_mm,it.pos_mm+it.size_mm}) { continue }
+						append(&art,draw_from_item(&it))
+					}
+				} else {
+					draw_extent_query(c.extents[:],{p-{r,r},p+{r,r}},nil,&near)
+					slice.sort(near[:])
+					for i in near { append(&art,draw_from_item(&vs.items[i])) }
+				}
 			}
-		} else if node_cache && live {
-			// Stationary handles are already in the camera cache.
+		} else if node_cache && live && !staged {
+			// Stationary controls were bound with the source stream.
 			c := &app.vector_cache.artwork
+			if c.node_preview {
+				for &it in vs.items[c.node_span.x:c.node_span.y] {
+					if it.kind == .Artwork && it.curve.nodes != 0 { append(&art,draw_from_item(&it)) }
+				}
+			}
 			for i in c.slots {
 				it := &vs.items[i]
 				if c.moving[i] && it.kind == .Artwork && it.curve.group == 0 { append(&art,draw_from_item(it)) }
 			}
-		} else { art = draw_collect(vs) }
+		} else if !staged || !live { art = draw_collect(vs) }
 		hover,node := -1,-1
 		if box.active && box.in_vector {
 			r := rect_from_points(box.start_pos,input.mouse_pos)
@@ -6502,6 +6764,7 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 				continue
 			}
 			if live && c.nodes != 0 { draw_curve_ui(app,vr,c,true,false,{},pack_rgba8(142,155,175,100)) }
+			if node_cache && live && app.vector_cache.artwork.node_resident.y > 0 { continue }
 			draw_curve_ui(app,vr,path_preview(c,s.preview))
 			if i == hover && node < 0 { draw_curve_ui(app,vr,c,true,false,{},pack_rgba8(255,193,82,255)) }
 		}

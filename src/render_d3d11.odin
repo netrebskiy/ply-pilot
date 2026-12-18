@@ -766,17 +766,17 @@ render_init_geometry :: proc(r: ^D3D11_Renderer) -> bool {
 	}
 	if r.device->CreateTexture2D(&sdesc, nil, &r.pick_staging) < 0 { return false }
 
-	ssao_ps_blob :: #load("../build/shaders/ssao_ps_blob.cso")
+	ssao_ps_blob :: #load("../.build/shaders/ssao_ps_blob.cso")
 	if r.device->CreatePixelShader(raw_data(ssao_ps_blob), len(ssao_ps_blob), nil, &r.ssao_ps) < 0 { return false }
 
 	// GPU Selection Outline shaders
-	out_vs_blob :: #load("../build/shaders/out_vs_blob.cso")
+	out_vs_blob :: #load("../.build/shaders/out_vs_blob.cso")
 	if r.device->CreateVertexShader(raw_data(out_vs_blob), len(out_vs_blob), nil, &r.outline_vs) < 0 { return false }
-	out_ps_blob :: #load("../build/shaders/out_ps_blob.cso")
+	out_ps_blob :: #load("../.build/shaders/out_ps_blob.cso")
 	if r.device->CreatePixelShader(raw_data(out_ps_blob), len(out_ps_blob), nil, &r.outline_ps) < 0 { return false }
 
 	// B-rep mesh shaders
-	mesh_vs_blob :: #load("../build/shaders/mesh_vs_blob.cso")
+	mesh_vs_blob :: #load("../.build/shaders/mesh_vs_blob.cso")
 	if r.device->CreateVertexShader(raw_data(mesh_vs_blob), len(mesh_vs_blob), nil, &r.mesh_vs) < 0 { return false }
 	mesh_elems := [4]d3d11.INPUT_ELEMENT_DESC{
 		{SemanticName = "POSITION", Format = .R32G32B32_FLOAT, AlignedByteOffset = 0, InputSlotClass = .VERTEX_DATA},
@@ -785,17 +785,17 @@ render_init_geometry :: proc(r: ^D3D11_Renderer) -> bool {
 		{SemanticName = "TEXCOORD", SemanticIndex = 1, Format = .R32_UINT, AlignedByteOffset = 28, InputSlotClass = .VERTEX_DATA},
 	}
 	if r.device->CreateInputLayout(&mesh_elems[0], u32(len(mesh_elems)), raw_data(mesh_vs_blob), len(mesh_vs_blob), &r.mesh_layout) < 0 { return false }
-	mesh_ps_blob :: #load("../build/shaders/mesh_ps_blob.cso")
+	mesh_ps_blob :: #load("../.build/shaders/mesh_ps_blob.cso")
 	if r.device->CreatePixelShader(raw_data(mesh_ps_blob), len(mesh_ps_blob), nil, &r.mesh_ps) < 0 { return false }
 
 	// Face-ID picking shaders
-	pick_vs_blob :: #load("../build/shaders/pick_vs_blob.cso")
+	pick_vs_blob :: #load("../.build/shaders/pick_vs_blob.cso")
 	if r.device->CreateVertexShader(raw_data(pick_vs_blob), len(pick_vs_blob), nil, &r.pick_vs) < 0 { return false }
-	pick_ps_blob :: #load("../build/shaders/pick_ps_blob.cso")
+	pick_ps_blob :: #load("../.build/shaders/pick_ps_blob.cso")
 	if r.device->CreatePixelShader(raw_data(pick_ps_blob), len(pick_ps_blob), nil, &r.pick_ps) < 0 { return false }
 
 	// Edge shaders
-	edge_vs_blob :: #load("../build/shaders/edge_vs_blob.cso")
+	edge_vs_blob :: #load("../.build/shaders/edge_vs_blob.cso")
 	if r.device->CreateVertexShader(raw_data(edge_vs_blob), len(edge_vs_blob), nil, &r.edge_vs) < 0 { return false }
 	edge_elems := [4]d3d11.INPUT_ELEMENT_DESC{
 		{SemanticName = "POSITION", Format = .R32G32B32_FLOAT, AlignedByteOffset = 0, InputSlotClass = .VERTEX_DATA},
@@ -804,7 +804,7 @@ render_init_geometry :: proc(r: ^D3D11_Renderer) -> bool {
 		{SemanticName = "TEXCOORD", SemanticIndex = 2, Format = .R32_UINT, AlignedByteOffset = 20, InputSlotClass = .VERTEX_DATA},
 	}
 	if r.device->CreateInputLayout(&edge_elems[0], u32(len(edge_elems)), raw_data(edge_vs_blob), len(edge_vs_blob), &r.edge_layout) < 0 { return false }
-	edge_ps_blob :: #load("../build/shaders/edge_ps_blob.cso")
+	edge_ps_blob :: #load("../.build/shaders/edge_ps_blob.cso")
 	if r.device->CreatePixelShader(raw_data(edge_ps_blob), len(edge_ps_blob), nil, &r.edge_ps) < 0 { return false }
 	return true
 }
@@ -813,21 +813,21 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 
 	startup_mark("targets")
 	// UI shaders
-	ui_vs_blob :: #load("../build/shaders/ui_vs_blob.cso")
+	ui_vs_blob :: #load("../.build/shaders/ui_vs_blob.cso")
 	if r.device->CreateVertexShader(raw_data(ui_vs_blob), len(ui_vs_blob), nil, &r.ui_vs) < 0 { return false }
-	ui_ps_blob :: #load("../build/shaders/ui_ps_blob.cso")
+	ui_ps_blob :: #load("../.build/shaders/ui_ps_blob.cso")
 	if r.device->CreatePixelShader(raw_data(ui_ps_blob), len(ui_ps_blob), nil, &r.ui_ps) < 0 { return false }
 
 	// GPU SSAO shaders
-	paper_blob :: #load("../build/shaders/paper_blob.cso")
+	paper_blob :: #load("../.build/shaders/paper_blob.cso")
 	if r.device->CreatePixelShader(raw_data(paper_blob), len(paper_blob), nil, &r.paper_ps) < 0 { return false }
-	clear_blob :: #load("../build/shaders/clear_blob.cso")
+	clear_blob :: #load("../.build/shaders/clear_blob.cso")
 	if r.device->CreatePixelShader(raw_data(clear_blob), len(clear_blob), nil, &r.clear_vector_ps) < 0 { return false }
-	ssao_vs_blob :: #load("../build/shaders/ssao_vs_blob.cso")
+	ssao_vs_blob :: #load("../.build/shaders/ssao_vs_blob.cso")
 	if r.device->CreateVertexShader(raw_data(ssao_vs_blob), len(ssao_vs_blob), nil, &r.ssao_vs) < 0 { return false }
 
 	// 2D Vector Space shaders
-	v2_vs_blob :: #load("../build/shaders/v2_vs_blob.cso")
+	v2_vs_blob :: #load("../.build/shaders/v2_vs_blob.cso")
 	if r.device->CreateVertexShader(raw_data(v2_vs_blob), len(v2_vs_blob), nil, &r.vec2d_vs) < 0 { return false }
 	v2_elems := [6]d3d11.INPUT_ELEMENT_DESC{
 		{SemanticName = "POSITION", Format = .R32G32_FLOAT, AlignedByteOffset = 0, InputSlotClass = .VERTEX_DATA},
@@ -838,13 +838,13 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 		{SemanticName = "TEXCOORD", SemanticIndex = 3, Format = .R32G32_UINT, InputSlot = 1, AlignedByteOffset = 16, InputSlotClass = .INSTANCE_DATA, InstanceDataStepRate = 1},
 	}
 	if r.device->CreateInputLayout(&v2_elems[0], u32(len(v2_elems)), raw_data(v2_vs_blob), len(v2_vs_blob), &r.vec2d_layout) < 0 { return false }
-	batch :: #load("../build/shaders/batch.cso")
+	batch :: #load("../.build/shaders/batch.cso")
 	if r.device->CreateVertexShader(raw_data(batch), len(batch), nil, &r.batch_vs) < 0 { return false }
 	elems := [3]d3d11.INPUT_ELEMENT_DESC{v2_elems[4], v2_elems[5], v2_elems[5]}
 	elems[2].SemanticIndex = 4
 	elems[2].AlignedByteOffset = 24
 	if r.device->CreateInputLayout(&elems[0], 3, raw_data(batch), len(batch), &r.batch_layout) < 0 { return false }
-	v2_ps_blob :: #load("../build/shaders/v2_ps_blob.cso")
+	v2_ps_blob :: #load("../.build/shaders/v2_ps_blob.cso")
 	if r.device->CreatePixelShader(raw_data(v2_ps_blob), len(v2_ps_blob), nil, &r.vec2d_ps) < 0 { return false }
 
 	// Constant buffers
@@ -924,7 +924,7 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	if r.device->CreateRasterizerState(&rs_edge_desc, &r.rs_edges) < 0 { return false }
 	rs_edge_desc.ScissorEnable = true
 	if r.device->CreateRasterizerState(&rs_edge_desc, &r.rs_tile_edges) < 0 { return false }
-	canvas_blob :: #load("../build/shaders/canvas_blob.cso")
+	canvas_blob :: #load("../.build/shaders/canvas_blob.cso")
 	if r.device->CreatePixelShader(raw_data(canvas_blob), len(canvas_blob), nil, &r.canvas_ps) < 0 { return false }
 
 	rs_ui_desc := d3d11.RASTERIZER_DESC{
@@ -1932,6 +1932,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->VSSetShader(r.ui_vs, nil, 0)
 		r.ctx->PSSetShader(r.ui_ps, nil, 0)
 		r.ctx->VSSetConstantBuffers(0, 1, &r.ui_cb)
+		r.ctx->PSSetConstantBuffers(0, 1, &r.ui_cb)
 		r.ctx->VSSetShaderResources(0, 1, &r.ui_quad_srv)
 		r.ctx->PSSetShaderResources(0, 1, &r.ui_quad_srv)
 		if r.font_srv != nil {

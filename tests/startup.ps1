@@ -16,7 +16,7 @@ try {
         $process = Start-Process -FilePath $Exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
         if (!$process.WaitForExit(30000)) { $process.Kill(); throw "Launch $i timed out" }
         if ($process.ExitCode -ne 0) { throw "Launch $i failed with $($process.ExitCode)" }
-        $rows = Import-Csv build\startup.csv
+        $rows = Import-Csv .build\startup.csv
         if ('ready' -notin $rows.stage -or 'present' -notin $rows.stage) { throw 'Incomplete first frame' }
         if ($Project -and 'load_finished' -notin $rows.stage) { throw 'Incomplete project launch' }
         foreach ($row in $rows) {
@@ -32,7 +32,7 @@ try {
             }
         }
     }
-    $samples | Export-Csv build\startup-runs.csv -NoTypeInformation
+    $samples | Export-Csv .build\startup-runs.csv -NoTypeInformation
     $samples | Group-Object Stage | ForEach-Object {
         $times = $_.Group.Ms | Sort-Object
         [pscustomobject]@{
@@ -48,7 +48,7 @@ try {
         foreach ($s in $samples | Where-Object Stage -eq ready) {
             if ($s.PrivateMiB -le 0 -or $s.ResidentMiB -le 0) { throw 'Missing process memory counters' }
             if ($s.PrivateMiB -gt 10 -or $s.ResidentMiB -gt 10) {
-                throw "Empty window exceeded 10 MiB on run $($s.Run). See build/startup-runs.csv"
+                throw "Empty window exceeded 10 MiB on run $($s.Run). See .build/startup-runs.csv"
             }
         }
     }

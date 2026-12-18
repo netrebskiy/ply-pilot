@@ -2973,7 +2973,7 @@ app_font_popup :: proc(app: ^App_State) {
 	ui_pop_parent(ui)
 }
 
-app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Draw_List) {
+app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Draw_List, pointer_consumed := true) {
 	app.instr.board.bounds = nil
 	app.instr.board.rect = {}
 	ui := &app.ui
@@ -3087,6 +3087,7 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 	app_build_panel_tree_ui(app, content_box)
 	// Resolve row hover before drawing Arrange regardless of dock order.
 	if ui.has_vector_rect {
+		if !pointer_consumed { app_vector_pointer(app,input) }
 		section := timer_start()
 		first := ui.draw_list.count
 		app_emit_inspector_preview(app, ui.vector_rect, vec2d_list)

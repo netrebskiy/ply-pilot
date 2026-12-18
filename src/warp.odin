@@ -1187,7 +1187,7 @@ warp_script :: proc(app: ^App_State,args: []string) -> bool {
 warp_edit_handles_test :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	for i in 0 ..< 130 {
@@ -1221,7 +1221,7 @@ warp_edit_handles_test :: proc(t: ^testing.T) {
 warp_preview_test :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	count :: #config(WARP_ITEMS,10000)
@@ -1263,7 +1263,7 @@ warp_preview_test :: proc(t: ^testing.T) {
 warp_async_test :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	vs.next_item_id += 1
@@ -1338,7 +1338,7 @@ warp_affine_test :: proc(t: ^testing.T) {
 warp_mirror_and_edit_test :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	vs.next_item_id += 1
@@ -1381,7 +1381,7 @@ warp_mirror_and_edit_test :: proc(t: ^testing.T) {
 warp_unified_edit_and_visual_controls_test :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	vs.zoom = 2
@@ -1426,7 +1426,7 @@ warp_unified_edit_and_visual_controls_test :: proc(t: ^testing.T) {
 mirror_unique_curve_edit_test :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	for i in 0 ..< 130 {
@@ -1456,7 +1456,7 @@ mirror_unique_curve_edit_test :: proc(t: ^testing.T) {
 warp_move_perf_test :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
 	vs := &app.vector_space

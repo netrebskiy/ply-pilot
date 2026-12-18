@@ -16,7 +16,7 @@ compile :: proc(name, source: string, entry, target: cstring) {
 	if hr < 0 || blob == nil { os.exit(1) }
 	defer blob->Release()
 	data := cast([^]u8)blob->GetBufferPointer()
-	path := fmt.tprintf("build/shaders/%s.cso", name)
+	path := fmt.tprintf(".build/shaders/%s.cso", name)
 	if err := os.write_entire_file(path, data[:blob->GetBufferSize()]); err != nil {
 		fmt.eprintln(path, err)
 		os.exit(1)

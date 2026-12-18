@@ -1483,7 +1483,7 @@ app_init :: proc(
 	server_port: u16,
 	wake_proc: Wake_UI_Proc = nil,
 	wake_ctx: rawptr = nil,
-	out_dir: string = "build/out",
+	out_dir: string = ".build/out",
 	allocator := context.allocator,
 	defer_font := false,
 ) -> bool {
@@ -2678,6 +2678,121 @@ app_empty_workspace :: proc(app: ^App_State) -> bool {
 	        (len(items) == 1 || (items[1].kind == .Label && items[1].parent_id == items[0].id && items[1].name_str_id == 0))))
 }
 
+// The panel tree has resolved capture and the current viewport. Consume
+// the pointer once, before emitting either part geometry or artwork.
+app_vector_pointer :: proc(app: ^App_State,input: UI_Input) {
+	overlay_open := app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
+	focused_node := panel_is_leaf(app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
+	text_editing := app.draw_pending || app.offset_edit.active || app.offset_edit.scrubbing || app.slot_mode || app.fx.field != 0 || app.fx.picking || (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
+	vec_modal_active := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active || app.instr.edit.mode != .None
+	// --- 2D Vector Space Selection Controls (LMB = Pick / Box-Select, Ctrl/Shift+LMB = Additive, Ctrl+Box = Deselect) ---
+	if !overlay_open && !vec_modal_active {
+		vr := app.ui.vector_rect
+		in_vec := rect_contains(vr, input.mouse_pos) && !app.ui.mouse_over_ui
+
+		nodes := app.draw.tool == .Nodes
+		if input.focus_lost || input.mouse_right_dn {
+			app.vec_lmb_down = false
+			if app.ui.box_select.in_vector { app.ui.box_select = {} }
+			if nodes || app.draw.tool == .Off { return }
+		}
+		if app.draw.tool == .Off && in_vec && (input.mouse_left_dbl || input.mouse_left_up) {
+			app.vector_space.hovered_item = app_pick_vector_item(&app.vector_space,vr,input.mouse_pos,app.diff.active,app.diff.mode,&app.vector_cache)
+		}
+		if !nodes && app.draw.tool != .Off && app.draw.tool != .Prefix && !text_editing {
+			down := in_vec && input.mouse_left_dn
+			start := app.draw.down
+			if input.mouse_right_dn || input.focus_lost {
+				app_push_command(app,Cmd_Draw{action=.Tool,tool=.Nodes})
+			} else if down {
+				start = vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
+				app_push_command(app,Cmd_Draw{action=.Begin,p=start,constrain=input.shift,free=input.ctrl})
+			}
+			if input.mouse_left_up && (down || app.draw.pressed) && !input.focus_lost && !input.mouse_right_dn {
+				p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
+				d := p-start
+				if draw_len(d)*f64(app.vector_space.zoom) < 3 { d = {} }
+				app_push_command(app,Cmd_Draw{action=.Point,p=start,drag=d,free=input.ctrl,constrain=input.shift})
+			}
+			app.vec_lmb_down = false
+		} else if !app.slot_mode && !app.fx.picking && in_vec && input.mouse_left_dbl {
+			app.vec_lmb_down = false
+			p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
+			if !app.draw.parts_only && warp_double_click(app,vr,input.mouse_pos) {
+			} else if nodes {
+				_ = app_execute_command(app,Cmd_Draw{action=.Connected,index=-1,p=p,additive=input.shift,subtract=input.ctrl})
+			} else if it := selected_text(&app.vector_space); it != nil && it.id == app.vector_space.hovered_item {
+				app_inspector_begin_edit(app,.Label_Text,it.id,flat_item_name(&app.vector_space,it))
+			} else if idx,part := arrange_pick_artwork(app,p); idx >= 0 {
+				_ = app_execute_command(app,Cmd_Draw{action=part >= 0 ? .Frame_Source : .Connected,index=idx,additive=input.shift})
+			}
+		} else if in_vec && input.mouse_left_dn {
+			if hit,ok := warp_visual_hit(app,vr,input.mouse_pos); ok && !app.draw.parts_only {
+				app_push_command(app,Cmd_Warp{action=hit.action,owner=hit.owner,cols=hit.cols,rows=hit.rows})
+			} else {
+				app.vec_lmb_down = true
+				app.vec_lmb_pos = input.mouse_pos
+			}
+		}
+		if app.vec_lmb_down {
+			delta := input.mouse_pos - app.vec_lmb_pos
+			moved := math.abs(delta.x) > 4 || math.abs(delta.y) > 4
+			if moved && !app.ui.box_select.active {
+				vs := &app.vector_space
+				start := vector_screen_to_mm(vs,vr,app.vec_lmb_pos)
+				drag := false
+				if nodes {
+					drag = app_execute_command(app,Cmd_Draw{action=.Point,p=start,mode=1,additive=input.shift})
+				}
+				if drag {
+					app.vec_lmb_down = false
+					app_begin_vector_transform(app,app.vec_lmb_pos)
+					app.draw.dragging = app.vec_transform_active
+					app_update_vector_transform(app,input.mouse_pos,input.shift,false,free=input.ctrl)
+					if input.mouse_left_up { app_confirm_vector_transform(app) }
+				}
+			}
+			if app.vec_lmb_down && moved {
+				app.ui.box_select = UI_Box_Select{active = true, in_vector = true, start_pos = app.vec_lmb_pos, end_pos = input.mouse_pos}
+			}
+			if app.vec_lmb_down && input.mouse_left_up {
+				if app.fx.picking {
+					effect_pick(app,vr,app.vec_lmb_pos,input.mouse_pos,moved,input.ctrl)
+					app.ui.box_select = {}
+				} else if app.slot_mode {
+					c := Cmd_Edit_Slots{
+						point=vector_screen_to_mm(&app.vector_space,vr,app.vec_lmb_pos),
+						end=vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos),
+						box=app.ui.box_select.active && app.ui.box_select.in_vector,
+						tolerance=4/f64(app.vector_space.zoom),
+					}
+					if input.ctrl { c.action = .Remove } else if input.shift || c.box { c.action = .Add }
+					app_push_command(app,c)
+					app.ui.box_select = {}
+				} else if app.ui.box_select.active && app.ui.box_select.in_vector {
+					_ = app_execute_command(app,Cmd_Box_Select{
+						in_vector = true,
+						start_pos = app.ui.box_select.start_pos,
+						end_pos   = input.mouse_pos,
+						additive  = input.shift && (nodes || !input.ctrl),
+						deselect  = input.ctrl,
+					})
+					app.ui.box_select.active = false
+				} else if nodes {
+					_ = app_execute_command(app,Cmd_Draw{action=.Point,p=vector_screen_to_mm(&app.vector_space,vr,app.vec_lmb_pos),additive=input.shift,subtract=input.ctrl})
+				} else if idx,part := arrange_pick_artwork(app,vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)); idx >= 0 && part < 0 {
+					_ = app_execute_command(app,Cmd_Draw{action=.Select,index=idx,additive=input.ctrl || input.shift})
+				} else if app.vector_space.hovered_item != FLAT_ITEM_NONE {
+					_ = app_execute_command(app,Cmd_Select_Flat{flat_id = app.vector_space.hovered_item, additive = input.ctrl || input.shift})
+				} else if !input.ctrl && !input.shift {
+					_ = app_execute_command(app,Cmd_Clear_Selection{})
+				}
+				app.vec_lmb_down = false
+			}
+		}
+	}
+}
+
 app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	input := raw_input
 	frame_timer := timer_start()
@@ -2862,7 +2977,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	app.hovered_body = max(u32)
 	app.profiler.sample.input = timer_elapsed_ms(frame_timer)
 	ui_timer := timer_start()
-	app_build_ui(app, input, &vec2d_list)
+	app_build_ui(app, input, &vec2d_list, vec_modal_consumed_click)
 	app.renderer.profile.ui_ms = timer_elapsed_ms(ui_timer)
 	post_ui_timer := timer_start()
 
@@ -3050,105 +3165,6 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	// A short swipe can deliver its last movement and release in the same frame.
 	if input.touch_end && app.instr.touching { _ = app_execute_command(app,Cmd_Instr{action=.Finish}) }
 
-	// --- 2D Vector Space Selection Controls (LMB = Pick / Box-Select, Ctrl/Shift+LMB = Additive, Ctrl+Box = Deselect) ---
-	if !overlay_open && !vec_modal_active && !vec_modal_consumed_click && app.ui.has_vector_rect {
-		vr := app.ui.vector_rect
-		in_vec := rect_contains(vr, input.mouse_pos) && !app.ui.mouse_over_ui
-
-		nodes := app.draw.tool == .Nodes
-		if !nodes && app.draw.tool != .Off && app.draw.tool != .Prefix && !text_editing {
-			down := in_vec && input.mouse_left_dn
-			start := app.draw.down
-			if input.mouse_right_dn || input.focus_lost {
-				app_push_command(app,Cmd_Draw{action=.Tool,tool=.Nodes})
-			} else if down {
-				start = vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
-				app_push_command(app,Cmd_Draw{action=.Begin,p=start,constrain=input.shift,free=input.ctrl})
-			}
-			if input.mouse_left_up && (down || app.draw.pressed) && !input.focus_lost && !input.mouse_right_dn {
-				p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
-				d := p-start
-				if draw_len(d)*f64(app.vector_space.zoom) < 3 { d = {} }
-				app_push_command(app,Cmd_Draw{action=.Point,p=start,drag=d,free=input.ctrl,constrain=input.shift})
-			}
-			app.vec_lmb_down = false
-		} else if !app.slot_mode && !app.fx.picking && in_vec && input.mouse_left_dbl {
-			app.vec_lmb_down = false
-			p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
-			if !app.draw.parts_only && warp_double_click(app,vr,input.mouse_pos) {
-			} else if nodes {
-				app_push_command(app,Cmd_Draw{action=.Connected,index=-1,p=p,additive=input.shift,subtract=input.ctrl})
-			} else if it := selected_text(&app.vector_space); it != nil && it.id == app.vector_space.hovered_item {
-				app_inspector_begin_edit(app,.Label_Text,it.id,flat_item_name(&app.vector_space,it))
-			} else if idx,part := arrange_pick_artwork(app,p); idx >= 0 {
-				app_push_command(app,Cmd_Draw{action=part >= 0 ? .Frame_Source : .Connected,index=idx,additive=input.shift})
-			}
-		} else if in_vec && input.mouse_left_dn {
-			if hit,ok := warp_visual_hit(app,vr,input.mouse_pos); ok && !app.draw.parts_only {
-				app_push_command(app,Cmd_Warp{action=hit.action,owner=hit.owner,cols=hit.cols,rows=hit.rows})
-			} else {
-				app.vec_lmb_down = true
-				app.vec_lmb_pos = input.mouse_pos
-			}
-		}
-		if app.vec_lmb_down {
-			delta := input.mouse_pos - app.vec_lmb_pos
-			moved := math.abs(delta.x) > 4 || math.abs(delta.y) > 4
-			if moved && !app.ui.box_select.active {
-				vs := &app.vector_space
-				start := vector_screen_to_mm(vs,vr,app.vec_lmb_pos)
-				drag := false
-				if nodes {
-					drag = app_execute_command(app,Cmd_Draw{action=.Point,p=start,mode=1,additive=input.shift})
-				}
-				if drag {
-					app.vec_lmb_down = false
-					app_begin_vector_transform(app,app.vec_lmb_pos)
-					app.draw.dragging = app.vec_transform_active
-					app_update_vector_transform(app,input.mouse_pos,input.shift,false,free=input.ctrl)
-					if input.mouse_left_up { app_confirm_vector_transform(app) }
-				}
-			}
-			if app.vec_lmb_down && moved {
-				app.ui.box_select = UI_Box_Select{active = true, in_vector = true, start_pos = app.vec_lmb_pos, end_pos = input.mouse_pos}
-			}
-			if app.vec_lmb_down && input.mouse_left_up {
-				if app.fx.picking {
-					effect_pick(app,vr,app.vec_lmb_pos,input.mouse_pos,moved,input.ctrl)
-					app.ui.box_select = {}
-				} else if app.slot_mode {
-					c := Cmd_Edit_Slots{
-						point=vector_screen_to_mm(&app.vector_space,vr,app.vec_lmb_pos),
-						end=vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos),
-						box=app.ui.box_select.active && app.ui.box_select.in_vector,
-						tolerance=4/f64(app.vector_space.zoom),
-					}
-					if input.ctrl { c.action = .Remove } else if input.shift || c.box { c.action = .Add }
-					app_push_command(app,c)
-					app.ui.box_select = {}
-				} else if app.ui.box_select.active && app.ui.box_select.in_vector {
-					app_push_command(app, Cmd_Box_Select{
-						in_vector = true,
-						start_pos = app.ui.box_select.start_pos,
-						end_pos   = input.mouse_pos,
-						additive  = input.shift && (nodes || !input.ctrl),
-						deselect  = input.ctrl,
-					})
-					app.ui.box_select.active = false
-				} else if nodes {
-					app_push_command(app,Cmd_Draw{action=.Point,p=vector_screen_to_mm(&app.vector_space,vr,app.vec_lmb_pos),additive=input.shift,subtract=input.ctrl})
-				} else if idx,part := arrange_pick_artwork(app,vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)); idx >= 0 && part < 0 {
-					app_push_command(app,Cmd_Draw{action=.Select,index=idx,additive=input.ctrl || input.shift})
-				} else if app.vector_space.hovered_item != FLAT_ITEM_NONE {
-					app_push_command(app, Cmd_Select_Flat{flat_id = app.vector_space.hovered_item, additive = input.ctrl || input.shift})
-				} else if !input.ctrl && !input.shift {
-					app_push_command(app, Cmd_Clear_Selection{})
-				}
-				app.vec_lmb_down = false
-			}
-		}
-	}
-
 	// Drain commands emitted during UI widgets / mouse picking and request an immediate redraw if anything mutated
 	app.profiler.sample.post_ui = timer_elapsed_ms(post_ui_timer)
 	command_timer := timer_start()
@@ -3242,7 +3258,7 @@ startup_report :: proc() -> bool {
 			fmt.sbprintln(&sb, ",,,,,,,,")
 		}
 	}
-	return os.write_entire_file("build/startup.csv", transmute([]u8)strings.to_string(sb)) == nil
+	return os.write_entire_file(".build/startup.csv", transmute([]u8)strings.to_string(sb)) == nil
 }
 
 main :: proc() {
@@ -3251,7 +3267,7 @@ main :: proc() {
 	args := os.args
 	headless_script := ""
 	dump_state_path := ""
-	out_dir := "build/out"
+	out_dir := ".build/out"
 	log_dir := ""
 	crash_dir := ""
 	log_level := Log_Level.Info

@@ -712,16 +712,18 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 
 app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: bool = false, mode: Vec_Transform_Mode = .Move) {
 	nodes := app.draw.tool == .Nodes
+	local_nodes := nodes && !ephemeral && draw_local_nodes(app)
 	scale_text := !nodes && mode == .Spacing && selected_text(&app.vector_space) != nil
 	if mode == .Spacing && !nodes && !scale_text && !path_scale_active(&app.vector_space) && vector_space_selected_count(&app.vector_space) < 2 { return }
 	count := 0
 	pivot := Vec2_f64{}
+	app.profiler.gesture = {}
 	if nodes {
-		n,b,_ := draw_node_bounds(&app.vector_space)
+		n,b,_ := draw_node_bounds(&app.vector_space,span=draw_node_range(app),gesture=&app.profiler.gesture)
 		count,pivot = n,(b.min+b.max)*0.5
 		app.vec_edit_base = {action=.Transform,p=pivot,scale=1}
 		app.draw.preview = {}
-		for &it in app.vector_space.items { it.in_transform = false }
+		if !local_nodes { for &it in app.vector_space.items { it.in_transform = false } }
 	} else { count = app_compute_transform_participants(&app.vector_space) }
 	if count == 0 || (mode == .Spacing && count < 2 && !scale_text && !path_scale_active(&app.vector_space)) {
 		if nodes { app_set_status(app,"Select editable geometry to transform") }
@@ -735,24 +737,28 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 		if !ok { return }
 	}
 	app.preview_art_slot = 0
-	for &it,i in app.vector_space.items {
-		if it.in_transform {
-			if count == 1 && it.kind == .Artwork && !ephemeral && !nodes && mode != .Spacing {
+	if !nodes {
+		for &it,i in app.vector_space.items {
+			if !it.in_transform { continue }
+			if app.profiler.gesture.x == 0 { app.profiler.gesture.y = int(it.id) }
+			app.profiler.gesture.x += 1
+			if count == 1 && it.kind == .Artwork && !ephemeral && mode != .Spacing {
 				app.preview_art_slot = i+1
 			}
 			it.tx_origin_mm = it.pos_mm
 			it.tx_origin_deg = it.rot_deg
+			it.tx_origin_anchor = it.label_anchor
 			it.sub_origin_mm = it.pos_mm
 			it.sub_origin_deg = it.rot_deg
 		}
 	}
 	app.vec_snap = {}
 	app.vec_mode_key = 0
-	app.gpu_preview = !nodes && len(app.vector_space.items) >= 128 && app.renderer.initialized && !app.diff.active
+	app.gpu_preview = !nodes && (!app.headless || len(app.vector_space.items) >= 128) && app.renderer.initialized && !app.diff.active
 	art_cache := &app.vector_cache.artwork
 	if !app.gpu_preview || !art_cache.preloaded || art_cache.refresh_selection ||
 	   !draw_retained_valid(art_cache,&app.vector_space) { app.preview_art_slot = 0 }
-	if app.preview_art_slot == 0 {
+	if app.preview_art_slot == 0 && !local_nodes {
 		art_cache.partitioned = false
 		if art_cache.selected || art_cache.moving_art { art_cache.ready = false }
 	}
@@ -800,7 +806,7 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 
 app_transform_midpoint :: proc(app: ^App_State) -> (Vec2_f64,bool) {
 	if app.draw.tool != .Nodes { return vector_space_selected_midpoint_mm(&app.vector_space) }
-	_,b,ok := draw_node_bounds(&app.vector_space,app.draw.preview)
+	_,b,ok := draw_node_bounds(&app.vector_space,app.draw.preview,draw_node_range(app))
 	return (b.min+b.max)*0.5,ok
 }
 
@@ -1151,7 +1157,8 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 						if d := draw_len(pt-app.vec_transform_start_mm); d < best { best,anchor = d,pt }
 					}
 				} else {
-					for &it in app.vector_space.items {
+					span := draw_node_range(app)
+					for &it in app.vector_space.items[span.x:span.y] {
 						if it.kind != .Artwork || it.curve.nodes == 0 { continue }
 						c := path_preview(draw_from_item(&it),app.vec_edit_base)
 						for pt,j in draw_points(c) {
@@ -1273,7 +1280,9 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	if app.vec_transform_active && (app.draw.tool == .Nodes || app.draw.preview.whole) {
 		if app.vec_rot_align.active { app_end_rot_edge_align(app) }
 		app.vec_snap = {}
-		for &it in app.vector_space.items { it.in_transform,it.ephemeral,it.prev_selected = false,false,false }
+		if app.draw.tool != .Nodes || app.vec_transform_ephemeral || !draw_local_nodes(app) {
+			for &it in app.vector_space.items { it.in_transform,it.ephemeral,it.prev_selected = false,false,false }
+		}
 		app.vec_transform_ephemeral = false
 		app.vec_transform_active,app.vec_transform_rotating,app.vec_transform_standalone_rot = false,false,false
 		app.vec_mode_key,app.vec_transform_mode,app.vec_axis_lock = 0,.Move,.None
@@ -1294,9 +1303,11 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	}
 	pose: [2]int
 	art_only := !app.vec_transform_ephemeral
+	changed := app.vec_transform_ephemeral
 	for &it,i in app.vector_space.items {
 		if (it.kind == .Part || it.kind == .Sheet) && !it.in_transform { whole_move = false }
 		if it.in_transform {
+			if it.pos_mm != it.tx_origin_mm || it.rot_deg != it.tx_origin_deg || it.label_anchor != it.tx_origin_anchor { changed = true }
 			if it.kind != .Artwork { art_only = false }
 			if pose.y == 0 { pose.x = i }
 			pose.y = i+1
@@ -1312,6 +1323,13 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = false
 	app.vec_rot_align = Vec_Rot_Align_State{}
+	if !changed {
+		if app.preview_art_slot != 0 {
+			if !draw_patch_pose(app,app.preview_art_slot-1,true) { art_cache.ready = false }
+			app.preview_art_slot = 0
+		}
+		return
+	}
 	if !art_only { pose = {} }
 	if whole_move || pose.y > 0 {
 		// A rigid move of the entire layout preserves membership and tree order.
@@ -1337,6 +1355,7 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 	app.scaling_text = false
 	app.draw.preview,app.draw.dragging,app.draw.snapped = {},false,false
 	unchanged := app.gpu_preview && !app.vec_transform_ephemeral
+	local_nodes := app.draw.tool == .Nodes && !app.vec_transform_ephemeral && draw_local_nodes(app)
 	app.gpu_preview = false
 	if !app.vec_transform_active { return }
 	app.vec_mode_key = 0
@@ -1362,7 +1381,7 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 		vector_index_items(&app.vector_space)
 		if app.vector_space.effect_id != 0 { _ = effect_refresh(app) }
 		app_set_status(app, "Cancelled")
-	} else {
+	} else if !local_nodes {
 		for &it in app.vector_space.items {
 			if it.in_transform {
 				it.pos_mm = it.tx_origin_mm
@@ -1379,7 +1398,7 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = false
 	app.vec_rot_align = Vec_Rot_Align_State{}
-	if !unchanged { vector_space_recompute_ids(&app.vector_space) }
+	if !unchanged && !local_nodes { vector_space_recompute_ids(&app.vector_space) }
 	if app.preview_art_slot != 0 {
 		if !draw_patch_pose(app,app.preview_art_slot-1,true) { app.vector_cache.artwork.ready = false }
 		app.preview_art_slot = 0

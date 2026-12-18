@@ -51,8 +51,8 @@ fusion :: proc() {
 	}
 	run("cl.exe", "/nologo", "/O2", "/MD", "/EHsc", "/std:c++17", "/W3", "/WX", "/UNDEBUG",
 	    "/DWIN32", "/D_WINDOWS", "/DUNICODE", "/D_UNICODE", "fusion_exporter/test_brp0.cpp",
-	    "/Fobuild/test_brp0.obj", "/Febuild/test_brp0.exe", "/link", "ws2_32.lib")
-	run(`.\build\test_brp0.exe`)
+	    "/Fo.build/test_brp0.obj", "/Fe.build/test_brp0.exe", "/link", "ws2_32.lib")
+	run(`.\.build\test_brp0.exe`)
 	sdk := fmt.tprintf("%s/Autodesk/Autodesk Fusion 360/API/CPP", os.get_env("APPDATA", context.temp_allocator))
 	if !os.is_file(fmt.tprintf("%s/include/Core/CoreAll.h", sdk)) {
 		fmt.println("Fusion SDK absent, skipping add-in DLL")
@@ -60,13 +60,13 @@ fusion :: proc() {
 	}
 	run("cl.exe", "/nologo", "/O2", "/MD", "/EHsc", "/std:c++17", "/LD", "/W3", "/WX", "/DNDEBUG",
 	    "/DWIN32", "/D_WINDOWS", "/D_USRDLL", "/DUNICODE", "/D_UNICODE", fmt.tprintf("/I%s/include", sdk),
-	    "fusion_exporter/PlyPilotExporter.cpp", "/Fobuild/PlyPilotExporter.obj", "/Febuild/PlyPilotExporter.dll",
-	    "/link", fmt.tprintf("/LIBPATH:%s/lib", sdk), "core.lib", "fusion.lib", "ws2_32.lib", "/IMPLIB:build/PlyPilotExporter.lib")
+	    "fusion_exporter/PlyPilotExporter.cpp", "/Fo.build/PlyPilotExporter.obj", "/Fe.build/PlyPilotExporter.dll",
+	    "/link", fmt.tprintf("/LIBPATH:%s/lib", sdk), "core.lib", "fusion.lib", "ws2_32.lib", "/IMPLIB:.build/PlyPilotExporter.lib")
 	check(os.make_directory_all("fusion_exporter/resources"), "resources")
 	for size in ([]string{"16x16", "32x32"}) {
 		check(os.copy_file(fmt.tprintf("fusion_exporter/resources/%s-normal.svg", size), "assets/ply-pilot.svg"), size)
 	}
-	check(os.copy_file("fusion_exporter/PlyPilotExporter.dll", "build/PlyPilotExporter.dll"), "Stop Fusion before installing the add-in")
+	check(os.copy_file("fusion_exporter/PlyPilotExporter.dll", ".build/PlyPilotExporter.dll"), "Stop Fusion before installing the add-in")
 }
 
 main :: proc() {
@@ -77,11 +77,11 @@ main :: proc() {
 		fmt.eprintln("Usage: build.bat [verify|debug|release|test|shaders|fusion]")
 		os.exit(1)
 	}
-	check(os.make_directory_all("build/out"), "build/out")
-	check(os.make_directory_all("build/shaders"), "build/shaders")
-	check(os.copy_file("build/shaders/shaders.odin", "src/shaders.odin"), "shaders")
-	check(os.copy_file("build/shaders/compile_shaders.odin", "tools/compile_shaders.odin"), "shader compiler")
-	run("odin", "run", "build/shaders", "-out:build/compile_shaders.exe", "-vet", "-strict-style")
+	check(os.make_directory_all(".build/out"), ".build/out")
+	check(os.make_directory_all(".build/shaders"), ".build/shaders")
+	check(os.copy_file(".build/shaders/shaders.odin", "src/shaders.odin"), "shaders")
+	check(os.copy_file(".build/shaders/compile_shaders.odin", "tools/compile_shaders.odin"), "shader compiler")
+	run("odin", "run", ".build/shaders", "-out:.build/compile_shaders.exe", "-vet", "-strict-style")
 	if mode == "shaders" { return }
 
 	if mode != "test" {
@@ -95,15 +95,15 @@ main :: proc() {
 			}
 			rc = paths[len(paths)-1]
 		}
-		run(rc, "/nologo", "/fo", "build/PlyPilot.res", "assets/PlyPilot.rc")
-		run("odin", "build", "src", "-out:build/PlyPilot.exe", "-resource:build/PlyPilot.res", "-collection:ext=./ext",
+		run(rc, "/nologo", "/fo", ".build/PlyPilot.res", "assets/PlyPilot.rc")
+		run("odin", "build", "src", "-out:build/PlyPilot.exe", "-resource:.build/PlyPilot.res", "-collection:ext=./ext",
 		    "-subsystem:windows", mode == "release" ? "-o:speed" : "-debug", "-vet", "-strict-style",
 		    "-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=65536",
 		    "-extra-linker-flags:/delayload:d3d11.dll /delayload:comdlg32.dll delayimp.lib")
 		if mode == "debug" { return }
 	}
 
-	run("odin", "test", "src", "-out:build/unit_tests.exe", "-collection:ext=./ext", "-vet", "-strict-style",
+	run("odin", "test", "src", "-out:.build/unit_tests.exe", "-collection:ext=./ext", "-vet", "-strict-style",
 	    "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
 	    mode == "test" ? "-define:INTEGRATION=false" : "-define:TEST_EXECUTABLE=true")
 	if mode == "fusion" { fusion() }

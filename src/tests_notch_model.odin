@@ -5,7 +5,7 @@ import "core:slice"
 import "core:testing"
 
 // Opt in with -define:NOTCH_MODEL=true and a scratch copy at
-// build/out/notch_review.plyp. No project is ever saved by this test.
+// .build/out/notch_review.plyp. No project is ever saved by this test.
 when #config(NOTCH_MODEL,false) {
 	@(test)
 	integration_notch_model :: proc(t: ^testing.T) {
@@ -49,7 +49,7 @@ review_notches :: proc(vs: ^Vector_Space_State) -> map[Review_Edge]u8 {
 // Normal project loading refreshes the old automatic bit, so capture
 // the author's saved flags independently before invoking the command.
 review_saved_notches :: proc(t: ^testing.T) -> map[Review_Edge]u8 {
-	raw := project_map("build/out/notch_review.plyp")
+	raw := project_map(".build/out/notch_review.plyp")
 	if !testing.expect(t,raw.data!=nil,"Missing scratch project") { return nil }
 	defer project_unmap(raw)
 	vs: Vector_Space_State
@@ -71,7 +71,7 @@ review_notch_model :: proc(t: ^testing.T) {
 	defer delete(saved)
 	if !testing.expect(t,len(saved)>0,"Expected saved notch labels") { return }
 	s: Scenario
-	if !scenario_begin(&s,t,"build/out") { return }
+	if !scenario_begin(&s,t,".build/out") { return }
 	defer app_destroy(&s.app)
 	vs := &s.app.vector_space
 	cli(&s,"load_project notch_review.plyp")

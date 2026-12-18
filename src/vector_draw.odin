@@ -307,7 +307,6 @@ Vector_Cache_Key :: struct {
 	rect: Rect,
 	selection_color: u32,
 	preview: bool,
-	nodes: bool,
 	design_selection: u64,
 	bom_hover: u32,
 	pattern: Vec_Pattern_State,
@@ -399,7 +398,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	aligning := app.vec_rot_align.active && app.vec_transform_active && !nodes
 	ghost := aligning && app.vec_rot_align.has_edge
 	dl.retained = vs.preview_label == nil && (app.draw.tool == .Off || nodes) && app.renderer.initialized &&
-	              (len(vs.items) >= 128 || aligning || app.vec_align.active) && !app.diff.active && len(vs_search) == 0 &&
+	              (!app.headless || len(vs.items) >= 128 || aligning || app.vec_align.active) && !app.diff.active && len(vs_search) == 0 &&
 	              (!app.vec_transform_active || app.gpu_preview || nodes || aligning)
 	miss := &app.profiler.sample.cache_miss
 	miss^ = "disabled"
@@ -410,7 +409,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	if !dl.retained && app.gpu_preview { app_materialize_preview(app) }
 	if dl.retained {
 		dl.constants.hover = vs.hovered_item
-		key := Vector_Cache_Key{vs.revision, len(vs.items), vs.zoom, vr, col_selected, app.gpu_preview, nodes,
+		key := Vector_Cache_Key{vs.revision, len(vs.items), vs.zoom, vr, col_selected, app.gpu_preview,
 			hash_bytes_simd(transmute([]u8)app.selected_parts), app.bom_hover, app.vec_pattern, aligning}
 		if pat := &app.vec_pattern; pat.active && vector_pattern_dynamic(app) {
 			// Only cell counts and overlap color affect retained geometry.

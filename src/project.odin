@@ -518,7 +518,56 @@ app_dispatch_history :: proc(app: ^App_State, cb,pb: ^BRep_Blob_Entry, slot: int
 	return true
 }
 
-app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Async_Load_State = nil) -> bool {
+// After leaving Nodes the last isolated edit can be replayed in place.
+// The history stack remains authoritative, including split older patches.
+app_restore_node_pose :: proc(app: ^App_State,target: int) -> bool {
+	vs,c := &app.vector_space,&app.vector_cache.artwork
+	if app.draw.tool != .Off || app.slot_mode || app.draw.parts_only || app.vec_transform_active ||
+	   app.curr_blob_id != 0 || app.prev_blob_id != 0 || !app.undo_synced || app.undo_revision != vs.revision ||
+	   abs(app.undo_cursor-target) != 1 || app.undo_cursor < 0 || !draw_local_nodes(app) ||
+	   c.selected || c.has_targets || c.refresh_selection || c.nodes || len(c.stroke_slots) == 0 { return false }
+	change := &app.undo_stack[max(target,app.undo_cursor)]
+	entry := &app.undo_stack[target]
+	first,end := change.first,change.first+len(change.items)
+	if change.gen != c.node_edit_gen || !change.patch || change.gap != 0 || first >= end || end-first > 512 ||
+	   entry.item_count != len(vs.items) || change.item_count != len(vs.items) ||
+	   entry.meta.next_item_id != vs.next_item_id || entry.meta.selected_item != FLAT_ITEM_NONE ||
+	   entry.meta.diff_active != 0 { return false }
+	if s := vs.undo_selection; s.y > 0 && (s.x < first || s.y > end) { return false }
+	items := make([]Packed_Flat_Item,end-first,context.temp_allocator)
+	for &p,i in items {
+		slot := first+i
+		for j := target; j >= 0; j -= 1 {
+			e := &app.undo_stack[j]
+			k := slot-e.first
+			if e.patch && k >= e.split {
+				k -= e.gap
+				if k < e.split { continue }
+			}
+			if k < 0 || k >= len(e.items) { continue }
+			p = e.items[k]
+			break
+		}
+		it := &vs.items[slot]
+		if it.kind != .Artwork || p.kind != PACKED_ART || it.id != p.id || p.parent_id != FLAT_ITEM_NONE ||
+		   p.part_group_id != 0 || p.flags & 1 != 0 || p.qty != u32(it.curve.kind) ||
+		   p.sheet_rank != u16(it.curve.layer) || !draw_record_valid(p) { return false }
+	}
+	vs.undo_selection = {}
+	for p,i in items {
+		// In normal mode transient targets are cleared. Record that delta
+		// so a new edit after Undo still captures the complete selection.
+		if p.flags != 0 { vector_include_slot(&vs.undo_selection,first+i) }
+		item := p
+		item.flags = 0
+		vs.items[first+i] = draw_item(draw_unpack(item),item.id)
+	}
+	vs.pose_range = {first,end}
+	vs.revision += 1
+	return true
+}
+
+app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Async_Load_State = nil, node_pose := false) -> bool {
 	if target_idx < 0 || target_idx >= len(app.undo_stack) {
 		return false
 	}
@@ -528,6 +577,12 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	defer app.restoring_undo = false
 
 	blobs_changed := (entry.curr_blob_id != app.curr_blob_id || entry.prev_blob_id != app.prev_blob_id)
+	if node_pose && !blobs_changed && prepared == nil && app_restore_node_pose(app,target_idx) {
+		slots := app.vector_cache.artwork.stroke_slots
+		layer := app.vector_space.items[slots[len(slots)-1]].curve.layer
+		app_apply_version_meta(app,entry.meta,false,false,&layer)
+		return app_finish_undo(app,target_idx,was_diff_active,true,nil,0,local=true)
+	}
 	new_curr: ^Render_Snapshot = nil
 	new_prev: ^Render_Snapshot = nil
 
@@ -623,6 +678,11 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	vector_space_recompute_ids(&app.vector_space)
 	app.vector_space.undo_selection = {}
 	if app.draw.tool == .Nodes { _ = warp_enter(app,warp_selected(&app.vector_space)) }
+	return app_finish_undo(app,target_idx,was_diff_active,exact_art,restored,prefix)
+}
+
+app_finish_undo :: proc(app: ^App_State,target_idx: int,was_diff_active,exact_art: bool,restored: []Packed_Flat_Item,prefix: int,local := false) -> bool {
+	entry := &app.undo_stack[target_idx]
 	if entry.active_version_id == 0 || version_store_find(&app.versions, entry.active_version_id) >= 0 {
 		app.versions.active_id = entry.active_version_id
 	}
@@ -647,7 +707,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	}
 
 	app.undo_cursor = target_idx
-	app.undo_synced = exact_art && !app.diff.active && len(restored) == len(app.vector_space.items)
+	app.undo_synced = exact_art && !app.diff.active && (local || len(restored) == len(app.vector_space.items))
 	// Sheets and other setup records can change during ID reconciliation.
 	if app.undo_synced {
 		for p,i in restored[:prefix] {
@@ -656,7 +716,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	}
 	app.undo_revision = app.vector_space.revision
 	app.rebuild_epoch += 1
-	app.rebuild_requested = !app.headless
+	app.rebuild_requested = !app.headless && !local
 	app.flat_prompt = Flat_Prompt_State{}
 	app.flat_face_select_active = false
 	app.flat_face_select_dirty = false

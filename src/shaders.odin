@@ -530,7 +530,16 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 	if ((i.flags & 128u) != 0u) {
 		uint4 span = uint4(i.uv_rect);
 		bool projected = (i.flags & 2048u) != 0;
-		float2 pointPos = projected ? i.uv : i.px_pos;
+		// Raster interpolation can put the same pixel on opposite sides
+		// of a horizontal edge in the screen and world-space streams.
+		float2 pointPos = i.pos.xy;
+		if (i.flags & 4096u) pointPos = projected ? i.uv : i.px_pos;
+		else if (projected) {
+			precise float2 delta = pointPos - projected_pan;
+			precise float2 local = delta / projected_scale;
+			precise float2 residual = delta - local * projected_scale;
+			pointPos = local + residual / projected_scale;
+		}
 		bool inside = fill_inside(pointPos,span.x,span.y,projected);
 		if ((i.flags & 512u) != 0u) {
 			if (inside == fill_inside(i.uv,span.y,span.z,false)) discard;

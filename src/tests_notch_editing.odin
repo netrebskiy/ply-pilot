@@ -5,8 +5,8 @@ import "core:testing"
 @(test)
 integration_notch_editing :: proc(t: ^testing.T) {
 	s: Scenario
-	if !scenario_begin(&s,t,"build/out/notch_editing") { return }
-	defer scenario_end(&s,"build/state_notch_editing.json",6,3,26,false)
+	if !scenario_begin(&s,t,".build/out/notch_editing") { return }
+	defer scenario_end(&s,".build/state_notch_editing.json",6,3,26,false)
 
 	// Two identical openings, only the first occupied. Matching cut geometry
 	// must not cause unrelated parts to share detections or manual edits.

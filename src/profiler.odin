@@ -15,6 +15,10 @@ Profile_Sample :: struct {
 	background_projection, post_ui, commands: f64,
 	gpu_fill, projection_pending, software_renderer: bool,
 	moving_items, affected_parts: int,
+	filter, source: int,
+	displayed_generation: u64,
+	queued, dispatched, staged: bool,
+	desired, displayed: Vec2_f64,
 	gpu_preview, retained_canvas: bool,
 	cache_miss: string,
 	tool: Draw_Tool,
@@ -35,6 +39,7 @@ Profile_Writer :: struct {
 Session_Profiler :: struct {
 	recording, failed: bool,
 	previous: Timer,
+	gesture: [2]int, // Participant count and first source ID, captured at begin.
 	sample: Profile_Sample,
 	history: [120]Profile_Sample,
 	count, dropped: int,
@@ -51,12 +56,12 @@ profile_write :: proc(t: ^thread.Thread) {
 	root, err := os.get_executable_directory(context.temp_allocator)
 	if err != nil { return }
 	dir := fmt.tprintf("%s/logs", root)
-	if filepath.base(root) != "build" { dir = fmt.tprintf("%s/build/logs", root) }
+	if filepath.base(root) == "build" { dir = fmt.tprintf("%s/../.build/logs", root) }
 	_ = os.make_directory_all(dir)
 	f, ferr := os.create_temp_file(dir, w.headless ? "headless-*.csv" : "profile-*.csv")
 	if ferr != nil { return }
 	defer os.close(f)
-	header := "frame,interval_ms,cpu_ms,gpu_frame,gpu_ms,present_ms,input_ms,ui_ms,vector_ms,outliner_ms,inspector_ms,submit_ms,other_ms,items,upload_bytes,draws,vector_reuse,design_reuse,transform,width,height,zoom,mouse_dx,mouse_dy,wheel,pan_x,pan_y,mode,params_ms,design_submit_ms,vector_submit_ms,projection_ms,fill_ms,contour_ms,replication_ms,vector_geometry_ms,gpu_preview,cache_miss_reason,moving_items,affected_parts,tool,retained_canvas,background_projection_ms,gpu_fill,projection_pending,post_ui_ms,late_commands_ms,projected_bytes,stroke_bytes,ui_bytes,projected_instances,software_renderer\n"
+	header := "frame,interval_ms,cpu_ms,gpu_frame,gpu_ms,present_ms,input_ms,ui_ms,vector_ms,outliner_ms,inspector_ms,submit_ms,other_ms,items,upload_bytes,draws,vector_reuse,design_reuse,transform,width,height,zoom,mouse_dx,mouse_dy,wheel,pan_x,pan_y,mode,params_ms,design_submit_ms,vector_submit_ms,projection_ms,fill_ms,contour_ms,replication_ms,vector_geometry_ms,gpu_preview,cache_miss_reason,moving_items,affected_parts,tool,retained_canvas,background_projection_ms,gpu_fill,projection_pending,post_ui_ms,late_commands_ms,projected_bytes,stroke_bytes,ui_bytes,projected_instances,software_renderer,edit_filter,source_id,displayed_generation,projection_queued,projection_dispatched,staged,desired_dx,desired_dy,displayed_dx,displayed_dy\n"
 	n, e := os.write(f, transmute([]u8)header)
 	if e != nil || n != len(header) { return }
 	buffer: [65536]u8
@@ -69,11 +74,12 @@ profile_write :: proc(t: ^thread.Thread) {
 			used := 0
 			for read < end && used < len(buffer)-1024 {
 				s := w.rows[read%len(w.rows)]
-				line := fmt.bprintf(buffer[used:], "%d,%.4f,%.4f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%d,%t,%t,%t,%.0f,%.0f,%.6f,%.2f,%.2f,%.2f,%.4f,%.4f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%t,%s,%d,%d,%v,%t,%.4f,%t,%t,%.4f,%.4f,%d,%d,%d,%d,%t\n",
+				line := fmt.bprintf(buffer[used:], "%d,%.4f,%.4f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%d,%t,%t,%t,%.0f,%.0f,%.6f,%.2f,%.2f,%.2f,%.4f,%.4f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%t,%s,%d,%d,%v,%t,%.4f,%t,%t,%.4f,%.4f,%d,%d,%d,%d,%t,%d,%d,%d,%t,%t,%t,%.6f,%.6f,%.6f,%.6f\n",
 					s.frame,s.interval,s.cpu,s.gpu_frame,s.gpu,s.present,s.input,s.ui,s.vector,s.tree,s.inspector,s.submit,s.other,
 					s.items,s.bytes,s.draws,s.reuse,s.design,s.transforming,s.width,s.height,s.zoom,s.dx,s.dy,s.wheel,s.pan.x,s.pan.y,s.mode,s.params,s.design_submit,s.vector_submit,
 					s.projection,s.fill,s.contour,s.replication,s.geometry,s.gpu_preview,s.cache_miss,s.moving_items,s.affected_parts,s.tool,s.retained_canvas,s.background_projection,s.gpu_fill,s.projection_pending,s.post_ui,s.commands,
-					s.projected_bytes,s.stroke_bytes,s.ui_bytes,s.projected_instances,s.software_renderer)
+					s.projected_bytes,s.stroke_bytes,s.ui_bytes,s.projected_instances,s.software_renderer,
+					s.filter,s.source,s.displayed_generation,s.queued,s.dispatched,s.staged,s.desired.x,s.desired.y,s.displayed.x,s.displayed.y)
 				used += len(line)
 				read += 1
 			}
@@ -147,9 +153,16 @@ profile_record :: proc(app: ^App_State, input: UI_Input, reuse: bool) {
 	s.pan = app.vector_space.pan_mm
 	s.mode = int(app.vec_transform_mode)
 	s.gpu_preview,s.tool = app.gpu_preview,app.draw.tool
-	if p.recording && app.vec_transform_active {
-		for &it in app.vector_space.items {
-			if it.in_transform || (s.tool == .Nodes && it.kind == .Artwork && it.curve.nodes != 0) { s.moving_items += 1 }
+	if p.recording {
+		c := &app.vector_cache.artwork
+		s.staged = app.rebuild_requested
+		s.dispatched = s.staged ? app.rebuild != nil && app.rebuild.dispatched : c.awaiting_projection
+		s.queued = s.staged ? !s.dispatched : c.projection_queued
+		s.displayed_generation = app.ui.draw_list.projected_generation
+		s.displayed = c.visible_pose.drag
+		if app.vec_transform_active {
+			s.moving_items,s.source = p.gesture.x,p.gesture.y
+			s.desired = draw_projection_pose(app).drag
 		}
 	}
 	s.width, s.height, s.zoom = input.viewport_w, input.viewport_h, app.vector_space.zoom
@@ -218,5 +231,5 @@ profile_panel :: proc(app: ^App_State, panel_id: u32) {
 	if (p.recording || p.writer == nil) && ui_button(ui, fmt.tprintf("%s###prof_control_%d", action, panel_id), 0, true).clicked {
 		app_push_command(app, Cmd_Profiler{p.recording ? .Stop : .Start})
 	}
-	ui_label(ui, fmt.tprintf("build/logs###prof_path_%d", panel_id), true)
+	ui_label(ui, fmt.tprintf(".build/logs###prof_path_%d", panel_id), true)
 }

@@ -154,6 +154,9 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			return app_execute_command(app,Cmd_Instr{action=.Zoom,delta={c.wheel_delta,0,0}})
 		}
 	}
+	old_tool,old_owner := app.draw.tool,app.vector_space.warp.owner
+	previous_cursor,previous_revision := app.undo_cursor,app.vector_space.revision
+	exact_before := app.undo_synced && app.undo_revision == previous_revision && app.vector_space.undo_selection.y == 0
 	ok := app_execute_command_inner(app, cmd)
 	if ok && app.draw.parts_only {
 		#partial switch _ in cmd {
@@ -190,8 +193,13 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	pose: [2]int
 	selection := false
 	tracked_selection := false
+	presentation := false
+	node_edit := false
 	if ok {
 		#partial switch c in cmd {
+		case Cmd_Undo, Cmd_Redo:
+			pose = app.vector_space.pose_range
+			node_edit = pose.y > 0
 		case Cmd_Set_Flat_Transform:
 			vs := &app.vector_space
 			i := vector_space_find_by_id(vs,c.item_id)
@@ -204,13 +212,20 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		     Cmd_Select_Radius, Cmd_Select_Face, Cmd_Select_Part, Cmd_Select_Node, Cmd_Select_All_Parts:
 			selection = true
 		case Cmd_Draw:
-			selection = !app.draw.changed && (c.action in bit_set[Draw_Action]{.Auto_Select,.Select,.Frame_Source,.Connected,.All,.Box} ||
-			            c.action == .Point && app.draw.tool == .Nodes)
+			presentation = !app.draw.changed && old_owner == 0 && app.vector_space.warp.owner == 0 &&
+			               (c.action == .Mode && old_tool == .Nodes ||
+			                c.action == .Tool && (old_tool == .Off || old_tool == .Nodes) && (c.tool == .Nodes || c.tool == .Off))
+			selection = presentation || !app.draw.changed && (c.action in bit_set[Draw_Action]{.Auto_Select,.Select,.Frame_Source,.Connected,.All,.Box} ||
+			            c.action == .Point && app.draw.tool == .Nodes ||
+			            c.action == .Tool && app.vector_cache.artwork.point_epoch == app.rebuild_epoch+1)
 			tracked_selection = selection
-			if c.action == .Transform { pose = app.vector_space.pose_range }
+			if c.action == .Transform {
+				pose = app.vector_space.pose_range
+				node_edit = app.draw.tool == .Nodes && !c.whole && app.vector_cache.artwork.local_art
+			}
 		}
 	}
-	patched := draw_patch_range(app,pose)
+	patched := draw_patch_range(app,pose,node_edit)
 	if app.tab_slots.valid {
 		snap := app_get_snapshot(app)
 		if snap == nil || snap.generation != app.tab_slots.generation { joint_clear(&app.tab_slots) }
@@ -230,12 +245,12 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 				case: app.undo_synced = false
 				}
 			}
-			app.rebuild_epoch += 1
-			app.renderer.vectors_valid = false
+			if !presentation || app.vector_cache.artwork.point_epoch == app.rebuild_epoch+1 { app.rebuild_epoch += 1 }
+			if !presentation || app.vector_cache.artwork.other_selected { app.renderer.vectors_valid = false }
 			app.vector_cache.inspector.valid = false
 			clear(&app.vector_cache.artwork.edit_paths)
 			draw,is_draw := cmd.(Cmd_Draw)
-			if !patched && !app.vec_transform_active && !(is_draw && draw_line_tool_reuse(app,draw)) {
+			if !patched && !app.vec_transform_active && !(is_draw && draw_reuse_selection(app,draw)) {
 				cache := &app.vector_cache.artwork
 				if selection && !cache.dragging {
 					cache.refresh_selection = true
@@ -247,7 +262,18 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	if ok && !app.restoring_undo && app_command_should_record_undo(app, cmd) {
 		is_initial := len(app.undo_stack) == 0 && (app_is_model_load_command(cmd) || len(app.vector_space.items) == 0)
 		app_push_undo_snapshot(app, is_initial,pose=pose)
+		if patched && node_edit { app.vector_cache.artwork.node_edit_gen = app.next_undo_gen }
 		if patched { app.rebuild_requested = false }
+	}
+	if ok && !patched && exact_before && app.rebuild_requested && app.undo_synced && old_tool == .Off {
+		#partial switch _ in cmd {
+		case Cmd_Undo, Cmd_Redo:
+			if abs(app.undo_cursor-previous_cursor) == 1 {
+				draw_patch_pending_source(app,previous_revision,max(previous_cursor,app.undo_cursor))
+			}
+		case Cmd_Set_Flat_Transform:
+			if pose.y > 0 { draw_patch_pending_source(app,previous_revision,app.undo_cursor) }
+		}
 	}
 	if app.flat_face_select_active && (app.flat_face_from_design ? app_selected_part_count(app) == 0 : !app_has_selected_flat_part(app)) {
 		_, is_del := cmd.(Cmd_Delete_Selected_Flats)
@@ -1902,7 +1928,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app_set_status(app, "Nothing to undo")
 			return false
 		}
-		if !app_restore_undo_entry(app, app.undo_cursor - 1) {
+		if !app_restore_undo_entry(app, app.undo_cursor - 1,node_pose=true) {
 			app_set_status(app, "Undo failed")
 			return false
 		}
@@ -1914,7 +1940,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app_set_status(app, "Nothing to redo")
 			return false
 		}
-		if !app_restore_undo_entry(app, app.undo_cursor + 1) {
+		if !app_restore_undo_entry(app, app.undo_cursor + 1,node_pose=true) {
 			app_set_status(app, "Redo failed")
 			return false
 		}

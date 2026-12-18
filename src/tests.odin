@@ -247,7 +247,7 @@ test_panel_tree_and_box_select_and_hide_arranged :: proc(t: ^testing.T) {
 	testing.expect(t, box_select_matches(outer, partial, true), "crossing includes partial")
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
@@ -456,7 +456,7 @@ test_path_operations_and_import :: proc(t: ^testing.T) {
 	}
 	// Exercise the UI's nonblocking load and ownership transfer.
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	testing.expect(t,app_dispatch_async_load(&app,.Artwork,"tests/golden/artwork.svg"))
 	worker_pool_wait_idle(&app.pool)
@@ -484,7 +484,7 @@ test_path_operations_and_import :: proc(t: ^testing.T) {
 test_artwork_viewport :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	project :: #config(VIEWPORT_PROJECT,"")
@@ -569,7 +569,7 @@ test_artwork_viewport :: proc(t: ^testing.T) {
 test_retained_artwork_drag :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
 	testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
@@ -656,7 +656,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	context.allocator = mem.tracking_allocator(&track)
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	frame :: proc(a: ^App_State,pos: Vec2,input := UI_Input{},key := u32(0)) {
 		ev := input
@@ -1038,7 +1038,7 @@ test_delete_edit_points :: proc(t: ^testing.T) {
 	context.allocator = mem.tracking_allocator(&track)
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,"build/out",context.allocator))
+	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	// Two adjacent interior anchors, stored out of order with one reversed edge.
@@ -1084,7 +1084,7 @@ test_async_load_loading_bar_keybinds_and_find_nav :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator), "app_init")
 	defer app_destroy(&app)
 
 	// Idle empty state (snap == nil && !app_is_loading) -> stays idle without spinning loading bar
@@ -1258,7 +1258,7 @@ test_vector_transform_pan_zoom_and_alt_rotation :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "load plate_with_hole")
@@ -1367,7 +1367,7 @@ test_duplicate_body_names_find_textbox_isolation_and_instant_esc :: proc(t: ^tes
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator), "app_init")
 	defer app_destroy(&app)
 
 	// 1. Loaded Fusion-style model where 3 distinct bodies all share the default name "Body1"
@@ -1435,7 +1435,7 @@ test_duplicate_body_names_find_textbox_isolation_and_instant_esc :: proc(t: ^tes
 @(test)
 test_multiline_edit_and_text_scale :: proc(t: ^testing.T) {
 	app: App_State
-	if !app_init(&app,true,0,nil,nil,"build/out",context.allocator) {
+	if !app_init(&app,true,0,nil,nil,".build/out",context.allocator) {
 		testing.expect(t,false,"app_init")
 		return
 	}
@@ -1555,7 +1555,7 @@ test_bulk_inspector :: proc(t: ^testing.T) {
 	v, ok := parse_length_mm("1\" + 1in + sin(pi/2) + cos(0) + 2*sqrt(pow(3,2))")
 	testing.expect(t, ok && math.abs(v-58.8) < 1e-8)
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator))
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator))
 	defer app_destroy(&app)
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}))
 	testing.expect(t, app_execute_command(&app, Cmd_Add_Sheet{size_mm = {100, 200}}))
@@ -1647,7 +1647,7 @@ test_vector_space_sheet_ids_and_part_groups :: proc(t: ^testing.T) {
 	testing.expect(t, ok_zz && r_zz == 701, "parse Zz")
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator), "app_init")
 	defer app_destroy(&app)
 
 	// 2. Initial state: 12x12" Sheet A + Label A
@@ -1749,7 +1749,7 @@ test_vector_space_sheet_move_duplicate_cancel_and_parenting :: proc(t: ^testing.
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
@@ -1929,7 +1929,7 @@ test_fusion_component_tree_layers_sheet_metal_and_token_diff :: proc(t: ^testing
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator), "app_init")
 	defer app_destroy(&app)
 
 	// 1. Load fusion_v1 and verify component eligibility analysis
@@ -2204,7 +2204,7 @@ test_golden_layflat_valid_brp0 :: proc(t: ^testing.T) {
 
 	// 3. Full App_State headless command pipeline: Load -> Select All -> Send Flat -> Export SVG & DXF
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_File{path = "tests/golden/layflat_valid.brp0"}), "load layflat_valid")
@@ -2515,7 +2515,7 @@ test_selection_non_persistent_and_ctrl_additive :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator), "app_init")
 	defer app_destroy(&app)
 
 	// 1. Cmd_Select_Part / Cmd_Select_Face replace by default; additive=true persists & toggles
@@ -2667,7 +2667,7 @@ test_undo_redo_and_plyp_project_save_load :: proc(t: ^testing.T) {
 
 	{
 		app: App_State
-		testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init headless app")
+		testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "init headless app")
 		defer app_destroy(&app)
 
 		// 1. Load fusion_v1 -> baseline undo entry (1 B-rep blob, clean state)
@@ -2749,7 +2749,7 @@ test_undo_redo_and_plyp_project_save_load :: proc(t: ^testing.T) {
 
 		// 5. Open .plyp into a brand-new App_State and verify exact parity
 		app2: App_State
-		testing.expect(t, app_init(&app2, true, 0, nil, nil, "build/out", alloc), "init second app")
+		testing.expect(t, app_init(&app2, true, 0, nil, nil, ".build/out", alloc), "init second app")
 		defer app_destroy(&app2)
 		testing.expect(t, app_execute_command(&app2, Cmd_Load_Project{path = plyp_path}), "load saved .plyp")
 		testing.expect(t, !app_project_is_dirty(&app2), "newly opened project is clean")
@@ -2795,7 +2795,7 @@ test_golden_lay_flattable_parts_plyp :: proc(t: ^testing.T) {
 
 	{
 		app: App_State
-		testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init headless app")
+		testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "init headless app")
 		defer app_destroy(&app)
 
 		testing.expect(t, app_execute_command(&app, Cmd_Load_Project{path = plyp_path}), "load lay-flattable-parts.plyp")
@@ -3038,7 +3038,7 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 	defer app_destroy(&app)
 
 	// 1. cabinet_v1 -> lay flat SidePanel_L (0) + BackBrace (2) + label on BackBrace -> reload cabinet_v2
@@ -3141,7 +3141,7 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 
 	// A visible-only Fusion export must replace only the matching occurrence.
 	partial: App_State
-	testing.expect(t, app_init(&partial, true, 0, nil, nil, "build/out", alloc))
+	testing.expect(t, app_init(&partial, true, 0, nil, nil, ".build/out", alloc))
 	defer app_destroy(&partial)
 	testing.expect(t, app_execute_command(&partial, Cmd_Load_Sample{name = "fusion_v1"}))
 	patch := test_build_single_comp_plate("tok:panel_eng", "Panel_Engraved", 160, 90, 18, 10, {0, 0}, 1, context.temp_allocator)
@@ -3170,7 +3170,7 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 	q2_raw := test_build_single_comp_plate("tok:qtypart", "QtyPlate", 120.0, 80.0, 18.0, 8.0, {0, 0}, 3, context.temp_allocator)
 
 	app_q: App_State
-	testing.expect(t, app_init(&app_q, true, 0, nil, nil, "build/out", alloc), "app_q init")
+	testing.expect(t, app_init(&app_q, true, 0, nil, nil, ".build/out", alloc), "app_q init")
 	defer app_destroy(&app_q)
 	testing.expect(t, app_execute_command(&app_q, Cmd_Ingest_Buffer{data = q1_raw, source_label = "design"}), "ingest q1")
 	testing.expect(t, app_execute_command(&app_q, Cmd_Select_Part{body_id = 0}), "select q1")
@@ -3218,7 +3218,7 @@ test_visibility_hide_show_visual_mode_and_shortcuts :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
@@ -3280,7 +3280,7 @@ test_visibility_hide_show_visual_mode_and_shortcuts :: proc(t: ^testing.T) {
 	plyp_path := "test_v3_hidden.plyp"
 	testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = plyp_path}), "save plyp v3")
 	app2: App_State
-	testing.expect(t, app_init(&app2, true, 0, nil, nil, "build/out", alloc), "app2 init")
+	testing.expect(t, app_init(&app2, true, 0, nil, nil, ".build/out", alloc), "app2 init")
 	defer app_destroy(&app2)
 	testing.expect(t, app_execute_command(&app2, Cmd_Load_Project{path = plyp_path}), "load plyp v3")
 	testing.expect(t, app_is_body_hidden_in_design(&app2, 0) && !app_is_body_hidden_in_design(&app2, 1), "hidden_parts preserved across PLYS v3 save/load")
@@ -3301,7 +3301,7 @@ test_outliner_default_collapsed_and_collapse_all :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}), "load fusion_v1")
@@ -3329,7 +3329,7 @@ test_hierarchy_and_radius_selection :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}), "load fusion_v1")
@@ -3401,7 +3401,7 @@ test_bom_hover_press_and_frame :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 	defer app_destroy(&app)
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v1"}))
 	testing.expect(t, app_execute_command(&app, Cmd_Select_Node{node_idx = 0}))
@@ -3468,7 +3468,7 @@ test_outliner_collapsible_sections_and_clean_ui :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
@@ -3561,7 +3561,7 @@ test_vector_align_mode_and_center_submode :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
@@ -3692,7 +3692,7 @@ test_vector_pattern_linear_and_rectangular_ux :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "load plate_with_hole")
@@ -3893,7 +3893,7 @@ test_proj_pool_dedup_and_simd_helpers :: proc(t: ^testing.T) {
 	// 2. Proj_Pool deduplication across 10 patterned part instances
 	{
 		app: App_State
-		testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+		testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 		defer app_destroy(&app)
 
 		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "load plate_with_hole")
@@ -3964,7 +3964,7 @@ test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
 	plyp_rel := "test_versioning_sys.plyp"
 	{
 		app: App_State
-		testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+		testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 		defer app_destroy(&app)
 		full_plyp := app_resolve_out_path(&app, plyp_rel)
 		defer _ = os.remove(full_plyp)
@@ -4008,7 +4008,7 @@ test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
 
 		// 3. Re-open .plyp into fresh App_State -> verifies all 3 versions + blobs + deduplicated Proj_Pool
 		app2: App_State
-		testing.expect(t, app_init(&app2, true, 0, nil, nil, "build/out", alloc), "init app2")
+		testing.expect(t, app_init(&app2, true, 0, nil, nil, ".build/out", alloc), "init app2")
 		defer app_destroy(&app2)
 		testing.expect(t, app_execute_command(&app2, Cmd_Load_Project{path = plyp_rel}), "open saved plyp")
 		testing.expect_value(t, len(app2.versions.ids), 3)
@@ -4067,7 +4067,7 @@ test_large_body_project_masks :: proc(t: ^testing.T) {
 	context.allocator = mem.tracking_allocator(&track)
 	defer free_all(context.temp_allocator)
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator))
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator))
 	defer app_destroy(&app)
 	// Keep the fixture small while exercising real geometry above the old limit.
 	builder: BRP0_Builder
@@ -4081,7 +4081,7 @@ test_large_body_project_masks :: proc(t: ^testing.T) {
 	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1024}))
 	testing.expect(t, app_execute_command(&app, Cmd_Toggle_Hide_Selected{}))
 	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 1517}))
-	path := "build/out/large_masks.plyp"
+	path := ".build/out/large_masks.plyp"
 	defer _ = os.remove(path)
 	testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = path}))
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Project{path = path}))
@@ -4109,7 +4109,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 	plyp_rel := "test_async_pool.plyp"
 	{
 		app: App_State
-		testing.expect(t, app_init(&app, false, 0, nil, nil, "build/out", alloc), "init GUI/async app")
+		testing.expect(t, app_init(&app, false, 0, nil, nil, ".build/out", alloc), "init GUI/async app")
 		defer app_destroy(&app)
 		full_plyp := app_resolve_out_path(&app, plyp_rel)
 		defer _ = os.remove(full_plyp)
@@ -4181,7 +4181,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		testing.expect_value(t, app.versions.active_id, parent)
 		testing.expect_value(t, len(app.versions.ids), 2)
 
-		svg_path := "build/out/async_project.svg"
+		svg_path := ".build/out/async_project.svg"
 		defer _ = os.remove(svg_path)
 		testing.expect(t, app_execute_command(&app, Cmd_Export_SVG{face_id = max(u32), out_path = svg_path}))
 		worker_pool_wait_idle(&app.pool)
@@ -4191,7 +4191,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 
 		// Async PLYP2 load into fresh App_State
 		app2: App_State
-		testing.expect(t, app_init(&app2, false, 0, nil, nil, "build/out", alloc), "init second async app")
+		testing.expect(t, app_init(&app2, false, 0, nil, nil, ".build/out", alloc), "init second async app")
 		defer app_destroy(&app2)
 		testing.expect(t, app_execute_command(&app2, Cmd_Load_Project{path = plyp_rel}), "dispatch async project load")
 		worker_pool_wait_idle(&app2.pool)
@@ -4231,7 +4231,7 @@ test_vector_grouping_w_select_and_outliner :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "plate_with_hole"}), "load plate_with_hole")
@@ -4375,7 +4375,7 @@ test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) 
 	}
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init app")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "init app")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
@@ -4564,7 +4564,7 @@ test_flat_face_selection_mode :: proc(t: ^testing.T) {
 	}
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init app")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "init app")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
@@ -4689,7 +4689,7 @@ test_rotate_edge_align_submode :: proc(t: ^testing.T) {
 	}
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "init app")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "init app")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
@@ -4844,7 +4844,7 @@ test_free_orbit_camera :: proc(t: ^testing.T) {
 	testing.expect(t, math.abs(dot32(u, f)) < 1e-4, "up perp fwd")
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", context.allocator), "init app")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", context.allocator), "init app")
 	defer app_destroy(&app)
 	testing.expect(t, app_execute_command(&app, Cmd_Orbit_Camera{dyaw = 0.2, dpitch = 0.4, droll = 0.3}), "orbit with roll")
 	testing.expect(t, app.camera.has_basis, "basis enabled after Cmd_Orbit_Camera")
@@ -4869,7 +4869,7 @@ test_align_large_selection :: proc(t: ^testing.T) {
 	g_log_quiet = true; defer g_log_quiet = false
 
 	app: App_State
-	testing.expect(t, app_init(&app, true, 0, nil, nil, "build/out", alloc), "app_init")
+	testing.expect(t, app_init(&app, true, 0, nil, nil, ".build/out", alloc), "app_init")
 	defer app_destroy(&app)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}), "load cabinet_v1")
@@ -4990,7 +4990,7 @@ test_diagnostics_logging_and_rotation :: proc(t: ^testing.T) {
 	context.allocator = mem.tracking_allocator(&track)
 	defer free_all(context.temp_allocator)
 
-	test_dir := "build/out/test_diag_logs"
+	test_dir := ".build/out/test_diag_logs"
 	_ = os.make_directory_all(test_dir)
 
 	// Seed 5 dummy log files so rotation (max_log_files = 3) prunes older ones.
@@ -5057,7 +5057,7 @@ test_diagnostics_crash_report_and_minidump :: proc(t: ^testing.T) {
 	context.allocator = mem.tracking_allocator(&track)
 	defer free_all(context.temp_allocator)
 
-	test_dir := "build/out/test_diag_crash"
+	test_dir := ".build/out/test_diag_crash"
 	_ = os.make_directory_all(test_dir)
 
 	_ = diag_init(Diag_Config{
