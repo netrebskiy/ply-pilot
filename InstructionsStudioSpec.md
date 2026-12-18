@@ -13,9 +13,9 @@ The main workflow is to import and nest parts in Arrange, disassemble the finish
 ### Studios and panes
 
 - One project, shared immutable model snapshots, Arrange sheets, detected joints, differences, versions and undo history. Switch in the top bar or by shortcut. Preserve each studio's layout, selection and viewport session. Switching does not reload geometry.
-- Keep the existing Arrange workspace. Instructions opens with **Step 3D** (48%), **Canvas** (37%) and **Inspector** (15%). Outliner, Parts List, Versions, Diff Inspector and Export Log are dockable. Reset Layout affects the current studio only.
+- Instructions opens with its own assembly Outliner, Step 3D and a Canvas above the Inspector. Preserve saved pane layouts. Reset Layout affects the current studio only.
 - Step 3D shows one active illustration at its publication aspect. Canvas shows all illustrations, including those without a page. Inspector keeps the scope visible while switching between part, camera, overlay, page and theme controls. Support mixed values and precise entry for all editable properties.
-- Keep the Instructions Inspector property-only. Put commands such as Peel, Add Page, Frame and Export in the filtered command palette. Show the number of selected parts and views and how many pairs can be edited.
+- Keep the Instructions Inspector property-only. Put commands such as New Step, Add Page, Frame and Export in the filtered command palette. Show the number of selected parts and views and how many pairs can be edited.
 - Appearance applies to eligible selected parts in selected views. Color accepts a publication swatch, a six-digit RGB hex value or Auto. Preview valid input in Step 3D and Canvas. Escape discards the preview. Enter or Ctrl+Space commits one undoable edit. Export uses committed values. Material offers Auto, Plywood, Matte and Metal. Each property can show Mixed independently. Reset Appearance leaves visibility intact and never changes Arrange.
 - With no model, offer import and project open. With a model and no instructions, show the complete assembly and an empty infinite Canvas. Start with zero pages. Preserve work on studio changes, save, reload and version restore.
 
@@ -24,30 +24,29 @@ The main workflow is to import and nest parts in Arrange, disassemble the finish
 | Entity | Owns | Rule |
 | --- | --- | --- |
 | Occurrence | One physical instance, its CAD binding and display bodies | Copies of the same definition remain independently selectable. |
-| Assembly step | An operation in the canonical forward sequence, its participants and default motion paths | Each physical part is introduced once within its construction sequence. |
+| Assembly step | An ordered group of illustrations | Any physical occurrence can appear in any view. |
 | Illustration | One view of one operation, camera, pose choice, visibility, overlays and optional pose overrides | A new operation gets a primary illustration. Extra views never consume another part. |
 | Canvas object | An illustration, page, note, arrow or other artwork at an independent position in millimeters | Every object can sit anywhere, including outside pages. A printable object can belong to at most one page. |
 | Sub-assembly | A local construction sequence and explicit mappings to its finished instances | Installing a completed unit in the parent does not consume its children again. |
 
 IDs survive reordering. Numbers, captions, sheet badges and array indices are derived. The word **step** on Canvas normally refers to a primary illustration. Each additional view is a separate selectable tile under the same step number, such as 7a and 7b. Selecting a tile edits that view only. Select All Views of Step explicitly includes its siblings. Structural commands deduplicate parent step IDs and display the affected view count.
 
-### Reverse creation and forward evaluation
+### Independent step creation
 
-1. Begin with eligible physical occurrences in **Remaining**. Exclude flat-only geometry, score helpers and duplicate render representations. A draft shows the remaining assembly. Assign selected parts in place or accept a move, rotation or Quick Peel to stage them at an exploded pose. A canceled operation makes no assignment.
-2. Commit a nonempty peel to prepend a forward operation and start a fresh draft with those parts removed. Copy the working camera into the new view and the next draft. Navigation never commits or creates a step. Save an unfinished draft. Returning to it restores its selection context and pose.
-3. **Finalize Base** previews the remaining list and explicitly creates a first, installed foundation step from it. If empty, just finish peeling. Later imports and deleted assignments go to **Unassigned**, never silently into the base. Warn on unresolved drafts and unassigned parts before publishing.
-4. In a finished sequence, earlier installations appear at home, current participants at the chosen pose and later parts are absent. While peeling, Remaining supplies provisional foundation context to committed steps. Unassigned additions stay out of published views. A view may show the exploded pose, a waypoint or the installed result. A detail view may focus on only part of that scene.
+1. Without an active view, show the complete assembly. Keep visibility, camera and pose edits local to Instructions.
+2. Shift+E captures the displayed state in a new numbered step after the active group. T creates a sibling or starts a step from Assembly. Both work with no selection and even an empty visible set.
+3. Focus the new illustration immediately. Copy appearance, camera and pose overrides. Capture temporary isolation as visibility in the new view only.
+4. Reordering changes numbering. It preserves each illustration’s contents. V T clears temporary assembly edits and returns to the complete assembly.
 5. Store physical transforms relative to the home pose, with a local pivot, translation in millimeters, normalized rotation and an ordered list of optional intermediate rigid poses. Insertion runs from exploded through the waypoints to home. Never change the source B-rep.
 
 ### Editing the sequence
 
 | Action | Result |
 | --- | --- |
-| Insert or reassign | Choose a destination in the same sequence. Move membership and default path once. Preview affected later views. Reject duplicate ownership. |
-| Split | Put the chosen subset in a new adjacent step, copying the source camera and pose settings. Keep the original cell, stage new views and transfer unambiguous part-bound overrides. |
+| New step | Insert a snapshot after the active step, or append from Assembly. |
 | Merge | Merge adjacent steps in the same sequence, preserving paths. Keep the first primary and retain other illustrations as extra views. Preserve their pose and camera choices where applicable. |
-| Reorder | Move whole steps in forward order. Recompute later eligibility, joints, numbering, sheet allocations and transitions. Preserve authored cameras and overrides by ID. Preview layout conflicts before commit. |
-| Delete step | Preview affected views and cells. Move participants to Unassigned or an explicitly chosen step. Preserve unaffected page artwork and flag orphaned anchors. |
+| Reorder | Move whole groups and derive numbering. Preserve placement and all view properties. |
+| Delete step | Preserve unaffected page artwork and flag orphaned anchors. |
 | Add view | Copy the active illustration as an independently editable view. Choose Exploded, Installed, Waypoint or Detail. Stage it beside its siblings. |
 | Remove view or placement | Removing a placement returns the view to staging. Removing a view keeps the step, promoting a sibling if needed. Protect the last view until the step is explicitly deleted. |
 | Reset | Offer separate resets for camera, pose, visibility and overlays. Reset Pose restores the authored default path. Reset Step Motion returns it to home. Unassign is a separate command. |
@@ -76,7 +75,7 @@ Compare definition multisets and relative rigid poses in a common local frame to
 
 Each illustration owns an independent orthographic camera with full orientation including roll, target and scale. Creation copies values once. There is no automatic propagation through later steps. Persistent camera links are deferred. Use one camera for framing. A page cell controls aspect and clipping, with no second pan/zoom transform.
 
-Step 3D uses the illustration aspect from the first draft. Shift+E keeps Remaining active and freezes the new tile. No saved tile is highlighted while the draft is active. Clicking a tile switches to direct editing of that view or its selected group. One camera gesture creates one undo entry. Returning to Remaining restores its framing. Finalize Base uses the draft camera. Temporary isolation and selection outlines stay out of saved illustrations.
+Step 3D fills its pane. Draw a subtle square composition guide for a new illustration and keep geometry outside it visible. Preserve the aspect of older saved illustrations. Canvas and publication use the same framing. Transparent Canvas tiles reveal artwork and grid beneath them. Keep paper white in PDF and preserve alpha in PNG.
 
 | Gesture or command | Applied independently to each selected illustration |
 | --- | --- |
@@ -89,7 +88,7 @@ Step 3D uses the illustration aspect from the first draft. Shift+E keeps Remaini
 | Match Orientation | Copy active orientation including roll. Preserve each target and scale. |
 | Match Framing | Copy active target and vertical span in the common assembly frame. Preserve orientation. |
 | Match Camera | Copy orientation, target and vertical span. |
-| Frame Each | Fit selected visible parts in each view, otherwise its current participants, then eligible context. Preserve orientation and use each cell's aspect and margins. Skip empty scenes. |
+| Frame Each | Fit selected visible parts in each view, otherwise all visible parts. Preserve orientation and use each cell's aspect and margins. Skip empty scenes. |
 
 Measure drag fractions against the active **image**, excluding letterboxing. A 10% upward drag moves each image upward by 10% of its own height. Keep the vertical span on template changes and warn about clipping. Use the document's default cell aspect for staging. For absolute target copies across unrelated assembly frames, require a known transform or skip with a reason. Relative local camera gestures work across frames.
 
@@ -99,13 +98,13 @@ Hold Overview for temporary inspection and release to restore framing. It never 
 
 Resolve in this order.
 
-1. **Assembly eligibility** determines which occurrences exist at this point.
-2. **Saved presentation** uses sparse overrides per illustration and occurrence. Automatic follows the scene default. Visible, Hidden and Ghosted are explicit. Show restores eligible geometry, including hidden context, without introducing future parts. Ghosted retains outlines. Reset removes the override. Preserve temporarily inapplicable stored overrides for review after a reorder.
+1. **Source assembly** supplies every physical occurrence to every illustration regardless of step order.
+2. **Saved presentation** uses sparse overrides per illustration and occurrence. Visible, Hidden and Ghosted are explicit. Show restores any hidden occurrence. Ghosted retains outlines. Reset removes the visibility override.
 3. **Temporary inspection** isolates geometry, exposes hidden candidates or previews joints in Step 3D only. Leaving inspection restores the authored view. Never export it.
 
 Hide, Show, Ghost and Reset are idempotent across mixed selections. Apply to every eligible selected view/occurrence pair. Hiding a wall installed in step 2 in views 6–10 changes neither its step nor sheet usage. Suppress automatic labels, arrows and joint highlights whose anchors disappear. Flag manual anchors for review. Hidden geometry cannot be picked in the normal viewport.
 
-Bulk pose edits target selected moving participants in each view, using local overrides. Offer translation, rotation, explosion multiplier, uniform clearance, align direction and reset. Skip installed context and report it. Editing the shared step path is explicit. Motion in the draft defines the default operation. Preserve relative positions inside a rigid group.
+Bulk pose edits apply to selected occurrences using local overrides in each targeted illustration. Preserve relative positions inside a rigid group.
 
 ### Motion constraints
 
@@ -113,7 +112,6 @@ Translate in the view plane by default. Axis locks cycle world then local, using
 
 For joint withdrawal, inspect current confirmed contacts crossing the moving boundary. Ignore internal joints. Reverse the insertion axis when moving the tab and use the opposite sign when moving the receiver. Combine compatible directions and preview a separate axis per independent part or one common direction per rigid group. Never deform a group to satisfy conflicting constraints.
 
-Quick Peel previews clearance of at least the greater of 25 mm and 1.5 times engagement. Show ambiguity, interference, missing or stale detection and incompatible axes. Let the author choose a candidate, clicked face normal, plate normal or manual direction. No silent choice or claim of collision-free assembly. A scoped result must cover the requested boundary.
 
 ## 4. Left-hand shortcut map
 
@@ -154,7 +152,7 @@ In the tables, `+` means hold the modifier, a space means press and release in s
 | `Ctrl+A` | Select all views on Canvas or all visible parts in Step 3D |
 | `Ctrl+Shift+A` | Invert the visible part selection |
 | `Alt+A` | Clear part selection |
-| `Shift+E` | Commit the current peel from either pane, including an active draft transform |
+| `Shift+E` | New step from the current view |
 | `Shift+F` | Frame Each in Step 3D or fit selected tiles on Canvas |
 | `Z` | Hold Overview, release to restore |
 | `C A` | Match Orientation |
@@ -179,27 +177,23 @@ In the tables, `+` means hold the modifier, a space means press and release in s
 | `V R` | Reset selected visibility overrides |
 | `V A` | Exit isolation and restore authored visibility |
 | `V E` | Temporarily isolate selection |
-| `V F` | Temporarily focus current participants |
-| `V T` | Toggle between Remaining and the active saved view before finalization. Each retains its own camera. |
+| `V T` | Show the entire assembly |
 | `V C` | Toggle temporary joint preview |
 
-Camera and visibility sequences also work from the Instructions Outliner while preserving selected views. In the Outliner, use the list controls below to select hidden occurrences. In a draft, saved visibility targets the draft illustration. Temporary inspection never replaces a saved override.
+Camera and visibility sequences also work from the Instructions Outliner while preserving selected views. In the Outliner, use the list controls below to select hidden occurrences. Temporary inspection never replaces a saved override.
 
 ### Step 3D only
 
 | Keys | Action |
 | --- | --- |
 | `W` | Hold for hierarchy selection with the wheel, or tap to open the hierarchy picker on release if no wheel or radius input occurred |
-| `E` | Assign selection to the current peel draft in place |
-| `F` | Preview Quick Peel for selected remaining parts. Use a confirmed extraction direction or a common plate normal when no joint is found. |
 | `G F` | Move along the first selected plate's normal. Repeat F for reverse, available joint directions and free movement. |
 | `Shift+F` during Move | Toggle rigid and individual plate normals |
 | `G` / `R` | Translate in the view plane or rotate around the viewing direction. Pose edits are local to selected illustrations. |
 | `Shift+R` | Reset selected pose overrides |
 | `Shift+S` | Group as sub-assembly |
-| `T` | Enter selected sub-assembly |
+| `T` | Add a sibling view or create the first view from Assembly |
 | `Shift+T` | Return to parent sequence |
-| `Q` | Open step actions including Finalize Base, Insert, Split, Merge, Reassign, Reset Step Motion and Delete |
 
 ### Canvas only
 
@@ -258,7 +252,7 @@ These bindings take precedence only in the named mode. The hierarchy picker open
 | Placement move | `W` / `S` | Nudge up / down |
 | Radius picker | `A` | Decrease radius |
 | Radius picker | `D` | Increase radius |
-| Preview | `Space` | Commit camera, transform, radius, placement, pagination or peel preview |
+| Preview | `Space` | Commit camera, transform, radius, placement, or pagination |
 | Preview | `Esc` | Restore the complete pre-gesture state |
 
 Press the same axis again for the local frame. Always label the physical key and actual axis together in the transform strip. The normal cycle also offers a candidate picker when several joints qualify. A primary click confirms a pointer transform and a secondary click cancels. During pointer transforms, navigation is temporary and restored when the transform ends. A camera drag commits on button release.
@@ -326,14 +320,14 @@ Build **one upper-left strip per page**. Fill down the first column, then down t
 
 Reconcile against the published model and version history without altering Arrange selections or bindings. Bind occurrences to their actual display bodies including bodies on non-leaf nodes. Use verified durable identity when available. Otherwise compare full scoped paths, definition identity and compatible pose/shape evidence. Never accept hash equality as proof.
 
-Use one-to-one geometric matching only for unambiguous candidates with sufficient confidence. Expose ambiguous ties, moved copies, missing parts and modified anchors in the review panel. Offer preview, relink, prune, accept and undo. Added parts enter Unassigned. Keep missing placeholders and all authored overrides until explicitly resolved. Invalidate stale detection, caches and downstream allocations. Branch replace, reject, undo, redo and version restore must all follow these rules.
+Use one-to-one geometric matching only for unambiguous candidates with sufficient confidence. Expose ambiguous ties, moved copies, missing parts and modified anchors in the review panel. Offer preview, relink, prune, accept and undo. Added parts inherit the assembly pose. Keep missing placeholders and all authored overrides until explicitly resolved. Invalidate stale detection, caches and downstream allocations. Branch replace, reject, undo, redo and version restore must all follow these rules.
 
-Save layout, draft, IDs, sequence, bindings, illustration cameras including roll, paths, overrides, repeat maps, pages, artwork, styles and review state in the project. Exclude GPU caches, temporary isolation, in-progress gestures and transient selection. Legacy projects open with default Instructions layout and no invented steps. A corrupt or unsupported section must never silently erase authored content.
+Save layout, assembly camera, IDs, sequence, bindings, illustration cameras including roll, paths, overrides, repeat maps, pages, artwork, styles and review state in the project. Exclude GPU caches, temporary isolation, in-progress gestures and transient selection. Legacy projects open with default Instructions layout and no invented steps. A corrupt or unsupported section must never silently erase authored content.
 
 ## 8. Export and responsiveness
 
 - Export all pages, an inclusive range or arbitrary selected pages in document order. Preserve original numbering, allocations, legend decisions and transitions. Generate headless page PNGs through the same composition logic.
-- Preflight lists affected pages and jump targets. Block unresolved required bindings, double consumption, missing allocations for required cut parts, invalid order, overflow and missing render inputs. Warn on unfinished drafts, unassigned parts, unplaced illustrations, manual anchor issues and potentially obscured joints. Allow explicitly acknowledged warnings in headless replay.
+- Preflight lists affected pages and jump targets. Block unresolved required bindings, double consumption, missing allocations for required cut parts, invalid order, overflow and missing render inputs. Warn on unplaced illustrations, manual anchor issues and potentially obscured joints. Allow explicitly acknowledged warnings in headless replay.
 - Generate a hybrid PDF 1.4 with 300 DPI default and 150/600 options. Use 4× MSAA step rasters plus vector sheet contours, highlights, arrows, text outlines, symbols, dividers and annotations. Document curve approximation tolerance. Use physical page dimensions. Do not route manufacturing SVG/DXF through illustration geometry.
 - Export a frozen revision asynchronously. Show progress and cancellation. Never leave a partially replaced file. Changes during export affect the next export. Maintain an idle sleeping UI whenever work is complete.
 - Target sub-4 ms active UI frames and zero idle CPU. Prioritize direct manipulation, then visible selected views, then other thumbnails. Show freshness while work is pending. Measure cold start, interaction latency, memory, cache pressure and export responsiveness on recorded hardware. Record measured results separately from targets.

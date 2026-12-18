@@ -137,7 +137,8 @@ Packed_Proj_Seg :: struct {
 	kind:        u8, // Proj_Seg_Kind
 	is_ccw:      u8,
 	is_tab:      u8, // Outer tip edge, same override encoding as is_slot.
-	_pad:        [5]u8,
+	is_notch:    u8, // Closed end on an outer loop.
+	_pad:        [4]u8,
 }
 #assert(size_of(Packed_Proj_Seg) == 120)
 
@@ -329,7 +330,7 @@ proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D, snap: ^Render_Snapshot
 		for lp in tmp_loops {
 			if !tab_outer(lp) { continue }
 			segs := tmp_segs[lp.seg_start:][:lp.seg_count]
-			for idx,flag in tab_classify(snap,p.face_id,p.basis,segs) { segs[idx].is_tab = flag }
+			for idx,flag in tab_classify(snap,p.face_id,p.basis,segs) { edge_set_flag(&segs[idx & ~EDGE_REF],idx,flag) }
 		}
 	}
 	return proj_pool_intern_packed(pp,p.face_id,p.basis,p.bbox,tmp_loops[:],tmp_segs[:],tmp_px[:],tmp_py[:])
@@ -359,25 +360,40 @@ vector_refresh_holes :: proc(vs: ^Vector_Space_State, snap: ^Render_Snapshot, ta
 	for &it,item_idx in vs.items {
 		if targets != nil && (item_idx >= len(targets) || !targets[item_idx]) { continue }
 		if it.kind != .Part || it.detached || it.stale || flat_item_has_pending_proj(&it) { continue }
+		slot := proj_pool_slot(pp,it.proj_id)
+		if slot<0 { continue }
 		fid := it.source_face_id
 		// Face indices can shift when an unrelated component is regenerated.
 		// Recover the cut side of a linked component using its persistent token.
-		if int(fid) >= len(m.faces) || int(m.faces[fid].body_id) >= len(m.bodies) ||
-		   m.bodies[m.faces[fid].body_id].component_idx != it.source_comp_idx {
+		// A reused index can also land on a side wall of the same body.
+		if int(it.source_comp_idx)<len(snap.comp_analysis) && snap.comp_analysis[it.source_comp_idx].lay_flattable {
 			ci := it.source_comp_idx
-			if int(ci) >= len(snap.comp_analysis) || !snap.comp_analysis[ci].lay_flattable { continue }
-			token := flat_item_token(vs,&it)
-			if len(token) == 0 || brep_component_token(m,int(ci)) != token { continue }
 			ca := snap.comp_analysis[ci]
-			fid = it.flipped_side ? ca.default_front_face : ca.default_back_face
+			cut := it.flipped_side ? ca.default_front_face : ca.default_back_face
+			if fid!=cut {
+				token := flat_item_token(vs,&it)
+				if len(token)==0 || brep_component_token(m,int(ci))!=token { continue }
+				fid = cut
+			}
+			// An older layout may use a different face pair. Resolve its back
+			// face along the saved projection normal, without changing the pose.
+			basis := pp.bases[slot]
+			if int(fid)<len(m.faces) && abs(dot64(m.faces[fid].normal,basis.n))<JOINT_COS {
+				body := m.bodies[m.faces[fid].body_id]
+				best := f64(0)
+				for other,j in m.faces[body.face_start:][:body.face_count] {
+					if other.surface_type!=0 || dot64(other.normal,basis.n) > -JOINT_COS ||
+					   dot64(other.origin-basis.origin,basis.n) >= -JOINT_EPS { continue }
+					if other.area>best { best=other.area; fid=body.face_start+u32(j) }
+				}
+			}
 		}
 		if int(fid) >= len(m.faces) { continue }
 		f := m.faces[fid]
 		if int(f.body_id) >= len(m.bodies) || m.bodies[f.body_id].component_idx != it.source_comp_idx { continue }
 		key := [2]u32{it.proj_id,fid}
 		if id,ok := updated[key]; ok { it.proj_id = id; continue }
-		slot := proj_pool_slot(pp,it.proj_id)
-		if slot < 0 || f.loop_count > pp.loop_count[slot] { continue }
+		if f.loop_count > pp.loop_count[slot] { continue }
 		ls := pp.loop_start[slot]
 		if u64(ls)+u64(pp.loop_count[slot]) > u64(len(pp.loops)) { continue }
 		src := pp.loops[ls:][:pp.loop_count[slot]]
@@ -398,7 +414,7 @@ vector_refresh_holes :: proc(vs: ^Vector_Space_State, snap: ^Render_Snapshot, ta
 		for lp in src {
 			if !tab_outer(lp) { continue }
 			segs := pp.segs[lp.seg_start:][:lp.seg_count]
-			for idx,flag in tab_classify(snap,fid,pp.bases[slot],segs,model!=nil) {
+			for idx,flag in tab_classify(snap,fid,pp.bases[slot],segs,model!=nil,m.notch_edges) {
 				tabs[lp.seg_start+idx] = flag
 			}
 		}
@@ -441,7 +457,7 @@ slot_transfer :: proc(pp: ^Proj_Pool, before,after: u32) -> u32 {
 	for lp in old {
 		if tab_outer(lp) {
 			for s in pp.segs[lp.seg_start:][:lp.seg_count] {
-				if s.is_tab & SLOT_OVERRIDE == 0 { continue }
+				if (s.is_tab | s.is_notch) & SLOT_OVERRIDE == 0 { continue }
 				// Keep only unambiguous overrides on an unchanged local tip.
 				match := -1
 				for dst in src {
@@ -453,7 +469,12 @@ slot_transfer :: proc(pp: ^Proj_Pool, before,after: u32) -> u32 {
 					}
 					if match == -2 { break }
 				}
-				if match>=0 { flags[u32(match)] = (slot_auto(pp.segs[match].is_tab)<<2) | (s.is_tab & 3) }
+				if match>=0 {
+					for kind in ([2]u32{0,NOTCH_REF}) {
+						old := edge_flag(s,kind)
+						if old & SLOT_OVERRIDE!=0 { flags[u32(match)|kind] = (slot_auto(edge_flag(pp.segs[match],kind))<<2) | (old & 3) }
+					}
+				}
 			}
 			continue
 		}
@@ -484,7 +505,7 @@ proj_pool_relayer :: proc(pp: ^Proj_Pool, slot: int, id: u32, loops: []Packed_Pr
 	segs := make([]Packed_Proj_Seg,last.seg_start+last.seg_count-ss,context.temp_allocator)
 	if len(segs) == 0 { return id }
 	copy(segs,pp.segs[ss:ss+u32(len(segs))])
-	for idx,flag in tabs { segs[idx-ss].is_tab = flag }
+	for idx,flag in tabs { edge_set_flag(&segs[(idx & ~EDGE_REF)-ss],idx,flag) }
 	ps := segs[0].pt_start
 	tail := segs[len(segs)-1]
 	if tail.pt_start < ps || u64(tail.pt_start)+u64(tail.pt_count) > u64(min(len(pp.pts_x),len(pp.pts_y))) { return id }
@@ -552,7 +573,7 @@ proj_pool_intern_packed :: proc(pp: ^Proj_Pool, face_id: u32, basis: Planar_Basi
 						a := pp.segs[ss + si]
 						b := tmp_segs[si]
 						if (a.pt_start - u32(ps)) != b.pt_start || a.pt_count != b.pt_count ||
-						   a.kind != b.kind || a.is_ccw != b.is_ccw || a.is_tab != b.is_tab ||
+						   a.kind != b.kind || a.is_ccw != b.is_ccw || a.is_tab != b.is_tab || a.is_notch != b.is_notch ||
 						   a.p0 != b.p0 || a.p1 != b.p1 || a.c1 != b.c1 || a.c2 != b.c2 ||
 						   a.center != b.center || a.radius != b.radius ||
 						   a.start_angle != b.start_angle || a.end_angle != b.end_angle {
@@ -2026,78 +2047,86 @@ vector_commit_alignment :: proc(vs: ^Vector_Space_State) {
 
 vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 	// 3. Part sheet_group_id + stable creation-order numbering per group
-	Group_Entry :: struct {
-		min_item_id:   u32,
-		group_str:     string,
-		first:         int,
+	part_count := 0
+	for &it in vs.items {
+		if it.kind == .Part && it.diff_kind != .Removed { part_count += 1 }
 	}
-	groups := make([dynamic]Group_Entry, 0, len(vs.items), context.temp_allocator)
-	by_id := make(map[u32]int, len(vs.items), context.temp_allocator)
-	next := make([]int, len(vs.items), context.temp_allocator)
-	for &it, i in vs.items {
-		if it.kind != .Part || it.diff_kind == .Removed { continue }
-		gi, found := by_id[it.part_group_id]
-		if !found {
-			gi = len(groups)
-			by_id[it.part_group_id] = gi
-			append(&groups, Group_Entry{min_item_id = it.id, first = -1})
+	if part_count > 0 {
+		Group_Entry :: struct {
+			min_item_id:   u32,
+			group_str:     string,
+			first:         int,
 		}
-		g := &groups[gi]
-		g.min_item_id = min(g.min_item_id, it.id)
-		next[i] = g.first
-		g.first = i
-	}
+		cap_hint := min(part_count, 256)
+		groups := make([dynamic]Group_Entry, 0, cap_hint, context.temp_allocator)
+		by_id := make(map[u32]int, cap_hint, context.temp_allocator)
+		next := make([]int, len(vs.items), context.temp_allocator)
+		for &it, i in vs.items {
+			if it.kind != .Part || it.diff_kind == .Removed { continue }
+			gi, found := by_id[it.part_group_id]
+			if !found {
+				gi = len(groups)
+				by_id[it.part_group_id] = gi
+				append(&groups, Group_Entry{min_item_id = it.id, first = -1})
+			}
+			g := &groups[gi]
+			g.min_item_id = min(g.min_item_id, it.id)
+			next[i] = g.first
+			g.first = i
+		}
 
-	for &g in groups {
-		ranks: [MAX_SHEET_COUNT]bool
-		any_sheet := false
-		for i := g.first; i >= 0; i = next[i] {
-			it := &vs.items[i]
-			if it.host_sheet_id != FLAT_ITEM_NONE {
-				if sidx := vector_space_find_by_id(vs, it.host_sheet_id); sidx >= 0 {
-					r := vs.items[sidx].sheet_rank
-					if int(r) < MAX_SHEET_COUNT {
-						ranks[r] = true
-						any_sheet = true
+		for &g in groups {
+			ranks: [MAX_SHEET_COUNT]bool
+			any_sheet := false
+			for i := g.first; i >= 0; i = next[i] {
+				it := &vs.items[i]
+				if it.host_sheet_id != FLAT_ITEM_NONE {
+					if sidx := vector_space_find_by_id(vs, it.host_sheet_id); sidx >= 0 {
+						r := vs.items[sidx].sheet_rank
+						if int(r) < MAX_SHEET_COUNT {
+							ranks[r] = true
+							any_sheet = true
+						}
 					}
 				}
 			}
-		}
-		if !any_sheet {
-			g.group_str = "?"
-		} else {
-			sb := strings.builder_make(context.temp_allocator)
-			for r in 0 ..< MAX_SHEET_COUNT {
-				if ranks[r] {
-					buf: [2]u8
-					strings.write_string(&sb, sheet_rank_to_str(u16(r), &buf))
+			if !any_sheet {
+				g.group_str = "?"
+			} else {
+				sb := strings.builder_make(context.temp_allocator)
+				for r in 0 ..< MAX_SHEET_COUNT {
+					if ranks[r] {
+						buf: [2]u8
+						strings.write_string(&sb, sheet_rank_to_str(u16(r), &buf))
+					}
 				}
+				g.group_str = strings.to_string(sb)
 			}
-			g.group_str = strings.to_string(sb)
+		}
+
+		// Sort groups by (group_str, min_item_id) so identical sheet groups get stable 1, 2, 3...
+		slice.sort_by(groups[:], proc(a, b: Group_Entry) -> bool {
+			if a.group_str == b.group_str { return a.min_item_id < b.min_item_id }
+			return a.group_str < b.group_str
+		})
+
+		prev_group := ""
+		seq_num := 0
+		for g in groups {
+			if g.group_str != prev_group {
+				prev_group = g.group_str
+				seq_num = 1
+			} else {
+				seq_num += 1
+			}
+			full_id := fmt.tprintf("%s%d", g.group_str, seq_num)
+			for i := g.first; i >= 0; i = next[i] {
+				flat_item_set_computed_id(&vs.items[i], full_id)
+			}
 		}
 	}
 
-	// Sort groups by (group_str, min_item_id) so identical sheet groups get stable 1, 2, 3...
-	slice.sort_by(groups[:], proc(a, b: Group_Entry) -> bool {
-		if a.group_str == b.group_str { return a.min_item_id < b.min_item_id }
-		return a.group_str < b.group_str
-	})
-
-	prev_group := ""
-	seq_num := 0
-	for g in groups {
-		if g.group_str != prev_group {
-			prev_group = g.group_str
-			seq_num = 1
-		} else {
-			seq_num += 1
-		}
-		full_id := fmt.tprintf("%s%d", g.group_str, seq_num)
-		for i := g.first; i >= 0; i = next[i] {
-			flat_item_set_computed_id(&vs.items[i], full_id)
-		}
-	}
-
+	if vs.label_count == 0 { return }
 	// 4. Labels mirror explicit parent_id computed_id and warm derived single-line stroke geometry in label_cache
 	for &it in vs.items {
 		if it.kind != .Label { continue }
@@ -2802,7 +2831,14 @@ vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode, p
 		}
 	}
 
-	frames := path_frames(vs)
+	has_artwork := false
+	art_only := true
+	for idx in top {
+		if vs.items[idx].kind == .Artwork { has_artwork = true }
+		else { art_only = false }
+	}
+	frames: []Path_Frame
+	if has_artwork { frames = path_frames(vs) }
 	for idx in top {
 		ib, has_ib := flat_item_world_bbox_mm(vs, &vs.items[idx])
 		if len(frames) != 0 && frames[idx].valid { ib = frames[idx].box }
@@ -2831,6 +2867,7 @@ vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode, p
 			}
 		} else {
 			apply_world_delta(vs, it, delta)
+			if art_only { vector_include_slot(&vs.pose_range, idx) }
 			if it.kind == .Sheet {
 				sheet_id := it.id
 				for &pt in vs.items {
@@ -2843,7 +2880,14 @@ vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode, p
 		moved_count += 1
 	}
 
-	if preview_ref == nil { vector_commit_alignment(vs) }
+	if preview_ref == nil {
+		if art_only && vs.pose_range.y > vs.pose_range.x {
+			vs.revision += 1
+		} else {
+			vs.pose_range = {}
+			vector_commit_alignment(vs)
+		}
+	}
 	return moved_count, ref_bbox, true
 }
 

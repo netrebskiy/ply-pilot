@@ -227,6 +227,17 @@ Before declaring a task complete:
 
 4. Report exact commands run and exact verification results—never claim a build or test passed without running it.
 
+### Rendering and editing regression checks
+
+* Before changing shared rendering, editing, undo or device code, inspect the working diff and active builds. Preserve concurrent changes and open user sessions. Run verification on the source state you deliver. If the source changes during verification, repeat the affected checks. Never install an older executable over a newer build to get a passing result.
+* Keep input, camera controls, selection feedback, bounded uploads and presentation on the UI thread. Dispatch clipping, projection, large contour processing and spatial rebuilds using immutable inputs. A single moving object can touch thousands of edges. Selection count alone cannot justify running exact projection on the UI thread.
+* Publish masks, fills and projected strokes together. Keep a complete visible generation while the next one runs, coalesce pointer updates and resolve the final pose. Reject results from superseded documents and edits. Preserve grouped artwork, every placement, holes and partial node edits. Check preview helper failures and provide a correct fallback. Never silently drop artwork or handles to meet a timing target.
+* Test the interactive path with headless shortcuts disabled. Follow a specific source and its target placements through selection, drag, rapid direction changes, release, cancel, Undo and Redo in normal and node modes. Compare settled geometry with exact projection and intermediate frames with reference images. Include a move off a part and back. A nonzero replica count cannot prove correctness.
+* Use sparse undo only when the prior state and the complete changed range are known. Test a new edit after Undo, selection changes, mixed parts and artwork, and history eviction. Preserve project compatibility and never benchmark by saving over a user project.
+* After device loss, retry hardware, invalidate device-owned resources and verify cache re-upload. Bound software recovery retries and keep idle sessions asleep. Report software frames separately. A simulated reset verifies recovery only, never the cause of a driver timeout.
+* For hot path changes run `.\build.bat`, then `.\tests\performance.ps1 -Items 10000 -CheckRecovery -Enforce144`, `.\tests\performance.ps1 -Items 200000 -Enforce144` and `.\tests\performance.ps1 -Items 1000000 -Enforce144` serially. Exercise small scenes on both sides of 128 items. Use `-EngraveProject` with a scratch copy of a representative project for an additional run. Check the latest interactive capture with `.\tests\performance.ps1 -Profile <csv> -Enforce144`.
+* Report cold and warm costs, command and upload peaks, worker latency, GPU sample counts and frames over 6.94 ms. Distinguish synthetic stress, augmented project replay and recorded presentation intervals. Disclose missing samples, unresolved budget misses and untested cases. Never claim sustained 144 Hz from average CPU times, offscreen GPU timings or passing unit tests alone.
+
 ## File Editing Rules
 - Always use `apply_patch` to create, modify, or delete project files.
 - Never use Python scripts, `sed`, `cat <<EOF`, or shell redirection to edit files.

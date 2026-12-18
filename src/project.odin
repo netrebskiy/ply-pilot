@@ -243,7 +243,7 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 	stride := (len(app.selected_parts) + 7) / 8
 	masks: []u8
 	sel, hidden := meta.selected_bits[:], meta.hidden_bits[:]
-	if stride > len(sel) || app.vector_space.effect_id != 0 || app.instr.next_id != 0 || len(app.instr.objects) != 0 || len(app.instr.overrides) != 0 || app.instr.finalized || app.instr.draft_camera.distance > 0 {
+	if stride > len(sel) || app.vector_space.effect_id != 0 || app.instr.next_id != 0 || len(app.instr.objects) != 0 || len(app.instr.overrides) != 0 || app.instr.draft_camera.distance > 0 {
 		masks = make([]u8, 2*stride, context.temp_allocator)
 		sel, hidden = masks[:stride], masks[stride:]
 		meta.external_masks = 1
@@ -267,7 +267,7 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 
 app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_snap: bool, restore_camera: bool = true,prepared_layer: ^Proj_Layer = nil) {
 	editing := app.restoring_undo && app.draw.tool != .Off
-	app.draw = {layer = .Score, mode = 1,tool=editing ? .Nodes : .Off}
+	app.draw = {layer = .Score, mode = 1,join=app.draw.join,tool=editing ? .Nodes : .Off}
 	app.vector_space.warp = {}
 	if prepared_layer != nil { app.draw.layer = prepared_layer^ }
 	else { for it in app.vector_space.items { if it.kind == .Artwork { app.draw.layer = it.curve.layer } } }
@@ -574,7 +574,18 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	clear(&app.vector_space.items)
 	restored := app_undo_items(app, target_idx)
 	reserve(&app.vector_space.items, len(restored))
-	for p in restored {
+	// Plain artwork round-trips directly through draw_unpack. A subsequent
+	// pose edit can branch from this checkpoint without scanning it again.
+	// Edit targets, parents and model changes require full reconciliation.
+	exact_art := !blobs_changed && !was_diff_active && app.draw.tool == .Off &&
+	             !app.slot_mode && !app.draw.parts_only && !app.vec_transform_active
+	prefix := 0
+	for p,i in restored {
+		if p.kind != PACKED_ART && i == prefix && i < 128 {
+			prefix += 1
+		} else if p.kind != PACKED_ART || p.flags > 1 || p.parent_id != FLAT_ITEM_NONE || p.part_group_id != 0 {
+			exact_art = false
+		}
 		item := p
 		if p.kind == PACKED_ART { item.flags &= 1 }
 		restore_workspace_item(&app.vector_space, item)
@@ -636,7 +647,14 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	}
 
 	app.undo_cursor = target_idx
-	app.undo_synced = false
+	app.undo_synced = exact_art && !app.diff.active && len(restored) == len(app.vector_space.items)
+	// Sheets and other setup records can change during ID reconciliation.
+	if app.undo_synced {
+		for p,i in restored[:prefix] {
+			if pack_undo_item(&app.vector_space,i) != p { app.undo_synced = false; break }
+		}
+	}
+	app.undo_revision = app.vector_space.revision
 	app.rebuild_epoch += 1
 	app.rebuild_requested = !app.headless
 	app.flat_prompt = Flat_Prompt_State{}
@@ -658,6 +676,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 }
 
 app_build_sample_bytes :: proc(name: string, allocator := context.temp_allocator) -> []u8 {
+	if name == "notches" { return joint_sample(allocator,open=true) }
 	if name == "tab_slots" { return joint_sample(allocator) }
 	if name == "cabinet_v1" || name == "cabinet" {
 		return brep_build_sample_assembly(1, allocator)
@@ -1077,9 +1096,13 @@ app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, s
 }
 
 project_write_bytes :: proc(f: ^os.File, data: []u8) -> os.Error {
-	n, err := os.write(f, data)
-	if err != nil { return err }
-	if n != len(data) { return io.Error.Short_Write }
+	for pos := 0; pos < len(data); {
+		end := min(pos+(1<<20),len(data))
+		n, err := os.write(f, data[pos:end])
+		if err != nil { return err }
+		if n != end-pos { return io.Error.Short_Write }
+		pos = end
+	}
 	return nil
 }
 
@@ -1091,22 +1114,40 @@ project_stream :: proc(f: ^os.File, input: ^PLYP2_Serialize_Input, source: Proje
 	pos := size_of(hdr)
 	zeros: [8]u8
 	base := uintptr(raw_data(source.data))
+	scratch: []u8
 	for t in tasks {
 		if t.dst_offset > pos {
 			if err := project_write_bytes(f, zeros[:t.dst_offset-pos]); err != nil { return err }
 		}
 		data := ([^]u8)(t.src)[:t.size]
 		if uintptr(t.src) >= base && uintptr(t.src)-base < uintptr(len(source.data)) {
-			// Use a short-lived view at Windows allocation granularity so
-			// streaming history does not populate the live project's working set.
-			offset := u64(uintptr(t.src)-base)
-			skip := int(offset%65536)
-			offset -= u64(skip)
-			ptr := windows.MapViewOfFile(source.mapping, windows.FILE_MAP_READ, u32(offset>>32), u32(offset), windows.SIZE_T(skip+t.size))
-			if ptr == nil { return io.Error.Unexpected_EOF }
-			defer windows.UnmapViewOfFile(ptr)
-			data = ([^]u8)(ptr)[skip:skip+t.size]
-			if err := project_write_bytes(f, data); err != nil { return err }
+			// After atomic replacement the original file can be delete-pending.
+			// Never pass its mapped pages to WriteFile. Stage bounded chunks
+			// through private memory and release cold pages after each copy.
+			offset := int(uintptr(t.src)-base)
+			if t.size > len(source.data)-offset { return io.Error.Unexpected_EOF }
+			if scratch == nil { scratch = make([]u8,1<<20,context.temp_allocator) }
+			for done := 0; done < t.size; {
+				n := min(len(scratch),t.size-done)
+				skip := (offset+done)%65536
+				start := u64(offset+done-skip)
+				ptr: rawptr
+				if source.mapping != nil {
+					ptr = windows.MapViewOfFile(source.mapping, windows.FILE_MAP_READ, u32(start>>32), u32(start), windows.SIZE_T(skip+n))
+				}
+				if ptr != nil {
+					copy(scratch[:n],([^]u8)(ptr)[skip:skip+n])
+					windows.UnmapViewOfFile(ptr)
+				} else {
+					// The immutable lifetime view still covers this checked range.
+					copy(scratch[:n],data[done:done+n])
+				}
+				if err := project_write_bytes(f, scratch[:n]); err != nil {
+					log_msg(.Error,"Project history write at byte %d failed: %v",t.dst_offset+done,err)
+					return err
+				}
+				done += n
+			}
 		} else if err := project_write_bytes(f, data); err != nil { return err }
 		pos = t.dst_offset + t.size
 	}
@@ -1119,16 +1160,20 @@ project_write_atomic :: proc(path: string, data: []u8, input: ^PLYP2_Serialize_I
 	if len(dir) == 0 { dir = "." }
 	if dir != "." { _ = os.make_directory_all(dir) }
 	f, err := os.create_temp_file(dir, ".plypilot-*.tmp")
-	if err != nil { return err }
+	if err != nil { log_msg(.Error,"Cannot create temporary file in %s: %v",dir,err); return err }
 	tmp := strings.clone(os.name(f), context.temp_allocator)
+	stage := "write"
 	werr: os.Error
 	if input != nil { werr = project_stream(f, input, source) }
 	else { werr = project_write_bytes(f, data) }
-	if werr == nil { werr = os.flush(f) }
+	if werr == nil { stage = "flush"; werr = os.flush(f) }
 	cerr := os.close(f)
-	if werr == nil { werr = cerr }
-	if werr == nil { werr = os.rename(tmp, path) }
-	if werr != nil { _ = os.remove(tmp) }
+	if werr == nil { stage = "close"; werr = cerr }
+	if werr == nil { stage = "replace"; werr = os.rename(tmp, path) }
+	if werr != nil {
+		log_msg(.Error,"Atomic %s failed for %s: %v",stage,path,werr)
+		_ = os.remove(tmp)
+	}
 	return werr
 }
 
@@ -1765,7 +1810,7 @@ project_refresh_targets :: proc(vs: ^Vector_Space_State,snap: ^Render_Snapshot,m
 	changed := false
 	if vs.effect_id!=0 {
 		data := str_pool_get(&vs.str_pool,vs.effect_id)
-		changed = strings.has_prefix(data,"PFX1")
+		changed = !strings.has_prefix(data,"PFX3")
 	}
 	// Merge compatible manual overrides on older copies before evaluating
 	// the component. A conflict is resolved in favor of the earlier copy.

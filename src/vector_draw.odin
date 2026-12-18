@@ -780,19 +780,34 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 			scope := slot_scope(app)
 			first := dl.count
 			pp := &vs.proj_pool
-			tip: Packed_Proj_Seg
-			if ref.loop_index & TAB_REF != 0 {
+			guide: [4]Vec2_f64
+			guide_count := 0
+			if ref.loop_index & EDGE_REF != 0 {
 				slot := proj_pool_slot(pp,effect_source(vs,vs.items[idx].proj_id))
-				if slot>=0 { tip = pp.segs[tab_segment(pp,slot,ref.loop_index)] }
+				if slot>=0 {
+					idx := tab_segment(pp,slot,ref.loop_index)
+					if ref.loop_index & NOTCH_REF!=0 {
+						for lp in pp.loops[pp.loop_start[slot]:][:pp.loop_count[slot]] {
+							if idx<lp.seg_start || idx>=lp.seg_start+lp.seg_count { continue }
+							segs := pp.segs[lp.seg_start:][:lp.seg_count]
+							ok: bool
+							guide,ok = notch_profile(segs,int(idx-lp.seg_start),tab_winding(segs))
+							if ok { guide_count = 3 }
+							break
+						}
+					} else { guide[0],guide[1],guide_count = pp.segs[idx].p0,pp.segs[idx].p1,1 }
+				}
 			}
 			for &it in vs.items {
 				if it.kind!=.Part || component_key(&it)!=group || !slot_receiver(app,&it,scope) { continue }
 				pos,rot := flat_item_world_pose(vs,&it)
-				if ref.loop_index & TAB_REF != 0 {
+				if ref.loop_index & EDGE_REF != 0 {
 					b,_ := proj_pool_bbox(pp,it.proj_id)
-					a := flat_map_point_sheet_mm(pos,rot,b,tip.p0)
-					end := flat_map_point_sheet_mm(pos,rot,b,tip.p1)
-					_ = vec2d_push_line(dl,vector_mm_to_screen(vs,vr,a),vector_mm_to_screen(vs,vr,end),col_white)
+					for k in 0..<guide_count {
+						a := flat_map_point_sheet_mm(pos,rot,b,guide[k])
+						end := flat_map_point_sheet_mm(pos,rot,b,guide[k+1])
+						_ = vec2d_push_line(dl,vector_mm_to_screen(vs,vr,a),vector_mm_to_screen(vs,vr,end),col_white)
+					}
 				} else {
 					vector_emit_proj_pool_entry(dl,vs,vr,pos,rot,it.proj_id,col_white,col_white,0,only_loop=int(ref.loop_index))
 				}

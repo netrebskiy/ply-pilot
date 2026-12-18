@@ -209,6 +209,7 @@ BRP0_Model :: struct {
 	faces:        []BRP0_Face,
 	loops:        []BRP0_Loop,
 	slot_loops:   []bool, // Derived from assembly contacts, never serialized in BRP0.
+	notch_edges:  []bool, // Closed ends with two verified wall contacts.
 	coedges:      []BRP0_CoEdge,
 	edges:        []BRP0_Edge,
 	nurbs_ctrls:  []BRP0_Nurbs_Ctrl,
@@ -266,6 +267,8 @@ Render_Snapshot :: struct {
 	model:         BRP0_Model,
 	edge_verts:    []Edge_Vertex,
 	marking_count: u32, // Trailing marking vertices, including fill_count triangle vertices.
+	material_coords: []Vec4, // Developed UV, thickness fraction, cut (+1) or skin (-1).
+	plate_frames: []Instr_Plate_GPU,
 	fill_count:    u32,
 	comp_analysis: []Component_Analysis,
 	score_surfaces: []Score_Surface,
@@ -441,7 +444,12 @@ brep_load_from_bytes :: proc(raw: []u8) -> (model: BRP0_Model, err: BRP0_Load_Er
 			return {}, .Invalid_Topology_Index
 		}
 	}
+	mesh_refs: u64
 	for face in m.faces {
+		mesh_refs += u64(face.mesh_index_count)
+		if face.mesh_index_count%3 != 0 || mesh_refs > u64(len(m.mesh_indices)) {
+			return {}, .Invalid_Topology_Index
+		}
 		if u64(face.loop_start) + u64(face.loop_count) > u64(len(m.loops)) {
 			return {}, .Invalid_Topology_Index
 		}
@@ -1139,6 +1147,7 @@ Tessellate_Job_Data :: struct {
 	back_surfaces: []Score_Surface,
 	fill_offsets: []u32,
 	mark_offsets: []u32,
+	rolled: [][]Rolled_Skin,
 	mark_frames:  []Marking_Frame,
 	edge_bounds:  []BBox_f64,
 	total_verts:  u64,
@@ -1157,6 +1166,13 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 		lane_progress_set_total(u64(edge_count))
 		alloc := arena_allocator(&snap.arena)
 		jd.edge_counts = make([]u32, edge_count, context.temp_allocator)
+		snap.plate_frames = make([]Instr_Plate_GPU,len(model.bodies),arena_allocator(&snap.arena))
+		for c in model.components {
+			if c.flags & BRP0_COMP_FLAG_SHEET_METAL != 0 {
+				snap.material_coords = make([]Vec4,len(model.mesh_verts),arena_allocator(&snap.arena))
+				break
+			}
+		}
 		jd.edge_bounds = make([]BBox_f64, lane_count(), context.temp_allocator)
 		jd.edge_offsets = make([]u32, edge_count, context.temp_allocator)
 		jd.edge_faces = make([]u32, edge_count, context.temp_allocator)
@@ -1166,6 +1182,7 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 		jd.back_surfaces = make([]Score_Surface, len(model.components), context.temp_allocator)
 		jd.fill_offsets = make([]u32, len(model.bodies), context.temp_allocator)
 		jd.mark_offsets = make([]u32, len(model.bodies), context.temp_allocator)
+		if len(snap.material_coords) > 0 { jd.rolled = make([][]Rolled_Skin,len(model.bodies),context.temp_allocator) }
 		jd.mark_frames = make([]Marking_Frame, len(model.bodies), context.temp_allocator)
 		for &owner in jd.score_owners { owner = max(u32) }
 		for b, bi in model.bodies {
@@ -1218,6 +1235,10 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 		ci := b.component_idx
 		if b.flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 || int(ci) >= len(jd.markings) { continue }
 		marks := jd.markings[ci]
+		snap.plate_frames[bi] = instr_plate_frame(model,b,snap.comp_analysis[ci])
+		if len(jd.rolled) > 0 && model.components[ci].flags & BRP0_COMP_FLAG_SHEET_METAL != 0 && len(marks.surface.patches) == 0 {
+			jd.rolled[bi] = rolled_skins(model,b,snap.comp_analysis[ci].thickness_mm)
+		}
 		if !snap.comp_analysis[ci].lay_flattable { continue }
 		frame, ok := marking_frame(model, jd.score_owners[ci], u32(bi))
 		if ok {
@@ -1298,6 +1319,23 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 
 	lane_sync_u64(&verts_ptr_u64, 0)
 	lane_sync_u64(&total_verts_u64, 0)
+	if len(snap.material_coords) > 0 {
+		lo,hi := lane_range(len(model.mesh_verts))
+		for i in lo ..< hi {
+			v := model.mesh_verts[i]
+			if int(v.body_id) >= len(model.bodies) { continue }
+			body := model.bodies[v.body_id]
+			ci := body.component_idx
+			if int(ci) >= len(model.components) || model.components[ci].flags & BRP0_COMP_FLAG_SHEET_METAL == 0 { continue }
+			if skins := jd.rolled[v.body_id]; len(skins) > 0 {
+				snap.material_coords[i] = rolled_material_vertex(v,skins)
+				continue
+			}
+			frame := jd.mark_frames[v.body_id]
+			if v.body_id != jd.score_owners[ci] && frame.src.n == {} { continue }
+			snap.material_coords[i] = fold_material_vertex(v,frame,snap.score_surfaces[2*ci].patches,snap.comp_analysis[ci].thickness_mm)
+		}
+	}
 
 	if total_verts_u64 == 0 {
 		return
@@ -1469,10 +1507,55 @@ snapshot_selected_bounds :: proc(snap: ^Render_Snapshot, selected: []bool) -> (b
 	return
 }
 
+// A damaged index can still be in range. Mixing owners applies different
+// poses to one triangle and can even make hidden parts appear in a view.
+// Keep mapped project bytes intact and only allocate for damaged meshes.
+snapshot_check_mesh :: proc(snap: ^Render_Snapshot) {
+	m := &snap.model
+	indices := m.mesh_indices
+	faces := m.faces
+	written := 0
+	filtering := false
+	for f,fi in faces {
+		src := indices[f.mesh_index_start:][:f.mesh_index_count]
+		start := written
+		for i := 0; i < len(src); i += 3 {
+			tri := src[i:][:3]
+			valid := true
+			for k in tri {
+				v := &m.mesh_verts[k]
+				if v.face_id != u32(fi) || v.body_id != f.body_id || int(v.body_id) >= len(m.bodies) {
+					valid = false
+					break
+				}
+			}
+			if !filtering && (!valid || int(f.mesh_index_start)+i != written) {
+				alloc := arena_allocator(&snap.arena)
+				m.faces = slice.clone(faces,alloc)
+				m.mesh_indices = make([]u32,len(indices),alloc)
+				copy(m.mesh_indices[:written],indices[:written])
+				filtering = true
+			}
+			if !valid { continue }
+			if filtering { copy(m.mesh_indices[written:][:3],tri) }
+			written += 3
+		}
+		if filtering {
+			m.faces[fi].mesh_index_start = u32(start)
+			m.faces[fi].mesh_index_count = u32(written-start)
+		}
+	}
+	if written < len(indices) {
+		log_warn("Discarded %d invalid display mesh indices",len(indices)-written)
+		m.mesh_indices = m.mesh_indices[:written]
+	}
+}
+
 spmd_analyze_components_job :: proc(snap: ^Render_Snapshot) {
 	if snap == nil { return }
 	bodies := snap.model.bodies
 	if lane_idx() == 0 {
+		snapshot_check_mesh(snap)
 		snap.body_fit = make(type_of(snap.body_fit), len(bodies), arena_allocator(&snap.arena))
 	}
 	lane_sync()

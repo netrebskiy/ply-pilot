@@ -172,7 +172,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	}
 	if ok && app.tab_mode {
 		#partial switch _ in cmd {
-		case Cmd_Edit_Slots, Cmd_Remove_Slot: slot_set_mode(app,true,true)
+		case Cmd_Edit_Slots, Cmd_Remove_Slot: slot_set_mode(app,true,true,app.notch_mode)
 		}
 	}
 	if ok && frozen != nil {
@@ -185,7 +185,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			copy(app.selected_parts[:],bodies)
 			app.selected_face,app.vector_space.selected_item = face,selected
 		}
-		slot_set_mode(app,keep,app.tab_mode)
+		slot_set_mode(app,keep,app.tab_mode,app.notch_mode)
 	}
 	pose: [2]int
 	selection := false
@@ -198,7 +198,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			if i >= 0 && vs.items[i].kind == .Artwork { pose = {i,i+1} }
 		case Cmd_Select_Flat, Cmd_Clear_Selection:
 			selection,tracked_selection = true,true
-		case Cmd_Translate_Selected_Flats,Cmd_Rotate_Selected_Flats:
+		case Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats, Cmd_Snap_Transform, Cmd_Align_Selected_Flats:
 			pose = app.vector_space.pose_range
 		case Cmd_Box_Select, Cmd_Select_Component,
 		     Cmd_Select_Radius, Cmd_Select_Face, Cmd_Select_Part, Cmd_Select_Node, Cmd_Select_All_Parts:
@@ -207,7 +207,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			selection = !app.draw.changed && (c.action in bit_set[Draw_Action]{.Auto_Select,.Select,.Frame_Source,.Connected,.All,.Box} ||
 			            c.action == .Point && app.draw.tool == .Nodes)
 			tracked_selection = selection
-			if c.action == .Transform && app.draw.tool == .Nodes { pose = app.vector_space.pose_range }
+			if c.action == .Transform { pose = app.vector_space.pose_range }
 		}
 	}
 	patched := draw_patch_range(app,pose)
@@ -223,7 +223,13 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		     Cmd_Resize_Split, Cmd_Resize_Part_List, Cmd_Open_Palette, Cmd_Select_Tab, Cmd_Toggle_Zoom_Panel, Cmd_Toggle_Markings:
 			// No edit to the vector layer. Its cache key covers viewport changes.
 		case:
-			if pose.y == 0 && !tracked_selection { app.undo_synced = false }
+			// Restore determines whether the new history cursor is exact.
+			if pose.y == 0 && !tracked_selection {
+				#partial switch _ in cmd {
+				case Cmd_Undo, Cmd_Redo:
+				case: app.undo_synced = false
+				}
+			}
 			app.rebuild_epoch += 1
 			app.renderer.vectors_valid = false
 			app.vector_cache.inspector.valid = false
@@ -387,7 +393,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 
 	case Cmd_Slot_Mode:
 		app.fx.picking = false
-		slot_set_mode(app,c.active,c.tabs)
+		slot_set_mode(app,c.active,c.tabs,c.notches)
 		return app.slot_mode == c.active
 	case Cmd_Edit_Slots:
 		return slot_edit(app,c)
@@ -401,7 +407,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		pp := &vs.proj_pool
 		base := effect_source(vs,it.proj_id)
 		slot := proj_pool_slot(pp,base)
-		if c.loop_index & TAB_REF != 0 { return tab_remove(vs,it,slot,base,c.loop_index & ~TAB_REF) }
+		if c.loop_index & EDGE_REF != 0 { return tab_remove(vs,it,slot,base,c.loop_index) }
 		if slot < 0 || c.loop_index >= pp.loop_count[slot] { return false }
 		src := pp.loops[pp.loop_start[slot]:][:pp.loop_count[slot]]
 		if src[c.loop_index].is_slot & 1 == 0 { return false }
@@ -1665,6 +1671,20 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if app.vec_align.active { app_cancel_vector_align(app, true) }
 		if app.vec_pattern.active { app_cancel_vector_pattern(app) }
 		if app.eagle.active { _ = app_execute_command(app, Cmd_End_Eagle{}) }
+		if snap := app_get_snapshot(app); snap != nil {
+			s := &app.instr
+			resize(&s.inactive_selection,len(app.selected_parts))
+			if s.selection_generation != snap.generation {
+				s.selection_generation = snap.generation
+				s.inactive_face = max(u32)
+				for &selected in s.inactive_selection { selected = false }
+				clear(&s.collapsed)
+			}
+			for &selected,i in app.selected_parts {
+				selected,s.inactive_selection[i] = s.inactive_selection[i],selected
+			}
+			app.selected_face,s.inactive_face = s.inactive_face,app.selected_face
+		}
 		studio_activate(app, c.studio)
 		return true
 
@@ -1929,7 +1949,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app.hovered_face = max(u32)
 		app.hovered_body = max(u32)
 		app.outliner_vec_collapsed_len = 0
-		app.draw = {layer = .Score, mode = 1}
+		app.draw = {layer = .Score, mode = 1, join = .Round}
 		app.inspector_edit = {}
 		app.font_menu_item = 0
 		app.vec_transform_active = false
@@ -2502,37 +2522,28 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 	} else {
 		snap := app_get_snapshot(app)
 		if snap == nil || !app.ui.has_design_rect { return true }
-		if !c.additive && !c.deselect {
-			app_clear_part_selection(app)
-		}
 		dr := app.ui.design_rect
-		cam := app.camera
-		s := &app.instr
-		view: Instr_View
 		if app.studio == .Instructions {
-			instr_prepare(app,snap)
-			if len(s.views) > 0 {
-				cam = s.views[s.active].camera
-				if !s.remaining { view = s.views[s.active] }
+			r := &app.renderer
+			if !r.initialized && (!app.headless || !render_init_headless(r,1,1)) { return false }
+			p := app_build_render_params(app,nil,nil)
+			hits := make([]u8,len(snap.model.bodies),context.temp_allocator)
+			if !render_step_box(r,&p,sel_box,crossing,hits) {
+				app_set_status(app,"Unable to read Step 3D selection")
+				return false
 			}
-		}
-		vp, _, _, _ := camera_view_proj(cam, max(f32(1), rect_width(dr)) / max(f32(1), rect_height(dr)))
-		limit := len(snap.model.bodies)
-		for bi in 0 ..< limit {
-			body := snap.model.bodies[bi]
-			if app.studio == .Instructions {
-				if !instr_visible(s,snap,bi) || !snap.body_fit[bi].valid { continue }
-				o,_ := instr_override(s,view.id,s.keys[bi])
-				b := instr_pose_bounds(snap.body_fit[bi].fit,o)
-				if k := instr_part_index(s,s.keys[bi]); k >= 0 && s.parts[k].step == view.step {
-					b.min += s.parts[k].offset
-					b.max += s.parts[k].offset
+			if !c.additive && !c.deselect { app_clear_part_selection(app) }
+			for mask,bi in hits {
+				if mask == 1 || crossing && mask == 3 { app.selected_parts[bi] = !c.deselect }
+			}
+		} else {
+			if !c.additive && !c.deselect { app_clear_part_selection(app) }
+			vp, _, _, _ := camera_view_proj(app.camera, max(f32(1), rect_width(dr)) / max(f32(1), rect_height(dr)))
+			for body,bi in snap.model.bodies {
+				if app_is_body_hidden_in_design(app, u32(bi)) { continue }
+				if box_select_matches(sel_box, app_body_screen_rect(vp, dr, body), crossing) {
+					app.selected_parts[bi] = !c.deselect
 				}
-				body.bbox_min,body.bbox_max = b.min,b.max
-			} else if app_is_body_hidden_in_design(app, u32(bi)) { continue }
-			br := app_body_screen_rect(vp, dr, body)
-			if box_select_matches(sel_box, br, crossing) {
-				app.selected_parts[bi] = !c.deselect
 			}
 		}
 		app_set_status(app, "Selected %d part(s)", app_selected_part_count(app))

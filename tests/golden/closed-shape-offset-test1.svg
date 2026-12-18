@@ -1,0 +1,216 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="323.003196mm" height="1560.798156mm" viewBox="0 0 323.003196 1560.798156">
+  <g id="sheets" fill="none" stroke="#2563EB" stroke-width="0.25" stroke-linecap="round" stroke-linejoin="round">
+  </g>
+  <g id="parts" fill="none" stroke="#000000" stroke-width="0.2" stroke-linecap="round" stroke-linejoin="round">
+  </g>
+  <g id="labels" fill="none" stroke="#DC2626" stroke-width="0.2" stroke-linecap="round" stroke-linejoin="round">
+  </g>
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 0.791803 1515.614099 L 1.674118 1515.137542" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 41.702662 1520.281517 L 40.820348 1520.758074" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 1.674118 1515.137542 L 1.674118 1515.138030" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 40.820348 1520.758074 L 40.820348 1520.757586" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 1.674118 1515.138030 C 3.258023 1514.301613 4.794551 1513.378346 6.276606 1512.372436" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 40.820348 1520.757586 C 39.236442 1521.594002 37.699914 1522.517270 36.217860 1523.523180" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 6.276606 1512.372436 C 7.060929 1511.854010 7.751549 1511.205884 8.318575 1510.455953" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 36.217860 1523.523180 C 35.433536 1524.041606 34.742916 1524.689732 34.175890 1525.439663" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 8.318575 1510.455953 C 8.761533 1509.805539 9.072793 1509.074712 9.234581 1508.304610" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 34.175890 1525.439663 C 33.732932 1526.090076 33.421672 1526.820903 33.259885 1527.591006" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 9.234581 1508.304610 C 9.391805 1507.582603 9.516057 1506.853820 9.607135 1506.120552" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 33.259885 1527.591006 C 33.102660 1528.313013 32.978409 1529.041796 32.887331 1529.775063" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 9.607135 1506.120552 C 9.634310 1505.966623 9.659335 1505.812329 9.681841 1505.657666" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 32.887331 1529.775063 C 32.860155 1529.928993 32.835130 1530.083287 32.812625 1530.237949" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 9.681841 1505.657666 C 9.710176 1505.512832 9.736512 1505.367662 9.760942 1505.222125" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 32.812625 1530.237949 C 32.784289 1530.382784 32.757953 1530.527954 32.733523 1530.673491" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 9.760942 1505.222125 L 9.843949 1504.814903" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 32.733523 1530.673491 L 32.650516 1531.080713" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 9.843949 1504.814903 C 10.096128 1503.570624 10.494576 1502.360432 11.030459 1501.209474" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 32.650516 1531.080713 C 32.398337 1532.324992 31.999890 1533.535184 31.464007 1534.686142" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 11.030459 1501.209474 C 11.519055 1500.140730 12.275211 1499.215905 13.225747 1498.524934" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 31.464007 1534.686142 C 30.975410 1535.754886 30.219254 1536.679711 29.268718 1537.370682" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 13.225747 1498.524934 L 13.251137 1498.507844" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 29.268718 1537.370682 L 29.243328 1537.387772" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 13.251137 1498.507844 C 14.371075 1497.729440 15.772670 1497.472912 17.095821 1497.803751" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 29.243328 1537.387772 C 28.123391 1538.166175 26.721795 1538.422703 25.398644 1538.091865" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 17.095821 1497.803751 C 18.034821 1498.058630 18.855216 1498.633697 19.416108 1499.428733" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 25.398644 1538.091865 C 24.459644 1537.836986 23.639249 1537.261918 23.078358 1536.466883" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 19.416108 1499.428733 C 20.469502 1500.886815 20.778534 1502.753738 20.251547 1504.473598" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 23.078358 1536.466883 C 22.024963 1535.008800 21.715931 1533.141878 22.242918 1531.422018" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 20.251547 1504.473598 C 19.933619 1505.476241 19.213153 1506.301672 18.262312 1506.751404" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 22.242918 1531.422018 C 22.560846 1530.419374 23.281312 1529.593943 24.232153 1529.144211" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 18.262312 1506.751404 C 17.237955 1507.226619 16.019676 1506.937712 15.318985 1506.052194" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 24.232153 1529.144211 C 25.256511 1528.668997 26.474789 1528.957904 27.175480 1529.843422" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 15.318985 1506.052194 C 15.501723 1506.692568 15.783351 1507.300166 16.153937 1507.853443" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 27.175480 1529.843422 C 26.992742 1529.203048 26.711114 1528.595450 26.340528 1528.042173" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 16.153937 1507.853443 C 16.388599 1508.130021 16.748321 1508.268355 17.107540 1508.218185" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 26.340528 1528.042173 C 26.105866 1527.765595 25.746144 1527.627260 25.386925 1527.677431" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 17.107540 1508.218185 C 18.620248 1508.115830 19.976328 1507.248500 20.703203 1505.917918" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 25.386925 1527.677431 C 23.874217 1527.779786 22.518137 1528.647116 21.791262 1529.977698" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 20.703203 1505.917918 C 20.821839 1505.715375 20.939407 1505.511978 21.055738 1505.308061" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 21.791262 1529.977698 C 21.672626 1530.180241 21.555059 1530.383638 21.438727 1530.587554" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 21.055738 1505.308061 L 21.238841 1505.006796" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 21.438727 1530.587554 L 21.255624 1530.888820" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 21.238841 1505.006796 C 21.490426 1504.553431 21.864155 1504.179015 22.317931 1503.928194" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 21.255624 1530.888820 C 21.004040 1531.342185 20.630310 1531.716601 20.176534 1531.967422" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 22.317931 1503.928194 L 22.632381 1503.792941" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 20.176534 1531.967422 L 19.862084 1532.102675" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 22.632381 1503.792941 C 23.177068 1503.640447 23.747847 1503.604589 24.307167 1503.688938" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 19.862084 1532.102675 C 19.317397 1532.255169 18.746619 1532.291027 18.187298 1532.206677" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 24.307167 1503.688938 L 25.165556 1503.789523" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 18.187298 1532.206677 L 17.328910 1532.106093" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 25.165556 1503.789523 L 25.165556 1503.789035" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 17.328910 1532.106093 L 17.328910 1532.106581" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 25.165556 1503.789035 L 26.036151 1503.873018" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 17.328910 1532.106581 L 16.458314 1532.022598" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 26.036151 1503.873018 C 26.651119 1503.925905 27.270635 1503.860354 27.860838 1503.679661" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 16.458314 1532.022598 C 15.843346 1531.969711 15.223830 1532.035261 14.633627 1532.215954" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 27.860838 1503.679661 C 28.359337 1503.538275 28.787495 1503.216380 29.063461 1502.777816" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 14.633627 1532.215954 C 14.135128 1532.357341 13.706971 1532.679236 13.431004 1533.117799" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 29.063461 1502.777816 C 29.302976 1502.310964 29.410336 1501.787745 29.376446 1501.264161" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 13.431004 1533.117799 C 13.191489 1533.584652 13.084130 1534.107870 13.118019 1534.631455" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 29.376446 1501.264161 C 29.374661 1500.436228 29.187758 1499.619281 28.829089 1498.873074" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 13.118019 1534.631455 C 13.119804 1535.459387 13.306707 1536.276334 13.665376 1537.022542" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 28.829089 1498.873074 C 28.626561 1498.440188 28.249873 1498.112890 27.792968 1497.972694" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 13.665376 1537.022542 C 13.867904 1537.455428 14.244593 1537.782726 14.701498 1537.922922" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 27.792968 1497.972694 C 27.494036 1497.876626 27.167731 1497.913459 26.898935 1498.075720" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 14.701498 1537.922922 C 15.000429 1538.018990 15.326735 1537.982156 15.595531 1537.819896" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 26.898935 1498.075720 C 26.859324 1498.133184 26.847910 1498.205570 26.878916 1498.269077" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 15.595531 1537.819896 C 15.635141 1537.762432 15.646555 1537.690046 15.615550 1537.626538" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 26.878916 1498.269077 C 27.007271 1498.551453 27.164420 1498.819852 27.346684 1499.070826" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 15.615550 1537.626538 C 15.487194 1537.344162 15.330046 1537.075763 15.147782 1536.824790" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 27.346684 1499.070826 L 27.359867 1499.095728" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 15.147782 1536.824790 L 15.134598 1536.799887" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 27.359867 1499.095728 C 27.392063 1499.156458 27.422367 1499.218194 27.449710 1499.281273" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 15.134598 1536.799887 C 15.102402 1536.739158 15.072099 1536.677422 15.044755 1536.614343" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 27.449710 1499.281273 C 27.469256 1499.343010 27.488192 1499.403494 27.507327 1499.465353" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 15.044755 1536.614343 C 15.025209 1536.552606 15.006273 1536.492122 14.987139 1536.430263" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 27.507327 1499.465353 C 27.592455 1499.857042 27.428654 1500.259991 27.097175 1500.485361" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 14.987139 1536.430263 C 14.902011 1536.038574 15.065812 1535.635624 15.397290 1535.410255" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 27.097175 1500.485361 C 25.798133 1501.314973 24.081172 1501.012028 23.145558 1499.787127" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 15.397290 1535.410255 C 16.696333 1534.580643 18.413294 1534.883588 19.348907 1536.108489" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 23.145558 1499.787127 C 22.238266 1498.521058 22.140092 1496.846394 22.894097 1495.483463" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 19.348907 1536.108489 C 20.256199 1537.374558 20.354373 1539.049221 19.600368 1540.412152" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 22.894097 1495.483463 C 23.403368 1494.581007 24.189371 1493.866416 25.135771 1493.444424" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 19.600368 1540.412152 C 19.091097 1541.314608 18.305095 1542.029199 17.358694 1542.451192" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 25.135771 1493.444424 C 26.452894 1492.824741 27.898771 1492.527624 29.353497 1492.578711" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 17.358694 1542.451192 C 16.041571 1543.070875 14.595694 1543.367992 13.140968 1543.316905" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 29.353497 1492.578711 L 29.980443 1492.581152" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 13.140968 1543.316905 L 12.514022 1543.314464" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 29.980443 1492.581152 C 30.262804 1492.597478 30.545806 1492.567267 30.819302 1492.495216" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 12.514022 1543.314464 C 12.231661 1543.298137 11.948659 1543.328349 11.675163 1543.400400" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 30.819302 1492.495216 L 30.929652 1492.443458" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 11.675163 1543.400400 L 11.564814 1543.452158" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 30.929652 1492.443458 C 31.097695 1492.313943 31.235358 1492.149424 31.332967 1491.961042" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 11.564814 1543.452158 C 11.396770 1543.581673 11.259107 1543.746191 11.161498 1543.934574" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 31.332967 1491.961042 L 31.617144 1491.494739" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 11.161498 1543.934574 L 10.877321 1544.400877" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 31.617144 1491.494739 L 31.619586 1491.491321" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 10.877321 1544.400877 L 10.874879 1544.404295" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 31.619586 1491.491321 L 31.737260 1491.303823" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 10.874879 1544.404295 L 10.757206 1544.591793" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 31.737260 1491.303823 C 32.432199 1490.265626 33.352446 1489.397624 34.429613 1488.764788" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 10.757206 1544.591793 C 10.062266 1545.629989 9.142019 1546.497992 8.064852 1547.130828" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 34.429613 1488.764788 L 34.734297 1488.576802" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 8.064852 1547.130828 L 7.760168 1547.318814" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 34.734297 1488.576802 L 34.739668 1488.573872" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 7.760168 1547.318814 L 7.754797 1547.321744" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 34.739668 1488.573872 C 34.853604 1488.507192 34.965999 1488.441001 35.079508 1488.373679" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 7.754797 1547.321744 C 7.640861 1547.388424 7.528466 1547.454615 7.414958 1547.521936" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 35.079508 1488.373679 L 35.446204 1488.168115" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 7.414958 1547.521936 L 7.048262 1547.727501" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 35.446204 1488.168115 C 35.580449 1488.093561 35.715762 1488.020777 35.851960 1487.949856" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 7.048262 1547.727501 C 6.914016 1547.802054 6.778704 1547.874838 6.642505 1547.945760" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 35.851960 1487.949856 L 35.856355 1487.947414" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 6.642505 1547.945760 L 6.638110 1547.948202" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 35.856355 1487.947414 C 36.008742 1487.880856 36.156584 1487.804350 36.299221 1487.718902" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 6.638110 1547.948202 C 6.485723 1548.014760 6.337882 1548.091266 6.195244 1548.176714" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 36.299221 1487.718902 C 36.463282 1487.637848 36.619744 1487.560211 36.783591 1487.478669" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 6.195244 1548.176714 C 6.031183 1548.257768 5.874722 1548.335404 5.710875 1548.416946" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 36.783591 1487.478669 C 36.961064 1487.396303 37.137606 1487.311710 37.312882 1487.224766" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 5.710875 1548.416946 C 5.533402 1548.499313 5.356860 1548.583906 5.181583 1548.670850" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 37.312882 1487.224766 L 37.888559 1486.958167" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 5.181583 1548.670850 L 4.605906 1548.937449" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 37.888559 1486.958167 L 37.891488 1486.957191" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 4.605906 1548.937449 L 4.602977 1548.938425" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 37.891488 1486.957191 L 38.520876 1486.674479" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 4.602977 1548.938425 L 3.973589 1549.221137" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 38.520876 1486.674479 C 39.836978 1486.099657 41.161609 1485.544762 42.494465 1485.009947" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 3.973589 1549.221137 C 2.657487 1549.795959 1.332856 1550.350854 0.000000 1550.885669" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 42.494465 1485.009947 L 42.494465 1475.097460" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 0.000000 1550.885669 L 0.000000 1560.798156" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 42.494465 1475.097460 L 0.264465 1475.097460" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 0.000000 1560.798156 L 42.230000 1560.798156" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 0.264465 1475.097460 L 0.264465 1515.895346" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 42.230000 1560.798156 L 42.230000 1520.000270" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 0.264465 1515.895346 L 0.791803 1515.614099" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 42.230000 1520.000270 L 41.702662 1520.281517" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 322.475858 0.281247 L 321.593544 0.757804" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 321.593544 0.757804 L 321.593544 0.757316" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 321.593544 0.757316 C 320.009638 1.593732 318.473110 2.517000 316.991056 3.522910" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 316.991056 3.522910 C 316.206732 4.041336 315.516112 4.689462 314.949086 5.439393" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 314.949086 5.439393 C 314.506128 6.089806 314.194868 6.820633 314.033081 7.590736" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 314.033081 7.590736 C 313.875856 8.312743 313.751605 9.041526 313.660527 9.774793" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 313.660527 9.774793 C 313.633351 9.928723 313.608326 10.083017 313.585821 10.237679" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 313.585821 10.237679 C 313.557485 10.382514 313.531149 10.527684 313.506719 10.673220" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 313.506719 10.673220 L 313.423712 11.080443" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 313.423712 11.080443 C 313.171533 12.324722 312.773086 13.534914 312.237203 14.685872" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 312.237203 14.685872 C 311.748606 15.754616 310.992450 16.679441 310.041914 17.370412" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 310.041914 17.370412 L 310.016524 17.387502" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 310.016524 17.387502 C 308.896587 18.165905 307.494991 18.422433 306.171840 18.091595" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 306.171840 18.091595 C 305.232840 17.836716 304.412445 17.261648 303.851554 16.466613" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 303.851554 16.466613 C 302.798159 15.008530 302.489127 13.141608 303.016114 11.421748" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 303.016114 11.421748 C 303.334042 10.419104 304.054508 9.593673 305.005349 9.143941" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 305.005349 9.143941 C 306.029706 8.668727 307.247985 8.957634 307.948676 9.843152" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 307.948676 9.843152 C 307.765938 9.202778 307.484310 8.595180 307.113724 8.041903" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 307.113724 8.041903 C 306.879062 7.765325 306.519340 7.626990 306.160121 7.677161" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 306.160121 7.677161 C 304.647413 7.779516 303.291333 8.646846 302.564458 9.977428" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 302.564458 9.977428 C 302.445822 10.179971 302.328255 10.383368 302.211923 10.587284" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 302.211923 10.587284 L 302.028820 10.888550" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 302.028820 10.888550 C 301.777236 11.341915 301.403506 11.716331 300.949730 11.967152" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 300.949730 11.967152 L 300.635280 12.102405" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 300.635280 12.102405 C 300.090593 12.254899 299.519815 12.290757 298.960494 12.206407" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 298.960494 12.206407 L 298.102106 12.105823" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 298.102106 12.105823 L 298.102106 12.106311" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 298.102106 12.106311 L 297.231510 12.022327" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 297.231510 12.022327 C 296.616542 11.969441 295.997026 12.034991 295.406823 12.215684" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 295.406823 12.215684 C 294.908324 12.357071 294.480167 12.678966 294.204200 13.117529" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 294.204200 13.117529 C 293.964685 13.584382 293.857326 14.107600 293.891215 14.631185" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 293.891215 14.631185 C 293.893000 15.459117 294.079903 16.276064 294.438572 17.022272" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 294.438572 17.022272 C 294.641100 17.455158 295.017789 17.782456 295.474694 17.922652" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 295.474694 17.922652 C 295.773625 18.018720 296.099931 17.981886 296.368727 17.819626" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 296.368727 17.819626 C 296.408337 17.762162 296.419751 17.689776 296.388746 17.626268" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 296.388746 17.626268 C 296.260390 17.343892 296.103242 17.075493 295.920978 16.824520" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 295.920978 16.824520 L 295.907794 16.799617" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 295.907794 16.799617 C 295.875598 16.738888 295.845295 16.677152 295.817951 16.614072" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 295.817951 16.614072 C 295.798405 16.552336 295.779469 16.491852 295.760335 16.429993" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 295.760335 16.429993 C 295.675206 16.038304 295.839008 15.635354 296.170486 15.409985" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 296.170486 15.409985 C 297.469529 14.580373 299.186489 14.883318 300.122103 16.108219" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 300.122103 16.108219 C 301.029395 17.374288 301.127569 19.048951 300.373564 20.411882" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 300.373564 20.411882 C 299.864293 21.314338 299.078291 22.028929 298.131890 22.450922" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 298.131890 22.450922 C 296.814767 23.070605 295.368890 23.367721 293.914164 23.316635" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 293.914164 23.316635 L 293.287218 23.314194" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 293.287218 23.314194 C 293.004857 23.297867 292.721855 23.328079 292.448359 23.400130" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 292.448359 23.400130 L 292.338010 23.451888" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 292.338010 23.451888 C 292.169966 23.581403 292.032303 23.745921 291.934694 23.934304" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 291.934694 23.934304 L 291.650517 24.400607" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 291.650517 24.400607 L 291.648075 24.404025" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 291.648075 24.404025 L 291.530402 24.591523" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 291.530402 24.591523 C 290.835462 25.629719 289.915215 26.497722 288.838048 27.130558" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 288.838048 27.130558 L 288.533364 27.318544" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 288.533364 27.318544 L 288.527993 27.321474" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 288.527993 27.321474 C 288.414057 27.388154 288.301662 27.454345 288.188154 27.521666" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 288.188154 27.521666 L 287.821458 27.727231" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 287.821458 27.727231 C 287.687212 27.801784 287.551900 27.874568 287.415701 27.945490" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 287.415701 27.945490 L 287.411306 27.947932" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 287.411306 27.947932 C 287.258919 28.014490 287.111078 28.090996 286.968440 28.176444" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 286.968440 28.176444 C 286.804379 28.257498 286.647918 28.335134 286.484071 28.416676" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 286.484071 28.416676 C 286.306598 28.499042 286.130055 28.583636 285.954779 28.670580" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 285.954779 28.670580 L 285.379102 28.937179" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 285.379102 28.937179 L 285.376173 28.938155" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 285.376173 28.938155 L 284.746785 29.220866" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 284.746785 29.220866 C 283.430683 29.795689 282.106052 30.350584 280.773196 30.885399" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 280.773196 30.885399 L 280.773196 40.797886" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 280.773196 40.797886 L 323.003196 40.797886" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 323.003196 40.797886 L 323.003196 0.000000" />
+  <path data-layer="ENGRAVE" fill="none" stroke="#9333EA" stroke-width="0.15" d="M 323.003196 0.000000 L 322.475858 0.281247" />
+</svg>

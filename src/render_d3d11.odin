@@ -1,6 +1,7 @@
 package main
 
 import "core:c"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -103,6 +104,8 @@ UI_Globals_CB :: struct #align(16) {
 	projected_scale: f32,
 	projected_first: u32,
 	projected_clip: Rect,
+	part_poses, part_pose_first, part_pose_count: u32,
+	stroke_first: u32,
 }
 
 SSAO_Globals_CB :: struct #align(16) {
@@ -160,12 +163,13 @@ Vector_2D_Draw_List :: struct {
 }
 
 #assert(size_of(Scene_Globals_CB) == 112)
-#assert(size_of(UI_Globals_CB) == 128)
+#assert(size_of(UI_Globals_CB) == 144)
 #assert(size_of(SSAO_Globals_CB) == 32)
 #assert(size_of(Outline_Globals_CB) == 32)
 #assert(size_of(Vector_2D_Vertex) == 20)
 
 Render_Scene_Params :: struct {
+	print_background: enum { Studio, Paper, Transparent },
 	tiles: []Instr_Tile,
 	canvas: Rect,
 	paper: []Rect,
@@ -261,8 +265,10 @@ D3D11_Renderer :: struct {
 	pick_key: Pick_Key,
 	pick_pending, pick_valid: bool,
 	pick_id: u32,
+	pick_normal: Vec3,
 	initialized:           bool,
 	rebuild_pending:       bool,
+	software:              bool,
 	headless:              bool,
 	width:                 u32,
 	height:                u32,
@@ -350,6 +356,8 @@ D3D11_Renderer :: struct {
 	edge_ps:               ^d3d11.IPixelShader,
 	edge_layout:           ^d3d11.IInputLayout,
 	scene_cb:              ^d3d11.IBuffer,
+	material_coords: Scene_Buffer,
+	material_generation: u64,
 	flags, poses, plates: Scene_Buffer,
 	illustration: bool,
 
@@ -559,7 +567,7 @@ render_create_pick_targets :: proc(r: ^D3D11_Renderer) -> bool {
 		Height     = 1,
 		MipLevels  = 1,
 		ArraySize  = 1,
-		Format     = .R32_UINT,
+		Format     = .R32G32B32A32_UINT,
 		SampleDesc = {Count = 1, Quality = 0},
 		Usage      = .DEFAULT,
 		BindFlags  = {.RENDER_TARGET},
@@ -713,17 +721,19 @@ render_reserve_quads :: proc(r: ^D3D11_Renderer,needed: int,initial: []UI_Quad =
 		MiscFlags           = {.BUFFER_STRUCTURED},
 		StructureByteStride = size_of(UI_Quad),
 	}
-	// Retained streams change once per generation. Let D3D stage the
-	// contiguous source instead of copying into write-combined mapped memory.
-	data := d3d11.SUBRESOURCE_DATA{pSysMem=raw_data(initial)}
 	if retained {
 		assert(len(initial) == needed)
 		quad_buf_desc.Usage,quad_buf_desc.CPUAccessFlags = .DEFAULT,{}
 	}
-	if r.device->CreateBuffer(&quad_buf_desc, retained && stage == nil ? &data : nil, &buf) < 0 { return false }
+	if r.device->CreateBuffer(&quad_buf_desc, nil, &buf) < 0 { return false }
 	quad_srv_desc := d3d11.SHADER_RESOURCE_VIEW_DESC{Format = .UNKNOWN, ViewDimension = .BUFFER}
 	quad_srv_desc.Buffer.NumElements = u32(count)
 	if r.device->CreateShaderResourceView(buf, &quad_srv_desc, &srv) < 0 { buf->Release(); return false }
+	if retained && stage == nil {
+		// Initial data passed to CreateBuffer can serialize the driver on a
+		// cold device. Queue the copy separately for unstaged generations.
+		r.ctx->UpdateSubresource(buf,0,nil,raw_data(initial),0,0)
+	}
 	if stage != nil {
 		stage.buf,stage.srv = buf,srv
 	} else if projected {
@@ -749,7 +759,7 @@ render_init_geometry :: proc(r: ^D3D11_Renderer) -> bool {
 		Height         = 1,
 		MipLevels      = 1,
 		ArraySize      = 1,
-		Format         = .R32_UINT,
+		Format         = .R32G32B32A32_UINT,
 		SampleDesc     = {Count = 1, Quality = 0},
 		Usage          = .STAGING,
 		CPUAccessFlags = {.READ},
@@ -975,13 +985,18 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	return true
 }
 
-render_create_device :: proc(r: ^D3D11_Renderer, software := false) -> bool {
+render_create_device :: proc(r: ^D3D11_Renderer, software := false, probe := false) -> bool {
 	levels := [2]d3d11.FEATURE_LEVEL{._11_1, ._11_0}
 	out_level: d3d11.FEATURE_LEVEL
 
 	hr := d3d11.CreateDevice(nil, software ? .WARP : .HARDWARE, nil, {}, &levels[0], u32(len(levels)), d3d11.SDK_VERSION, &r.device, &out_level, &r.ctx)
+	if hr < 0 && probe { return false }
 	if hr < 0 && !software {
+		log_msg(.Warn, "D3D11 hardware unavailable (0x%x), using WARP", u32(hr))
 		hr = d3d11.CreateDevice(nil, .WARP, nil, {}, &levels[0], u32(len(levels)), d3d11.SDK_VERSION, &r.device, &out_level, &r.ctx)
+		r.software = true
+	} else {
+		r.software = software
 	}
 	if hr < 0 {
 		log_msg(.Error, "D3D11 CreateDevice failed: 0x%x", u32(hr))
@@ -1078,7 +1093,7 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.rs_mesh_ghost)
 	safe_release(&r.rs_mesh_biased)
 
-	for gpu in ([]^Scene_Buffer{&r.flags, &r.poses, &r.plates, &r.score_parts_buf, &r.score_links_buf, &r.score_curves_buf, &r.score_cells_buf, &r.score_ids_buf}) {
+	for gpu in ([]^Scene_Buffer{&r.material_coords, &r.flags, &r.poses, &r.plates, &r.score_parts_buf, &r.score_links_buf, &r.score_curves_buf, &r.score_cells_buf, &r.score_ids_buf}) {
 		safe_release(&gpu.srv)
 		safe_release(&gpu.buf)
 	}
@@ -1363,6 +1378,42 @@ render_reserve_vectors :: proc(r: ^D3D11_Renderer, count: int) -> bool {
 	return true
 }
 
+render_ambient :: proc(r: ^D3D11_Renderer, cam: Orbit_Camera, area,clip: Rect, zn,zf: f32, tile := false) {
+	if r.msaa_depth_srv == nil || rect_width(clip) <= 0 || rect_height(clip) <= 0 { return }
+	r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, nil)
+	mm_per_px := (2.0 * camera_ortho_half_height(cam)) / rect_height(area)
+	mapped_ao: d3d11.MAPPED_SUBRESOURCE
+	if r.ctx->Map(r.ssao_cb, 0, .WRITE_DISCARD, {}, &mapped_ao) >= 0 {
+		acb := cast(^SSAO_Globals_CB)mapped_ao.pData
+		acb^ = SSAO_Globals_CB{
+			vp_rect     = {clip.x0, clip.y0, rect_width(clip), rect_height(clip)},
+			z_near      = zn,
+			z_far       = zf,
+			mm_per_px   = mm_per_px,
+			ao_strength = r.illustration ? 0.52 : 1.65,
+		}
+		r.ctx->Unmap(r.ssao_cb, 0)
+	}
+	r.ctx->RSSetState(tile ? r.rs_tile_edges : r.rs_ui)
+	r.ctx->OMSetDepthStencilState(r.ds_ui, 0)
+	r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
+	r.ctx->IASetInputLayout(nil)
+	r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
+	r.ctx->VSSetShader(r.ssao_vs, nil, 0)
+	r.ctx->PSSetShader(r.ssao_ps, nil, 0)
+	r.ctx->PSSetConstantBuffers(0, 1, &r.ssao_cb)
+	r.ctx->PSSetShaderResources(0, 1, &r.msaa_depth_srv)
+	r.ctx->Draw(3, 0)
+
+	null_srv: ^d3d11.IShaderResourceView = nil
+	r.ctx->PSSetShaderResources(0, 1, &null_srv)
+	r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, r.msaa_dsv)
+	r.ctx->VSSetConstantBuffers(0, 1, &r.scene_cb)
+	r.ctx->PSSetConstantBuffers(0, 1, &r.scene_cb)
+	r.ctx->OMSetDepthStencilState(r.ds_3d,0)
+	r.ctx->OMSetBlendState(r.bs_opaque,nil,0xffffffff)
+}
+
 render_paper :: proc(r: ^D3D11_Renderer, grid := false, reset_depth := false) {
 	r.ctx->RSSetState(nil)
 	r.ctx->OMSetDepthStencilState(reset_depth ? r.ds_paper : r.ds_ui, 0)
@@ -1370,7 +1421,8 @@ render_paper :: proc(r: ^D3D11_Renderer, grid := false, reset_depth := false) {
 	r.ctx->IASetInputLayout(nil)
 	r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
 	r.ctx->VSSetShader(r.ssao_vs, nil, 0)
-	r.ctx->PSSetShader(grid ? r.canvas_ps : r.paper_ps, nil, 0)
+	if reset_depth { r.ctx->PSSetShader(nil,nil,0) }
+	else { r.ctx->PSSetShader(grid ? r.canvas_ps : r.paper_ps, nil, 0) }
 	r.ctx->Draw(3, 0)
 }
 
@@ -1404,6 +1456,8 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	}
 	// Deep black canvas clear on 4x MSAA target
 	clear_col := [4]f32{0.035, 0.035, 0.040, 1.0}
+	if p.print_background == .Paper { clear_col = {1,1,1,1} }
+	if p.print_background == .Transparent { clear_col = {} }
 
 	r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, r.msaa_dsv)
 	// UI is composited after resolve. Keep the previous design pixels in the MSAA target.
@@ -1450,6 +1504,13 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	r.design_key, r.design_valid = key, true
 	if !reuse {
 		render_bind_poses(r, p.poses, p.plates)
+		if p.curr_snap != nil && (len(p.poses) > 0 || len(p.tiles) > 0) {
+			if r.material_generation != p.curr_snap.generation || r.material_coords.srv == nil {
+				srv := render_scene_buffer(r,&r.material_coords,p.curr_snap.material_coords)
+				if srv != nil { r.material_generation = p.curr_snap.generation }
+				r.ctx->VSSetShaderResources(5,1,&srv)
+			} else { r.ctx->VSSetShaderResources(5,1,&r.material_coords.srv) }
+		}
 		r.ctx->ClearRenderTargetView(r.msaa_rtv, &clear_col)
 		if design { r.ctx->ClearDepthStencilView(r.msaa_dsv, {.DEPTH}, 1.0, 0) }
 	}
@@ -1467,7 +1528,6 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			MaxDepth = 1.0,
 		}
 		r.ctx->RSSetViewports(1, &vp)
-		if len(p.poses) > 0 { render_paper(r) }
 
 		r.ctx->VSSetConstantBuffers(0, 1, &r.scene_cb)
 		r.ctx->PSSetConstantBuffers(0, 1, &r.scene_cb)
@@ -1504,37 +1564,9 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		}
 
 		// GPU Screen-Space Ambient Occlusion pass (reads 4x MSAA depth buffer directly)
-		if drew_solid && r.msaa_depth_srv != nil {
-			r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, nil)
-			mm_per_px := (2.0 * camera_ortho_half_height(p.cam)) / vh
-			mapped_ao: d3d11.MAPPED_SUBRESOURCE
-			if r.ctx->Map(r.ssao_cb, 0, .WRITE_DISCARD, {}, &mapped_ao) >= 0 {
-				acb := cast(^SSAO_Globals_CB)mapped_ao.pData
-				acb^ = SSAO_Globals_CB{
-					vp_rect     = {p.design_rect.x0, p.design_rect.y0, vw, vh},
-					z_near      = zn,
-					z_far       = zf,
-					mm_per_px   = mm_per_px,
-					ao_strength = 1.65,
-				}
-				r.ctx->Unmap(r.ssao_cb, 0)
-			}
-			r.ctx->RSSetState(r.rs_ui)
-			r.ctx->OMSetDepthStencilState(r.ds_ui, 0)
-			r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
-			r.ctx->IASetInputLayout(nil)
-			r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
-			r.ctx->VSSetShader(r.ssao_vs, nil, 0)
-			r.ctx->PSSetShader(r.ssao_ps, nil, 0)
-			r.ctx->PSSetConstantBuffers(0, 1, &r.ssao_cb)
-			r.ctx->PSSetShaderResources(0, 1, &r.msaa_depth_srv)
-			r.ctx->Draw(3, 0)
-
-			null_srv: ^d3d11.IShaderResourceView = nil
-			r.ctx->PSSetShaderResources(0, 1, &null_srv)
-			r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, r.msaa_dsv)
-			r.ctx->VSSetConstantBuffers(0, 1, &r.scene_cb)
-			r.ctx->PSSetConstantBuffers(0, 1, &r.scene_cb)
+		if drew_solid {
+			clip := rect_intersect(p.design_rect,{0,0,f32(r.width),f32(r.height)})
+			render_ambient(r,p.cam,p.design_rect,clip,zn,zf)
 		}
 
 		// Analytic B-rep edges on top of AO-shaded mesh
@@ -1641,9 +1673,10 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			r.ctx->RSSetViewports(1,&vp)
 
 			render_bind_poses(r,tile.poses,p.plates)
-			_,_ = render_update_scene_cb(r,tile.cam,w/h,max(u32),max(u32),0,tile.flags)
+			near_z,far_z := render_update_scene_cb(r,tile.cam,w/h,max(u32),max(u32),0,tile.flags)
 			r.ctx->OMSetDepthStencilState(r.ds_3d,0)
 			render_draw_brep_meshes(r,r.mesh_vb,r.mesh_ib,r.mesh_index_count,false,true)
+			render_ambient(r,tile.cam,tile.rect,clip,near_z,far_z,true)
 			if p.curr_snap != nil {
 				render_draw_brep_edges(r,r.edge_vb,r.edge_vert_count,true,p.curr_snap.fill_count)
 			}
@@ -1694,13 +1727,17 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.profile.projected_instances = projected_count
 	}
 	stroke_count := 0
+	paired := false
 	if dl := p.ui_draw_list; dl != nil && len(dl.strokes) > 0 {
 		if r.stroke_generation != dl.stroke_generation && render_reserve_quads(r,len(dl.strokes),dl.strokes) {
 			r.stroke_generation = dl.stroke_generation
 			r.profile.stroke_bytes += len(dl.strokes)*size_of(UI_Quad)
 		}
 		if r.stroke_generation == dl.stroke_generation { stroke_count = len(dl.strokes) }
-		if dl.stroke_anchors { stroke_count *= 3 }
+		if stroke_count > 0 && dl.warp == nil { stroke_count -= dl.stroke_trim.x+dl.stroke_trim.y }
+		paired = dl.stroke_anchors && dl.paired_anchors && dl.warp == nil &&
+		         (p.vec2d_list == nil || p.vec2d_list.constants.dim_artwork.x == 0)
+		if dl.stroke_anchors && !paired { stroke_count *= 3 }
 		if dl.warp != nil {
 			mapped: d3d11.MAPPED_SUBRESOURCE
 			if r.ctx->Map(r.warp_cb,0,.WRITE_DISCARD,{},&mapped) >= 0 {
@@ -1721,12 +1758,14 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			ucb.projected_start,ucb.projected_count = u32(dl.projected_start),u32(projected_count)
 			ucb.projected_pan,ucb.projected_scale = dl.projected_pan,dl.projected_scale
 			ucb.projected_first,ucb.projected_clip = u32(dl.projected_first),dl.projected_clip
+			ucb.part_poses,ucb.part_pose_first,ucb.part_pose_count = dl.part_poses,dl.part_pose_first,dl.part_pose_count
 		}
 		if stroke_count > 0 {
 			dl := p.ui_draw_list
 			ucb.stroke_pan,ucb.stroke_scale = dl.stroke_pan,dl.stroke_scale
 			ucb.stroke_start,ucb.stroke_count = u32(dl.stroke_start),u32(stroke_count)
-			ucb.stroke_anchors = dl.warp != nil ? 2 : u32(dl.stroke_anchors)
+			if dl.warp == nil { ucb.stroke_first = u32(dl.stroke_trim.x) }
+			ucb.stroke_anchors = paired ? 3 : dl.warp != nil ? 2 : u32(dl.stroke_anchors)
 			ucb.projected_clip = dl.projected_clip
 		}
 		r.ctx->Unmap(r.ui_cb, 0)
@@ -1879,7 +1918,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		}
 		q_count := min(dl.count-first,r.ui_quad_capacity)
 		mapped_q: d3d11.MAPPED_SUBRESOURCE
-		if r.ctx->Map(r.ui_quad_buf, 0, .WRITE_DISCARD, {}, &mapped_q) >= 0 {
+		if q_count > 0 && r.ctx->Map(r.ui_quad_buf, 0, .WRITE_DISCARD, {}, &mapped_q) >= 0 {
 			mem.copy(mapped_q.pData, raw_data(dl.quads[first:]), q_count * size_of(UI_Quad))
 			r.profile.ui_bytes = q_count*size_of(UI_Quad)
 			r.ctx->Unmap(r.ui_quad_buf, 0)
@@ -1963,6 +2002,15 @@ render_pick_face :: proc(
 	r.pick_key = key
 	r.pick_valid = false
 
+	render_pick_draw(r,snap,cam,vp_rect,px,py,body_flags,poses,r.pick_rtv,r.pick_dsv)
+	r.ctx->CopyResource(r.pick_staging, r.pick_tex)
+	r.pick_pending = true
+	if hover { return max(u32), false }
+	return render_read_pick(r, false)
+}
+
+render_pick_draw :: proc(r: ^D3D11_Renderer, snap: ^Render_Snapshot, cam: Orbit_Camera, vp_rect: Rect,
+	px, py: i32, body_flags: []u32, poses: []Instr_Pose_GPU, target: ^d3d11.IRenderTargetView, depth: ^d3d11.IDepthStencilView) {
 	render_upload_brep_buffers(
 		r, snap, &r.uploaded_gen,
 		&r.mesh_vb, &r.mesh_ib, &r.mesh_index_count,
@@ -1982,11 +2030,13 @@ render_pick_face :: proc(
 	}
 
 	zero_col := [4]f32{0, 0, 0, 0}
-	r.ctx->OMSetRenderTargets(1, &r.pick_rtv, r.pick_dsv)
-	r.ctx->ClearRenderTargetView(r.pick_rtv, &zero_col)
-	r.ctx->ClearDepthStencilView(r.pick_dsv, {.DEPTH}, 1.0, 0)
+	rt := target
+	r.ctx->OMSetRenderTargets(1, &rt, depth)
+	r.ctx->ClearRenderTargetView(target, &zero_col)
+	r.ctx->ClearDepthStencilView(depth, {.DEPTH}, 1.0, 0)
 	r.ctx->RSSetViewports(1, &vp)
-	r.ctx->RSSetState(r.rs_mesh_biased)
+	// Step picking needs true surface depth without the slope bias used for edge overlays.
+	r.ctx->RSSetState(len(poses) > 0 ? r.rs_edges : r.rs_mesh_biased)
 	r.ctx->OMSetDepthStencilState(r.ds_3d, 0)
 	r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
 
@@ -2006,11 +2056,57 @@ render_pick_face :: proc(
 	r.ctx->PSSetShader(r.pick_ps, nil, 0)
 	r.ctx->DrawIndexed(r.mesh_index_count, 0, 0)
 
-	r.ctx->CopyResource(r.pick_staging, r.pick_tex)
+}
 
-	r.pick_pending = true
-	if hover { return max(u32), false }
-	return render_read_pick(r, false)
+// Crossing needs only the dragged region. Containment must also detect visible pixels outside it.
+render_step_box :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params, box: Rect, crossing: bool, hits: []u8) -> bool {
+	dr := p.design_rect
+	area := dr
+	if crossing {
+		area = {max(dr.x0,box.x0),max(dr.y0,box.y0),min(dr.x1,box.x1),min(dr.y1,box.y1)}
+	}
+	x0,y0 := i32(math.floor(area.x0)),i32(math.floor(area.y0))
+	w,h := i32(math.ceil(area.x1))-x0,i32(math.ceil(area.y1))-y0
+	if w <= 0 || h <= 0 { return true }
+	desc := d3d11.TEXTURE2D_DESC{Width=u32(w),Height=u32(h),MipLevels=1,ArraySize=1,
+		Format=.R32_UINT,SampleDesc={Count=1},Usage=.DEFAULT,BindFlags={.RENDER_TARGET}}
+	color,depth,stage: ^d3d11.ITexture2D
+	rtv: ^d3d11.IRenderTargetView
+	dsv: ^d3d11.IDepthStencilView
+	defer {
+		safe_release(&rtv)
+		safe_release(&dsv)
+		safe_release(&color)
+		safe_release(&depth)
+		safe_release(&stage)
+	}
+	if r.device->CreateTexture2D(&desc,nil,&color) < 0 || r.device->CreateRenderTargetView(color,nil,&rtv) < 0 { return false }
+	desc.Usage,desc.BindFlags,desc.CPUAccessFlags = .STAGING,{},{.READ}
+	if r.device->CreateTexture2D(&desc,nil,&stage) < 0 { return false }
+	desc.Usage,desc.BindFlags,desc.CPUAccessFlags,desc.Format = .DEFAULT,{.DEPTH_STENCIL},{},.D32_FLOAT
+	if r.device->CreateTexture2D(&desc,nil,&depth) < 0 || r.device->CreateDepthStencilView(depth,nil,&dsv) < 0 { return false }
+	render_pick_draw(r,p.curr_snap,p.cam,dr,x0,y0,p.curr_body_flags,p.poses,rtv,dsv)
+	r.ctx->OMSetRenderTargets(0,nil,nil)
+	r.ctx->CopyResource(stage,color)
+	mapped: d3d11.MAPPED_SUBRESOURCE
+	if r.ctx->Map(stage,0,.READ,{},&mapped) < 0 { return false }
+	defer r.ctx->Unmap(stage,0)
+	faces := p.curr_snap.model.faces
+	for y in 0..<h {
+		row := cast([^]u32)(uintptr(mapped.pData) + uintptr(y)*uintptr(mapped.RowPitch))
+		for x in 0..<w {
+			id := row[x]
+			if id == 0 || int(id) > len(faces) { continue }
+			bid := faces[id-1].body_id
+			if int(bid) >= len(hits) { continue }
+			if rect_contains(box,{f32(x+x0)+0.5,f32(y+y0)+0.5}) {
+				hits[bid] |= 1
+			} else {
+				hits[bid] |= 2
+			}
+		}
+	}
+	return true
 }
 
 render_read_pick :: proc(r: ^D3D11_Renderer, hover: bool) -> (u32, bool) {
@@ -2021,6 +2117,8 @@ render_read_pick :: proc(r: ^D3D11_Renderer, hover: bool) -> (u32, bool) {
 		return max(u32), false
 	}
 	raw_id := (cast(^u32)mapped.pData)^
+	sample := cast(^[4]f32)mapped.pData
+	r.pick_normal = {sample[1],sample[2],sample[3]}
 	r.ctx->Unmap(r.pick_staging, 0)
 	r.pick_pending = false
 	r.pick_valid = true
@@ -2057,9 +2155,11 @@ render_read_image :: proc(r: ^D3D11_Renderer, path, golden: string, rgb: []u8) -
 	defer r.ctx->Unmap(staging, 0)
 
 	if len(rgb) != 0 {
-		if len(rgb) != int(r.width)*int(r.height)*3 { return false }
+		rgba := len(rgb) == int(r.width)*int(r.height)*4
+		if !rgba && len(rgb) != int(r.width)*int(r.height)*3 { return false }
 		for y in 0 ..< int(r.height) {
 			row := ([^]u8)(mapped.pData)[y*int(mapped.RowPitch):y*int(mapped.RowPitch)+int(r.width)*4]
+			if rgba { copy(rgb[y*len(row):],row); continue }
 			for x in 0 ..< int(r.width) {
 				i := (y*int(r.width)+x)*3
 				rgb[i],rgb[i+1],rgb[i+2] = row[4*x],row[4*x+1],row[4*x+2]

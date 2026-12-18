@@ -6,22 +6,22 @@ Nine phases, numbered 0–8. Build a usable editing loop by phase 3. The first m
 
 ## Step creation and review
 
-1. Use one publication frame from the first draft onward. Give Remaining its own camera, pose and appearance overrides. Capture the camera once per peel and keep the next draft at the same framing.
-2. Identify the target in the Step 3D tab and Inspector. Highlight saved tiles only while editing them. Use V T to move between the draft and the active saved view. Keep navigation undoable as one gesture for the selected group.
-3. Verify with `integration_remaining_camera`. Compare draft and review renders, test two successive peels with different framing, restore an unfinished project, undo a group gesture and check all three cameras after finalization. Run `integration_instructions_peel` for physical Shift+E input.
+1. Keep a full assembly context and independently editable illustrations. Capture the current state with Shift+E or T and return to Assembly with V T.
+2. Keep the Instructions Outliner separate from Arrange. Show a square publication guide in the full viewport and transparent tiles on Canvas.
+3. Verify camera independence, all-hidden creation, repeated captures, reorder, undo and project restoration.
 
 ## Current implementation
 
 - Run `integration_three_finger_pan` for contact tracking, hybrid packets, palm rejection and lift transitions. On the SYNA0001 test machine add `-define:TEST_SYNAPTICS_PAD=true` to decode synthetic reports against its descriptor. Check physical three-finger motion and lift in each viewport with the Windows swipe assignment disabled.
 - Run `integration_trackpad` for DPI, diagonal motion, modifier routing, pinch isolation and world-Z orbit. Add `-define:TEST_TRACKPAD_WINDOW=true` to exercise Direct Manipulation initialization in a hidden Windows test window. On hardware, check both 3D viewports, pinch, inertia, modifier changes, one-step undo in Step 3D, mouse wheel zoom and unchanged Canvas scrolling.
-- Run `integration_instructions_peel` for physical Shift+E events, typed normal offsets, rigid and individual movement, opposing joint directions, internal contact exclusion, Quick Peel cancellation, isolation, inversion, undo and touchpad routing. Step 3D can preview extraction using F or cycle directions using G then F. Shift+E commits the draft and advances Remaining. Inspect candidate directions manually when joints disagree. Quick Peel estimates clearance without collision testing.
-- The headless commands include `instr Visible`, `instr Invert`, `instr Deselect`, `instr Isolate`, `instr Restore_Inspection`, `instr Same_Component`, `instr Same_Thickness`, `instr Same_Sheet`, `instr Detect_Joints`, `instr Joint_Offset 25 0`, `instr Normal 30 individual`, `instr Reverse_Normal 30`, `instr Quick_Peel` and `instr Peel`. The joint index starts at zero. Sheet selection uses unambiguous source body bindings and skips detached, overhanging or conflicting copies. Full physical allocation remains open.
+- Run `integration_instructions_steps` for physical shortcuts, normal offsets, joint directions, isolation, inversion, undo and touchpad routing.
+- The headless commands include `instr Visible`, `instr Invert`, `instr Deselect`, `instr Isolate`, `instr Restore_Inspection`, `instr Same_Component`, `instr Same_Thickness`, `instr Same_Sheet`, `instr Detect_Joints`, `instr Joint_Offset 25 0`, `instr Normal 30 individual`, `instr Reverse_Normal 30`, `instr Assembly`, `instr Duplicate` and `instr New_Step`. The joint index starts at zero. Sheet selection uses unambiguous source body bindings and skips detached, overhanging or conflicting copies. Full physical allocation remains open.
 
 - The Instructions Inspector shows selection scope and editable appearance properties. The filtered command palette owns actions. Run `integration_instructions_appearance` for material, color, reset, undo, preview isolation, keyboard input and publication checks.
 - The camera supports orientation, framing and full-camera matching, five view presets, roll reset and per-view fitting. Step 3D uses the illustration aspect for rendering and picking.
 - Run `integration_instructions_sequence` for splitting, merging, moving a step, removing a sibling and shared numbering. Sequence order follows groups of illustrations. Stable IDs carry appearance and placement through reordering. The current commands act on the active step immediately and support undo. Dependency previews and multi-step structural operations remain open.
 
-- The two workspaces, reverse peel, additional views, multi-view camera and visibility commands, free placement, notes, arrows, optional pages, 2×2 pagination and PDF export are wired into the native app. Run `integration_instructions_controls` and `integration_instructions_bulk` for the current replay coverage.
+- The two workspaces, independent step creation, additional views, multi-view camera and visibility commands, free placement, notes, arrows, optional pages, 2×2 pagination and PDF export are wired into the native app. Run `integration_instructions_controls` and `integration_instructions_bulk` for the current replay coverage.
 - Canvas supports independent object positions, pan, pointer-centered zoom, group view dragging, page movement with attached content, undo and project reload. Pages are print regions. Off-page content remains in the project and stays out of PDF output.
 - Phase 6 supports booklet, A4 and Letter pages, independent paper changes and page-specific 1, 2, 4 or 6 view reflow. A layout lock protects the template and paper settings. Free manipulation stays available. Automatic placement skips occupied cells and rejects overflow before moving anything. Select a note and use Edit note to correct it in place.
 - Phase 8 supports all, selected and ranged PDF pages and single-page PNG output at 150, 300 or 600 DPI. Both writers use the same page coordinates, cubic glyph outlines, artwork and 4× MSAA illustration tiles. The maximum render tile is 1536 × 1536. PNG also needs a full-page CPU bitmap. The worker checks for cancellation between tiles and before atomic replacement. The UI accepts instruction edits during publication while model replacement stays blocked.
@@ -32,7 +32,7 @@ Nine phases, numbered 0–8. Build a usable editing loop by phase 3. The first m
 
 Use `instr Page_Format 1 A4_Portrait`, `instr Reflow 1 Pair`, `instr Layout_Lock 1 on` and `instr Edit_Note 3 Revised`. Pages are numbered from one. Note indices refer to the zero-based Canvas object array. Grid names are `Hero`, `Pair`, `Four` and `Six`. Paper names are `Booklet`, `A4_Landscape`, `A4_Portrait`, `Letter_Landscape` and `Letter_Portrait`.
 
-Use `instr Preflight`, `instr_pdf booklet.pdf 300 1,3-5 strict` or `instr_png cover.png 150 1`. Omit the PDF selector or use `all` to publish the full document. Missing and duplicate model bindings block publishing. The optional `strict` flag also rejects unfinished drafts, unassigned parts, loose illustrations and clipped views anywhere in the document. Supply and topology checks depend on phases 5–7.
+Use `instr Preflight`, `instr_pdf booklet.pdf 300 1,3-5 strict` or `instr_png cover.png 150 1`. Omit the PDF selector or use `all` to publish the full document. Missing and duplicate model bindings block publishing. The optional `strict` flag also rejects loose illustrations and clipped views anywhere in the document. Supply and topology checks depend on phases 5–7.
 
 ## Delivery rules
 
@@ -75,7 +75,7 @@ Use `instr Preflight`, `instr_pdf booklet.pdf 300 1,3-5 strict` or `instr_png co
 | Record | Required contents |
 | --- | --- |
 | Occurrence | Stable ID, definition, scoped path evidence, body bindings, home frame/bounds, resolution and supply status |
-| Sequence and step | Ordered step IDs, explicit foundation, parent sequence, participant span, default path spans, draft and unassigned state |
+| Sequence and step | Ordered stable step IDs with contiguous groups of independent views |
 | Motion | Occurrence or rigid unit ID, f64 local pivot, translation in mm, normalized rotation and ordered rigid waypoints |
 | Illustration | Stable ID, step ID, pose choice, complete independent camera, overlay policy and override spans |
 | Override | Sparse key of illustration ID and occurrence ID, presence bits and visibility, pose or local style payload |
@@ -90,7 +90,7 @@ Separate session-only values from authored state. Resolve transient snapshot ind
 - Add tagged `Cmd_Instr_*` cases for document initialization, view/part selection, step operations, camera, pose, visibility and view creation. Use the same command for one or many targets. Headless commands accept explicit stable IDs and numeric values, independent of focus or viewport size. Dump resolved ID sets, cameras, poses, overrides, counts and warnings.
 - At begin, freeze the document revision, active view, sorted unique targets and baseline values. Separate transient previews from persistent edits. At commit validate targets, apply one change and create one undo entry with before/after data. Retain command payloads until consumed. Roll back on cancellation, stale revision or failure. An empty delta is a no-op. Wheel bursts close on idle, target change, save or a new command.
 - Reuse the project's undo and checkpoint machinery in `src/commands.odin` and `src/project.odin`. Include instruction changes in dirty state, undo truncation, redo and version restoration without copying CAD meshes per gesture. Existing Arrange navigation commands mutate the shared camera and bypass edit handling. Use separate document camera commands. Never mutate Arrange visibility or selection when editing a view.
-- Evaluate earlier/current/later participants and provisional Remaining first, then saved overrides, then viewport-only inspection. Expose a pure publication evaluation shared by Canvas, PNG and PDF. Validate ownership, eligibility, finite camera values, unique keys, references, ordered spans, repeat acyclicity and placement uniqueness after each command.
+- Resolve visibility and pose from the source assembly and each view’s overrides. Apply temporary inspection last.
 
 ### Binary format
 
@@ -99,11 +99,11 @@ Separate session-only values from authored state. Resolve transient snapshot ind
 - Read legacy v1/v2 files with no extension. Retain existing header offsets and blob boundaries. Reject invalid sizes, overflow, duplicate keys, invalid references, nonfinite poses and unsupported required section versions before replacing live state. Document that older applications can drop unknown content when resaving. Do not promise round-trip compatibility through legacy writers.
 - Preserve the document during model changes even before automatic reconciliation ships. If a binding cannot be verified, retain the authored data as unresolved and disable unsafe mutations.
 
-**Gate — `instructions_document`.** Round-trip a rolled camera, a saved draft, two illustrations of one step, a hidden earlier occurrence and a version checkpoint. Restore undo/redo across save and branching. Reject malformed fixtures without altering the open project. Load legacy projects and verify unchanged Arrange behavior.
+**Gate — `instructions_document`.** Round-trip a rolled camera, an assembly camera, two illustrations of one step, a hidden earlier occurrence and a version checkpoint. Restore undo/redo across save and branching. Reject malformed fixtures without altering the open project. Load legacy projects and verify unchanged Arrange behavior.
 
 ## Phase 3 — Direct multi-view editing
 
-**Deliverable.** The author can select tiles, orbit, pan, zoom and hide or show components across the selection without entering a bulk mode. Use headless or sample steps until the complete peeling workflow is available.
+**Deliverable.** The author can select tiles, orbit, pan, zoom and hide or show components across the selection without entering a bulk mode.
 
 1. Build a continuous Canvas with independent world positions for all objects. Support cursor-centered zoom, pan, box selection, group dragging and cancellation. Keep occurrence picking independent of view selection. Capture drags across pane boundaries.
 2. Use the existing orthographic math in `src/base.odin`. Compute one local relative rotation from the active gesture and compose it with each starting orientation. Preserve rolled bases. Apply presets and Match Orientation absolutely. For normalized drag `u = dx / active_image_width` and `v = dy / active_image_height` with positive screen Y downward, update each target as `target0 - right * (u * width_mm) + up * (v * height_mm)`. Obtain each height from its starting orthographic span and width from its own aspect. Clamp zoom independently. Match Framing and Match Camera require compatible target frames.
@@ -113,15 +113,15 @@ Separate session-only values from authored state. Resolve transient snapshot ind
 
 **Gate — `instructions_bulk`.** Complete tests B1–B12 below. Run an interactive 100-view pass including more than 64 visible tiles, a 200-event drag, mixed scales, differing aspects, noncontiguous targets and lost capture. Record latency, cache misses, peak memory and time to settle. Later phases extend this gate to page and export behavior.
 
-## Phase 4 — Reverse peeling, extra views and sub-assemblies
+## Phase 4 — Independent steps, extra views and sub-assemblies
 
 **Deliverable.** Construct the forward sequence from a complete assembly, edit it and create repeated sub-builds without duplicating physical demand.
 
-- Implement draft assignment, confirmed motion, commit, navigation, Finalize Base and Unassigned handling. Keep provisional foundation context until finalization. Support inserting, splitting, merging, moving, deleting, resetting, duplicating a view and changing the pose shown. Follow the spec's outcome table. Preview dependent views and preserve attachments by stable IDs.
-- Add axis, plane and verified local locks, pivot selection, numeric entry, snapping, full rigid waypoints and group operations. Resolve the normal cycle and Quick Peel using valid, sufficiently scoped `Joint_Results` for the active snapshot. Distinguish a moving tab from a moving receiver, exclude internal contacts and reject incompatible rigid-group axes. Show choices and allow manual fallback.
+- Capture new steps without a selection requirement. Keep sibling cameras and poses independent.
+- Add axis, plane and verified local locks, pivot selection, numeric entry, snapping, full rigid waypoints and group operations. Resolve the normal cycle using valid, sufficiently scoped `Joint_Results` for the active snapshot. Distinguish a moving tab from a moving receiver, exclude internal contacts and reject incompatible rigid-group axes. Show choices and allow manual fallback.
 - Group into child sequences with breadcrumbs, parent installs and explicit member maps. Match candidate repeats in local space with tolerance-checked poses. Preview linking, Make Unique and shared edits. Count leaf introduction once and keep installation of a completed group separate. Support a repeated group inside a parent with independent additional views.
 
-**Gate — `instructions_sequence`.** Test reversed peel order, canceled assignment, finalization with and without a base, deletion, reorder, split/merge, orphan handling, pivot rotation, slide-then-drop and installed detail shots. Test opposite moving sides of one joint, disagreement, stale or missing joints and a rigid group. Verify four repeated builds with four independent parent placements and no duplicate demand.
+**Gate — `instructions_sequence`.** Test sibling creation, reorder, merge, independent visibility and save/load.
 
 ## Phase 5 — Publication overlays
 
@@ -151,7 +151,7 @@ Separate session-only values from authored state. Resolve transient snapshot ind
 
 - Integrate with the actual load, publish, diff and rejection paths in `src/main.odin`, `src/project.odin`, `src/diff.odin` and `src/versioning.odin`. Capture old and new generations, compute expensive matches on workers, then publish only a complete result for the current pair. Validate a restored checkpoint against its own snapshot before applying any newer reconciliation.
 - Build scoped candidates using persistent evidence where verified, full paths, definition, body membership, home centroids, axes and bounds. Partition by compatible definitions. Require one-to-one mappings, a maximum accepted cost and separation from the next candidate. Calibrate tolerances with fixtures and record the reason for each match. Allow unmatched rows. Treat path collisions, reused names and symmetric ties as review cases.
-- Remap overrides, repeat members, placements and feature anchors by stable occurrence identity. Recheck topology and supply separately. Keep uncertain references unresolved. Implement relink, prune and accept commands, each with previews and undo. Invalidate affected joints, copies, views, captions and tiles. New occurrences always enter Unassigned.
+- Remap overrides, repeat members, placements and feature anchors by stable occurrence identity. Recheck topology and supply separately. Keep uncertain references unresolved. Implement relink, prune and accept commands, each with previews and undo. Invalidate affected joints, copies, views, captions and tiles. New occurrences inherit their source pose.
 - Keep BRP0 v2 as the baseline. Any optional durable-token extension requires verified Autodesk C++ definitions, a separately versioned reader and writer, compatible old fixtures, native tests and the full Fusion build. Do not rely on a new exporter to ship this phase.
 
 **Gate — `instructions_reconcile`.** Test renaming, reordered nodes, identical copies exchanging positions, coincident candidates, component edits, missing bodies, additions, partial branch replacement, reject, manual relink, undo, redo and reopening old versions. Ensure no identity transfer from a hash collision or ambiguous geometry.

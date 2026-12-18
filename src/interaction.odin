@@ -76,10 +76,12 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			Palette_Item{"Invert visible part selection","Ctrl+Shift+A",Cmd_Instr{action=.Invert}},
 			Palette_Item{"Detect assembly joints","",Cmd_Instr{action=.Detect_Joints}},
 		)
-		if len(s.isolated) != 0 {
-			append(&items,Palette_Item{"Restore inspection visibility","V A",Cmd_Instr{action=.Restore_Inspection}})
-		} else if parts > 0 {
-			append(&items,Palette_Item{"Isolate selected parts in Step 3D","V E",Cmd_Instr{action=.Isolate}})
+		append(&items,Palette_Item{"Show all parts","V A",Cmd_Instr{action=.Show_All}})
+		if parts > 0 {
+			append(&items,Palette_Item{"Isolate selected parts","V E",Cmd_Instr{action=.Isolate}},
+				Palette_Item{"Reset position","Alt+G",Cmd_Instr{action=.Reset_Position}},
+				Palette_Item{"Reset rotation","Alt+R",Cmd_Instr{action=.Reset_Rotation}},
+				Palette_Item{"Reset scale","Alt+S",Cmd_Instr{action=.Reset_Scale}})
 		}
 		if parts > 0 {
 			m := app.ui.input.mouse_pos
@@ -90,9 +92,6 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 				Palette_Item{"Select same plate thickness","Shift+G T",Cmd_Instr{action=.Same_Thickness}},
 				Palette_Item{"Select parts on same sheet","Shift+G S",Cmd_Instr{action=.Same_Sheet}},
 			)
-			if !s.finalized && (len(s.views)==0 || s.remaining) {
-				append(&items,Palette_Item{"Quick Peel preview","F",Cmd_Instr{action=.Quick_Peel,delta={m.x,m.y,0}}})
-			}
 		}
 		append(&items,
 			Palette_Item{"Frame canvas","Shift+F",Cmd_Instr{action=.Fit}},
@@ -100,29 +99,27 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			Palette_Item{"Add arrow","",Cmd_Instr{action=.Arrow,delta=instr_center(s,{96,24})}},
 			Palette_Item{"Add note","",Cmd_Instr{action=.Begin_Note}},
 		)
-		if !s.finalized {
-			if instr_draft(s) {
-				if parts > 0 { append(&items,Palette_Item{"Peel selected","Shift+E",Cmd_Instr{action=.Peel}}) }
-				append(&items,Palette_Item{"Finalize base","",Cmd_Instr{action=.Base}})
-			}
-			if len(s.views) > 0 { append(&items,Palette_Item{s.remaining ? "Review saved step" : "Resume peeling · Remaining","V T",Cmd_Instr{action=.Remaining}}) }
-		}
+		append(&items,
+			Palette_Item{"New step","Shift+E",Cmd_Instr{action=.New_Step}},
+			Palette_Item{"Add view","T",Cmd_Instr{action=.Duplicate}},
+			Palette_Item{"Show assembly","V T",Cmd_Instr{action=.Assembly}},
+		)
 		for canvas in ([]bool{true,false}) {
 			n := 0
 			if canvas && len(s.marks) != 0 { n = len(s.marks) }
-			else if canvas { if !s.remaining { for sel in s.selected { if sel { n += 1 } } } }
+			else if canvas { if !s.assembly { for sel in s.selected { if sel { n += 1 } } } }
 			else { n = parts }
 			if n == 0 { continue }
-			for mode in ([]Instr_Mode{.Move,.Rotate,.Align,.Spacing}) {
-				if n < 2 && (mode == .Align || mode == .Spacing && !canvas) { continue }
-				title := fmt.tprintf("%s %s",mode == .Spacing && n == 1 ? "Scale" : fmt.tprintf("%v",mode),canvas ? "on Canvas" : "in Step 3D")
-				badge := mode == .Move ? "G" : mode == .Rotate ? "R" : mode == .Align ? "A" : "S"
+			for mode in ([]Instr_Mode{.Move,.Rotate,.Align,.Scale,.Spacing}) {
+				if n < 2 && (mode == .Align || mode == .Spacing) { continue }
+				title := fmt.tprintf("%s %s",mode == .Scale ? "Scale" : fmt.tprintf("%v",mode),canvas ? "on Canvas" : "in Step 3D")
+				badge := mode == .Move ? "G" : mode == .Rotate ? "R" : mode == .Align ? "A" : mode == .Spacing ? "Shift+S" : "S"
 				pos := app.ui.input.mouse_pos
 				append(&items,Palette_Item{title,badge,Cmd_Instr{action=.Start_Edit,mode=mode,canvas=canvas,delta={pos.x,pos.y,0}}})
 			}
 		}
 		if parts > 0 { append(&items,Palette_Item{"Reset part poses","Shift+R",Cmd_Instr{action=.Reset_Pose}}) }
-		if len(s.views) > 0 && !s.remaining {
+		if len(s.views) > 0 && !s.assembly {
 			for v,i in s.views {
 				if s.selected[i] && v.page != 0 {
 					append(&items,Palette_Item{"Detach selected views from pages","",Cmd_Instr{action=.Place}})
@@ -143,22 +140,10 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 				append(&items,Palette_Item{"Move step later","",Cmd_Instr{action=.Later}},
 				              Palette_Item{"Merge step with next","",Cmd_Instr{action=.Merge_Next}})
 			}
-			if parts > 0 {
-				instr_prepare(app,app_get_snapshot(app))
-				all,chosen := 0,0
-				for &p in s.parts { if p.step == active.step { all += 1 } }
-				for key,i in s.keys {
-					if !app.selected_parts[i] { continue }
-					idx := instr_part_index(s,key)
-					if idx >= 0 && s.parts[idx].step == active.step { chosen += 1 }
-				}
-				if chosen > 0 && chosen < all { append(&items,Palette_Item{"Split selected parts into next step","",Cmd_Instr{action=.Split}}) }
-			}
 			for &v in s.views {
 				if v.page == 0 { append(&items,Palette_Item{"Paginate loose views","Shift+Q",Cmd_Instr{action=.Paginate}}); break }
 			}
 			append(&items,
-				Palette_Item{"Add view","T",Cmd_Instr{action=.Duplicate}},
 				Palette_Item{"Match orientation","C A",Cmd_Instr{action=.Match}},
 				Palette_Item{"Match framing","C S",Cmd_Instr{action=.Match_Framing}},
 				Palette_Item{"Match camera","C D",Cmd_Instr{action=.Match_Camera}},
@@ -166,7 +151,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		}
 		if len(s.views) > 0 || instr_draft(s) {
 			append(&items,
-				Palette_Item{instr_draft(s) ? "Frame Remaining" : "Frame selected views","C F",Cmd_Instr{action=.Frame}},
+				Palette_Item{instr_draft(s) ? "Frame assembly" : "Frame selected views","C F",Cmd_Instr{action=.Frame}},
 				Palette_Item{"Reset roll","C R",Cmd_Instr{action=.Reset_Roll}},
 				Palette_Item{"Front view","C 1",Cmd_Instr{action=.Front}},
 				Palette_Item{"Right view","C 2",Cmd_Instr{action=.Right}},
@@ -264,7 +249,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Delete Selected Points", "X", Cmd_Draw{action=.Delete_Nodes}},
 		Palette_Item{"Bind Artwork to Component", "", Cmd_Draw{action=.Bind}},
 		Palette_Item{"Unbind Artwork", "", Cmd_Draw{action=.Unbind}},
-		Palette_Item{"Detect Tabs and Slots", "0.25 mm", Cmd_Detect_Tab_Slots{JOINT_DEFAULT_CLEARANCE}},
+		Palette_Item{"Detect Tabs, Slots and Notches", "0.25 mm", Cmd_Detect_Tab_Slots{JOINT_DEFAULT_CLEARANCE}},
 		Palette_Item{"Send Flat (Selected Parts -> Arrange)", "F", Cmd_Send_Flat{}},
 		Palette_Item{"Select Flat Face", "", Cmd_Begin_Flat_Face_Select{}},
 		Palette_Item{"Flip Front/Back Side (Selected Flat)", "", Cmd_Flip_Flat_Side{item_id = FLAT_ITEM_NONE}},
@@ -333,11 +318,12 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		groups,owners := effect_groups(app,&d)
 		if len(owners) > 0 {
 			append(&items,Palette_Item{"Add Effect / Slot rounding","",Cmd_Effect{action=.Round}},
-			              Palette_Item{"Add Effect / Tab bumps","",Cmd_Effect{action=.Bumps}})
+			              Palette_Item{"Add Effect / Tab bumps","",Cmd_Effect{action=.Bumps}},
+			              Palette_Item{"Add Effect / Notch bumps","",Cmd_Effect{action=.Notch_Bumps}})
 		}
 		for g in groups {
 			e := &d.sets[g.first]
-			name := g.mixed[1] ? (e.bump ? "Tab bumps" : "Slot rounding") : effect_name(e)
+			name := g.mixed[1] ? effect_default_name(e^) : effect_name(e)
 			label := fmt.tprintf("%s #%d",name,e.id)
 			append(&items,Palette_Item{fmt.tprintf("Delete Effect / %s",label),"",Cmd_Effect{action=.Delete,id=e.id}})
 			if e.automatic {
@@ -1337,7 +1323,10 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 		vector_space_recompute_ids(&app.vector_space)
 	}
 	patched := draw_patch_range(app,pose)
-	if keep_sources && !patched && pose.y == 0 { art_cache.revision = app.vector_space.revision }
+	if keep_sources && !patched && pose.y == 0 {
+		art_cache.revision = app.vector_space.revision
+		art_cache.partitioned = false
+	}
 	app.preview_art_slot = 0
 	app_push_undo_snapshot(app,pose=pose)
 	if patched { app.rebuild_requested = false }

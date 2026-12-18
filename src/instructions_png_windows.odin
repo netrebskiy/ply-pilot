@@ -35,7 +35,8 @@ instr_raster_create :: proc(r: ^Instr_Raster, p: ^Instr_Print) -> bool {
 	r.prev = w.SelectObject(r.dc,w.HGDIOBJ(r.bitmap))
 	if r.prev == nil { return false }
 	r.pixels = (cast([^][4]u8)data)[:r.width*r.height]
-	for &pixel in r.pixels { pixel = {255,255,255,255} }
+	// GDI clears alpha when painting artwork. Reserve 1 for untouched pixels.
+	for &pixel in r.pixels { pixel = {0,0,0,1} }
 	// GDI's default alternate fill matches PDF even-odd glyph contours.
 	w.SelectObject(r.dc,w.GetStockObject(8)) // NULL_PEN
 	w.SelectObject(r.dc,w.GetStockObject(18)) // DC_BRUSH
@@ -53,8 +54,14 @@ instr_raster_blit :: proc(r: ^Instr_Raster, rect: Rect, x,y,width,height,stride:
 	top := r.height-int(math.round(f64(rect.y0+rect.y1)*r.scale))+y
 	for j in max(0,-top) ..< min(height,r.height-top) {
 		for i in max(0,-left) ..< min(width,r.width-left) {
-			k := (j*stride+i)*3
-			r.pixels[(top+j)*r.width+left+i] = {rgb[k+2],rgb[k+1],rgb[k],255}
+			k := (j*stride+i)*4
+			a := int(rgb[k+3])
+			if a == 0 { continue }
+			dst := &r.pixels[(top+j)*r.width+left+i]
+			for channel in 0 ..< 3 {
+				dst[channel] = u8(min(255,int(rgb[k+2-channel])+(int(dst[channel])*(255-a)+127)/255))
+			}
+			dst[3] = u8(max(2,a+int(dst[3])*(255-a)/255))
 		}
 	}
 }
@@ -90,7 +97,12 @@ instr_raster_art :: proc(r: ^Instr_Raster, art: Instr_Print_Art) -> bool {
 
 instr_raster_write :: proc(r: ^Instr_Raster, job: ^Export_Job) -> bool {
 	if !GdiFlush() { return false }
-	for &p in r.pixels { p = {p.b,p.g,p.r,255} }
+	for &p in r.pixels {
+		if p.a == 1 { p = {}; continue }
+		if p.a == 0 { p.a = 255 }
+		for j in 0 ..< 3 { p[j] = u8(min(255,int(p[j])*255/int(p.a))) }
+		p.r,p.b = p.b,p.r
+	}
 	Buffer :: struct { ctx: runtime.Context, data: [dynamic]u8 }
 	collect :: proc "c" (ptr,data: rawptr, size: c.int) {
 		out := cast(^Buffer)ptr

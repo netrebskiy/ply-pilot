@@ -76,20 +76,14 @@ instr_preflight :: proc(app: ^App_State, strict: bool) -> bool {
 	for key,i in s.keys {
 		if !brep_body_is_flat_only(&snap.model,u32(i)) { bindings[key] += 1 }
 	}
-	for p in s.parts {
-		if bindings[p.key] != 1 {
-			app_set_status(app,"Step %d has a missing or ambiguous part",s.steps[p.step].order)
-			return false
-		}
-	}
 	for o in s.overrides {
+		if o.view == 0 { continue }
 		if bindings[o.key] != 1 {
 			app_set_status(app,"View %d has a missing or ambiguous part",o.view)
 			return false
 		}
 	}
-	loose,clipped,unassigned := 0,0,0
-	for key,n in bindings { if instr_part_index(s,key) < 0 { unassigned += n } }
+	loose,clipped := 0,0
 	paper := make([]^Instr_Object,int(s.pages)+1,context.temp_allocator)
 	for &o in s.objects { if o.kind == .Page { paper[o.page] = &o } }
 	first: u32
@@ -104,9 +98,9 @@ instr_preflight :: proc(app: ^App_State, strict: bool) -> bool {
 			clipped += 1
 		}
 	}
-	warning := !s.finalized || loose+clipped+unassigned > 0
+	warning := loose+clipped > 0
 	suffix := clipped > 0 ? fmt.tprintf(" (first on page %d)",first) : ""
-	app_set_status(app,"%d pages · %s · %d unassigned · %d loose views · %d clipped%s",s.pages,s.finalized ? "finalized" : "draft",unassigned,loose,clipped,suffix)
+	app_set_status(app,"%d pages · %d loose views · %d clipped%s",s.pages,loose,clipped,suffix)
 	return !strict || !warning
 }
 
@@ -275,12 +269,15 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 			}
 		}
 	}
+	pad :: 16
+	width += 2*pad
+	height += 2*pad
 	lane_progress_set_total(u64(len(chunks))+1)
 	if intrinsics.atomic_load(&p.state) == .Canceled { return false }
 	r: D3D11_Renderer
 	if len(chunks) > 0 && !render_init_headless(&r,u32(width),u32(height)) { return false }
 	defer if len(chunks) > 0 { render_destroy(&r) }
-	rgb := make([]u8,width*height*3)
+	rgb := make([]u8,width*height*(p.png ? 4 : 3))
 	defer delete(rgb)
 	page_count := int(p.page_count)
 	raster: Instr_Raster
@@ -367,20 +364,21 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 		defer lane_progress_add(1)
 		tile := p.tiles[c.tile]
 		scene := Render_Scene_Params{
+			print_background=p.png ? .Transparent : .Paper,
 			curr_snap=job.snap, cam=tile.cam, curr_body_flags=tile.flags, poses=tile.poses, plates=p.plates,
-			design_rect={-f32(c.x),-f32(c.y),f32(c.full_w-c.x),f32(c.full_h-c.y)},has_design_rect=true,draw_curr_3d=true,
+			design_rect={f32(pad-c.x),f32(pad-c.y),f32(c.full_w+pad-c.x),f32(c.full_h+pad-c.y)},has_design_rect=true,draw_curr_3d=true,
 			selected_face=max(u32),hovered_face=max(u32),
 		}
 		render_draw_frame(&r,&scene)
 		if !render_read_image(&r,"","",rgb) { return false }
-		if p.png {
-			instr_raster_blit(&raster,tile.rect,c.x,c.y,c.w,c.h,width,rgb)
-			continue
+		stride := p.png ? 4 : 3
+		for row in 0 ..< c.h {
+			offset := ((row+pad)*width+pad)*stride
+			copy(rgb[row*c.w*stride:][:c.w*stride],rgb[offset:][:c.w*stride])
 		}
-		if c.w < width {
-			for row in 1 ..< c.h {
-				copy(rgb[row*c.w*3:(row+1)*c.w*3],rgb[row*width*3:row*width*3+c.w*3])
-			}
+		if p.png {
+			instr_raster_blit(&raster,tile.rect,c.x,c.y,c.w,c.h,c.w,rgb)
+			continue
 		}
 		compressed: [dynamic]u8
 		defer delete(compressed)

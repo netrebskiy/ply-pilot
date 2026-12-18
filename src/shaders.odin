@@ -19,6 +19,8 @@ cbuffer UI_Globals : register(b0) {
 	float projected_scale;
 	uint projected_first;
 	float4 projected_clip;
+	uint part_poses, part_pose_first, part_pose_count;
+	uint stroke_first;
 };
 
 cbuffer Warp_Controls : register(b1) {
@@ -106,6 +108,8 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 	};
 
 	UI_Quad_GPU q;
+	float4 placement = 0;
+	float2 axis = 0;
 	bool projected = iid >= projected_start && iid < projected_start + projected_count;
 	if (iid >= projected_start + projected_count) iid -= projected_count;
 	bool retained = projected || (iid >= stroke_start && iid < stroke_start + stroke_count);
@@ -114,8 +118,47 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 		uint anchor = !projected && stroke_anchors == 1 ? index%3 : 0;
 		if (projected) {
 			q = g_projected[projected_first+iid-projected_start];
+			uint entry = uint(max(0.0,q.clip_rect.x))-part_pose_first;
+			if (part_poses && entry < part_pose_count) {
+				UI_Quad_GPU pose = g_quads[part_poses-1 + entry];
+				placement = pose.rect;
+				axis = pose.uv_rect.xy;
+			}
 		} else {
-			q = g_strokes[stroke_anchors == 1 ? index/3 : index];
+			q = g_strokes[stroke_first + (stroke_anchors == 1 ? index/3 : index)];
+			// At subpixel spans both opaque handle interiors completely
+			// cover the segment. Combine only consecutive records so the
+			// painter's order is unchanged, including selected endpoints.
+			bool compact = stroke_anchors == 3;
+			bool shortLine = stroke_anchors == 1 && !dim_artwork.x && projected_clip.z > projected_clip.x &&
+			                 all(abs(q.uv_rect.xy-q.uv_rect.zw)*stroke_scale <= 1);
+			[branch] if (compact || shortLine) {
+				VS_Out pair = (VS_Out)0;
+				if (anchor) return pair;
+				float4 ends = round(q.uv_rect*stroke_scale + stroke_pan.xyxy);
+				float2 lo = min(ends.xy,ends.zw)-3, hi = max(ends.xy,ends.zw)+3;
+				uint segment = compact ? index : index/3;
+				uint next = segment ^ 1u;
+				if (next < (compact ? stroke_count : stroke_count/3)) {
+					UI_Quad_GPU other = g_strokes[stroke_first + next];
+					float4 more = round(other.uv_rect*stroke_scale + stroke_pan.xyxy);
+					float2 l = min(lo,min(more.xy,more.zw)-3);
+					float2 h = max(hi,max(more.xy,more.zw)+3);
+					if (all(h-l <= 9) && (compact || all(abs(other.uv_rect.xy-other.uv_rect.zw)*stroke_scale <= 1))) {
+						if (segment & 1u) return pair;
+						lo = l;
+						hi = h;
+						pair.uv_rect = more;
+						pair.flags = 16u | ((other.border_color & 3u)<<2);
+					}
+				}
+				float2 p = lerp(max(lo,projected_clip.xy),min(hi,projected_clip.zw),CORNERS[vid]);
+				pair.pos = float4(p/viewport_size*float2(2,-2)+float2(-1,1),0,1);
+				pair.rect = ends;
+				if (any(hi <= projected_clip.xy) || any(lo >= projected_clip.zw)) pair.pos = 0;
+				pair.flags |= 16384u | (q.border_color & 3u);
+				return pair;
+			}
 			if (stroke_anchors == 2) q.uv_rect = float4(warp_point(q.uv_rect.xy),warp_point(q.uv_rect.zw));
 		}
 		if (projected_clip.z > projected_clip.x) q.clip_rect = projected_clip;
@@ -170,14 +213,14 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 		// Cubic endpoints and controls. Bound the preview by their convex hull.
 		float2 lo = min(min(q.rect.xy, q.rect.zw), min(q.uv_rect.xy, q.uv_rect.zw)) - 2;
 		float2 hi = max(max(q.rect.xy, q.rect.zw), max(q.uv_rect.xy, q.uv_rect.zw)) + 2;
-		if (hi.x < q.clip_rect.x || lo.x > q.clip_rect.z || hi.y < q.clip_rect.y || lo.y > q.clip_rect.w) {
+		if (!any(axis) && (hi.x < q.clip_rect.x || lo.x > q.clip_rect.z || hi.y < q.clip_rect.y || lo.y > q.clip_rect.w)) {
 			VS_Out culled = (VS_Out)0;
 			culled.pos = float4(-2.0, -2.0, -2.0, 1.0);
 			return culled;
 		}
 		px = lerp(lo, hi, t);
 	} else {
-		if ((q.flags_border & 8192u) == 0u &&
+		if (!any(axis) && (q.flags_border & 8192u) == 0u &&
 		    (q.rect.z < q.clip_rect.x || q.rect.x > q.clip_rect.z ||
 		     q.rect.w < q.clip_rect.y || q.rect.y > q.clip_rect.w)) {
 			VS_Out culled = (VS_Out)0;
@@ -185,9 +228,22 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 			return culled;
 		}
 		px = lerp(q.rect.xy, q.rect.zw, t);
+		// Long diagonals cover very little of their axis-aligned box.
+		// Keep both round caps and a guard beyond the 1.25 px AA radius.
+		float2 delta = q.uv_rect.zw - q.uv_rect.xy;
+		[branch] if (retained && q.flags_border == 16u && all(abs(delta) > 12.0)) {
+			float2 dir = normalize(delta);
+			float2 corner = (t*2-1)*1.5;
+			px = lerp(q.uv_rect.xy,q.uv_rect.zw,t.x) + dir*corner.x + float2(-dir.y,dir.x)*corner.y;
+		}
 	}
 
 	float2 local_px = px;
+	if (any(axis)) {
+		float2 d = px - placement.xy;
+		px = placement.zw + d.x*axis + d.y*float2(-axis.y,axis.x);
+		q.flags_border |= 4096u;
+	}
 	if (q.flags_border & 8192u) {
 		float2 center = (q.rect.xy + q.rect.zw) * 0.5;
 		float2 d = px - center;
@@ -204,7 +260,7 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 	o.pos = float4(ndc, 0.0, 1.0);
 	o.px_pos = local_px;
 	o.uv = lerp(q.uv_rect.xy, q.uv_rect.zw, t);
-	if (projected) o.uv = (px - projected_pan) / projected_scale;
+	if (projected) o.uv = (local_px - projected_pan) / projected_scale;
 	if (q.flags_border == 640u) {
 		// Inverse similarity transform. Interpolate the original screen
 		// position across the fill quad, keeping stationary edges in place.
@@ -354,6 +410,11 @@ float eval_ui_icon_sdf(uint id, float2 p, float st) {
 		float full = sd_seg(float2(p.x,abs(p.y+0.23)),float2(-0.68,0.45),float2(0.68,0.45));
 		float shorter = sd_seg(float2(p.x-shift,abs(p.y-0.23)),float2(-0.40,0.45),float2(0.40,0.45));
 		d = min(full,shorter)-0.085;
+	} else if (id >= 28u && id <= 30u) {
+		float lens = abs(length(float2(p.x,abs(p.y)+0.38))-0.86)-st;
+		float pupil = id == 30u ? sd_seg(p,float2(-0.2,0),float2(0.2,0))-st : length(p)-0.19;
+		d = min(lens,pupil);
+		if (id == 29u) d = min(d,sd_seg(p,float2(-0.68,-0.68),float2(0.68,0.68))-st);
 	}
 	return d;
 }
@@ -365,6 +426,23 @@ bool fill_cross(float2 p, float2 a, float2 b) {
 // Even-odd coverage. The second span, when present, is the component mask.
 bool fill_inside(float2 p, uint first, uint last, bool projected) {
 	bool parity = false;
+	// Odd records hold a scanline directory. A merged or edited span
+	// has no matching length and uses the original interval traversal.
+	[branch] if (last-first >= 512) {
+		UI_Quad_GPU header;
+		if (projected) header = g_projected[first+1];
+		else header = g_quads[first+1];
+		[branch] if (header.color < 4 && header.border_color == last-first) {
+			float scale = projected ? g_projected[first+3].clip_rect.w : g_quads[first+3].clip_rect.w;
+			uint band = uint(clamp((p.y-header.clip_rect.w)*scale,0.0,127.0));
+			uint slot = first+5+2*band;
+			UI_Quad_GPU range;
+			if (projected) range = g_projected[slot];
+			else range = g_quads[slot];
+			last = first+uint(range.clip_rect.w);
+			first += range.border_color;
+		}
+	}
 	[loop] for (uint j=first; j<last; j++) {
 		UI_Quad_GPU e;
 		if (projected) e = g_projected[j];
@@ -414,13 +492,31 @@ bool fill_inside(float2 p, uint first, uint last, bool projected) {
 }
 
 float4 ps_main(VS_Out i) : SV_TARGET {
+	[branch] if (i.flags & 16384u) {
+		// Composite coverage in painter order before evaluating the shared palette.
+		float4 dx = abs(i.pos.x-float4(i.rect.xz,i.uv_rect.xz));
+		float4 dy = abs(i.pos.y-float4(i.rect.yw,i.uv_rect.yw));
+		float4 d = max(dx,dy);
+		float4 a = (d <= 3)*(1-(d > 2)*(2.0/27));
+		if (!(i.flags & 16u)) a.zw = 0;
+		float4 w = a;
+		w.xyz *= 1-a.w;
+		w.xy *= 1-a.z;
+		w.x *= 1-a.y;
+		float alpha = dot(w,1.0);
+		w /= max(alpha,0.001);
+		float4 selected = (i.flags & uint4(1,2,4,8)) != 0;
+		float4 border = (d > 1)*(2.0/27)+(d > 2)*(23.0/27);
+		float3 rgb = float3(22,27,35) + float3(126,169,209)*dot(w*(1-selected),border)
+		           + float3(233,153,29)*dot(w,selected);
+		return float4(rgb/255.0,alpha);
+	}
 	// Per-quad clip evaluation (zero scissor state switches)
-	float2 clip_pos = (i.flags & 8192u) ? i.pos.xy : i.px_pos;
+	float2 clip_pos = (i.flags & (4096u|8192u)) ? i.pos.xy : i.px_pos;
 	if (clip_pos.x < i.clip_rect.x || clip_pos.y < i.clip_rect.y ||
 		clip_pos.x > i.clip_rect.z || clip_pos.y > i.clip_rect.w) {
 		discard;
 	}
-
 	if ((i.flags & 1024u) != 0u) {
 		// Six-pixel square handles are snapped to integer coordinates.
 		// At pixel centers the generic box SDF has only three possible values.
@@ -544,14 +640,16 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 `
 
 BREP_POSE_HLSL :: `
-struct BodyPose { float4 rotation; float4 offset; float4 pivot; };
+struct BodyPose { float4 rotation; float4 offset; float4 pivot; float4 sx; float4 sy; float4 sz; };
 StructuredBuffer<BodyPose> poses : register(t4);
 float3 rotate_body(float3 p, float4 q) {
 	return p + 2.0 * cross(q.xyz, cross(q.xyz, p) + q.w * p);
 }
 float3 position_body(float3 p, uint id) {
 	BodyPose b = poses[id];
-	return rotate_body(p - b.pivot.xyz, b.rotation) + b.pivot.xyz + b.offset.xyz;
+	float3 d = p - b.pivot.xyz;
+	d += b.sx.xyz*d.x + b.sy.xyz*d.y + b.sz.xyz*d.z;
+	return rotate_body(d, b.rotation) + b.pivot.xyz + b.offset.xyz;
 }
 `
 
@@ -829,18 +927,23 @@ struct VS_Out {
 	nointerpolation uint body_id : TEXCOORD3;
 	float3 local_pos : TEXCOORD4;
 	float3 local_normal : TEXCOORD5;
+	float4 sheet : TEXCOORD7;
 	nointerpolation uint style : TEXCOORD6;
 };
-
-VS_Out vs_main(VS_In i) {
+StructuredBuffer<float4> material_coords : register(t5);
+VS_Out vs_main(VS_In i, uint vertex : SV_VertexID) {
 	VS_Out o;
 	o.local_pos = i.pos;
 	o.local_normal = i.normal;
+	o.sheet = 0;
 	o.style = 0;
 	if (illustration != 0u) {
+		o.sheet = material_coords[vertex];
 		o.style = (uint)poses[i.body_id].offset.w | ((uint)poses[i.body_id].pivot.w << 24);
 		i.pos = position_body(i.pos, i.body_id);
-		i.normal = rotate_body(i.normal, poses[i.body_id].rotation);
+		BodyPose b = poses[i.body_id];
+		float3 x = b.sx.xyz + float3(1,0,0), y = b.sy.xyz + float3(0,1,0), z = b.sz.xyz + float3(0,0,1);
+		i.normal = rotate_body(normalize(cross(y,z)*i.normal.x + cross(z,x)*i.normal.y + cross(x,y)*i.normal.z), b.rotation);
 	}
 	o.pos = mul(view_proj, float4(i.pos, 1.0));
 	o.world_pos = i.pos;
@@ -881,18 +984,21 @@ PS_Out ps_main(VS_Out i) {
 	if (illustration != 0u) {
 		Plate p = plates[i.body_id];
 		uint material = (i.style >> 24) & 7u;
-		bool plywood = material == 1u || (material == 0u && p.origin.w > 0.0);
+		bool plywood = material == 1u || (material == 0u && (p.origin.w > 0.0 || i.sheet.w != 0));
 		float3 base = plywood ? float3(0.918, 0.859, 0.784) : float3(0.72, 0.74, 0.77);
-		bool cut = plywood && p.origin.w > 0.0 && abs(dot(normalize(i.local_normal), p.axis.xyz)) < 0.85;
+		bool cut = plywood && (i.sheet.w != 0 ? i.sheet.w > 0 : p.origin.w > 0.0 && abs(dot(normalize(i.local_normal),p.axis.xyz)) < 0.9999);
 		if (!cut && (i.style & 0x08000000u))
 			base = float3((i.style >> 16) & 255u, (i.style >> 8) & 255u, i.style & 255u) / 255.0;
 		if (plywood) {
 			float3 delta = i.local_pos - p.origin.xyz;
-			float grain = sin(dot(delta, float3(0.13, 1.7, 0.54)) + 0.6 * sin(delta.x * 0.21));
+			float3 grain_pos = i.sheet.w != 0 ? float3(i.sheet.xy,0) : delta;
+			float grain = sin(dot(grain_pos, float3(0.13, 1.7, 0.54)) + 0.6 * sin(grain_pos.x * 0.21));
 			base += grain * 0.013;
 			if (cut) {
-				float t = saturate(dot(delta, p.axis.xyz) / p.origin.w);
-				base *= abs(t - 0.5) < 0.22 ? float3(0.63, 0.42, 0.27) : float3(0.94, 0.79, 0.59);
+				float t = i.sheet.w != 0 ? i.sheet.z : saturate(dot(delta,p.axis.xyz)/max(p.origin.w,1e-6));
+				float aa = max(0.0001,0.5*fwidth(t));
+				float layer = 1.0-smoothstep(0.22-aa,0.22+aa,abs(t-0.5));
+				base *= lerp(float3(0.94,0.79,0.59),float3(0.63,0.42,0.27),layer);
 			}
 		}
 		if (material == 3u) {
@@ -901,6 +1007,7 @@ PS_Out ps_main(VS_Out i) {
 		} else base *= 0.83 + 0.12 * ndl1 + 0.09 * ndl2;
 		if (bf & 1024u) base = lerp(base, 1.0, 0.75);
 		if (!cut && (bf & 2048u)) base = lerp(base, float3(0.16, 0.66, 0.88), 0.14);
+		if (i.face_id == hovered_face) base = lerp(base,float3(0.25,0.70,1.0),0.44);
 		o.color = float4(base, 1.0);
 		o.sel_mask = (bf & 1u) ? 1.0 : 0.0;
 		return o;
@@ -1012,10 +1119,12 @@ struct VS_Out {
 	float4 pos : SV_POSITION;
 	nointerpolation uint face_id : TEXCOORD0;
 	nointerpolation uint body_id : TEXCOORD1;
+	float3 normal : TEXCOORD2;
 };
 
 VS_Out vs_main(VS_In i) {
 	VS_Out o;
+	o.normal = i.normal;
 	if (illustration != 0u) i.pos = position_body(i.pos, i.body_id);
 	o.pos = mul(view_proj, float4(i.pos, 1.0));
 	o.face_id = i.face_id;
@@ -1023,11 +1132,11 @@ VS_Out vs_main(VS_In i) {
 	return o;
 }
 
-uint ps_main(VS_Out i) : SV_TARGET {
+uint4 ps_main(VS_Out i) : SV_TARGET {
 	if ((get_body_flag_pick(i.body_id) & 128u) != 0u) {
 		discard;
 	}
-	return i.face_id + 1u;
+	return uint4(i.face_id + 1u, asuint(i.normal));
 }
 `
 
@@ -1162,7 +1271,7 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 	float3 nrm = normalize(float3(zx, zy, 2.0 * mm_per_px));
 
 	// Per-pixel interleaved rotation angle (zero noise texture needed)
-	float ang = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715)))) * 6.2831853;
+	float ang = frac(52.9829189 * frac(dot(float2(px)-vp_rect.xy, float2(0.06711056, 0.00583715)))) * 6.2831853;
 	float ca = cos(ang);
 	float sa = sin(ang);
 
@@ -1196,7 +1305,7 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 	}
 
 	float shade = saturate((occ / 12.0) * ao_strength);
-	return float4(0.0, 0.0, 0.0, shade * 0.62);
+	return float4(0.0, 0.0, 0.0, min(shade * 0.62,ao_strength < 1.0 ? 0.14 : 1.0));
 }
 `
 

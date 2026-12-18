@@ -49,7 +49,7 @@ Cmd_Detect_Tab_Slots :: struct { clearance_mm: f64 }
 Cmd_Resize_Part_List :: struct { height_em: f32, field_id: u64 }
 Slot_Ref :: struct { flat_id, loop_index: u32 }
 Cmd_Remove_Slot :: distinct Slot_Ref
-Cmd_Slot_Mode :: struct { active, tabs: bool }
+Cmd_Slot_Mode :: struct { active, tabs, notches: bool }
 Cmd_Edit_Slots :: struct {
 	action: enum { Toggle, Add, Remove, Reset },
 	point, end: Vec2_f64,
@@ -717,6 +717,7 @@ App_State :: struct {
 	fx:                      Effect_Editor,
 	slot_mode:               bool,
 	tab_mode:                bool,
+	notch_mode:              bool,
 	slot_targets:            [dynamic]Slot_Target,
 	font_menu_item:          u32,
 	font_catalog:            Font_Catalog,
@@ -1491,7 +1492,7 @@ app_init :: proc(
 		headless      = headless,
 		out_dir       = out_dir,
 		camera        = camera_default(),
-		draw = {layer = .Score, mode = 1},
+		draw = {layer = .Score, mode = 1, join = .Round},
 		selected_face = max(u32),
 		hovered_face  = max(u32),
 		hovered_body  = max(u32),
@@ -1636,6 +1637,12 @@ app_destroy :: proc(app: ^App_State) {
 	delete(app.scores.gpu_curves)
 	delete(app.scores.gpu_cells)
 	delete(app.scores.gpu_ids)
+	delete(app.scores.live.vertices)
+	delete(app.scores.live.gpu_parts)
+	delete(app.scores.live.gpu_links)
+	delete(app.scores.live.gpu_curves)
+	delete(app.scores.live.gpu_cells)
+	delete(app.scores.live.gpu_ids)
 	warp_free(app)
 	delete(app.warp_cache.samples,app.allocator)
 	joint_clear(&app.tab_slots)
@@ -2692,7 +2699,6 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	if app.renderer.pick_staging != nil { app_consume_server_ingest(app) }
 	if input.focus_lost {
 		app.instr.prefix = 0
-		app.instr.pending_peel = false
 		if app.instr.dragging { _ = app_execute_command(app,Cmd_Instr{action=.Cancel}) }
 	}
 	if app.instr.touching {

@@ -48,7 +48,7 @@ Show choices in the existing status bar for the duration of the prefix. Clear th
 | Arrange | Q | W line, G rectangle, E pen, C circle, A arc, T trim, X extend, S offset, R mirror, F profile, B text, V nodes, Shift+C contours |
 | Arrange | Shift+G | C components, S sheets, T text, V nodes, A everything |
 | Normal visibility | V | E isolate selection, A show all, F unlaid, D laid, S toggle 3D scores and filled engravings |
-| Instructions visibility | V | E isolate, A exit isolation, D hide, S show, G ghost, R reset, T remaining |
+| Instructions visibility | V | E isolate, A show all, D hide, S show, G ghost, R reset, T show assembly |
 | Instructions selection | Shift+G | C same component, T same plate thickness, S same sheet, V invert, A select visible |
 | Instructions camera | C | A orientation, S framing, D full camera, F frame, R reset roll, 1–5 presets |
 
@@ -58,13 +58,15 @@ Use one Edit mode for paths, nodes and warp sources. Filter keys follow command 
 
 Tap G, R, S or A to stay in the operation. Hold for at least 250 ms to confirm on release. LMB confirms and RMB or Esc cancels. X and V constrain horizontal and vertical movement. In Normal, rotation steps by 15° and Shift frees it. In Edit, rotation is free and Shift steps by 15°. Preserve pan, zoom and Eagle Eye during operations. Navigation must never commit geometry.
 
-In Instructions, G moves, R rotates, A aligns and S changes spacing. S scales a single illustration, note or arrow on Canvas. Parts keep their physical size. Use X and V for horizontal and vertical constraints, plus Z in Step 3D. Shift snaps rotation to 15° and translation to millimeters. Type an expression for exact values. Space confirms. Use 1 and 2 for previous and next, Shift to extend, 3 for the active view only and Shift+3 for its siblings.
+In Instructions, G moves, R rotates, A aligns and S scales the illustration or selected parts. Shift+S adjusts spacing. Step transforms leave the source model unchanged. Repeat X, V or Z for local axes and press again to release. Shift with an axis excludes it during move or scale. Alt+G, Alt+R and Alt+S reset position, rotation and scale independently. Use X and V for horizontal and vertical constraints, plus Z in Step 3D. Shift snaps rotation to 15° and translation to millimeters. Type an expression for exact values. Space confirms. Use 1 and 2 for previous and next, Shift to extend, 3 for the active view only and Shift+3 for its siblings.
 
-In either 3D viewport, two fingers orbit around world Z and the view’s horizontal axis. Shift pans and Ctrl zooms. Three fingers pan when the touchpad reports individual contacts. Leave Windows gesture assignments unchanged. Windows Precision Touchpads use Direct Manipulation for two-finger motion and separate pinch zoom. Check that lifting fingers after a pan does not rotate the view and a diagonal swipe preserves distance. Auto mode uses physical mouse reports to keep wheel zoom. For wheel-only drivers, the palette offers Touchpad and Mouse overrides. Mouse mode disables native gestures. Canvas navigation stays independent.
+In either 3D viewport, two fingers orbit around world Z and the view’s horizontal axis. Shift pans and Ctrl zooms. Three fingers pan when the touchpad reports individual contacts. Leave Windows gesture assignments unchanged. Windows Precision Touchpads use Direct Manipulation for two-finger motion and separate pinch zoom. Check that lifting fingers after a pan does not rotate the view and a diagonal swipe preserves distance. In Auto mode, vertical wheel messages zoom unless Windows identifies a touchpad. Untagged horizontal wheel messages do not orbit. For wheel-only drivers, the palette offers Touchpad and Mouse overrides. Mouse mode disables native gestures. Canvas navigation stays independent.
 
 Plywood color applies only to the veneers. Keep layered edges natural in Step 3D, Canvas and PDF.
 
-In Instructions use Shift+E from either pane to peel. F previews a suggested distance in Step 3D. G then F constrains movement to a plate normal. F cycles directions and Shift+F toggles individual normals. Ctrl+A selects visible parts over Step 3D, Ctrl+Shift+A inverts that selection and Alt+A clears it. V E toggles temporary isolation and V A restores inspection visibility.
+In Instructions, Shift+E captures a new numbered step. T adds an independent sibling view or starts a step from Assembly. V T returns to the full assembly. Neither creation command requires a selection or visible parts. The dedicated Instructions Outliner controls occurrence visibility independently of Arrange. Step 3D shows the whole viewport with a subtle square composition guide for new views. Canvas illustrations have transparent backgrounds.
+
+G then F constrains movement to a plate normal. F cycles directions and Shift+F toggles individual normals. Ctrl+A selects visible parts over Step 3D, Ctrl+Shift+A inverts that selection and Alt+A clears it. V E hides unselected parts. V A shows all. G then N (or D) picks a face and locks motion to its normal.
 
 While drawing or moving any Arrange selection in Normal or Edit, hold Shift to project the pointer onto the nearest 45° direction. Recompute the direction as the pointer moves. Move uses the grab point and applies one delta to the whole selection, including duplicate placement, nodes and warp controls. Explicit X or V locks take priority. Show four faint lines through the anchor inside the canvas only while constrained. Geometry snaps must stay on the chosen ray. Ctrl bypasses geometry snapping independently.
 

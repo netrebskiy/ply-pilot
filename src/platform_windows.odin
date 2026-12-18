@@ -42,6 +42,8 @@ Win32_Platform :: struct {
 	running:         bool,
 	needs_redraw:    bool,
 	recovery_failed: bool,
+	last_recovery: Timer,
+	recovered: bool,
 	high_surrogate:  rune,
 	in_size_move:    bool,
 
@@ -221,12 +223,12 @@ win32_modifiers :: proc() -> (ctrl, shift, alt: bool) {
 	return ctrl, shift, alt
 }
 
-// Precision touchpads can arrive as untagged wheel messages. Only a matching
-// physical mouse report proves that a vertical wheel event is a mouse notch.
-win32_touch_scroll :: proc(mode: Scroll_Mode, source: u32, horizontal, raw_mouse: bool) -> bool {
+// Raw mouse reports can arrive late. Route ambiguous wheels as mouse input
+// unless the user opted into gestures for a wheel-only touchpad driver.
+win32_touch_scroll :: proc(mode: Scroll_Mode, source: u32) -> bool {
 	if mode == .Touchpad { return true }
 	if mode == .Mouse { return false }
-	return source == 0x10 || horizontal || !raw_mouse
+	return source == 0x10 // IMDT_TOUCHPAD
 }
 
 win32_accumulate_touch :: proc(win: ^Win32_Platform, horizontal: bool, delta: f32, flags: windows.WPARAM) {
@@ -492,7 +494,7 @@ win32_wndproc :: proc "system" (
 		_ = GetCurrentInputMessageSource(&source)
 		if (win.pad.active || win.raw_pad.claimed) && (!raw_mouse || source[0] == 0x10) { return 0 }
 		if win.app != nil && win.app.ui.has_design_rect && rect_contains(win.app.ui.design_rect,win.mouse_pos) &&
-		   win32_touch_scroll(win.app.scroll_mode,source[0],horizontal,raw_mouse) {
+		   win32_touch_scroll(win.app.scroll_mode,source[0]) {
 			win32_accumulate_touch(win,horizontal,delta,wparam)
 			windows.SetTimer(hwnd,TOUCH_SCROLL_TIMER,180,nil)
 		} else if msg == windows.WM_MOUSEWHEEL { win.mouse_wheel += delta }
@@ -621,20 +623,42 @@ win32_wrap_arrange :: proc(win: ^Win32_Platform) {
 win32_pump_frame :: proc(win: ^Win32_Platform) {
 	// A driver reset invalidates every GPU cache. Keep the project and CPU font atlas.
 	r := &win.app.renderer
+	// Try the adapter again after a reset. A second quick failure gets a
+	// software cooldown. Retry on an active frame without waking an idle app.
+	if r.software && !win.recovered && !r.rebuild_pending {
+		// Startup can also fall back when the adapter is temporarily unavailable.
+		win.last_recovery,win.recovered = timer_start(),true
+	}
+	recent := win.recovered && timer_elapsed_ms(win.last_recovery) < 10000
 	recovering := r.rebuild_pending
 	if recovering {
+		software := recent && !r.software
 		render_destroy(r)
+		_ = render_create_device(r,software=software)
+	} else if win.recovered && r.software && !recent {
+		win.last_recovery = timer_start()
+		replacement: D3D11_Renderer
+		if render_create_device(&replacement,probe=true) {
+			render_destroy(r)
+			r^ = replacement
+			recovering = true
+		}
+	}
+	if recovering {
+		win.last_recovery,win.recovered = timer_start(),true
 		defer free_all(context.temp_allocator)
-		if !render_create_device(r, software = true) ||
+		if r.device == nil ||
 		   !render_init_windowed(r, win.hwnd, win.width, win.height) ||
 		   !render_upload_font_atlas(r, &win.app.ui.font) || !render_init_geometry(r) {
 			log_msg(.Error, "Failed to restore D3D11 renderer")
+			win.recovery_failed = r.software || r.device == nil
 			render_destroy(r)
 			r.rebuild_pending = true
-			win.recovery_failed = true
+			win.needs_redraw = !win.recovery_failed
 			return
 		}
 		win.recovery_failed = false
+		log_msg(.Info, "Restored D3D11 renderer (%s)", r.software ? "WARP" : "hardware")
 	}
 	now := time.tick_now()
 	dt := f32(time.duration_seconds(time.tick_diff(win.last_tick, now)))
@@ -699,9 +723,9 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 
 	app_gui_frame(win.app, input)
 	if r.rebuild_pending {
-		// Retry once immediately. A failing software device must not spin.
-		win.needs_redraw = !recovering
-		win.recovery_failed = recovering
+		// A failing software device must not spin.
+		win.recovery_failed = recovering && r.software
+		win.needs_redraw = !win.recovery_failed
 	}
 
 	// Capture fast crossings even when the panel touches the window border.
@@ -1117,7 +1141,7 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 			break
 		}
 
-		if !app.renderer.initialized && (!app_empty_workspace(&app) || ingest_server_has_pending(&app.server) ||
+		if !app.renderer.initialized && !app.renderer.rebuild_pending && (!app_empty_workspace(&app) || ingest_server_has_pending(&app.server) ||
 		                                app.async_load.in_flight || len(app.cmd_queue) > 0) {
 			// Suppress reentrant resize frames while startup owns the device.
 			win.app = nil

@@ -4922,7 +4922,7 @@ test_instructions_canvas_pointer :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
 	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Instructions}))
-	testing.expect(t,app_execute_command(&app,Cmd_Instr{action=.Base}))
+	testing.expect(t,app_execute_command(&app,Cmd_Instr{action=.New_Step}))
 	s := &app.instr
 	c := &s.board
 	c.rect,c.pan,c.zoom = {100,100,900,700},{20,30},2
@@ -4959,7 +4959,7 @@ test_instructions_camera_group :: proc(t: ^testing.T) {
 	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
 	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Instructions}))
 	s := &app.instr
-	for action in ([]Instr_Action{.Base,.Duplicate,.Duplicate}) {
+	for action in ([]Instr_Action{.New_Step,.Duplicate,.Duplicate}) {
 		testing.expect(t,app_execute_command(&app,Cmd_Instr{action=action}))
 	}
 	testing.expect(t,app_execute_command(&app,Cmd_Instr{action=.Select,id=1,add=true}))

@@ -670,8 +670,292 @@ joint_section_occupied :: proc(job: ^Joint_Job, bid: u32, o,u,v,z: Vec3_f64, hal
 	return false
 }
 
+// Intersect the trimmed CAD face with a line at a fixed height through the
+// panel. Crossing pairs delimit material, including holes in the mating face.
+notch_sections :: proc(m: ^BRP0_Model, face: BRP0_Face, p,y,z: Vec3_f64, hits: ^[dynamic]f64) {
+	clear(hits)
+	for lp in m.loops[face.loop_start:][:face.loop_count] {
+		for ce in m.coedges[lp.coedge_start:][:lp.coedge_count] {
+			e := m.edges[ce.edge_id]
+			steps := e.curve_type==0 ? 1 : 16
+			a := brep_eval_edge(m,e,0)-p
+			for k in 1..=steps {
+				b := brep_eval_edge(m,e,f64(k)/f64(steps))-p
+				az,bz := dot64(a,z),dot64(b,z)
+				if (az>0)!=(bz>0) {
+					q := a+(b-a)*(az/(az-bz))
+					if steps>1 {
+						lo,hi := f64(k-1)/f64(steps),f64(k)/f64(steps)
+						for _ in 0..<36 {
+							t := (lo+hi)*0.5
+							q = brep_eval_edge(m,e,t)-p
+							if (dot64(q,z)>0)==(az>0) { lo=t } else { hi=t }
+						}
+					}
+					append(hits,dot64(q,y))
+				}
+				a = b
+			}
+		}
+	}
+	// An odd crossing count means the export has a broken trim loop. Only
+	// then use the planar face triangles for coverage. The fit planes and
+	// clearances remain analytic. Interior triangle edges cancel in pairs.
+	if len(hits)%2!=0 {
+		clear(hits)
+		indices := m.mesh_indices[face.mesh_index_start:][:face.mesh_index_count]
+		for i:=0; i+2<len(indices); i+=3 {
+			v := m.mesh_verts[indices[i+2]].pos
+			a := Vec3_f64{f64(v.x),f64(v.y),f64(v.z)}-p
+			for idx in indices[i:][:3] {
+				w := m.mesh_verts[idx].pos
+				b := Vec3_f64{f64(w.x),f64(w.y),f64(w.z)}-p
+				az,bz := dot64(a,z),dot64(b,z)
+				if (az>0)!=(bz>0) { append(hits,dot64(a+(b-a)*(az/(az-bz)),y)) }
+				a = b
+			}
+		}
+	}
+	slice.sort(hits[:])
+}
+
+// Evaluate every bearing face at the same section. Independent contact
+// areas can describe two fingers that never overlap, or just touch at a line.
+notch_overlap :: proc(m: ^BRP0_Model, faces: []BRP0_Face, p,y,z: Vec3_f64, depth,thickness: f64, max_setback := max(f64)) -> bool {
+	levels := make([dynamic]f64,context.temp_allocator)
+	append(&levels,0,thickness)
+	for f in faces {
+		for lp in m.loops[f.loop_start:][:f.loop_count] {
+			for ce in m.coedges[lp.coedge_start:][:lp.coedge_count] {
+				e := m.edges[ce.edge_id]
+				for t in ([2]f64{0,1}) {
+					h := dot64(brep_eval_edge(m,e,t)-p,z)
+					if h>0 && h<thickness { append(&levels,h) }
+				}
+			}
+		}
+	}
+	slice.sort(levels[:])
+	hits := make([dynamic]f64,context.temp_allocator)
+	spans := make([dynamic]f64,context.temp_allocator)
+	next := make([dynamic]f64,context.temp_allocator)
+	for h,i in levels[1:] {
+		if h-levels[i]<=JOINT_EPS { continue }
+		o := p+z*((h+levels[i])*0.5)
+		clear(&spans)
+		append(&spans,0,depth)
+		for f in faces {
+			notch_sections(m,f,o,y,z,&hits)
+			clear(&next)
+			for j,k:=0,0; j+1<len(spans) && k+1<len(hits); {
+				lo,hi := max(spans[j],hits[k]),min(spans[j+1],hits[k+1])
+				if hi-lo>JOINT_EPS { append(&next,lo,hi) }
+				if spans[j+1]<hits[k+1] { j+=2 } else { k+=2 }
+			}
+			spans,next = next,spans
+			if len(spans)==0 { break }
+		}
+		if len(spans)==0 || spans[0]>max_setback+JOINT_EPS { continue }
+		if max_setback==max(f64) { return true }
+		// As for through slots, a broad end contact must cover at least
+		// a quarter of the shared wall length to count as engagement.
+		engaged := f64(0)
+		for j:=0; j+1<len(spans); j+=2 { engaged += spans[j+1]-spans[j] }
+		if engaged>=0.25*depth { return true }
+	}
+	return false
+}
+
+// A laminated insert can have two separate solids. Require an actual shared
+// seam, with both outer walls and both seam faces overlapping in one patch.
+notch_laminated :: proc(job: ^Joint_Job, receiver,mate: u32, left: BRP0_Face, a,b,x,y,z: Vec3_f64, depth,height,max_setback: f64) -> bool {
+	m := job.model
+	body := m.bodies[mate]
+	for inner in m.faces[body.face_start:][:body.face_count] {
+		if inner.surface_type!=0 || dot64(inner.normal,x)<JOINT_COS { continue }
+		seam := dot64(inner.origin-a,x)
+		if min(seam,length64(b-a)-seam)<=job.result.clearance+JOINT_EPS { continue }
+		for pair in job.pairs {
+			if pair.slot!=receiver || pair.tab==mate { continue }
+			other := m.bodies[pair.tab]
+			fs := m.faces[other.face_start:][:other.face_count]
+			for join in fs {
+				if join.surface_type!=0 || dot64(join.normal,x) > -JOINT_COS ||
+				   abs(dot64(join.origin-inner.origin,x))>JOINT_EPS { continue }
+				for right in fs {
+					if right.surface_type!=0 || dot64(right.normal,x)<JOINT_COS { continue }
+					gap := dot64(b-right.origin,x)
+					if gap < -JOINT_EPS || gap>job.result.clearance+1e-9 { continue }
+					if notch_overlap(m,[]BRP0_Face{left,inner,join,right},a,y,z,depth,height,max_setback) { return true }
+				}
+			}
+		}
+	}
+	return false
+}
+
+// A crossing panel need not have a rectangular tab tip. Test the two
+// receiver walls against finite contact patches on a solid or a bonded pair.
+joint_check_notches :: proc(job: ^Joint_Job, lp: BRP0_Loop, thickness: f64, snap: ^Render_Snapshot = nil) {
+	m := job.model
+	f := m.faces[lp.face_id]
+	es := m.coedges[lp.coedge_start:][:lp.coedge_count]
+	n := len(es)
+	if n<6 { return }
+	// Face parameter normals may be reversed on mirrored components.
+	area := f64(0)
+	// Resolve direction from the shared vertex. On mirrored exports the
+	// coedge flag alone can disagree with the loop's actual traversal.
+	starts := make([]Vec3_f64,n,context.temp_allocator)
+	for ce,i in es {
+		e := m.edges[ce.edge_id]
+		prev := m.edges[es[(i+n-1)%n].edge_id]
+		a,b := brep_eval_edge(m,e,0),brep_eval_edge(m,e,1)
+		c,d := brep_eval_edge(m,prev,0),brep_eval_edge(m,prev,1)
+		if min(length64(a-c),length64(a-d))>min(length64(b-c),length64(b-d)) { a,b = b,a }
+		starts[i] = a
+		area += dot64(cross64(a-f.origin,b-f.origin),f.normal)
+	}
+	z := -f.normal
+	if snap!=nil && thickness>0 {
+		ci := m.bodies[f.body_id].component_idx
+		if int(ci)<len(snap.comp_analysis) {
+			ca := snap.comp_analysis[ci]
+			opposite := lp.face_id==ca.default_front_face ? ca.default_back_face : ca.default_front_face
+			if dot64(m.faces[opposite].origin-f.origin,z)<0 { z = -z }
+		}
+	}
+	for ce,i in es {
+		e := m.edges[ce.edge_id]
+		if e.curve_type!=0 { continue }
+		floor,ok := joint_other(job,ce.edge_id,lp.face_id)
+		if !ok { continue }
+		out := m.faces[floor].normal
+		if abs(dot64(out,f.normal))>JOINT_EPS { continue }
+		a,b := starts[i],e.p1
+		if length64(a-e.p1)<length64(a-e.p0) { b = e.p0 }
+		across,valid := normalize64(b-a)
+		if !valid || length64(b-a)<=JOINT_EPS { continue }
+		if dot64(cross64(across,out),f.normal)*area>0 { out = -out }
+		lengths: [2]f64
+		for step,k in ([2]int{-1,1}) {
+			for h in 1..<n {
+				j := (i+n+step*h)%n
+				id := es[j].edge_id
+				w := m.edges[id]
+				if w.curve_type!=0 { break }
+				side,found := joint_other(job,id,lp.face_id)
+				if !found || abs(dot64(m.faces[side].normal,across))<JOINT_COS { break }
+				v := w.p1-w.p0
+				if length64(starts[j]-w.p1)<length64(starts[j]-w.p0) { v = -v }
+				along := dot64(v,out)*f64(step)
+				if along<=0 { break }
+				lengths[k] += along
+			}
+		}
+		depth := min(lengths[0],lengths[1])
+		if depth<=JOINT_EPS { continue }
+		actual := thickness
+		if actual==0 {
+			d,_,_,blind := joint_wall(job,floor,e,-f.normal,across,a,length64(b-a))
+			if blind || d<=JOINT_EPS { continue }
+			actual = d
+		}
+		for pair in job.pairs {
+			if pair.slot!=f.body_id { continue }
+			mate := m.bodies[pair.tab]
+			faces := m.faces[mate.face_start:][:mate.face_count]
+			max_setback := max(f64)
+			// A crossing sheet bears against both walls on its broad sides.
+			// A gap between neighbouring teeth instead matches their end faces.
+			if snap!=nil && int(mate.component_idx)<len(snap.comp_analysis) {
+				ca := snap.comp_analysis[mate.component_idx]
+				if ca.lay_flattable {
+					width := length64(b-a)
+					// A shallow shoulder between two tabs also has two contacts.
+					// A wider mate must engage beyond the receiver's panel depth.
+					// Exclude short relief cuts at the ends of fingers.
+					if depth<actual*0.25 { continue }
+					l,r := m.faces[ca.default_back_face],m.faces[ca.default_front_face]
+					// Side faces of a shallow crossing finger can match both
+					// walls even when the sheet itself runs along the cut.
+					if abs(dot64(l.normal,across))<0.95 && depth<=actual+JOINT_EPS &&
+					   abs(lengths[0]-lengths[1])>JOINT_EPS && width>ca.thickness_mm+JOINT_EPS && width<=2*actual { continue }
+					if abs(width-ca.thickness_mm)>2*job.result.clearance+JOINT_EPS {
+						if depth<=actual+JOINT_EPS {
+							// Full round ends or a short step opposite a full
+							// wall distinguish a seat from repeated finger gaps.
+							rounded := m.edges[es[(i+n-2)%n].edge_id].curve_type==1 && m.edges[es[(i+2)%n].edge_id].curve_type==1 &&
+							           abs(dot64(starts[(i+n-1)%n]-starts[(i+n-2)%n],out))<=JOINT_EPS &&
+							           abs(dot64(starts[(i+3)%n]-starts[(i+2)%n],out))<=JOINT_EPS
+							stepped := depth<actual*0.5 && abs(max(lengths[0],lengths[1])-actual)<=JOINT_EPS
+							if stepped {
+								// Equal returns are the two walls of a single U.
+								j := lengths[0]>lengths[1] ? (i+n-2)%n : (i+2)%n
+								stepped = dot64(starts[j]-starts[(j+1)%n],across)>width+JOINT_EPS
+							}
+							if width<=2*actual || !(rounded || stepped) { continue }
+						}
+						// A broad end face merely crossing the mouth is not seated.
+						max_setback = job.result.clearance
+					}
+					if l.body_id==pair.tab && r.body_id==pair.tab && abs(dot64(l.normal,across))>=0.95 {
+						c := abs(dot64(l.normal,across))
+						mid := (a+b+out*depth+z*actual)*0.5
+						offset := abs(dot64(mid-(l.origin+r.origin)*0.5,l.normal))
+						spread := (depth*abs(dot64(l.normal,out))+actual*abs(dot64(l.normal,z)))*0.5
+						gap := (length64(b-a)*c-ca.thickness_mm)*0.5
+						if gap-offset-spread >= -JOINT_EPS && gap+offset+spread<=job.result.clearance+1e-9 &&
+						   notch_overlap(m,[]BRP0_Face{l,r},a,out,z,depth,actual) { m.notch_edges[ce.edge_id] = true; break }
+					}
+				}
+			}
+			for left in faces {
+				if left.surface_type!=0 || dot64(left.normal,across) > -JOINT_COS { continue }
+				gap := dot64(left.origin-a,left.normal)/dot64(left.normal,across)
+				// A displaced panel in a deep, stepped seat must still
+				// match the exact width and reach the closed end.
+				displaced := abs(gap)>JOINT_EPS && abs(gap)<=actual/3 && depth>actual &&
+				             abs(lengths[0]-lengths[1])>JOINT_EPS && abs(length64(b-a)-actual)<=JOINT_EPS &&
+				             job.result.clearance>0 && snap!=nil
+				outside := gap < -JOINT_EPS || gap>job.result.clearance+1e-9
+				if outside && !displaced { continue }
+				for right in faces {
+					if right.surface_type!=0 || dot64(right.normal,across)<JOINT_COS { continue }
+					other := dot64(b-right.origin,right.normal)/dot64(right.normal,across)
+					if displaced && abs(gap+other)<=JOINT_EPS &&
+					   notch_overlap(m,[]BRP0_Face{left,right},a,out,z,depth,actual,job.result.clearance) { m.notch_edges[ce.edge_id] = true; break }
+					if outside { continue }
+					if other < -JOINT_EPS || other>job.result.clearance+1e-9 { continue }
+					if notch_overlap(m,[]BRP0_Face{left,right},a,out,z,depth,actual,max_setback) { m.notch_edges[ce.edge_id] = true; break }
+				}
+				if !m.notch_edges[ce.edge_id] && length64(b-a)>actual+JOINT_EPS {
+					m.notch_edges[ce.edge_id] = notch_laminated(job,f.body_id,pair.tab,left,a,b,across,out,z,depth,actual,max_setback)
+				}
+				if m.notch_edges[ce.edge_id] { break }
+			}
+			if m.notch_edges[ce.edge_id] { break }
+		}
+	}
+}
+
 joint_check_openings :: proc(job: ^Joint_Job, snap: ^Render_Snapshot) {
 	m := job.model
+	// Older BRP0 exports lack component metadata. Recover the panel depth
+	// from the opposite edge of the closed-end face in that case.
+	if len(m.components)==0 {
+		first,last := lane_range(len(m.bodies))
+		for i in first..<last {
+			if job.receivers!=nil && !job.receivers[i] { continue }
+			b := m.bodies[i]
+			for f in m.faces[b.face_start:][:b.face_count] {
+				if f.surface_type!=0 { continue }
+				for lp in m.loops[f.loop_start:][:f.loop_count] {
+					if lp.is_outer!=0 { joint_check_notches(job,lp,0) }
+				}
+			}
+		}
+	}
 	start,end := lane_range(len(m.components))
 	for ci in start..<end {
 		ca := snap.comp_analysis[ci]
@@ -679,11 +963,27 @@ joint_check_openings :: proc(job: ^Joint_Job, snap: ^Render_Snapshot) {
 		if !ca.lay_flattable || int(bid) >= len(m.bodies) || ca.thickness_mm <= JOINT_EPS { continue }
 		if job.receivers != nil && !job.receivers[bid] { continue }
 		folded := m.bodies[bid].flags & BRP0_BODY_FLAG_FLAT_ONLY != 0
+		// Some saved cuts use an alternate planar face pair. Check those
+		// surfaces in assembly space too, deriving depth from their end wall.
+		if !folded {
+			body := m.bodies[bid]
+			for f,j in m.faces[body.face_start:][:body.face_count] {
+				fid := body.face_start+u32(j)
+				if fid==ca.default_front_face || fid==ca.default_back_face || f.surface_type!=0 { continue }
+				for lp in m.loops[f.loop_start:][:f.loop_count] {
+					if lp.is_outer!=0 && lp.coedge_count>=6 { joint_check_notches(job,lp,0,snap) }
+				}
+			}
+		}
 		for fid in ([2]u32{ca.default_front_face,ca.default_back_face}) {
 			f := m.faces[fid]
 			for lid in f.loop_start..<f.loop_start+f.loop_count {
 				lp := m.loops[lid]
-				if m.slot_loops[lid] || lp.is_outer != 0 { continue }
+				if lp.is_outer != 0 {
+					if !folded { joint_check_notches(job,lp,ca.thickness_mm,snap) }
+					continue
+				}
+				if m.slot_loops[lid] { continue }
 				center,x,y,size,rect := joint_frame(m,lp)
 				if folded && rect {
 					// The flat pattern lives outside assembly space. Require a
@@ -761,6 +1061,7 @@ joint_mark_openings :: proc(job: ^Joint_Job, snap: ^Render_Snapshot, alloc: mem.
 	m := job.model
 	if lane_idx() == 0 {
 		m.slot_loops = make([]bool,len(m.loops),alloc)
+		m.notch_edges = make([]bool,len(m.edges),alloc)
 		for &j in job.result.items {
 			if j.status != .confirmed || j.kind == .open_slot { continue }
 			joint_mark_loop(m,j.mouth)
@@ -815,11 +1116,8 @@ joint_consume :: proc(app: ^App_State) {
 	if job.result == &app.instr.joints {
 		s := &app.instr
 		snap := app_get_snapshot(app)
-		if snap == nil || snap.generation != s.joints.generation { joint_clear(&s.joints); s.pending_peel = false; return }
-		if s.pending_peel && !app.headless {
-			s.pending_peel = false
-			app_push_command(app,Cmd_Instr{action=.Quick_Peel,delta={s.peel_start.x,s.peel_start.y,0}})
-		} else { app_set_status(app,"Detected %d assembly joints",len(s.joints.items)) }
+		if snap == nil || snap.generation != s.joints.generation { joint_clear(&s.joints); return }
+		app_set_status(app,"Detected %d assembly joints",len(s.joints.items))
 		return
 	}
 	r := &app.tab_slots
@@ -843,6 +1141,60 @@ joint_consume :: proc(app: ^App_State) {
 // Tab references use a segment offset from the source projection's first
 // loop. Effects may insert arcs, so never index the rendered contour with it.
 TAB_REF :: u32(1<<31)
+NOTCH_REF :: u32(1<<30)
+EDGE_REF :: TAB_REF | NOTCH_REF
+
+edge_flag :: proc(s: Packed_Proj_Seg,ref: u32) -> u8 {
+	return ref & NOTCH_REF!=0 ? s.is_notch : s.is_tab
+}
+
+edge_set_flag :: proc(s: ^Packed_Proj_Seg,ref: u32,flag: u8) {
+	if ref & NOTCH_REF!=0 { s.is_notch = flag } else { s.is_tab = flag }
+}
+
+// The closed end is the stable reference. Trace each wall separately up to
+// its first real change of direction, including steps near the entrance.
+notch_profile :: proc(segs: []Packed_Proj_Seg,i: int,area: f64) -> (p: [4]Vec2_f64,ok: bool) {
+	n := len(segs)
+	t := segs[i]
+	if n<6 || t.kind!=0 { return }
+	base := t.p1-t.p0
+	width := draw_len(base)
+	if width<=JOINT_EPS { return }
+	p[1],p[2] = t.p0,t.p1
+	for step in ([2]int{-1,1}) {
+		j := (i+n+step)%n
+		w := segs[j]
+		d := w.p1-w.p0
+		length := draw_len(d)
+		if w.kind!=0 || length<=JOINT_EPS || draw_cross(base,d)*area*f64(step)>=0 ||
+		   abs(draw_dot(base,d))>0.001746*width*length { return }
+		for k in 2..<n {
+			next := segs[(i+n+step*k)%n]
+			v := next.p1-next.p0
+			if next.kind!=0 || draw_dot(d,v)<=0 || abs(draw_cross(d,v))>1e-7*length*draw_len(v) { break }
+			w = next
+		}
+		if step<0 { p[0] = w.p0 } else { p[3] = w.p1 }
+	}
+	// Keep saved additions and exclusions reachable for Reset, even when
+	// another arm of the part blocks the ray used for new manual picks.
+	if t.is_notch!=0 { return p,true }
+	if min(draw_len(p[0]-p[1]),draw_len(p[3]-p[2]))<0.25 { return }
+	// Reject lateral reliefs that terminate against the opposite wall of
+	// another notch. The centerline must have an exit through the outline.
+	origin := (p[1]+p[2])*0.5
+	axis := (p[0]-p[1])/draw_len(p[0]-p[1])
+	for g,j in segs {
+		if j==i { continue }
+		v := g.p1-g.p0
+		den := draw_cross(axis,v)
+		if abs(den)<1e-10 { continue }
+		t := draw_cross(g.p0-origin,axis)/den
+		if t>0 && t<1 && draw_cross(g.p0-origin,v)/den>JOINT_EPS { return }
+	}
+	return p,true
+}
 
 tab_outer :: proc(lp: Packed_Proj_Loop) -> bool {
 	return lp.is_outer != 0 && lp.is_open == 0 && lp.seg_count >= 4 && Proj_Layer(lp.layer)==.Cut
@@ -856,9 +1208,30 @@ tab_winding :: proc(segs: []Packed_Proj_Seg) -> f64 {
 
 // A manually selectable tip needs two convex, square corners. Automatic
 // fallback additionally requires shoulders and a sheet-depth projection.
+// A flat crown between two quarter rounds is one manual tab target.
+// The crown owns the flag, so either straight flank selects the same tab.
+tab_rounded :: proc(segs: []Packed_Proj_Seg,i: int,area: f64) -> bool {
+	n := len(segs)
+	if n<8 || segs[i].kind!=0 { return false }
+	v := segs[i].p1-segs[i].p0
+	if draw_len(v)<=JOINT_EPS { return false }
+	for step in ([2]int{-1,1}) {
+		arc := segs[(i+n+step)%n]
+		w := segs[(i+n+2*step)%n]
+		base := segs[(i+n+3*step)%n]
+		if arc.kind!=1 || w.kind!=0 || arc.radius<=JOINT_EPS { return false }
+		d := w.p1-w.p0
+		if draw_len(d)<=JOINT_EPS || abs(draw_dot(d,v))>1e-6*draw_len(d)*draw_len(v) ||
+		   draw_cross(v,d)*area*f64(step)<=0 || draw_cross(d,base.p1-base.p0)*area*f64(step)>=0 { return false }
+		if draw_len(arc.p1-arc.p0-(v/draw_len(v)+d/draw_len(d))*arc.radius)>JOINT_EPS { return false }
+	}
+	return true
+}
+
 tab_candidate :: proc(segs: []Packed_Proj_Seg,i: int,area,thickness: f64) -> (eligible,automatic: bool) {
 	n := len(segs)
 	a,t,b := segs[(i+n-1)%n],segs[i],segs[(i+1)%n]
+	if a.kind==1 && b.kind==1 { return tab_rounded(segs,i,area),false }
 	if a.kind!=0 || t.kind!=0 || b.kind!=0 { return }
 	u,v,w := a.p1-a.p0,t.p1-t.p0,b.p1-b.p0
 	lu,lv,lw := draw_len(u),draw_len(v),draw_len(w)
@@ -876,7 +1249,7 @@ tab_candidate :: proc(segs: []Packed_Proj_Seg,i: int,area,thickness: f64) -> (el
 	return true,true
 }
 
-tab_classify :: proc(snap: ^Render_Snapshot,fid: u32,basis: Planar_Basis,segs: []Packed_Proj_Seg,refill := false) -> (changes: map[u32]u8) {
+tab_classify :: proc(snap: ^Render_Snapshot,fid: u32,basis: Planar_Basis,segs: []Packed_Proj_Seg,refill := false,notch_edges: []bool = nil) -> (changes: map[u32]u8) {
 	m := &snap.model
 	if int(fid)>=len(m.faces) { return }
 	bid := m.faces[fid].body_id
@@ -896,8 +1269,48 @@ tab_classify :: proc(snap: ^Render_Snapshot,fid: u32,basis: Planar_Basis,segs: [
 			if ok && ok2 { append(&tips,[2]Vec2_f64{a,b}) }
 		}
 	}
+	// The cut face can be one thickness behind the display basis. Validate
+	// its own plane before transferring the confirmed edge to that basis.
+	marked := notch_edges!=nil ? notch_edges : m.notch_edges
+	ends := make([dynamic][2]Vec2_f64,context.temp_allocator)
+	f := m.faces[fid]
+	for lp in m.loops[f.loop_start:][:f.loop_count] {
+		if lp.is_outer==0 { continue }
+		for ce in m.coedges[lp.coedge_start:][:lp.coedge_count] {
+			if int(ce.edge_id)>=len(marked) || !marked[ce.edge_id] { continue }
+			e := m.edges[ce.edge_id]
+			a,ok := planar_project_point_on_plane(basis,f.origin,e.p0)
+			b,ok2 := planar_project_point_on_plane(basis,f.origin,e.p1)
+			if ok && ok2 { append(&ends,[2]Vec2_f64{a,b}) }
+		}
+	}
 	area := tab_winding(segs)
 	for s,i in segs {
+		if s.kind==0 {
+			mark := u8(0)
+			for end in ends {
+				if (draw_len(end[0]-s.p0)<JOINT_EPS && draw_len(end[1]-s.p1)<JOINT_EPS) ||
+				   (draw_len(end[1]-s.p0)<JOINT_EPS && draw_len(end[0]-s.p1)<JOINT_EPS) { mark = 1; break }
+			}
+			// Explicit scans collapse duplicate wall picks on a confirmed U.
+			// Leave single manual additions and passive loads untouched.
+			if refill && mark==1 && len(segs)>=3 {
+				n := len(segs)
+				l,r := (i+n-1)%n,(i+1)%n
+				left,right := segs[l],segs[r]
+				if left.is_notch & 3==3 && right.is_notch & 3==3 &&
+				   draw_len(left.p1-left.p0+right.p1-right.p0)<=JOINT_EPS &&
+				   draw_len(left.p1-left.p0)>draw_len(s.p1-s.p0) {
+					if changes==nil { changes = make(map[u32]u8,context.temp_allocator) }
+					changes[u32(l)|NOTCH_REF],changes[u32(r)|NOTCH_REF] = 0,0
+				}
+			}
+			if s.is_notch & SLOT_OVERRIDE!=0 && !(refill && mark==1) { mark = (mark<<2) | (s.is_notch & 3) }
+			if s.is_notch!=mark {
+				if changes==nil { changes = make(map[u32]u8,context.temp_allocator) }
+				changes[u32(i)|NOTCH_REF] = mark
+			}
+		}
 		_,detected := tab_candidate(segs,i,area,thickness)
 		if !detected && s.kind==0 {
 			for t in tips {
@@ -917,22 +1330,23 @@ tab_classify :: proc(snap: ^Render_Snapshot,fid: u32,basis: Planar_Basis,segs: [
 }
 
 tab_segment :: proc(pp: ^Proj_Pool,slot: int,ref: u32) -> u32 {
-	return pp.loops[pp.loop_start[slot]].seg_start+(ref & ~TAB_REF)
+	return pp.loops[pp.loop_start[slot]].seg_start+(ref & ~EDGE_REF)
 }
 
-tab_remove :: proc(vs: ^Vector_Space_State,it: ^Flat_Item,slot: int,base,offset: u32) -> bool {
+tab_remove :: proc(vs: ^Vector_Space_State,it: ^Flat_Item,slot: int,base,ref: u32) -> bool {
+	offset := ref & ~EDGE_REF
 	pp := &vs.proj_pool
 	if slot<0 || pp.loop_count[slot]==0 { return false }
 	src := pp.loops[pp.loop_start[slot]:][:pp.loop_count[slot]]
 	last := src[len(src)-1]
 	if offset>=last.seg_start+last.seg_count-src[0].seg_start { return false }
 	idx := src[0].seg_start+offset
-	old := pp.segs[idx].is_tab
+	old := edge_flag(pp.segs[idx],ref)
 	if old & 1 == 0 { return false }
 	loops := make([]Packed_Proj_Loop,len(src),context.temp_allocator)
 	copy(loops,src)
 	flags := make(map[u32]u8,context.temp_allocator)
-	flags[idx] = SLOT_OVERRIDE | (slot_auto(old)<<2)
+	flags[idx | (ref & NOTCH_REF)] = SLOT_OVERRIDE | (slot_auto(old)<<2)
 	component_set_projection(vs,it,proj_pool_relayer(pp,slot,base,loops,flags))
 	vs.revision += 1
 	return true
@@ -985,13 +1399,15 @@ slot_receiver :: proc(app: ^App_State, it: ^Flat_Item, scope: Slot_Scope) -> boo
 	return scope == .All && !it.detached
 }
 
-slot_set_mode :: proc(app: ^App_State, active: bool, tabs := false) {
+slot_set_mode :: proc(app: ^App_State, active: bool, tabs := false, notches := false) {
 	if app.slot_targets.allocator.procedure == nil {
 		app.slot_targets = make([dynamic]Slot_Target,app.allocator)
 	}
 	clear(&app.slot_targets)
 	app.slot_mode = false
 	app.tab_mode = false
+	app.notch_mode = false
+	edges := tabs || notches
 	app.hovered_slot = {flat_id=FLAT_ITEM_NONE}
 	app.vec_lmb_down = false
 	app.ui.box_select = {}
@@ -1001,15 +1417,16 @@ slot_set_mode :: proc(app: ^App_State, active: bool, tabs := false) {
 	pp := &vs.proj_pool
 	scope := slot_scope(app)
 	sources: map[u32]u32
-	if tabs { sources = effect_sources(vs) }
+	if edges { sources = effect_sources(vs) }
 	for &it,i in vs.items {
 		if !slot_receiver(app,&it,scope) { continue }
 		slot := proj_pool_slot(pp,it.proj_id)
 		if slot < 0 { continue }
 		app.slot_mode = true
-		app.tab_mode = tabs
+		app.tab_mode = edges
+		app.notch_mode = notches
 		pos,rot := flat_item_world_pose(vs,&it)
-		if tabs {
+		if edges {
 			bounds := pp.bboxes[slot]
 			if base := sources[it.proj_id]; base!=0 { slot = proj_pool_slot(pp,base) }
 			if slot<0 { continue }
@@ -1018,13 +1435,29 @@ slot_set_mode :: proc(app: ^App_State, active: bool, tabs := false) {
 				segs := pp.segs[lp.seg_start:][:lp.seg_count]
 				area := tab_winding(segs)
 				for s,j in segs {
+					if notches {
+						p,ok := notch_profile(segs,j,area)
+						if !ok { continue }
+						ref := NOTCH_REF | (lp.seg_start+u32(j)-pp.loops[pp.loop_start[slot]].seg_start)
+						for k in 0..<3 {
+							a := flat_map_point_sheet_mm(pos,rot,bounds,p[k])
+							b := flat_map_point_sheet_mm(pos,rot,bounds,p[k+1])
+							box := BBox2_f64{min={min(a.x,b.x),min(a.y,b.y)},max={max(a.x,b.x),max(a.y,b.y)}}
+							append(&app.slot_targets,Slot_Target{{it.id,ref},i,box,a,b,s.is_notch & 1 != 0})
+						}
+						continue
+					}
 					eligible,_ := tab_candidate(segs,j,area,0)
 					if !eligible && s.is_tab==0 { continue }
 					ref := TAB_REF | (lp.seg_start+u32(j)-pp.loops[pp.loop_start[slot]].seg_start)
-					a := flat_map_point_sheet_mm(pos,rot,bounds,s.p0)
-					b := flat_map_point_sheet_mm(pos,rot,bounds,s.p1)
-					box := BBox2_f64{min={min(a.x,b.x),min(a.y,b.y)},max={max(a.x,b.x),max(a.y,b.y)}}
-					append(&app.slot_targets,Slot_Target{{it.id,ref},i,box,a,b,s.is_tab & 1 != 0})
+					span := tab_rounded(segs,j,area) ? 2 : 0
+					for k:=-span; k<=span; k+=2 {
+						edge := segs[(j+len(segs)+k)%len(segs)]
+						a := flat_map_point_sheet_mm(pos,rot,bounds,edge.p0)
+						b := flat_map_point_sheet_mm(pos,rot,bounds,edge.p1)
+						box := BBox2_f64{min={min(a.x,b.x),min(a.y,b.y)},max={max(a.x,b.x),max(a.y,b.y)}}
+						append(&app.slot_targets,Slot_Target{{it.id,ref},i,box,a,b,s.is_tab & 1 != 0})
+					}
 				}
 			}
 			continue
@@ -1103,7 +1536,7 @@ slot_edit :: proc(app: ^App_State, c: Cmd_Edit_Slots) -> bool {
 			}
 			k := t.ref.loop_index
 			old: u8
-			if app.tab_mode { old = pp.segs[tab_segment(pp,slot,k)].is_tab } else { old = src[k].is_slot }
+			if app.tab_mode { old = edge_flag(pp.segs[tab_segment(pp,slot,k)],k) } else { old = src[k].is_slot }
 			flag := slot_auto(old)
 			if c.action != .Reset {
 				add := c.action == .Add || (c.action == .Toggle && old & 1 == 0)
@@ -1111,7 +1544,7 @@ slot_edit :: proc(app: ^App_State, c: Cmd_Edit_Slots) -> bool {
 			}
 			if flag == old { continue }
 			if loops == nil { loops = make([]Packed_Proj_Loop,len(src),context.temp_allocator); copy(loops,src) }
-			if app.tab_mode { flags[tab_segment(pp,slot,k)] = flag } else { loops[k].is_slot = flag }
+			if app.tab_mode { idx := tab_segment(pp,slot,k) | (k & NOTCH_REF); if idx in flags { continue }; flags[idx] = flag } else { loops[k].is_slot = flag }
 			count += 1
 		}
 		if loops != nil { changed[group] = proj_pool_relayer(pp,slot,base,loops,flags) }
@@ -1122,7 +1555,7 @@ slot_edit :: proc(app: ^App_State, c: Cmd_Edit_Slots) -> bool {
 		if it.kind==.Part { if id,ok := changed[component_key(&it)]; ok { it.proj_id = id } }
 	}
 	vs.revision += 1
-	app_set_status(app,app.tab_mode ? "Updated %d tab(s)" : "Updated %d opening(s)",count)
+	app_set_status(app,app.notch_mode ? "Updated %d notch(es)" : app.tab_mode ? "Updated %d tab(s)" : "Updated %d opening(s)",count)
 	return true
 }
 
@@ -1293,7 +1726,11 @@ joint_sample :: proc(allocator: mem.Allocator, gap := 0.2, blind := false, open 
 	outer := []Vec3_f64{{-40,-25,0},{40,-25,0},{40,25,0},{-40,25,0}}
 	hole := []Vec3_f64{{-x,-y,0},{-x,y,0},{x,y,0},{x,-y,0}}
 	if split { hole = []Vec3_f64{{-x,-y,0},{-x,0,0},{-x,y,0},{x,y,0},{x,-y,0}} }
-	if open { outer = []Vec3_f64{{-40,-25,0},{40,-25,0},{40,25,0},{x,25,0},{x,-y,0},{-x,-y,0},{-x,25,0},{-40,25,0}} }
+	if open {
+		// CAD seams less than a rib radius from its center on both walls.
+		outer = []Vec3_f64{{-40,-25,0},{40,-25,0},{40,25,0},{x,25,0},{x,1.5-y,0},{x,-y,0},
+		                   {-x,-y,0},{-x,1.5-y,0},{-x,25,0},{-40,25,0}}
+	}
 	dz := Vec3_f64{0,0,14}
 	floor := blind ? Vec3_f64{0,0,11} : dz
 	joint_sample_sides(&b,outer,dz)

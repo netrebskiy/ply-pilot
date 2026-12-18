@@ -46,7 +46,7 @@ vector_read_layer :: proc(name: string,default_layer: Proj_Layer) -> Proj_Layer 
 SVG_Frame :: struct {
 	x,y,p: Vec2_f64,
 	layer: Proj_Layer,
-	skip: bool,
+	skip,hidden: bool,
 }
 
 svg_vector :: proc(f: SVG_Frame,v: Vec2_f64) -> Vec2_f64 { return f.x*v.x+f.y*v.y }
@@ -86,7 +86,7 @@ svg_length :: proc(el: ^xml.Element,key: string,mm := false) -> f64 {
 	v,ok := svg_number(&s)
 	if !ok { return 0 }
 	k := mm ? f64(1) : 96.0/25.4
-	switch s {
+	switch strings.to_lower(strings.trim_space(s),context.temp_allocator) {
 	case "mm": return v*k
 	case "cm": return v*k*10
 	case "in": return v*k*25.4
@@ -184,12 +184,18 @@ svg_arc :: proc(out: ^[dynamic]Draw_Curve,f: SVG_Frame,a,b: Vec2_f64,v: [7]f64) 
 	start := draw_angle(z-q)
 	sweep := normalize_angle_2pi(draw_angle(-z-q)-start)
 	if v[4] == 0 { sweep -= 2*math.PI }
+	before := len(out)
 	vector_import_ellipse(out,f,o,x,y,start,sweep)
+	if len(out)>before {
+		out[before].a = f.p+svg_vector(f,a)
+		out[len(out)-1].b = f.p+svg_vector(f,b)
+	}
 }
 
 svg_path :: proc(out: ^[dynamic]Draw_Curve,f: SVG_Frame,data: string,poly := false,closed := false) -> bool {
 	s := data
 	cmd,prev := u8(0),u8(0)
+	begin := len(out)
 	p,first,handle := Vec2_f64{},Vec2_f64{},Vec2_f64{}
 	if poly { cmd = 'M' }
 	for {
@@ -206,7 +212,9 @@ svg_path :: proc(out: ^[dynamic]Draw_Curve,f: SVG_Frame,data: string,poly := fal
 		case 'C': n = 6
 		case 'A': n = 7
 		case 'Z':
-			svg_emit(out,f,{a=p,b=first})
+			if len(out)>begin && draw_len(svg_vector(f,p-first))<1e-5 {
+				out[len(out)-1].b = f.p+svg_vector(f,first)
+			} else { svg_emit(out,f,{a=p,b=first}) }
 			p,cmd,prev = first,0,op
 			continue
 		case: return false
@@ -227,7 +235,7 @@ svg_path :: proc(out: ^[dynamic]Draw_Curve,f: SVG_Frame,data: string,poly := fal
 		b := base+Vec2_f64{v[max(0,n-2)],v[n-1]}
 		u,w := base+Vec2_f64{v[0],v[1]},base+Vec2_f64{v[2],v[3]}
 		switch op {
-		case 'M': first,cmd = b,rel ? 'l' : 'L'
+		case 'M': first,cmd,begin = b,rel ? 'l' : 'L',len(out)
 		case 'H','V','L':
 			if op == 'H' { b.y = p.y }
 			if op == 'V' { b.x = p.x }
@@ -253,28 +261,48 @@ svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve) -> bool
 	if doc == nil { return false }
 	defer xml.destroy(doc,context.temp_allocator)
 	if err != .None || len(doc.elements) == 0 { return false }
-	frames := make([]SVG_Frame,len(doc.elements),context.temp_allocator)
 	unit :: 25.4/96
+	// Store children in reverse document order for a depth-first stack.
+	Visit :: struct { index: int, frame: SVG_Frame, depth: int, instance: bool }
+	stack := make([dynamic]Visit,context.temp_allocator)
+	ids := make(map[string]int,context.temp_allocator)
+	child := make([]int,len(doc.elements),context.temp_allocator)
+	prev := make([]int,len(doc.elements),context.temp_allocator)
 	for &el,i in doc.elements {
-		f := SVG_Frame{x={unit,0},y={0,unit},layer=layer}
-		if i > 0 && int(el.parent) < i { f = frames[el.parent] }
-		if el.ident == "defs" || el.ident == "clipPath" || el.ident == "mask" || el.ident == "symbol" || svg_attr(&el,"display") == "none" { f.skip = true }
-		if f.skip { frames[i] = f; continue }
+		if id := svg_attr(&el,"id"); id != "" { ids[id] = i }
+		if i > 0 && int(el.parent)<i { prev[i],child[el.parent] = child[el.parent],i }
+	}
+	append(&stack,Visit{0,{x={unit,0},y={0,unit},layer=layer},0,false})
+	budget := len(doc.elements)+1000000
+	for len(stack)>0 {
+		item := pop(&stack)
+		budget -= 1
+		if budget < 0 || item.depth > 64 { return false }
+		el,f := doc.elements[item.index],item.frame
+		if el.ident == "defs" || el.ident == "clipPath" || el.ident == "mask" || el.ident == "symbol" && !item.instance { continue }
+		if !svg_transform(&f,svg_attr(&el,"transform")) { return false }
+		if draw_cross(f.x,f.y) == 0 { continue }
+		if el.ident == "svg" || el.ident == "use" {
+			f.p += svg_vector(f,{svg_length(&el,"x"),svg_length(&el,"y")})
+		}
 		if el.ident == "svg" {
 			view := svg_attr(&el,"viewBox")
 			if len(view) > 0 {
 				v: [4]f64
 				for &x in v { ok: bool; x,ok = svg_number(&view); if !ok { return false } }
 				if min(v[2],v[3]) <= 0 { return false }
-				w,h := svg_length(&el,"width",true),svg_length(&el,"height",true)
-				if w <= 0 { w = h > 0 ? h*v[2]/v[3] : v[2]*unit }
+				w,h := svg_length(&el,"width"),svg_length(&el,"height")
+				if w <= 0 { w = h > 0 ? h*v[2]/v[3] : v[2] }
 				if h <= 0 { h = w*v[3]/v[2] }
 				sx,sy := w/v[2],h/v[3]
 				if svg_attr(&el,"preserveAspectRatio") != "none" { sx,sy = min(sx,sy),min(sx,sy) }
-				f.x,f.y,f.p = {sx,0},{0,sy},{(w-sx*v[2])*0.5-v[0]*sx,(h-sy*v[3])*0.5-v[1]*sy}
+				f.p += svg_vector(f,{(w-sx*v[2])*0.5-v[0]*sx,(h-sy*v[3])*0.5-v[1]*sy})
+				f.x *= sx
+				f.y *= sy
 			}
 		}
-		if !svg_transform(&f,svg_attr(&el,"transform")) { return false }
+		f.skip = svg_attr(&el,"display") == "none"
+		visibility := svg_attr(&el,"visibility")
 		stroke := svg_attr(&el,"stroke")
 		for style in strings.split(svg_attr(&el,"style"),";",context.temp_allocator) {
 			k := strings.index(style,":")
@@ -282,12 +310,24 @@ svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve) -> bool
 			key,value := style[:k],style[k+1:]
 			switch strings.trim_space(key) {
 			case "stroke": stroke = strings.trim_space(value)
-			case "display": if strings.trim_space(value) == "none" { f.skip = true }
+			case "display": f.skip = strings.trim_space(value) == "none"
+			case "visibility": visibility = strings.trim_space(value)
 			}
 		}
 		f.layer = vector_read_layer(svg_attr(&el,"data-layer"),vector_read_layer(stroke,f.layer))
-		frames[i] = f
 		if f.skip { continue }
+		if visibility == "visible" { f.hidden = false }
+		if visibility == "hidden" || visibility == "collapse" { f.hidden = true }
+		if el.ident == "use" {
+			ref := svg_attr(&el,"href")
+			if ref == "" { ref = svg_attr(&el,"xlink:href") }
+			if len(ref)>1 && ref[0]=='#' {
+				if id,ok := ids[ref[1:]]; ok { append(&stack,Visit{id,f,item.depth+1,true}) }
+			}
+			continue
+		}
+		for j := child[item.index]; j != 0; j = prev[j] { append(&stack,Visit{j,f,item.depth,false}) }
+		if f.hidden { continue }
 		switch el.ident {
 		case "path": if !svg_path(out,f,svg_attr(&el,"d")) { return false }
 		case "polygon","polyline": if !svg_path(out,f,svg_attr(&el,"points"),true,el.ident == "polygon") { return false }

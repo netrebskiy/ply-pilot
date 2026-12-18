@@ -68,6 +68,7 @@ UI_Theme_Tag :: enum u8 {
 	Text,
 	Text_Muted,
 	Text_Accent,
+	Axis_X, Axis_Y, Axis_Z, Axis_Normal,
 	Diff_Added,
 	Diff_Removed,
 	Diff_Removed_Bg,
@@ -120,6 +121,9 @@ UI_Icon :: enum u8 {
 	Align_Left    = 25,
 	Align_Center  = 26,
 	Align_Right   = 27,
+	Eye           = 28,
+	Eye_Off       = 29,
+	Eye_Mixed     = 30,
 }
 
 UI_Box_Flags :: bit_set[UI_Box_Flag; u32]
@@ -151,8 +155,11 @@ UI_Draw_List :: struct {
 	projected_pan: Vec2,
 	projected_scale: f32,
 	projected_clip: Rect,
+	part_poses, part_pose_first, part_pose_count: u32,
 	stroke_start: int,
+	stroke_trim: [2]int, // Leading and trailing offscreen records in the resident buffer.
 	stroke_anchors: bool,
+	paired_anchors: bool,
 	stroke_generation: u64,
 	stroke_pan: Vec2,
 	stroke_scale: f32,
@@ -287,6 +294,7 @@ UI_Box :: struct {
 	view_bounds_y:     f32,
 	anim_val:          f32,
 	anim_init:         bool,
+	expanded:          bool,
 }
 
 UI_Theme :: struct {
@@ -524,6 +532,10 @@ ui_default_theme :: proc() -> UI_Theme {
 	t.colors[.Text]             = pack_rgba8(240, 240, 244, 255)
 	t.colors[.Text_Muted]       = pack_rgba8(126, 126, 136, 255)
 	t.colors[.Text_Accent]      = pack_rgba8(255, 255, 255, 255)
+	t.colors[.Axis_X] = pack_rgba8(239,89,99,255)
+	t.colors[.Axis_Y] = pack_rgba8(123,208,82,255)
+	t.colors[.Axis_Z] = pack_rgba8(78,148,248,255)
+	t.colors[.Axis_Normal] = pack_rgba8(246,186,73,255)
 	t.colors[.Diff_Added]       = pack_rgba8(72, 214, 122, 255)
 	t.colors[.Diff_Removed]     = pack_rgba8(238, 86, 86, 255)
 	t.colors[.Diff_Removed_Bg]  = pack_rgba8(48, 18, 20, 255)
@@ -2273,8 +2285,7 @@ panel_tree_init_default :: proc(pt: ^Panel_Tree, studio: Studio_Kind = .Arrange)
 	}
 
 	root_id, _ := panel_alloc_node(pt)
-	outliner_id := PANEL_NULL
-	if studio == .Arrange { outliner_id, _ = panel_alloc_node(pt) }
+	outliner_id, _ := panel_alloc_node(pt)
 	design_id, _ := panel_alloc_node(pt)
 	vector_id, _ := panel_alloc_node(pt)
 	inspector_id, _ := panel_alloc_node(pt)
@@ -2291,22 +2302,31 @@ panel_tree_init_default :: proc(pt: ^Panel_Tree, studio: Studio_Kind = .Arrange)
 	}
 
 	if studio == .Instructions {
-		setup_leaf(pt, design_id, 0.48, .Step_3D)
-		setup_leaf(pt, vector_id, 0.37, .Instructions_Canvas)
+		setup_leaf(pt, outliner_id, 0.14, .Outliner)
+		setup_leaf(pt, design_id, 0.41, .Step_3D)
+		setup_leaf(pt, vector_id, 0.72, .Instructions_Canvas)
 	} else {
 		setup_leaf(pt, outliner_id,  0.15, .Outliner)
 		setup_leaf(pt, design_id,    0.35, .Design_Space)
 		setup_leaf(pt, vector_id,    0.35, .Vector_Space)
-		panel_link_child_back(pt, root_id, outliner_id)
 	}
 	setup_leaf(pt, inspector_id, 0.15, .Inspector)
 	pt.nodes[inspector_id].tabs[1] = Panel_Tab{view_id = panel_next_view_id(pt), kind = .Versions}
 	pt.nodes[inspector_id].tab_count = 2
 
 	// Both studios share the Inspector and Versions pane.
+	panel_link_child_back(pt, root_id, outliner_id)
 	panel_link_child_back(pt, root_id, design_id)
-	panel_link_child_back(pt, root_id, vector_id)
-	panel_link_child_back(pt, root_id, inspector_id)
+	right := root_id
+	if studio == .Instructions {
+		right, _ = panel_alloc_node(pt)
+		pt.nodes[right].split_axis = .Y
+		pt.nodes[right].pct_of_parent = 0.45
+		pt.nodes[inspector_id].pct_of_parent = 0.28
+		panel_link_child_back(pt,root_id,right)
+	}
+	panel_link_child_back(pt, right, vector_id)
+	panel_link_child_back(pt, right, inspector_id)
 
 	pt.root = root_id
 	pt.focused = design_id

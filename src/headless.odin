@@ -336,7 +336,7 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		joint_dump(&sb, &app.tab_slots)
 	}
 	strings.write_string(&sb,"  \"instructions\": {")
-	fmt.sbprintf(&sb,"\"views\": %d, \"parts\": %d, \"overrides\": %d, \"pages\": %d",len(app.instr.views),len(app.instr.parts),len(app.instr.overrides),app.instr.pages)
+	fmt.sbprintf(&sb,"\"views\": %d, \"parts\": %d, \"overrides\": %d, \"pages\": %d",len(app.instr.views),len(app.instr.keys),len(app.instr.overrides),app.instr.pages)
 	strings.write_string(&sb,"},\n")
 	fmt.sbprintf(&sb, "  \"studio\": \"%v\",\n", app.studio)
 	fmt.sbprintf(
@@ -521,7 +521,10 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 				if len(toks) < 6 || len(toks) > 7 || (toks[2] != "canvas" && toks[2] != "3d") { return false }
 				cmd.canvas = toks[2] == "canvas"
 				for mode in Instr_Mode { if fmt.tprintf("%v",mode) == toks[3] { cmd.mode = mode } }
-				axis,ok := strconv.parse_int(toks[4])
+				token := toks[4]
+				if strings.has_prefix(token,"local-") { cmd.local = true; token = token[6:] }
+				if strings.has_prefix(token,"plane-") { cmd.plane = true; token = token[6:] }
+				axis,ok := strconv.parse_int(token)
 				if !ok || axis < 0 || axis > 3 { return false }
 				cmd.axis = u32(axis)
 				for t,i in toks[5:] {
@@ -561,7 +564,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 					if !valid || id < 0 { return false }
 					cmd.id = u32(id)
 				}
-			} else if action == .Select || action == .Place || action == .Select_Object {
+			} else if action == .Select || action == .Place || action == .Select_Object || action == .Tree_Select || action == .Tree_Toggle {
 				if len(toks) < 3 { return false }
 				id,valid := strconv.parse_int(toks[2])
 				if !valid || id < 0 { return false }
@@ -578,7 +581,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return false
 	case "expect_instructions":
-		actual := fmt.tprintf("%d %d %d %d",len(app.instr.views),len(app.instr.parts),len(app.instr.overrides),app.instr.pages)
+		actual := fmt.tprintf("%d %d %d %d",len(app.instr.views),len(app.instr.keys),len(app.instr.overrides),app.instr.pages)
 		if len(toks) == 5 && actual == trimmed[len(verb)+1:] { return true }
 		log_msg(.Error,"Views, parts, overrides, pages = %s",actual)
 		return false
@@ -744,7 +747,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		return app_execute_command(app, Cmd_Select_Flat{flat_id = u32(fid), additive = additive})
 
 	case "warp": return warp_script(app,toks[1:])
-	case "add_effect","effect_radius","effect_bump_params","effect_name","effect_toggle","effect_delete",
+	case "effect_style","effect_sides","effect_rib_params","add_effect","effect_radius","effect_bump_params","effect_name","effect_toggle","effect_delete",
 	     "effect_all","effect_clear","effect_add_selected","effect_remove_selected","effect_reset",
 	     "effect_include","effect_exclude","expect_effect_count","expect_effect_targets","expect_effect_total":
 		return effect_script(app,toks)
@@ -753,8 +756,8 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		if toks[1] == "invalidated" { return !app.tab_slots.valid }
 		n, ok := strconv.parse_int(toks[1])
 		return ok && app.tab_slots.valid && len(app.tab_slots.items) == n
-	case "expect_slot_count","expect_tab_count":
-		if len(toks) != 2 || !app.slot_mode || (toks[0]=="expect_tab_count")!=app.tab_mode { return false }
+	case "expect_slot_count","expect_tab_count","expect_notch_count":
+		if len(toks) != 2 || !app.slot_mode || (toks[0]=="expect_slot_count")==app.tab_mode || (toks[0]=="expect_notch_count")!=app.notch_mode { return false }
 		expected,ok := strconv.parse_int(toks[1])
 		if !ok { return false }
 		count := 0
@@ -773,15 +776,15 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		if count != expected { log_msg(.Error,"%s expected %d, found %d",toks[0],expected,count) }
 		return count == expected
-	case "slot_mode","tab_mode":
+	case "slot_mode","tab_mode","notch_mode":
 		if len(toks) != 2 || (toks[1] != "on" && toks[1] != "off") { return false }
-		return app_execute_command(app,Cmd_Slot_Mode{toks[1]=="on",toks[0]=="tab_mode"})
-	case "reset_slots","reset_tabs":
-		if (toks[0]=="reset_tabs")!=app.tab_mode { return false }
+		return app_execute_command(app,Cmd_Slot_Mode{toks[1]=="on",toks[0]=="tab_mode",toks[0]=="notch_mode"})
+	case "reset_slots","reset_tabs","reset_notches":
+		if (toks[0]=="reset_slots")==app.tab_mode || (toks[0]=="reset_notches")!=app.notch_mode { return false }
 		return app_execute_command(app,Cmd_Edit_Slots{action=.Reset})
-	case "slot_pick", "slot_box","tab_pick","tab_box":
-		if strings.has_prefix(toks[0],"tab_")!=app.tab_mode { return false }
-		c := Cmd_Edit_Slots{box=toks[0]=="slot_box" || toks[0]=="tab_box"}
+	case "notch_pick","notch_box","slot_pick", "slot_box","tab_pick","tab_box":
+		if strings.has_prefix(toks[0],"slot_")==app.tab_mode || strings.has_prefix(toks[0],"notch_")!=app.notch_mode { return false }
+		c := Cmd_Edit_Slots{box=strings.has_suffix(toks[0],"_box")}
 		if len(toks) != (c.box ? 6 : 4) { return false }
 		switch toks[1] {
 		case "toggle": c.action = .Toggle
@@ -801,8 +804,10 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		loop, valid := strconv.parse_int(toks[2])
 		if !ok || !valid || id < 0 || loop < 0 || id > int(max(u32)) || loop > int(max(u32)) { return false }
 		return app_execute_command(app,Cmd_Remove_Slot{u32(id),u32(loop)})
-	case "resize_slot_list", "resize_part_list", "resize_effect_list":
+	case "resize_tab_list", "resize_notch_list", "resize_slot_list", "resize_part_list", "resize_effect_list":
 		effect_id: u64
+		if toks[0]=="resize_tab_list" { effect_id = u64(TAB_REF) }
+		if toks[0]=="resize_notch_list" { effect_id = u64(NOTCH_REF) }
 		if toks[0] == "resize_effect_list" {
 			if len(toks) != 3 { return false }
 			id,valid := strconv.parse_int(toks[1])

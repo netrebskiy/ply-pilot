@@ -150,6 +150,16 @@ Score_GPU_Lane :: struct {
 	ids:    [dynamic]u32,
 }
 
+Score_Output :: struct {
+	fill_count: u32,
+	vertices:   [dynamic]Edge_Vertex,
+	gpu_parts:  [dynamic]Score_Part_GPU,
+	gpu_links:  [dynamic]Score_Body_Link_GPU,
+	gpu_curves: [dynamic]Score_Curve_GPU,
+	gpu_cells:  [dynamic][2]u32,
+	gpu_ids:    [dynamic]u32,
+}
+
 Score_Job :: struct {
 	key: Score_Key,
 	pending, ready, gpu_mode: bool,
@@ -170,7 +180,36 @@ Score_Job :: struct {
 	gpu_curves: [dynamic]Score_Curve_GPU,
 	gpu_cells: [dynamic][2]u32,
 	gpu_ids: [dynamic]u32,
+	live: Score_Output,
+	live_model: u64,
 	generation: u64,
+}
+
+score_publish_live :: proc(j: ^Score_Job, snap: ^Render_Snapshot, p: ^Render_Scene_Params) {
+	if j.live_model != snap.generation { return }
+	p.score_fill_count = j.live.fill_count
+	p.score_generation = j.generation
+	p.score_vertices = j.live.vertices[:]
+	p.score_gpu = {
+		generation = j.generation,
+		parts      = j.live.gpu_parts[:],
+		links      = j.live.gpu_links[:],
+		curves     = j.live.gpu_curves[:],
+		grid_cells = j.live.gpu_cells[:],
+		grid_ids   = j.live.gpu_ids[:],
+	}
+}
+
+score_commit_live :: proc(j: ^Score_Job, model_gen: u64) {
+	j.live.fill_count, j.fill_count = j.fill_count, j.live.fill_count
+	j.live.vertices, j.vertices = j.vertices, j.live.vertices
+	j.live.gpu_parts, j.gpu_parts = j.gpu_parts, j.live.gpu_parts
+	j.live.gpu_links, j.gpu_links = j.gpu_links, j.live.gpu_links
+	j.live.gpu_curves, j.gpu_curves = j.gpu_curves, j.live.gpu_curves
+	j.live.gpu_cells, j.gpu_cells = j.gpu_cells, j.live.gpu_cells
+	j.live.gpu_ids, j.gpu_ids = j.gpu_ids, j.live.gpu_ids
+	j.live_model = model_gen
+	j.generation += 1
 }
 
 score_inv_frame_link :: proc(frame: Marking_Frame, part_idx: u32) -> Score_Body_Link_GPU {
@@ -609,9 +648,12 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 	if snap == nil || app.hide_markings || !p.has_design_rect || len(vs.items) == 0 { return }
 	key := Score_Key{snap.generation,vs.revision,raw_data(vs.items),len(vs.items)}
 	if j.pending {
-		if worker_pool_active_job(&app.pool) != .None { return }
+		if worker_pool_active_job(&app.pool) != .None {
+			score_publish_live(j, snap, p)
+			return
+		}
 		j.pending,j.ready = false,true
-		j.generation += 1
+		score_commit_live(j, snap.generation)
 	}
 	if j.key != key {
 		if j.key.model != key.model || len(j.surfaces) != len(snap.score_surfaces) {
@@ -619,25 +661,17 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 			j.surfaces = nil
 			if arena_init(&j.arena,1024*1024) != nil { return }
 			j.surfaces = make([]Score_Surface,len(snap.score_surfaces),arena_allocator(&j.arena))
+			j.live_model = 0
 		}
 		j.key,j.ready,j.cursor = key,false,0
 		clear(&j.parts)
 		clear(&j.curves)
 		clear(&j.contours)
 	}
-	if j.ready {
-		p.score_fill_count = j.fill_count
-		p.score_generation,p.score_vertices = j.generation,j.vertices[:]
-		p.score_gpu = {
-			generation = j.generation,
-			parts      = j.gpu_parts[:],
-			links      = j.gpu_links[:],
-			curves     = j.gpu_curves[:],
-			grid_cells = j.gpu_cells[:],
-			grid_ids   = j.gpu_ids[:],
-		}
-		return
-	}
+	// Always publish the last valid 3D markings for this model so 3D scores/engravings
+	// never flicker out while edits, drags, or background score rebuilds are in flight.
+	score_publish_live(j, snap, p)
+	if j.ready { return }
 	if !app.headless && (app.vec_transform_active || app_is_loading(app) || app.rebuild != nil) { return }
 	if j.parts.allocator.procedure == nil {
 		j.parts = make([dynamic]Score_Part,app.allocator)
@@ -649,6 +683,12 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 		j.gpu_curves = make([dynamic]Score_Curve_GPU,app.allocator)
 		j.gpu_cells = make([dynamic][2]u32,app.allocator)
 		j.gpu_ids = make([dynamic]u32,app.allocator)
+		j.live.vertices = make([dynamic]Edge_Vertex,app.allocator)
+		j.live.gpu_parts = make([dynamic]Score_Part_GPU,app.allocator)
+		j.live.gpu_links = make([dynamic]Score_Body_Link_GPU,app.allocator)
+		j.live.gpu_curves = make([dynamic]Score_Curve_GPU,app.allocator)
+		j.live.gpu_cells = make([dynamic][2]u32,app.allocator)
+		j.live.gpu_ids = make([dynamic]u32,app.allocator)
 	}
 	j.gpu_mode = !app.headless
 	j.body_count = len(snap.model.bodies)
@@ -711,17 +751,8 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 		return
 	}
 	j.ready = true
-	j.generation += 1
-	p.score_fill_count = j.fill_count
-	p.score_generation,p.score_vertices = j.generation,j.vertices[:]
-	p.score_gpu = {
-		generation = j.generation,
-		parts      = j.gpu_parts[:],
-		links      = j.gpu_links[:],
-		curves     = j.gpu_curves[:],
-		grid_cells = j.gpu_cells[:],
-		grid_ids   = j.gpu_ids[:],
-	}
+	score_commit_live(j, snap.generation)
+	score_publish_live(j, snap, p)
 }
 
 // One rectangular stationary panel, a cylindrical bend and an optional
@@ -733,6 +764,130 @@ Single_Bend :: struct {
 }
 
 FOLD_TOL_MM :: 1e-3
+
+Rolled_Skin :: struct {
+	origin, axis, radial: Vec3_f64,
+	inner, thickness, lo, hi: f64,
+}
+
+// A rolled body can contain several tangent cylinders and straight ends.
+// Only an outer wall with an opposing coaxial inner wall defines stock.
+rolled_skins :: proc(m: ^BRP0_Model, body: BRP0_Body, thickness: f64) -> []Rolled_Skin {
+	faces := m.faces[body.face_start:][:body.face_count]
+	result := make([dynamic]Rolled_Skin,context.temp_allocator)
+	gauge := thickness
+	for f in faces {
+		if Surface_Type(f.surface_type) != .Cylinder || f.mesh_index_count == 0 { continue }
+		axis,ok := normalize64(f.normal)
+		if !ok { continue }
+		v := m.mesh_verts[m.mesh_indices[f.mesh_index_start]]
+		d := Vec3_f64(v.pos)-f.origin
+		d -= axis*dot64(d,axis)
+		r := length64(d)
+		if r <= FOLD_TOL_MM || dot64(Vec3_f64(v.normal),d) < 0.9999*r { continue }
+		for g in faces {
+			if Surface_Type(g.surface_type) != .Cylinder || g.mesh_index_count == 0 || abs(dot64(axis,g.normal)) < 0.99999 { continue }
+			if length64(cross64(g.origin-f.origin,axis)) > FOLD_TOL_MM { continue }
+			w := m.mesh_verts[m.mesh_indices[g.mesh_index_start]]
+			e := Vec3_f64(w.pos)-f.origin
+			e -= axis*dot64(e,axis)
+			inner := length64(e)
+			if inner <= FOLD_TOL_MM || dot64(Vec3_f64(w.normal),e) > -0.9999*inner { continue }
+			if r-inner <= FOLD_TOL_MM || gauge > 0 && abs(r-inner-gauge) > FOLD_TOL_MM { continue }
+			if gauge == 0 { gauge = r-inner }
+			skin := Rolled_Skin{origin=f.origin,axis=axis,radial=d/r,inner=inner,thickness=gauge}
+			tangent := cross64(axis,skin.radial)
+			for idx in m.mesh_indices[f.mesh_index_start:][:f.mesh_index_count] {
+				p := Vec3_f64(m.mesh_verts[idx].pos)-f.origin
+				a := math.atan2(dot64(p,tangent),dot64(p,skin.radial))
+				skin.lo,skin.hi = min(skin.lo,a),max(skin.hi,a)
+			}
+			append(&result,skin)
+			break
+		}
+	}
+	return result[:]
+}
+
+rolled_material_vertex :: proc(v: BRP0_Mesh_Vertex, skins: []Rolled_Skin) -> Vec4 {
+	best := f64(1e30)
+	result: Vec4
+	for skin in skins {
+		d := Vec3_f64(v.pos)-skin.origin
+		u := dot64(d,skin.axis)
+		d -= skin.axis*u
+		tangent := cross64(skin.axis,skin.radial)
+		a := math.atan2(dot64(d,tangent),dot64(d,skin.radial))
+		angle := clamp_f64(a,skin.lo,skin.hi)
+		distance := abs(a-angle)*skin.inner
+		if distance >= best { continue }
+		normal := skin.radial*math.cos(angle)+tangent*math.sin(angle)
+		depth := dot64(d,normal)-skin.inner
+		// Exported display vertices can lie several microns off the analytic surface.
+		mesh_tol := min(0.01,skin.thickness*0.01)
+		if depth < -mesh_tol || depth > skin.thickness+mesh_tol { continue }
+		best = distance
+		y := angle*skin.inner+dot64(d,cross64(skin.axis,normal))
+		skin_face := abs(dot64(Vec3_f64(v.normal),normal)) > 0.9999
+		result = {f32(u),f32(y),f32(clamp_f64(depth/skin.thickness,0,1)),skin_face ? -1 : 1}
+	}
+	return result
+}
+
+// Invert the registered skin in the owner's frame. The angle is measured
+// around the bend cylinder, so a cut keeps the same layer across both seams.
+fold_material_vertex :: proc(v: BRP0_Mesh_Vertex, frame: Marking_Frame, patches: []Fold_Patch, thickness: f64) -> Vec4 {
+	if thickness <= 0 { return {} }
+	p := Vec3_f64{f64(v.pos.x),f64(v.pos.y),f64(v.pos.z)}
+	n := Vec3_f64{f64(v.normal.x),f64(v.normal.y),f64(v.normal.z)}
+	if frame.src.n != {} {
+		inv := Marking_Frame{frame.dst,frame.src}
+		n = marking_transform(inv,p+n)-marking_transform(inv,p)
+		p = marking_transform(inv,p)
+	}
+	best := f64(1e30)
+	result: Vec4
+	for patch in patches {
+		b := patch.bend
+		normal := patch.basis.n
+		flat := p
+		depth := dot64(patch.basis.origin-p,normal)
+		if b.angle > 0 {
+			r := length64(b.radial)
+			if r <= FOLD_TOL_MM { continue }
+			d := p-b.start
+			x := dot64(d,b.across)
+			if x < -FOLD_TOL_MM || x > b.width+FOLD_TOL_MM { continue }
+			seam := b.start+b.across*x+b.along*b.straight
+			radial := p-seam+b.radial
+			angle := math.atan2(dot64(radial,b.along),dot64(radial,b.radial)/r)
+			if angle < 0 && b.angle > math.PI && angle < -math.PI/2 { angle += 2*math.PI }
+			if angle >= 0 && angle <= b.angle {
+				sign := dot64(normal,b.radial) < 0 ? f64(-1) : f64(1)
+				normal = (b.radial*(math.cos(angle)/r)+b.along*math.sin(angle))*sign
+				depth = (r-length64(radial))*sign
+				flat = seam+b.along*(angle/b.angle*b.developed)
+			} else if dot64(d,b.along) < b.straight && angle < 0 {
+				if dot64(d,b.along) < -FOLD_TOL_MM { continue }
+			} else {
+				exit := fold_exit(patch.basis,b)
+				normal = exit.n
+				depth = dot64(exit.origin-p,normal)
+				uv := planar_project_point_ortho(exit,p)
+				flat = patch.basis.origin+patch.basis.u*uv.x+patch.basis.v*uv.y
+				tail := dot64(flat-b.start,b.along)-b.straight-b.developed
+				if tail < -FOLD_TOL_MM || tail > b.flange+FOLD_TOL_MM { continue }
+			}
+		}
+		if depth < -FOLD_TOL_MM || depth > thickness+FOLD_TOL_MM { continue }
+		error := min(math.abs(depth),math.abs(depth-thickness))
+		if error >= best { continue }
+		best = error
+		uv := planar_project_point_ortho(patch.basis,flat)
+		result = {f32(uv.x),f32(uv.y),f32(clamp_f64(depth/thickness,0,1)),math.abs(dot64(n,normal)) > 0.9999 ? -1 : 1}
+	}
+	return result
+}
 
 fold_point :: proc(b: Single_Bend, basis: Planar_Basis, p: Vec2_f64) -> (Vec3_f64, bool) {
 	d := basis.origin + basis.u*p.x + basis.v*p.y - b.start
