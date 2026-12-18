@@ -372,7 +372,7 @@ warp_parent :: proc(vs: ^Vector_Space_State,it: ^Flat_Item) -> int {
 warp_select_children :: proc(vs: ^Vector_Space_State,id: u32,value: bool) {
 	for &it,i in vs.items {
 		if it.parent_id != id { continue }
-		vector_include_slot(&vs.undo_selection,i)
+		vector_note_selection(vs,i)
 		it.selected = value
 		if value { vs.selected_item = it.id }
 		else if vs.selected_item == it.id { vs.selected_item = FLAT_ITEM_NONE }

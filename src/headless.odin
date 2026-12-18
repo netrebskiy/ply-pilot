@@ -1295,9 +1295,17 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		return app_execute_command(app, Cmd_Toggle_Zoom_Panel{panel_id = PANEL_NULL})
 
 	case "profile_start":
-		return app_execute_command(app, Cmd_Profiler{.Start})
+		return app_execute_command(app, Cmd_Profiler{action=.Start})
 	case "profile_stop":
-		return app_execute_command(app, Cmd_Profiler{.Stop})
+		return app_execute_command(app, Cmd_Profiler{action=.Stop})
+	case "profile_invalidation": return app_execute_command(app,Cmd_Profiler{action=.Invalidation})
+	case "profile_freshness": return app_execute_command(app,Cmd_Profiler{action=.Freshness})
+	case "experiment_c": return app_execute_command(app,Cmd_Profiler{action=.Experiment_C})
+	case "profile_freeze": return app_execute_command(app,Cmd_Profiler{action=.Freeze})
+	case "profile_frame":
+		if len(toks) != 2 { return false }
+		age,ok := strconv.parse_int(toks[1])
+		return ok && app_execute_command(app,Cmd_Profiler{action=.Inspect,age=age})
 	case "reset_layout":
 		return app_execute_command(app, Cmd_Reset_Layout{})
 

@@ -975,6 +975,7 @@ Vector_Space_State :: struct {
 	warp: Warp_Edit,
 	effect_id: u32, // Immutable effect definitions and projection links in str_pool.
 	undo_selection,pose_range: [2]int, // half-open item ranges
+	undo_slots: [dynamic]int, // Selection changes since the last history entry.
 	item_slots: map[u32]int,
 	label_count: int,
 	warp_group_count: int,
@@ -2254,6 +2255,7 @@ vector_space_init :: proc(vs: ^Vector_Space_State, allocator := context.allocato
 vector_space_destroy :: proc(vs: ^Vector_Space_State) {
 	// Flat items own no allocations. Their projections and strings live in the pools.
 	delete(vs.items)
+	delete(vs.undo_slots)
 	delete(vs.pieces)
 	for &cache in vs.offset_cache { delete(cache.source); delete(cache.result) }
 	for &e in vs.label_cache {
@@ -3340,9 +3342,20 @@ vector_include_slot :: proc(span: ^[2]int,i: int) {
 	span.y = max(span.y,i+1)
 }
 
+vector_note_selection :: proc(vs: ^Vector_Space_State,i: int) {
+	if vs.undo_slots.allocator.procedure == nil { vs.undo_slots = make([dynamic]int,vs.allocator) }
+	vector_include_slot(&vs.undo_selection,i)
+	// Repeated selection changes without a commit must stay bounded by
+	// the touched set. Compact duplicates before growing the buffer.
+	if len(vs.undo_slots) > 0 && len(vs.undo_slots) == cap(vs.undo_slots) {
+		resize(&vs.undo_slots,len(draw_unique_slots(vs.undo_slots[:])))
+	}
+	append(&vs.undo_slots,i)
+}
+
 vector_space_clear_selection :: proc(vs: ^Vector_Space_State) {
 	for &it,i in vs.items {
-		if it.selected { vector_include_slot(&vs.undo_selection,i) }
+		if it.selected { vector_note_selection(vs,i) }
 		it.selected = false
 	}
 	vs.selected_item = FLAT_ITEM_NONE

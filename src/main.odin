@@ -222,7 +222,10 @@ Cmd_Load_Project :: struct { path: string }
 Cmd_Create_Version :: struct { label: string, trigger: Version_Trigger }
 Cmd_Restore_Version :: struct { version_id: u32 }
 Cmd_Delete_Version :: struct { version_id: u32 }
-Cmd_Profiler :: struct { action: enum {Start, Stop} }
+Cmd_Profiler :: struct {
+	action: enum {Start, Stop, Invalidation, Freshness, Freeze, Inspect, Experiment_C},
+	age: int,
+}
 Cmd_Diag_Dump :: struct { out_path: string, include_minidump: bool }
 Cmd_Render_PNG :: struct { out_path: string, width: u32, height: u32, golden: string }
 
@@ -511,6 +514,7 @@ Undo_Entry :: struct {
 	item_count:        int,
 	first:             int,
 	split, gap:        int,
+	slots:             []int, // Noncontiguous node edits, indexed like items.
 	items:             []Packed_Flat_Item,
 }
 
@@ -696,6 +700,8 @@ App_State :: struct {
 	vec_axis_lock:           Vec_Axis_Lock,
 	vec_transform_ephemeral: bool,
 	vec_transform_start_mm:  Vec2_f64,
+	vec_grab_mm:             Vec2_f64,
+	vec_node_epoch:          u64,
 	vec_spacing_start_dist:  f64,
 	vec_spacing_scale:       f64,
 	scaling_text:            bool,
@@ -1908,28 +1914,31 @@ Pick_Block :: struct {
 
 PICK_BLOCK_SIZE :: 32
 
-vector_prepare_pick_blocks :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache,changed: [2]int = {}) {
+vector_prepare_pick_blocks :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache,changed: [2]int = {},slots: []int = nil) {
 	if (cache.pick_revision != vs.revision || cache.pick_count != len(vs.items) || cache.pick_items != raw_data(vs.items)) {
-		first,end := 0,len(vs.items)
-		if changed.y > 0 {
-			if cache.pick_revision+1 != vs.revision || cache.pick_count != len(vs.items) || cache.pick_items != raw_data(vs.items) { return }
-			first = changed.x/PICK_BLOCK_SIZE*PICK_BLOCK_SIZE
-			end = min((changed.y+PICK_BLOCK_SIZE-1)/PICK_BLOCK_SIZE*PICK_BLOCK_SIZE,end)
-		}
-		if cache.pick.allocator.procedure == nil { cache.pick = make([dynamic]Pick_Block, vs.allocator) }
-		resize(&cache.pick, (len(vs.items)+PICK_BLOCK_SIZE-1)/PICK_BLOCK_SIZE)
-		for &block in cache.pick[first/PICK_BLOCK_SIZE:(end+PICK_BLOCK_SIZE-1)/PICK_BLOCK_SIZE] { block = {} }
-		for i in first ..< end {
-			it := &vs.items[i]
-			if it.kind == .Group { cache.pick[i/PICK_BLOCK_SIZE].has_group = true; continue }
-			block := &cache.pick[i/PICK_BLOCK_SIZE]
-			j := it.kind == .Label ? 0 : it.kind == .Part ? 1 : 2
-			pos, rot := flat_item_world_pose(vs, it)
-			half := flat_item_local_size_mm(vs, it)*0.5
-			extent := half
-			if rot != 0 { extent = {half.x+half.y,half.x+half.y} }
-			bbox2_expand_point(&block.bounds[j], pos+half-extent, &block.valid[j])
-			bbox2_expand_point(&block.bounds[j], pos+half+extent, &block.valid[j])
+		if changed.y > 0 && (cache.pick_revision+1 != vs.revision || cache.pick_count != len(vs.items) ||
+		   cache.pick_items != raw_data(vs.items)) { return }
+		if cache.pick.allocator.procedure == nil { cache.pick = make([dynamic]Pick_Block,vs.allocator) }
+		resize(&cache.pick,(len(vs.items)+PICK_BLOCK_SIZE-1)/PICK_BLOCK_SIZE)
+		first,end := 0,len(cache.pick)
+		if changed.y > 0 { first,end = changed.x/PICK_BLOCK_SIZE,(changed.y-1)/PICK_BLOCK_SIZE+1 }
+		last := -1
+		for k in 0 ..< (len(slots) > 0 ? len(slots) : end-first) {
+			index := len(slots) > 0 ? slots[k]/PICK_BLOCK_SIZE : first+k
+			if index == last { continue }
+			last = index
+			block := &cache.pick[index]
+			block^ = {}
+			for &it in vs.items[index*PICK_BLOCK_SIZE:min((index+1)*PICK_BLOCK_SIZE,len(vs.items))] {
+				if it.kind == .Group { block.has_group = true; continue }
+				j := it.kind == .Label ? 0 : it.kind == .Part ? 1 : 2
+				pos,rot := flat_item_world_pose(vs,&it)
+				half := flat_item_local_size_mm(vs,&it)*0.5
+				extent := half
+				if rot != 0 { extent = {half.x+half.y,half.x+half.y} }
+				bbox2_expand_point(&block.bounds[j],pos+half-extent,&block.valid[j])
+				bbox2_expand_point(&block.bounds[j],pos+half+extent,&block.valid[j])
+			}
 		}
 		cache.pick_revision, cache.pick_count, cache.pick_items = vs.revision, len(vs.items), raw_data(vs.items)
 	}

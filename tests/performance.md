@@ -8,7 +8,7 @@ Run from the repository root on the same laptop, power mode, display refresh rat
 
 The runner checks overlapping engraving rings and compares explicit and GPU-generated handles with the ordinary UI shader. The dense test enters Edit through the command dispatcher and checks that zoom and tool changes preserve the stroke generation. A tool or filter change can reuse projections for linked and mixed artwork. Dense lines bind anchors through the shader. Mixed curves draw controls from visible source candidates.
 
-Use `.\tests\performance.ps1 -EngraveProject .build/dragon.plyp` when that local fixture is available. The preview test loads the file into memory, adds generated engraving circles and moves up to 93 at once. It checks worker output against full projection in both modes. It never saves the project. The preview timings measure CPU preparation only. The synthetic 144 Hz gate covers GPU samples only. Cold entry and actual recorded intervals must be reviewed separately.
+Use `.\tests\performance.ps1 -EngraveProject .build/dragon.plyp` when that local fixture is available. The preview test loads the file into memory, adds generated engraving circles and moves up to 93 at once. It checks worker output against full projection in both modes. It never saves the project. The preview timings measure CPU preparation only. Review recorded presentation intervals separately.
 
 ## Zoom and thread ownership
 
@@ -25,7 +25,7 @@ The initial scene test saves a generated project under `.build/out`, opens it tw
 
 For streams over 2 MiB, workers allocate D3D11 buffers and populate staging resources. The UI queues at most 2 MiB of copies per preparation step and binds both complete streams together. The original buffers remain visible until publication. This increases transient memory use. Device changes discard partial uploads. On allocation failure the renderer can fall back to immediate uploads.
 
-Known artwork transforms record the affected item span and any pending selection span in undo history. Independent strokes and standalone engraving circles can update up to 64 contiguous slots in place. The renderer refits ancestor bounds and affected pick blocks, then updates individual 64-byte GPU records. Stroke draw order follows the document so spatial bucket changes cannot reorder overlapping artwork. Selection changes keep projected copies and masks resident. The zoom replay changes selection during projection and checks the retained generation again after publication.
+For a synchronized node edit, undo history records the exact edited slots and any pending selection changes. General pose changes retain the range representation. The renderer refits ancestor bounds and affected pick blocks, then updates individual 64-byte GPU records when available. Stroke draw order follows the document so spatial bucket changes cannot reorder overlapping artwork. Selection changes keep projected copies and masks resident. The zoom replay changes selection during projection and checks the retained generation again after publication.
 
 For a staged rebuild, the UI copies up to 4 MiB of flat items and pools per step, checking a 1 ms target between 256 KiB chunks. Workers prepare pick blocks, spatial bounds, contours, projections and reusable strokes. The last complete material masks, fills and projected strokes stay together. The current camera, edit tint, source strokes, controls and snap marker are composed independently. A stale source index can require a live scan during replacement. A superseding edit invalidates the old result.
 
@@ -34,6 +34,37 @@ The first edit test moves a visible engraving ring, requires a one-item history 
 The UI uses four-vertex triangle strips. The line shader skips short strokes entirely inside the opaque interiors of their two edit handles. The image test compares short and long lines with the ordinary handle renderer. Dense samples include snapping, selected endpoint flags and retained-buffer reuse after an edit.
 
 Ordinary interactive node edits and rigid moves use retained projection on both sides of 128 items. Active diffs, construction tools, inspector previews and synchronous headless rendering still have separate paths. The synthetic zoom test changes the scene without a command, so its setup time includes invalidation. Extremely large pan offsets use camera-local conversion to limit precision loss.
+
+### Inspect an interaction
+
+Open the Profiler view. Use the command palette to toggle **Profiler / Toggle Arrange Invalidation** or **Profiler / Toggle Arrange Freshness**. Both are off at startup. The Profiler panel also has controls for both overlays below the graphs.
+
+* Invalidation outlines patches in blue and spatial refits in yellow. The canvas border marks control changes in green, publication in amber and reindexing or staged rebuilds in red. Published group bounds appear in amber. Unmarked geometry keeps its normal appearance. The overlay samples up to 128 marks and 128 published groups per frame.
+* Freshness compares the requested node points in green with submitted control coordinates in blue. Amber marks the previous projected pose during worker previews. A red line indicates a discrepancy over half a pixel. A red frame indicates an Edit filter mismatch. Sampling covers up to 128 source slots and 512 emitted controls. The comparison ends at draw submission. GPU execution and display latency require separate measurements.
+* Select a graph column to freeze the last 120 samples, then drag along a graph to inspect adjacent frames. Resume to collect new history. CSV recording continues during inspection. All timing graphs share a 12 ms vertical scale with 4 ms and 6.94 ms reference lines. The labels report unclamped values. GPU queries are matched to their original frame when available. A gap means the query was unavailable. The worker result track assigns asynchronous elapsed time to the publication frame.
+* Spatial timing and candidate counts cover retained source and control queries and local snapping. The first participating source ID, patch and refit counts, generation, worker flags and upload bytes help identify a broad invalidation. These counts can include the same item in several queries. A frame has one event label. The CSV also includes the active preview path and submission mismatch flag.
+
+### Experiment C
+
+Use **Experiment C / Toggle GPU Previews** in the palette or the Experiment C button in the Profiler between gestures. The session starts with C disabled. Headless scripts accept `experiment_c`, `profile_invalidation`, `profile_freshness`, `profile_freeze` and `profile_frame <age>` (zero selects the latest sample). C requires a live renderer. Tests disable headless shortcuts for interactive drawing.
+
+| Profiler label | Eligible work during motion | Fallback |
+| --- | --- | --- |
+| C1 Rigid parts | Move existing material, attached fills and copies with their placements. | Use regular projection when free artwork overlaps the original or proposed part bounds, or a participant lacks a matching material record. |
+| C2 Masked scores | Replace the moving scores' old copies with instances clipped to each originating material mask. The original remains editable. | Require current masks, one Normal score or contiguous free score slots in Edit, at most 128 placements, 512 source and placement combinations and 128 emitted copies. Otherwise use the worker for the whole edit. |
+| C3 Rigid engraving | Reuse closed moving outlines for independent Move and Rotate in scenes without placements. Apply inverse pose and combine with stationary coverage by parity. | Partial outlines, deformation and placement intersections keep the regular path. |
+
+Run `test_experiment_c` and `test_part_fill_pose` through `.\build.bat`. Compare the live and reference images in `.build/out/c-*.png`. Fixtures include a hole, lines, arcs, circles, a cubic, overlapping placements, a flipped component, a rotated target, a detached placement, a partial node, attached artwork and three nested rings. GPU readback happens only in tests. The score test permits small antialiasing differences from cubic subdivision. Differences above 12 channel levels must fall within two pixels of exact piece ends and affect at most 16 pixels per fixture frame. The off-material and engraving checks allow two levels per channel. SVG and DXF continue to use exact CPU geometry. Synthetic performance scripts use the default path unless a test explicitly enables C.
+
+### Experiment B replay
+
+Run `.\tests\performance.ps1 -Items 10000 -Enforce144`, then repeat with 200000 and 1000000. Both enforced budgets include the interaction, resident preview, motion history, first-draw and local query tests. The independent Experiment A command remains available.
+
+`test_arrange_local_queries` places three edited strokes at the start, middle and end of the artwork array. The first and last share an endpoint. Only offscreen filler grows. The mixed case adds an off-curve handle, and the linked case also includes two placements and a separate engraving. The edit stays clear of material. Use the first-draw and engraving tests for moves across material and delayed projection.
+
+Read each `Local` row independently. Cold means the first gesture on a prepared document. Median, p95, maximum and 144 Hz misses cover 30 subsequent gestures. Command, canvas and CPU submission peaks include cold use. Tree visits and candidate hits are per-phase maxima across all queries, including repeat hits. The replay checks the submitted line outside the timer. It rejects full collection, selection rebuild, full history reconstruction and synchronous UI projection on this path. The runner rejects missing measurements and checks cold and warm peaks against the selected budget. These measurements exclude application startup, OS events, presentation and readback.
+
+The default suite checks 127–129 items, 511–513 slots, a 1,000-stroke history branch through eviction, 32,767–32,769 strokes and 4,095–4,097 projection segment records. Extra segment records exercise the dispatch threshold. They do not change the part's actual contours.
 
 ### Experiment A replay
 

@@ -171,12 +171,14 @@ try {
         .\build.bat shaders
         if ($LASTEXITCODE) { throw 'Shader compilation failed' }
         $names = 'main.test_initial_scene,main.test_engraving_gpu,main.test_engraving_preview,main.test_dense_canvas,main.test_part_fill_pose'
-        if ($Enforce240) { $names += ',main.test_node_interactions,main.test_node_resident_preview,main.test_arrange_motion_history' }
+        if ($Enforce144 -or $Enforce240) {
+            $names += ',main.test_arrange_first_draw,main.test_arrange_local_queries,main.test_node_interactions,main.test_node_resident_preview,main.test_arrange_motion_history'
+        }
         $options = @('-out:.build/performance.exe','-collection:ext=./ext','-vet','-strict-style','-o:speed',
             '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true','-define:ODIN_TEST_THREADS=1',
             "-define:ODIN_TEST_NAMES=$names",
             "-define:INITIAL_ITEMS=$([Math]::Max(32768,$Items))","-define:DENSE_ITEMS=$Items")
-        if ($Enforce240) { $options += "-define:NODE_ITEMS=$Items" }
+        if ($Enforce144 -or $Enforce240) { $options += @("-define:NODE_ITEMS=$Items","-define:LOCAL_ITEMS=$Items") }
         if ($EngraveProject) {
             $project = (Resolve-Path -LiteralPath $EngraveProject).Path.Replace('\','/')
             $options += @("-define:ENGRAVE_PROJECT=$project",'-define:ZOOM_ITEMS=79642')
@@ -184,6 +186,20 @@ try {
         $result = odin test src @options
         $result
         if ($LASTEXITCODE) { throw 'Canvas benchmark or reference test failed' }
+        if ($Enforce144 -or $Enforce240) {
+            foreach ($scene in 'line','mixed','linked') {
+                foreach ($phase in 'enter','pick','add','begin','snap','move','reverse','cancel','restart','pose','release','undo','redo','exit') {
+                    $rows = @($result -match "^Local $scene $phase items=$Items visible=\d+ n=30 ")
+                    if ($rows.Count -ne 1 -or $rows[0] -notmatch 'cold ([\d.]+) median [\d.]+ p95 [\d.]+ max ([\d.]+) misses \d+ .*visited \d+ candidates \d+$') {
+                        throw "Incomplete local replay for $scene $phase"
+                    }
+                    if ([double]$Matches[1] -gt $budget -or [double]$Matches[2] -gt $budget) {
+                        Write-Warning "Local replay exceeded budget. $($rows[0])"
+                        $missed = $true
+                    }
+                }
+            }
+        }
         if ((Get-FileHash .build/out/part-initial.png).Hash -eq (Get-FileHash .build/out/part-live.png).Hash) {
             throw 'Moving the part did not change its fill'
         }
@@ -196,7 +212,7 @@ try {
             if ($actual.Hash -ne $reference.Hash) { throw "GPU reference mismatch for $($pair[0])" }
         }
         if ($Enforce240) {
-            $missed = !(Test-InteractionBudget $result $Items $budget)
+            $missed = !(Test-InteractionBudget $result $Items $budget) -or $missed
         } else {
             $samples = @($result | Select-String '(?:GPU n=18|Interactive drag nodes=\w+ UI n=24) .*over budget (\d+)')
             if ($samples.Count -ne 4) { throw 'Incomplete GPU or interactive drag samples' }

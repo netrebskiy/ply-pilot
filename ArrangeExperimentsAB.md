@@ -2,13 +2,13 @@
 
 **Goal.** On the first draw after an input, the user can see and control the current edit. Moving one endpoint costs work proportional to the affected geometry, nearby candidates and visible output. A busy projection worker or a distant unrelated part cannot change either rule.
 
-**Status, 18 December 2026.** Experiment A passed its independent-interaction replay. Experiment B is pending. The plan started at `feb5168` with local Arrange, history and performance changes. See the [replay guide](tests/performance.md#experiment-a-replay) and [product rules](UI_GUIDELINES.md).
+**Status, 18 December 2026.** Experiment A passed its independent-interaction replay. Experiment B now has a local node-edit path and a [fixed-work replay](tests/performance.md#experiment-b-replay). See [B implementation and limits](#b-implementation-and-limits) for the supported cases and the remaining fallbacks.
 
 **Decision for A.** Keep live input and drawing independent of projection. The [first-draw replay](src/tests_integration.odin#L33) covers six fixtures and 306 timed input submissions. While projection is held, the source and controls follow input, and the last complete derived result stays visible. Both the committed edit and the edit after Undo converge to full-document projection. New Project rejects an active job, so the replacement case exercises the window after worker completion and before the result can be drawn.
 
 **Timing remains open.** The optimized run exceeded 6.94 ms on four of 306 inputs. Three were the Anchors filter after switching out of Edit and back while projection was pending. The slowest took 11.733 ms, including 11.670 ms in renderer submission. No mode input uploaded retained strokes or projections. These offscreen checks cannot establish physical display latency or sustained frame rate.
 
-**Boundary with B.** A stale source index can still require scanning the live document. Snap can walk the placement list and rebuild nearby contours. The first snap in the replay leaves the display-piece cache unchanged and Ctrl removes the marker immediately. Participant discovery and large-scene scaling belong to B.
+**Boundary with B.** A verifies that feedback stays current when the worker is busy. B measures how that feedback, release and history scale with unrelated artwork.
 
 | Experiment | Question | Decisive test |
 |---|---|---|
@@ -95,6 +95,23 @@ The prior offscreen probe used the keyboard handler and transform procedures wit
 **A exit test.** Repeat the full sequence under the five-second hold. Require zero stale first draws, zero missing controls, no blocked UI waits and exact convergence after release. Verify the last submitted pose remains stable through late completions. Record remaining scans and first-snap projection for B. If snapping blocks input, A stays open until B fixes it.
 
 ## B. Local editing
+
+### B implementation and limits
+
+**Result, 18 December 2026.** Keep the independent score edit path. All 176 tests passed. Across 10,000, 200,000 and 1,000,000 items, none of 3,906 timed local steps exceeded 6.94 ms. Two exceeded 4 ms. The three edited records stayed separate through release and history. The linked release median increased from 0.008 to 0.038 to 0.068 ms. From 200k to 1M, its tree visits grew from 32 to 36, candidate hits stayed at six, and the largest retained edit upload stayed at 384 bytes. The linked fixture's initial submission was much more expensive at 1M, taking 35.645 ms to submit 64,001,024 bytes.
+
+**Timing remains open.** The 10k performance command passed with hardware recovery. The 200k, 1M and augmented 200k project runs passed all ten tests each but exceeded the dense GPU budget on 29, 31 and 31 of 36 samples respectively. The full GUI replay from A still showed occasional misses. The available interactive recording covers only Normal mode and predates B. These results establish bounded work for the tested edits. End-to-end 144 Hz and the cost of dependent edits remain unverified.
+
+| Event | Data used and invalidated |
+| --- | --- |
+| Open or rebuild | `draw_retain_sources` builds source and placement bounds. Controls have separate point bounds so a long tangent cannot expand a clipping query. The item array, length and revision identify the committed geometry. |
+| Pick or change filter | `draw_local_selection` resolves ordered candidates, previous targets and endpoint neighbours. `draw_query_path` follows endpoint keys. A compound can join disjoint contours, so it falls back to the complete path resolver. |
+| Press and move | The ordered slots and node masks refer to committed geometry until confirm. `app_begin_vector_transform` captures the pivot and grab point. A changed command epoch cancels the local gesture. Automatic snap excludes moving points. Explicit reference picks can intentionally use original geometry. |
+| Draw | A free score keeps its committed spatial entry. Patch the resident stroke or draw the current curve over the stationary window. Check old and preview bounds against material on each sample. If either intersects, submit a consistent placement set to the projection worker. Suppress obsolete replica snap targets while results are pending. |
+| Confirm or cancel | Confirm validates the transform and refits the changed leaves and pick blocks. Cancel discards the pose and restores the original strokes. Independent edits reuse the base sheet and part geometry. |
+| History | Three separated participants cannot fit two runs without packing a gap. Synchronized node edits record ordered slots and packed records, including pending selection changes. `app_restore_node_pose` follows those records back to the checkpoint. Eviction folds the patch into the next checkpoint. Project files retain their original format. |
+
+The scaling test covers independent score edits in a valid scene. It does not bound a full connected selection, stale document replacement, active warp or diff, or dependent engraving contours. Affected projection jobs still capture the complete placement set. Explicit snapping checks non-artwork corners, and nearby material can still require walking its segments. Missing projected snap points wait for the existing worker result. There is no separate per-replica request queue. The checklist below records the original design goals.
 
 ### B1. Give queries a lifetime independent of rendering
 

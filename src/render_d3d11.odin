@@ -106,6 +106,7 @@ UI_Globals_CB :: struct #align(16) {
 	projected_clip: Rect,
 	part_poses, part_pose_first, part_pose_count: u32,
 	stroke_first: u32,
+	masked_sources: [2]u32,
 }
 
 SSAO_Globals_CB :: struct #align(16) {
@@ -163,7 +164,7 @@ Vector_2D_Draw_List :: struct {
 }
 
 #assert(size_of(Scene_Globals_CB) == 112)
-#assert(size_of(UI_Globals_CB) == 144)
+#assert(size_of(UI_Globals_CB) == 160)
 #assert(size_of(SSAO_Globals_CB) == 32)
 #assert(size_of(Outline_Globals_CB) == 32)
 #assert(size_of(Vector_2D_Vertex) == 20)
@@ -1759,6 +1760,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			ucb.projected_pan,ucb.projected_scale = dl.projected_pan,dl.projected_scale
 			ucb.projected_first,ucb.projected_clip = u32(dl.projected_first),dl.projected_clip
 			ucb.part_poses,ucb.part_pose_first,ucb.part_pose_count = dl.part_poses,dl.part_pose_first,dl.part_pose_count
+			ucb.masked_sources = dl.masked_sources
 		}
 		if stroke_count > 0 {
 			dl := p.ui_draw_list

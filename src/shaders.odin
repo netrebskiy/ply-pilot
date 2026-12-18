@@ -21,6 +21,7 @@ cbuffer UI_Globals : register(b0) {
 	float4 projected_clip;
 	uint part_poses, part_pose_first, part_pose_count;
 	uint stroke_first;
+	uint2 masked_sources;
 };
 
 cbuffer Warp_Controls : register(b1) {
@@ -118,6 +119,10 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 		uint anchor = !projected && stroke_anchors == 1 ? index%3 : 0;
 		if (projected) {
 			q = g_projected[projected_first+iid-projected_start];
+			// Suppress just the baked copies replaced by live score instances.
+			if (masked_sources.x && q.flags_border != 128u &&
+			    q.clip_rect.y >= float(masked_sources.x) && q.clip_rect.y <= float(masked_sources.y))
+				q.flags_border = 256u;
 			uint entry = uint(max(0.0,q.clip_rect.x))-part_pose_first;
 			if (part_poses && entry < part_pose_count) {
 				UI_Quad_GPU pose = g_quads[part_poses-1 + entry];
@@ -201,6 +206,11 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 	} else {
 		if (iid >= stroke_start) iid -= stroke_count;
 		q = g_quads[iid];
+		if (q.flags_border & 32768u) {
+			UI_Quad_GPU pose = g_quads[iid-1];
+			placement = pose.rect;
+			axis = pose.uv_rect.xy;
+		}
 	}
 	if (q.flags_border == 256u) {
 		VS_Out culled = (VS_Out)0;
@@ -261,6 +271,7 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 	o.px_pos = local_px;
 	o.uv = lerp(q.uv_rect.xy, q.uv_rect.zw, t);
 	if (projected) o.uv = (local_px - projected_pan) / projected_scale;
+	if (q.flags_border & 32768u) o.uv = g_quads[iid-1].uv_rect.zw;
 	if (q.flags_border == 640u) {
 		// Inverse similarity transform. Interpolate the original screen
 		// position across the fill quad, keeping stationary edges in place.
@@ -577,6 +588,11 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 				d = min(d, sd_seg(i.px_pos, prev, p));
 				prev = p;
 			}
+		}
+		// Evaluate coverage in the origin placement, including its holes.
+		if (i.flags & 32768u) {
+			if (d >= 1.25 || projected_scale <= 0) discard;
+			if (!fill_inside((i.px_pos-projected_pan)/projected_scale,uint(round(i.uv.x)),uint(round(i.uv.y)),true)) discard;
 		}
 		return float4(i.color.rgb, i.color.a * saturate(1.25 - d));
 	}

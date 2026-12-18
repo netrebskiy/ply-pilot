@@ -156,6 +156,7 @@ UI_Draw_List :: struct {
 	projected_scale: f32,
 	projected_clip: Rect,
 	part_poses, part_pose_first, part_pose_count: u32,
+	masked_sources: [2]u32,
 	stroke_start: int,
 	stroke_trim: [2]int, // Leading and trailing offscreen records in the resident buffer.
 	stroke_anchors: bool,
@@ -260,6 +261,8 @@ UI_Box :: struct {
 	// Per-frame configuration
 	flags:             UI_Box_Flags,
 	histogram:         []f32,
+	histogram_cursor:  int, // One-based sample from the right.
+	histogram_ms:      f32,
 	label:             string,
 	pref_size:         [2]UI_Size,
 	min_size:          [2]f32,
@@ -893,6 +896,7 @@ ui_make_box :: proc(ui: ^UI_State, spec: string, flags: UI_Box_Flags) -> ^UI_Box
 
 	box.flags = flags
 	box.histogram = nil
+	box.histogram_cursor,box.histogram_ms = 0,0
 	box.label = strings.clone(display, arena_allocator(&ui.frame_arena))
 	box.pref_size = {}
 	box.min_size = {}
@@ -1409,6 +1413,18 @@ ui_emit_box_recursive :: proc(ui: ^UI_State, box: ^UI_Box, parent_clip: Rect) {
 					clip_rect = {clip.x0, clip.y0, clip.x1, clip.y1},
 					color = ui_apply_alpha(box.text_color, box.transparency),
 				})
+			}
+			bounds := Vec4{clip.x0,clip.y0,clip.x1,clip.y1}
+			if box.histogram_ms > 0 {
+				for budget in ([2]f32{4,1000.0/144}) {
+					y := math.round(r.y1-rect_height(r)*budget/box.histogram_ms)
+					ui_push_quad(&ui.draw_list,{rect={r.x0,y,r.x1,y+1},clip_rect=bounds,
+					                          color=ui_apply_alpha(ui_theme_color(ui,.Diff_Modified),0.65)})
+				}
+			}
+			if box.histogram_cursor > 0 {
+				x := math.round(r.x1-(f32(box.histogram_cursor)-0.5)*step)
+				ui_push_quad(&ui.draw_list,{rect={x-1,r.y0,x+1,r.y1},clip_rect=bounds,color=ui_theme_color(ui,.Text)})
 			}
 		}
 		if (.Draw_Text in box.flags) && len(box.label) > 0 {

@@ -6,6 +6,7 @@ import "core:io"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:time"
 import "core:sys/windows"
@@ -208,6 +209,7 @@ app_prune_unused_resources :: proc(app: ^App_State, compact_proj_always := false
 app_clear_undo_history :: proc(app: ^App_State) {
 	for u in app.undo_stack {
 		if len(u.items) > 0 { delete(u.items, app.allocator) }
+		delete(u.slots,app.allocator)
 	}
 	clear(&app.undo_stack)
 	app.undo_cursor = -1
@@ -337,14 +339,19 @@ app_pack_live_items :: proc(vs: ^Vector_Space_State, allocator := context.alloca
 	return out
 }
 
-// A patch stores up to two spans in one allocation. Both reconstruction
-// and checkpoint eviction must leave the unchanged middle intact.
+// General changes use up to two runs. A node gesture also knows the
+// exact slots, even when several selected endpoints are far apart.
 undo_apply_patch :: proc(dst: []Packed_Flat_Item, change: ^Undo_Entry) {
+	if len(change.slots) != 0 {
+		for slot,i in change.slots { dst[slot] = change.items[i] }
+		return
+	}
 	copy(dst[change.first:], change.items[:change.split])
 	copy(dst[change.first+change.split+change.gap:], change.items[change.split:])
 }
 
 app_undo_items :: proc(app: ^App_State, index: int) -> []Packed_Flat_Item {
+	when ODIN_TEST { local_work.copies += 1 }
 	base := index
 	for app.undo_stack[base].patch { base -= 1 }
 	items := app.undo_stack[base].items
@@ -364,13 +371,15 @@ pack_undo_item :: proc(vs: ^Vector_Space_State,i: int) -> Packed_Flat_Item {
 	return p
 }
 
-app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,baseline: []Packed_Flat_Item = nil,pose: [2]int = {}) {
+app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,baseline: []Packed_Flat_Item = nil,pose: [2]int = {},node_slots: []int = nil) {
 	app.rebuild_epoch += 1
 	app.rebuild_requested = !set_as_clean_baseline && !app.headless
 	// Discard redo tail if branching from an earlier history point
-	prune := app.undo_cursor+1 < len(app.undo_stack) || len(app.undo_stack) >= MAX_UNDO_ENTRIES
+	prune := len(app.undo_stack) >= MAX_UNDO_ENTRIES && len(app.undo_stack[1].slots) == 0
 	if app.undo_cursor + 1 < len(app.undo_stack) {
 		for i := app.undo_cursor + 1; i < len(app.undo_stack); i += 1 {
+			if len(app.undo_stack[i].slots) == 0 { prune = true }
+			delete(app.undo_stack[i].slots,app.allocator)
 			if len(app.undo_stack[i].items) > 0 {
 				delete(app.undo_stack[i].items, app.allocator)
 			}
@@ -387,7 +396,17 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 	// already folds deltas into the oldest checkpoint when it evicts one.
 	local := pose.y > pose.x && app.undo_synced && app.undo_revision+1 == app.vector_space.revision &&
 	         app.undo_cursor >= 0 && app.undo_stack[app.undo_cursor].item_count == n
-	if local {
+	slots: []int
+	if local && len(node_slots) != 0 {
+		vs := &app.vector_space
+		append(&vs.undo_slots,..node_slots)
+		changed := draw_unique_slots(vs.undo_slots[:])
+		if len(changed) < n && changed[len(changed)-1] < n {
+			slots = make([]int,len(changed),app.allocator)
+			copy(slots,changed)
+			first,end = slots[0],slots[len(slots)-1]+1
+		}
+	} else if local {
 		first,end = pose.x,pose.y
 		// Selection has no separate undo entry. Include it in the next edit,
 		// without packing a large untouched gap between selection and pose.
@@ -418,6 +437,9 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 	packed_items := baseline
 	if baseline != nil {
 		assert(set_as_clean_baseline && app.undo_cursor == -1 && len(baseline) == n)
+	} else if len(slots) != 0 {
+		packed_items = make([]Packed_Flat_Item,len(slots),app.allocator)
+		for slot,i in slots { packed_items[i] = pack_undo_item(&app.vector_space,slot) }
 	} else if end > first {
 		packed_items = make([]Packed_Flat_Item, end-first-gap, app.allocator)
 		for i in 0 ..< split { packed_items[i] = pack_undo_item(&app.vector_space, first+i) }
@@ -430,6 +452,7 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 		prev_blob_id      = app.prev_blob_id,
 		active_version_id = app.versions.active_id,
 		items             = packed_items,
+		slots             = slots,
 		patch             = len(packed_items) < n,
 		split             = split,
 		gap               = gap,
@@ -452,10 +475,13 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 			}
 			undo_apply_patch(base, next)
 			if len(next.items) > 0 { delete(next.items, app.allocator) }
+			delete(next.slots,app.allocator)
+			next.slots = nil
 			next.items, next.patch, next.first = base, false, 0
 			app.undo_stack[0].items = nil
 		}
 		for i in 0 ..< excess {
+			delete(app.undo_stack[i].slots,app.allocator)
 			if len(app.undo_stack[i].items) > 0 {
 				delete(app.undo_stack[i].items, app.allocator)
 			}
@@ -469,6 +495,7 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 	app.undo_cursor = len(app.undo_stack) - 1
 	app.undo_synced,app.undo_revision = true,app.vector_space.revision
 	app.vector_space.undo_selection = {}
+	clear(&app.vector_space.undo_slots)
 	if set_as_clean_baseline {
 		app.saved_entry_gen = entry.gen
 	}
@@ -518,52 +545,90 @@ app_dispatch_history :: proc(app: ^App_State, cb,pb: ^BRep_Blob_Entry, slot: int
 	return true
 }
 
-// After leaving Nodes the last isolated edit can be replayed in place.
-// The history stack remains authoritative, including split older patches.
+// Resolve a single slot through sparse entries back to the checkpoint.
+app_undo_item :: proc(app: ^App_State,target,slot: int) -> (Packed_Flat_Item,bool) {
+	for j := target; j >= 0; j -= 1 {
+		e := &app.undo_stack[j]
+		if slot >= e.item_count { break }
+		k := slot-e.first
+		if len(e.slots) != 0 {
+			lo,hi := 0,len(e.slots)
+			for lo < hi {
+				m := (lo+hi)/2
+				if e.slots[m] < slot { lo = m+1 } else { hi = m }
+			}
+			if lo == len(e.slots) || e.slots[lo] != slot { continue }
+			k = lo
+		} else if e.patch && k >= e.split {
+			k -= e.gap
+			if k < e.split { continue }
+		}
+		if k >= 0 && k < len(e.items) { return e.items[k],true }
+	}
+	return {},false
+}
+
 app_restore_node_pose :: proc(app: ^App_State,target: int) -> bool {
 	vs,c := &app.vector_space,&app.vector_cache.artwork
-	if app.draw.tool != .Off || app.slot_mode || app.draw.parts_only || app.vec_transform_active ||
-	   app.curr_blob_id != 0 || app.prev_blob_id != 0 || !app.undo_synced || app.undo_revision != vs.revision ||
+	if app.draw.tool != .Off && app.draw.tool != .Nodes || app.slot_mode || app.draw.parts_only ||
+	   app.vec_transform_active || !app.undo_synced || app.undo_revision != vs.revision ||
 	   abs(app.undo_cursor-target) != 1 || app.undo_cursor < 0 || !draw_local_nodes(app) ||
-	   c.selected || c.has_targets || c.refresh_selection || c.nodes || len(c.stroke_slots) == 0 { return false }
+	   len(c.stroke_slots) == 0 || app.prev_blob_id != 0 { return false }
 	change := &app.undo_stack[max(target,app.undo_cursor)]
 	entry := &app.undo_stack[target]
-	first,end := change.first,change.first+len(change.items)
-	if change.gen != c.node_edit_gen || !change.patch || change.gap != 0 || first >= end || end-first > 512 ||
-	   entry.item_count != len(vs.items) || change.item_count != len(vs.items) ||
-	   entry.meta.next_item_id != vs.next_item_id || entry.meta.selected_item != FLAT_ITEM_NONE ||
-	   entry.meta.diff_active != 0 { return false }
-	if s := vs.undo_selection; s.y > 0 && (s.x < first || s.y > end) { return false }
-	items := make([]Packed_Flat_Item,end-first,context.temp_allocator)
-	for &p,i in items {
-		slot := first+i
-		for j := target; j >= 0; j -= 1 {
-			e := &app.undo_stack[j]
-			k := slot-e.first
-			if e.patch && k >= e.split {
-				k -= e.gap
-				if k < e.split { continue }
+	if len(change.slots) == 0 || entry.item_count != len(vs.items) || change.item_count != len(vs.items) ||
+	   entry.meta.next_item_id != vs.next_item_id || entry.meta.diff_active != 0 { return false }
+	// Restore the current selection too. Include neighbours at the target
+	// positions, since Undo can join or separate formerly shared endpoints.
+	affected := make([dynamic]int,context.temp_allocator)
+	append(&affected,..change.slots)
+	append(&affected,..vs.undo_slots[:])
+	append(&affected,..c.node_slots[:])
+	editing := app.draw.tool == .Nodes
+	if editing {
+		for slot in slice.clone(affected[:],context.temp_allocator) {
+			p,ok := app_undo_item(app,target,slot)
+			if !ok || p.kind != PACKED_ART { return false }
+			if p.flags == 0 || p.qty == u32(Draw_Kind.Circle) { continue }
+			e := Vec2_f64{0.000002,0.000002}
+			for pt in ([2]Vec2_f64{p.pos_mm,p.size_mm}) {
+				draw_extent_query(c.extents[:],{pt-e,pt+e},nil,&affected)
 			}
-			if k < 0 || k >= len(e.items) { continue }
-			p = e.items[k]
-			break
 		}
+	}
+	slots := draw_unique_slots(affected[:])
+	curves := make([]Draw_Curve,len(slots),context.temp_allocator)
+	for slot,i in slots {
+		p,ok := app_undo_item(app,target,slot)
+		if !ok || p.kind != PACKED_ART || slot >= len(vs.items) { return false }
 		it := &vs.items[slot]
-		if it.kind != .Artwork || p.kind != PACKED_ART || it.id != p.id || p.parent_id != FLAT_ITEM_NONE ||
-		   p.part_group_id != 0 || p.flags & 1 != 0 || p.qty != u32(it.curve.kind) ||
+		if it.kind != .Artwork || it.id != p.id || p.parent_id != FLAT_ITEM_NONE ||
+		   p.part_group_id != 0 || p.qty != u32(it.curve.kind) || it.curve.layer == .Engrave ||
 		   p.sheet_rank != u16(it.curve.layer) || !draw_record_valid(p) { return false }
+		curves[i] = draw_unpack(p)
+		curves[i].selected = p.flags & 1 != 0
+		if editing {
+			curves[i].targets = p.flags >> 1
+			if curves[i].selected { curves[i].targets |= EDIT_STROKE }
+		}
 	}
+	if editing { draw_resolve_edit(curves) }
 	vs.undo_selection = {}
-	for p,i in items {
-		// In normal mode transient targets are cleared. Record that delta
-		// so a new edit after Undo still captures the complete selection.
-		if p.flags != 0 { vector_include_slot(&vs.undo_selection,first+i) }
-		item := p
-		item.flags = 0
-		vs.items[first+i] = draw_item(draw_unpack(item),item.id)
+	clear(&vs.undo_slots)
+	clear(&c.node_slots)
+	c.has_targets,c.selected = false,false
+	for slot,i in slots {
+		curve := curves[i]
+		vs.items[slot] = draw_item(curve,vs.items[slot].id)
+		if curve.nodes != 0 || curve.targets != 0 { c.has_targets = true }
+		if curve.selected && !c.selected { c.selected,c.layer = true,curve.layer }
+		if curve.selected || curve.nodes != 0 || curve.targets != 0 { append(&c.node_slots,slot) }
+		// Normal mode strips edit targets, which must be included on branch.
+		if !editing { vector_note_selection(vs,slot) }
 	}
-	vs.pose_range = {first,end}
 	vs.revision += 1
+	c.edit_slots = draw_patch_range(app,{slots[0],slots[len(slots)-1]+1},true,slots)
+	if !c.edit_slots { c.ready = false }
 	return true
 }
 
@@ -677,6 +742,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	app_apply_version_meta(app, entry.meta, app.prev_snapshot != nil, false)
 	vector_space_recompute_ids(&app.vector_space)
 	app.vector_space.undo_selection = {}
+	clear(&app.vector_space.undo_slots)
 	if app.draw.tool == .Nodes { _ = warp_enter(app,warp_selected(&app.vector_space)) }
 	return app_finish_undo(app,target_idx,was_diff_active,exact_art,restored,prefix)
 }

@@ -29,6 +29,71 @@ arrange_wait_gate :: proc(_: rawptr) {
 	lane_sync()
 }
 
+// Follow the same fixed endpoint through both streams. A stationary
+// ghost is intentional. A second full-strength original is a failure.
+arrange_check_source :: proc(t: ^testing.T,app: ^App_State,a,b: Vec2) {
+	dl := &app.ui.draw_list
+	found := 0
+	for retained in ([2]bool{false,true}) {
+		for q in (retained ? dl.strokes : dl.quads[:dl.count]) {
+			if q.flags_border != 16 || q.color == pack_rgba8(142,155,175,100) { continue }
+			start,end := q.uv_rect.xy,q.uv_rect.zw
+			if retained {
+				start = start*dl.stroke_scale+dl.stroke_pan
+				end = end*dl.stroke_scale+dl.stroke_pan
+			}
+			if abs(end.x-b.x) > 0.01 || abs(end.y-b.y) > 0.01 { continue }
+			testing.expect(t,abs(start.x-a.x) < 0.01 && abs(start.y-a.y) < 0.01)
+			found += 1
+		}
+	}
+	testing.expect_value(t,found,1)
+}
+
+@(test)
+test_arrange_local_queries :: proc(t: ^testing.T) {
+	count :: #config(LOCAL_ITEMS,0)
+	when count > 0 {
+		for kind in 0 ..< 3 {
+			arrange_local_fixture(t,count,kind,true)
+			if testing.failed(t) { return }
+		}
+	} else {
+		for count_ in ([?]int{127,128,129,511,512,513,1000,32767,32768,32769}) {
+			arrange_local_fixture(t,count_,count_ == 1000 ? 1 : 0,false)
+			if testing.failed(t) { return }
+		}
+		for segments in 4095 ..= 4097 {
+			arrange_local_fixture(t,129,2,false,segments)
+			if testing.failed(t) { return }
+		}
+	}
+}
+
+@(test)
+test_profiler_history :: proc(t: ^testing.T) {
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,4,nil,nil,"build",context.allocator)) { return }
+	defer app_destroy(&app)
+	p := &app.profiler
+	for cmd in ([2]Cmd_Profiler{{action=.Invalidation},{action=.Freshness}}) {
+		testing.expect(t,app_execute_command(&app,cmd))
+	}
+	testing.expect(t,p.invalidation && p.freshness)
+	for i in 0 ..< len(p.history)+3 {
+		profile_begin(p,timer_start())
+		p.sample.patched = i
+		profile_record(&app,{},false)
+	}
+	n := p.count
+	testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Inspect,age=2}))
+	profile_record(&app,{},false)
+	testing.expect(t,p.frozen && p.count == n && p.history[(n-1-p.age)%len(p.history)].patched == n-3)
+	testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Freeze}))
+	profile_record(&app,{},false)
+	testing.expect(t,!p.frozen && p.age == 0 && p.count == n+1)
+}
+
 @(test)
 test_arrange_first_draw :: proc(t: ^testing.T) {
 	for n in 127 ..= 129 {
@@ -122,26 +187,7 @@ arrange_first_draw_fixture :: proc(t: ^testing.T,n: int,parts: bool) {
 		}
 		return n
 	}
-	// Follow the same fixed endpoint through both streams. A stationary
-	// ghost is intentional. A second full-strength original is a failure.
-	check_source :: proc(t: ^testing.T,app: ^App_State,a,b: Vec2) {
-		dl := &app.ui.draw_list
-		found := 0
-		for retained in ([2]bool{false,true}) {
-			for q in (retained ? dl.strokes : dl.quads[:dl.count]) {
-				if q.flags_border != 16 || q.color == pack_rgba8(142,155,175,100) { continue }
-				start,end := q.uv_rect.xy,q.uv_rect.zw
-				if retained {
-					start = start*dl.stroke_scale+dl.stroke_pan
-					end = end*dl.stroke_scale+dl.stroke_pan
-				}
-				if abs(end.x-b.x) > 0.01 || abs(end.y-b.y) > 0.01 { continue }
-				testing.expect(t,abs(start.x-a.x) < 0.01 && abs(start.y-a.y) < 0.01)
-				found += 1
-			}
-		}
-		testing.expect_value(t,found,1)
-	}
+	check_source :: arrange_check_source
 	// Include the GUI submission on each actual event. Exclude setup,
 	// worker waits, test assertions, deliberate delay and GPU readback.
 	trace := strings.builder_make(context.allocator)
@@ -757,6 +803,198 @@ test_instruction_touch_input :: proc(win: ^Win32_Platform) {
 }
 
 @(test)
+test_experiment_c :: proc(t: ^testing.T) {
+	for scene in 0 ..< 4 {
+		experiment_c_scene(t,scene)
+		if testing.failed(t) { return }
+	}
+}
+
+experiment_c_scene :: proc(t: ^testing.T,scene: int) {
+	engraving,partial,normal := scene == 1,scene == 2,scene == 3
+	defer free_all(context.temp_allocator)
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,4)) { return }
+	defer app_destroy(&app)
+	vs,c,dl := &app.vector_space,&app.vector_cache.artwork,&app.ui.draw_list
+	origin := -1
+	pos := Vec2_f64{}
+	if !engraving {
+		for cmd in ([]Command{Cmd_Load_Sample{name="cabinet_v1"},Cmd_Select_Part{body_id=0},Cmd_Send_Flat{}}) {
+			if !testing.expect(t,app_execute_command(&app,cmd)) { return }
+		}
+		origin = vector_space_find_by_body(vs,0)
+		if !testing.expect(t,origin >= 0) { return }
+		pos = vs.items[origin].pos_mm
+		for cmd in ([]Command{Cmd_Select_Flat{flat_id=vs.items[origin].id},Cmd_Duplicate_Selected_Flats{},
+		                     Cmd_Translate_Selected_Flats{delta_mm={0,130}},Cmd_Clear_Selection{}}) {
+			if !testing.expect(t,app_execute_command(&app,cmd)) { return }
+		}
+		vs.items[len(vs.items)-1].rot_deg = 90
+		if partial {
+			testing.expect(t,app_execute_command(&app,Cmd_Flip_Flat_Side{item_id=vs.items[origin].id}))
+			for off,k in ([2]Vec2_f64{{20,0},{165,15}}) {
+				for cmd in ([]Command{Cmd_Select_Flat{flat_id=vs.items[origin].id},Cmd_Duplicate_Selected_Flats{},Cmd_Clear_Selection{}}) {
+					if !testing.expect(t,app_execute_command(&app,cmd)) { return }
+				}
+				copy := &vs.items[len(vs.items)-1]
+				copy.pos_mm,copy.detached = pos+off,k == 1
+			}
+		}
+	}
+	add :: proc(vs: ^Vector_Space_State,curve: Draw_Curve) {
+		vs.next_item_id += 1
+		append(&vs.items,draw_item(curve,vs.next_item_id))
+	}
+	if engraving {
+		for r in ([3]f64{35,19,7}) {
+			p := Vec2_f64{65,65}
+			a := p+Vec2_f64{r,0}
+			add(vs,{kind=.Circle,layer=.Engrave,a=a,b=a,u=p,v={2*math.PI,0},selected=true})
+		}
+	} else if normal {
+		add(vs,{a=pos+{20,15},b=pos+{90,15},selected=true,layer=.Score})
+	} else if partial {
+		add(vs,{a=pos+{30,15},b=pos+{75,15},nodes=1,targets=1,layer=.Score})
+		app.draw.tool,app.draw.mode = .Nodes,1
+	} else {
+		add(vs,{a=pos+{-25,10},b=pos+{160,10},nodes=3,targets=3,layer=.Score})
+		add(vs,{kind=.Arc,a=pos+{45,30},b=pos+{25,30},u=pos+{35,30},v={math.PI,0},nodes=7,targets=7,layer=.Score})
+		add(vs,{kind=.Circle,a=pos+{58,30},b=pos+{58,30},u=pos+{50,30},v={2*math.PI,0},nodes=5,targets=5,layer=.Score})
+		add(vs,{kind=.Cubic,a=pos+{10,40},b=pos+{95,40},u=pos+{30,65},v=pos+{55,55},nodes=15,targets=15,layer=.Score})
+		add(vs,{a=pos+{10,70},b=pos+{90,70},layer=.Score})
+		app.draw.tool,app.draw.mode = .Nodes,1
+	}
+	vs.pan_mm,vs.zoom = -pos+{50,15},2
+	vector_index_items(vs)
+	vs.revision += 1
+	app_clear_undo_history(&app)
+	app_push_undo_snapshot(&app,true)
+	if !testing.expect(t,render_init_headless(&app.renderer,800,640,&app.ui.font)) { return }
+	app.headless = false
+	defer { worker_pool_wait_idle(&app.pool); app.headless = true }
+	frame :: proc(app: ^App_State,settle := false) {
+		c := &app.vector_cache.artwork
+		for _ in 0 ..< 8 {
+			if settle { worker_pool_wait_idle(&app.pool) }
+			ui_begin_frame(&app.ui,{viewport_w=800,viewport_h=640,mouse_pos={-1,-1}})
+			profile_begin(&app.profiler,timer_start())
+			draw_canvas(app,{0,0,800,640})
+			if !settle || !c.awaiting_projection && !c.projection_queued && !app.rebuild_requested { break }
+		}
+		params := Render_Scene_Params{ui_draw_list=&app.ui.draw_list}
+		render_draw_frame(&app.renderer,&params)
+	}
+	frame(&app,true)
+	if !engraving && !testing.expect(t,len(c.replicas) >= (normal ? 1 : 4) && len(c.groups) >= 2) { return }
+	poses := [?]Vec2_f64{{6,2},{-200,-120},{12,4}}
+	frames := make([]u8,len(poses)*800*640*4,context.temp_allocator)
+	sample := make([]u8,800*640*4,context.temp_allocator)
+	testing.expect(t,render_read_image(&app.renderer,"","",sample))
+	for live in ([2]bool{true,false}) {
+		testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Experiment_C}))
+		start := timer_start()
+		app_begin_vector_transform(&app,{120,100})
+		begin_ms := timer_elapsed_ms(start)
+		if !testing.expect(t,app.vec_transform_active) { return }
+		if live {
+			// Collect delayed timestamps in batches. Readback and the drain
+			// frames are outside the command and submission measurements.
+			first := app.renderer.profile.frame+1
+			cold,warm,peak,gpu := f64(0),f64(0),f64(0),f64(0)
+			uploads,samples,misses,gpu_misses := 0,0,0,0
+			for i in 0 ..< 25+len(app.renderer.timers) {
+				tick := timer_start()
+				d := Vec2_f64{f64(i%10),2}
+				if engraving || normal { app.preview_delta = d }
+				else { app.draw.preview = {action=.Transform,drag=d,scale=1} }
+				frame(&app)
+				elapsed := timer_elapsed_ms(tick)
+				if (i+1)%len(app.renderer.timers) == 0 {
+					testing.expect(t,render_read_image(&app.renderer,"","",sample))
+				}
+				r := app.renderer.profile
+				if i < 25 {
+					if i == 0 { cold = begin_ms+elapsed; elapsed = cold }
+					else { warm += elapsed; peak = max(peak,elapsed) }
+					if elapsed > 1000.0/144 { misses += 1 }
+					uploads = max(uploads,r.ui_bytes+r.projected_bytes+r.stroke_bytes)
+				}
+				if r.gpu_frame >= first && r.gpu_frame < first+25 {
+					samples += 1
+					gpu = max(gpu,r.gpu_ms)
+					if r.gpu_ms > 1000.0/144 { gpu_misses += 1 }
+				}
+				testing.expect(t,!c.awaiting_projection && !c.projection_queued && !app.rebuild_requested)
+				testing.expect(t,r.projected_bytes == 0 && (engraving ? c.rigid_fill : dl.masked_sources.x > 0))
+			}
+			fmt.printf("C replay scene=%d software=%t begin=%.3f cold=%.3f warm n=24 mean=%.3f max=%.3f CPU misses=%d upload=%d GPU n=%d max=%.3f misses=%d\n",
+			           scene,app.renderer.software,begin_ms,cold,warm/24,peak,misses,uploads,samples,gpu,gpu_misses)
+		}
+		for d,j in poses {
+			if engraving || normal { app.preview_delta = d }
+			else { app.draw.preview = {action=.Transform,drag=d,scale=1} }
+			frame(&app,!live)
+			if live {
+				testing.expect(t,!c.awaiting_projection && !c.projection_queued && !app.rebuild_requested)
+				testing.expect(t,engraving ? c.rigid_fill && app.profiler.sample.gpu_fill == (j != 1) : dl.masked_sources.x > 0)
+			}
+			out := frames[j*len(sample):][:len(sample)]
+			path := fmt.tprintf(".build/out/c-%d-%t-%d.png",scene,live,j)
+			if j == 0 { testing.expect(t,render_save_png(&app.renderer,path,"")) }
+			if !testing.expect(t,render_read_image(&app.renderer,"","",live ? out : sample)) { return }
+			if live { continue }
+			// CPU splitting rounds the cut ends. The mask stops at the boundary.
+			different := 0
+			for i := 0; i < len(sample); i += 4 {
+				for k in 0 ..< 3 {
+					// A split cubic receives 24 samples per piece. The live
+					// curve has 24 across its entire parameter interval.
+					if abs(int(sample[i+k])-int(out[i+k])) > (engraving || !partial && j == 1 ? 2 : 12) {
+						pt := Vec2{f32(i/4%800)+0.5,f32(i/4/800)+0.5}
+						near_cap := false
+						for r in c.replicas {
+							for end in ([2]Vec2_f64{r.a,r.b}) {
+								d := pt-vector_mm_to_screen(vs,{0,0,800,640},end)
+								if d.x*d.x+d.y*d.y <= 4 { near_cap = true }
+							}
+						}
+						if !near_cap { fmt.printf("Outside end %v %d %d\n",pt,sample[i+k],out[i+k]) }
+						testing.expect(t,near_cap)
+						different += 1
+						break
+					}
+				}
+			}
+			fmt.printf("Experiment C scene=%d pose=%d different pixels=%d software=%t\n",scene,j,different,app.renderer.software)
+			testing.expect(t,different <= (engraving || !partial && j == 1 ? 0 : 16))
+		}
+		app_cancel_vector_transform(&app)
+		frame(&app,true)
+		testing.expect(t,dl.masked_sources == {} && !c.rigid_fill)
+	}
+	if partial {
+		testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Experiment_C}))
+		testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Freshness}))
+		testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Invalidation}))
+		app_begin_vector_transform(&app,{120,100})
+		app.draw.preview = {action=.Transform,drag=poses[2],scale=1}
+		frame(&app)
+		testing.expect(t,!app.profiler.sample.stale && dl.masked_sources.x != 0)
+		app_confirm_vector_transform(&app)
+		frame(&app)
+		testing.expect(t,!c.holding_projection || dl.masked_sources.x != 0)
+		frame(&app,true)
+		testing.expect(t,dl.masked_sources.x == 0)
+		for cmd in ([]Command{Cmd_Undo{},Cmd_Redo{}}) {
+			testing.expect(t,app_execute_command(&app,cmd))
+			frame(&app,true)
+			testing.expect(t,dl.masked_sources.x == 0)
+		}
+	}
+}
+
+@(test)
 test_part_fill_pose :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	app: App_State
@@ -831,6 +1069,16 @@ test_part_fill_pose :: proc(t: ^testing.T) {
 		if !c.awaiting_projection { break }
 	}
 	testing.expect(t,!c.awaiting_projection)
+	testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Experiment_C}))
+	app_begin_vector_transform(&app,{120,100})
+	app.preview_delta = {175,0}
+	frame(&app,vr)
+	testing.expect(t,!c.awaiting_projection && !c.projection_queued && dl.part_poses > 0)
+	render_draw_frame(&app.renderer,&params)
+	testing.expect(t,render_save_png(&app.renderer,".build/out/c-part.png",moved))
+	app_cancel_vector_transform(&app)
+	frame(&app,vr)
+	testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Experiment_C}))
 	app_begin_vector_transform(&app,{120,100},mode=.Rotate)
 	testing.expect(t,app.gpu_preview && vs.items[slot].in_transform)
 	app.vec_rot_pivot_mm = flat_item_world_center_mm(vs,&vs.items[slot])+{50,0}
@@ -1160,10 +1408,10 @@ integration_smoke :: proc(t: ^testing.T) {
 	step(&s, Cmd_Set_Font_Size{delta_px = -3})
 
 	// Check profiler command dispatch, partial batch flush and docked view rendering.
-	step(&s, Cmd_Profiler{.Start})
+	step(&s, Cmd_Profiler{action=.Start})
 	step(&s, Cmd_Open_View{panel_id = PANEL_NULL, view_kind = .Profiler})
 	step(&s, Cmd_Render_PNG{"profiler.png", 1400, 900, ""})
-	step(&s, Cmd_Profiler{.Stop})
+	step(&s, Cmd_Profiler{action=.Stop})
 
 	expect_plate_export(t)
 }

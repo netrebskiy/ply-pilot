@@ -292,8 +292,12 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Search Active Pane", "Ctrl+F", Cmd_Toggle_Pane_Search{panel_id = target}},
 		Palette_Item{"Toggle Maximize Pane", "Ctrl+Shift+F", Cmd_Toggle_Zoom_Panel{panel_id = target}},
 		Palette_Item{"Close Active Tab", "Ctrl+W", Cmd_Close_Tab{panel_id = target, tab_idx = -1}},
-		Palette_Item{"Start Profiling", "", Cmd_Profiler{.Start}},
-		Palette_Item{"Stop Profiling", "", Cmd_Profiler{.Stop}},
+		Palette_Item{"Start Profiling", "", Cmd_Profiler{action=.Start}},
+		Palette_Item{"Stop Profiling", "", Cmd_Profiler{action=.Stop}},
+		Palette_Item{"Profiler / Toggle Arrange Invalidation", "", Cmd_Profiler{action=.Invalidation}},
+		Palette_Item{"Profiler / Toggle Arrange Freshness", "", Cmd_Profiler{action=.Freshness}},
+		Palette_Item{"Profiler / Freeze or Resume Timeline", "", Cmd_Profiler{action=.Freeze}},
+		Palette_Item{"Experiment C / Toggle GPU Previews", "", Cmd_Profiler{action=.Experiment_C}},
 		Palette_Item{"Write Diagnostic Dump", "", Cmd_Diag_Dump{include_minidump = true}},
 		Palette_Item{"Reset Layout (4-Pane Default)", "", Cmd_Reset_Layout{}},
 		Palette_Item{"Frame Selection", "Shift+F", Cmd_Frame_Selection{arrange = app_vector_pane_active(app, app.ui.input.mouse_pos)}},
@@ -546,7 +550,8 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 		return
 	}
 	// GPU previews keep the original poses intact between picks.
-	if !app.gpu_preview || s.reset_poses {
+	local_nodes := app.draw.tool == .Nodes && draw_local_nodes(app)
+	if !local_nodes && (!app.gpu_preview || s.reset_poses) {
 		for &it in vs.items {
 			if !it.in_transform { continue }
 			if it.pos_mm != it.tx_origin_mm || it.rot_deg != it.tx_origin_deg {
@@ -565,9 +570,26 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 			if e.selected[i] == (s.stage == .Origin) { snap_candidate(s,mouse,warp_control(e,i),&best) }
 		}
 	}
+	nearby: []int
+	if local_nodes {
+		start := timer_start()
+		c := &app.vector_cache.artwork
+		box := BBox2_f64{mouse-{best,best},mouse+{best,best}}
+		slots := make([dynamic]int,context.temp_allocator)
+		draw_extent_query(c.extents[:],box,nil,&slots)
+		draw_extent_query(c.controls[:],box,nil,&slots)
+		if s.stage != .Origin {
+			draw_extent_query(c.placements[:],box,nil,&slots)
+			append(&slots,..c.snap_others[:])
+		}
+		nearby = draw_unique_slots(slots[:])
+		app.profiler.sample.spatial += timer_elapsed_ms(start)
+		app.profiler.sample.candidates += len(nearby)
+	}
 	indexed := app.gpu_preview && len(vs.items) >= 128
 	if indexed { vector_prepare_pick_blocks(vs, &app.vector_cache) }
-	for idx := 0; idx < len(vs.items); idx += 1 {
+	for cursor := 0; cursor < (local_nodes ? len(nearby) : len(vs.items)); cursor += 1 {
+		idx := local_nodes ? nearby[cursor] : cursor
 		if indexed && idx%PICK_BLOCK_SIZE == 0 {
 			block := &app.vector_cache.pick[idx/PICK_BLOCK_SIZE]
 			near := block.has_group
@@ -575,7 +597,7 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 				if block.valid[k] && mouse.x >= b.min.x-best && mouse.x <= b.max.x+best &&
 				   mouse.y >= b.min.y-best && mouse.y <= b.max.y+best { near = true; break }
 			}
-			if !near { idx += PICK_BLOCK_SIZE-1; continue }
+			if !near { cursor += PICK_BLOCK_SIZE-1; continue }
 		}
 		it := &vs.items[idx]
 		if vs.warp.owner != 0 && it.parent_id == vs.warp.owner { continue }
@@ -718,8 +740,12 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 	count := 0
 	pivot := Vec2_f64{}
 	app.profiler.gesture = {}
+	// The ordered selection and original curves belong to this command
+	// epoch. A document or selection replacement cancels the gesture.
+	app.vec_node_epoch = local_nodes ? app.rebuild_epoch+1 : 0
 	if nodes {
-		n,b,_ := draw_node_bounds(&app.vector_space,span=draw_node_range(app),gesture=&app.profiler.gesture)
+		app.vec_grab_mm = vector_screen_to_mm(&app.vector_space,app_vector_rect_or_default(app),mouse_pos)
+		n,b,_ := draw_node_bounds(&app.vector_space,slots=draw_node_slots(app),gesture=&app.profiler.gesture,grab=&app.vec_grab_mm)
 		count,pivot = n,(b.min+b.max)*0.5
 		app.vec_edit_base = {action=.Transform,p=pivot,scale=1}
 		app.draw.preview = {}
@@ -756,9 +782,11 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 	app.vec_mode_key = 0
 	app.gpu_preview = !nodes && (!app.headless || len(app.vector_space.items) >= 128) && app.renderer.initialized && !app.diff.active
 	art_cache := &app.vector_cache.artwork
-	if !app.gpu_preview || !art_cache.preloaded || art_cache.refresh_selection ||
+	live_materials := app.gpu_preview && draw_live_materials(app)
+	live_score := live_materials && app.preview_art_slot > 0 && app.vector_space.items[app.preview_art_slot-1].curve.layer == .Score
+	if !app.gpu_preview || !art_cache.preloaded && !live_score || art_cache.refresh_selection ||
 	   !draw_retained_valid(art_cache,&app.vector_space) { app.preview_art_slot = 0 }
-	if app.preview_art_slot == 0 && !local_nodes {
+	if app.preview_art_slot == 0 && !local_nodes && !live_materials {
 		art_cache.partitioned = false
 		if art_cache.selected || art_cache.moving_art { art_cache.ready = false }
 	}
@@ -774,7 +802,7 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 	app.preview_delta = {}
 	app.scaling_text = scale_text
 	if scale_text { app.gpu_preview = false }
-	app.renderer.vectors_valid = false
+	if !local_nodes { app.renderer.vectors_valid = false }
 	app.vec_transform_active = true
 	app.vec_transform_mode = mode
 	app.vec_transform_rotating = (mode == .Rotate)
@@ -806,7 +834,7 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 
 app_transform_midpoint :: proc(app: ^App_State) -> (Vec2_f64,bool) {
 	if app.draw.tool != .Nodes { return vector_space_selected_midpoint_mm(&app.vector_space) }
-	_,b,ok := draw_node_bounds(&app.vector_space,app.draw.preview,draw_node_range(app))
+	_,b,ok := draw_node_bounds(&app.vector_space,app.draw.preview,draw_node_slots(app))
 	return (b.min+b.max)*0.5,ok
 }
 
@@ -1113,6 +1141,10 @@ app_apply_spacing :: proc(app: ^App_State) {
 
 app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held: bool, freeze_rot_angle: bool, exact := Vec2_f64{}, use_exact := false, free := false) {
 	if !app.vec_transform_active { return }
+	if app.vec_node_epoch != 0 && app.vec_node_epoch != app.rebuild_epoch+1 {
+		app_cancel_vector_transform(app)
+		return
+	}
 	vr := app_vector_rect_or_default(app)
 	cur_mm := use_exact ? exact : vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
 
@@ -1157,15 +1189,7 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 						if d := draw_len(pt-app.vec_transform_start_mm); d < best { best,anchor = d,pt }
 					}
 				} else {
-					span := draw_node_range(app)
-					for &it in app.vector_space.items[span.x:span.y] {
-						if it.kind != .Artwork || it.curve.nodes == 0 { continue }
-						c := path_preview(draw_from_item(&it),app.vec_edit_base)
-						for pt,j in draw_points(c) {
-							if c.nodes & (u8(1)<<uint(j)) == 0 { continue }
-							if d := draw_len(pt-app.vec_transform_start_mm); d < best { best,anchor = d,pt }
-						}
-					}
+					anchor = draw_transform_point(app.vec_grab_mm,app.vec_edit_base)
 				}
 				to := anchor+delta_mm
 				snap := draw_snap(&app.vector_space,to,true,&app.vector_cache.artwork)
@@ -1268,6 +1292,11 @@ app_materialize_preview :: proc(app: ^App_State, committing := false) {
 
 app_confirm_vector_transform :: proc(app: ^App_State) {
 	app.draw.dragging,app.draw.snapped = false,false
+	if app.vec_transform_active && app.vec_node_epoch != 0 && app.vec_node_epoch != app.rebuild_epoch+1 {
+		app_cancel_vector_transform(app)
+		return
+	}
+	app.vec_node_epoch = 0
 	if app.vec_transform_active && app.scaling_text {
 		app.scaling_text,app.vec_transform_active = false,false
 		app.vec_mode_key,app.vec_transform_mode,app.vec_axis_lock = 0,.Move,.None
@@ -1342,6 +1371,8 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	}
 	patched := draw_patch_range(app,pose)
 	if keep_sources && !patched && pose.y == 0 {
+		// Moving a placement invalidates its committed spatial bounds.
+		if app.profiler.experiment_c { art_cache.ready = false }
 		art_cache.revision = app.vector_space.revision
 		art_cache.partitioned = false
 	}
@@ -1353,6 +1384,7 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 
 app_cancel_vector_transform :: proc(app: ^App_State) {
 	app.scaling_text = false
+	app.vec_node_epoch = 0
 	app.draw.preview,app.draw.dragging,app.draw.snapped = {},false,false
 	unchanged := app.gpu_preview && !app.vec_transform_ephemeral
 	local_nodes := app.draw.tool == .Nodes && !app.vec_transform_ephemeral && draw_local_nodes(app)
@@ -1435,7 +1467,7 @@ app_restore_vector_align_origins :: proc(app: ^App_State) {
 app_begin_vector_align :: proc(app: ^App_State, mouse_pos: Vec2, center_mode: bool) {
 	_, ref_b, ok := vector_space_align_target_info(&app.vector_space)
 	if app.draw.tool == .Nodes {
-		n,b,_ := draw_node_bounds(&app.vector_space)
+		n,b,_ := draw_node_bounds(&app.vector_space,slots=draw_node_slots(app))
 		ref_b,ok = b,n >= 2
 	}
 	if !ok {
@@ -1915,7 +1947,7 @@ app_inspector_command :: proc(app: ^App_State) -> Command {
 	it := &app.vector_space.items[idx]
 	txt := ui_text_input_str(&ed.input)
 	if app.vector_space.warp.owner == it.id && (ed.field == .Pos_X || ed.field == .Pos_Y) {
-		_,b,ok := draw_node_bounds(&app.vector_space)
+		_,b,ok := draw_node_bounds(&app.vector_space,slots=draw_node_slots(app))
 		if !ok { return nil }
 		axis := ed.field == .Pos_X ? 0 : 1
 		old := (b.min[axis]+b.max[axis])*0.5

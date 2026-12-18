@@ -360,6 +360,7 @@ Path_Piece :: struct {
 }
 
 path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_export := false,profile: ^Profile_Sample = nil,retained := false,parallel_parts := false) -> []Path_Piece {
+	when ODIN_TEST { local_work.projections += 1 }
 	begin := timer_start()
 	defer { if profile != nil { profile.projection += timer_elapsed_ms(begin) } }
 	art := draw_collect(vs)
