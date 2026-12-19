@@ -223,7 +223,7 @@ Cmd_Create_Version :: struct { label: string, trigger: Version_Trigger }
 Cmd_Restore_Version :: struct { version_id: u32 }
 Cmd_Delete_Version :: struct { version_id: u32 }
 Cmd_Profiler :: struct {
-	action: enum {Start, Stop, Invalidation, Freshness, Freeze, Inspect, Experiment_C},
+	action: enum {Start, Stop, Freeze, Inspect},
 	age: int,
 }
 Cmd_Diag_Dump :: struct { out_path: string, include_minidump: bool }
@@ -351,6 +351,107 @@ Command :: union {
 	Cmd_Profiler,
 	Cmd_Diag_Dump,
 	Cmd_Render_PNG,
+	Cmd_Commit_Transform,
+}
+
+Cmd_Commit_Transform :: struct {
+	whole_move: bool,
+	art_only:   bool,
+	pose:       [2]int,
+}
+
+// Explicit I1 active modal tag (single source of truth across 4-stage routing).
+Active_Modal :: enum u8 {
+	None,
+	// Stage 1: Text & inline input owners
+	Text_Instr_Note,
+	Text_Offset_Edit,
+	Text_Effect_Field,
+	Text_Palette,
+	Text_Pane_Search,
+	Text_Font_Menu,
+	Text_Inspector,
+	// Stage 2: Exclusive modals & chords
+	Modal_Instr_Edit,
+	Modal_Flat_Prompt,
+	Modal_KB_Insert,
+	Modal_Slot,
+	Modal_Effect_Pick,
+	Modal_Relink,
+	Modal_Drag_Tab,
+	Modal_Transform,
+	Modal_Align,
+	Modal_Pattern,
+	Modal_Visual_Chord,
+	Modal_Draw_Chord,
+	Modal_Auto_Select_Chord,
+}
+
+// Unified C3 preview state keeping the committed document immutable during drag/scrub.
+Preview_Kind :: enum u8 {
+	None,
+	Move,
+	Rotate,
+	Spacing,
+	Scrub_Field,
+}
+
+Preview_Delta :: struct {
+	kind:        Preview_Kind,
+	delta_mm:    Vec2_f64,
+	angle_deg:   f64,
+	pivot_mm:    Vec2_f64,
+	scale:       f64,
+	axis:        Vec_Axis_Lock,
+	field:       Inspector_Field,
+	scrub_delta: f64,
+	gpu_active:  bool,
+}
+
+app_preview_clear :: proc(app: ^App_State) {
+	app.preview = {}
+}
+
+app_active_modal :: proc(app: ^App_State) -> Active_Modal {
+	focused_node: ^Panel_Node = panel_is_leaf(app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
+	if app.instr.edit.mode != .None { return .Modal_Instr_Edit }
+	if app.studio == .Instructions && (app.instr.editing_note || app.instr.editing_color) { return .Text_Instr_Note }
+	if app.offset_edit.active || app.offset_edit.scrubbing { return .Text_Offset_Edit }
+	if app.fx.field != 0 { return .Text_Effect_Field }
+	if app.fx.picking { return .Modal_Effect_Pick }
+	if app.slot_mode && app.palette.kind == .None { return .Modal_Slot }
+	if app.palette.kind != .None { return .Text_Palette }
+	if app.flat_prompt.active { return .Modal_Flat_Prompt }
+	if app.kb_insert.active { return .Modal_KB_Insert }
+	if focused_node != nil && focused_node.search_open { return .Text_Pane_Search }
+	if app.font_menu_item != 0 { return .Text_Font_Menu }
+	if app.inspector_edit.field != .None { return .Text_Inspector }
+	if app.ui.drag_tab.active { return .Modal_Drag_Tab }
+	if app.diff.relink_active && !app.diff.relink_pick_3d { return .Modal_Relink }
+	if app.visual_mode { return .Modal_Visual_Chord }
+	if app.draw_pending { return .Modal_Draw_Chord }
+	if app.vec_transform_active { return .Modal_Transform }
+	if app.vec_align.active { return .Modal_Align }
+	if app.vec_pattern.active { return .Modal_Pattern }
+	if app.auto_select_pending { return .Modal_Auto_Select_Chord }
+	return .None
+}
+
+app_is_text_modal :: proc(m: Active_Modal) -> bool {
+	return m >= .Text_Instr_Note && m <= .Text_Inspector
+}
+
+app_is_overlay_modal :: proc(app: ^App_State) -> bool {
+	return app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
+}
+
+app_is_text_editing :: proc(app: ^App_State) -> bool {
+	focused_node: ^Panel_Node = panel_is_leaf(app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
+	return app.draw_pending || app.offset_edit.active || app.offset_edit.scrubbing || app.slot_mode || app.fx.field != 0 || app.fx.picking || (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
+}
+
+app_is_vec_modal :: proc(app: ^App_State) -> bool {
+	return app.vec_transform_active || app.vec_align.active || app.vec_pattern.active || app.instr.edit.mode != .None
 }
 
 // --- Unified Reusable Palette & Log Types ---
@@ -443,7 +544,6 @@ Async_Load_State :: struct {
 	result_baseline:     []Packed_Flat_Item,
 	owned_blobs:         [dynamic]BRep_Blob_Entry,
 	retired_undo:        [dynamic]Undo_Entry,
-	selection_color:     u32,
 	result_versions:     Version_Store,
 	result_meta:         Version_Meta,
 	result_layout:       PLYP_Layout,
@@ -461,7 +561,7 @@ Async_Load_State :: struct {
 
 Export_Job :: struct {
 	print: Instr_Print,
-	in_flight, selection_only, clipboard: bool,
+	in_flight, done, selection_only, clipboard: bool,
 	markup: string,
 	path: string,
 	face_id: u32,
@@ -504,6 +604,12 @@ BRep_Blob_Entry :: struct {
 	bytes: []u8,
 }
 
+Undo_Delta_Slot :: struct {
+	slot:   int,
+	before: Packed_Flat_Item,
+	after:  Packed_Flat_Item,
+}
+
 Undo_Entry :: struct {
 	gen:               u64,
 	meta:              Version_Meta,
@@ -514,8 +620,18 @@ Undo_Entry :: struct {
 	item_count:        int,
 	first:             int,
 	split, gap:        int,
-	slots:             []int, // Noncontiguous node edits, indexed like items.
+	slots:             []int,             // Noncontiguous node edits, indexed like items.
 	items:             []Packed_Flat_Item,
+	deltas:            []Undo_Delta_Slot, // O(K) bidirectional deltas for hot pose/property edits.
+}
+
+undo_entry_destroy :: proc(entry: ^Undo_Entry, allocator: mem.Allocator) {
+	if len(entry.items) > 0 { delete(entry.items, allocator) }
+	if len(entry.slots) > 0 { delete(entry.slots, allocator) }
+	if len(entry.deltas) > 0 { delete(entry.deltas, allocator) }
+	entry.items = nil
+	entry.slots = nil
+	entry.deltas = nil
 }
 
 Flat_Prompt_State :: struct {
@@ -566,7 +682,8 @@ App_State :: struct {
 	headless:             bool,
 	out_dir:              string,
 
-	pool:                 Worker_Pool,
+	pool:                 Compute_Pool,
+	io:                   IO_Worker,
 	server:               Ingest_Server,
 	ui:                   UI_State,
 	renderer:             D3D11_Renderer,
@@ -614,6 +731,9 @@ App_State :: struct {
 	next_undo_gen:        u64,
 	saved_entry_gen:      u64,
 	restoring_undo:       bool,
+	pending_undo_deltas:  [dynamic]Undo_Delta_Slot,
+	last_input_queue:     Input_Queue,
+	preview:              Preview_Delta,
 
 	// Saved .plyp project state & Win32 dialog hooks
 	project_path:         [260]u8,
@@ -665,11 +785,7 @@ App_State :: struct {
 	vector_vertices:      [dynamic]Vector_2D_Vertex,
 	release_workspace:    bool,
 	vector_cache:         Vector_Cache,
-	rebuild:              ^Draw_Rebuild,
-	rebuild_epoch:        u64,
-	rebuild_requested:    bool,
 	gpu_preview:          bool,
-	preview_art_slot:     int, // one-based, only for a single independent stroke
 	preview_delta:        Vec2_f64,
 	last_status:          [256]u8,
 	last_status_len:      int,
@@ -701,7 +817,6 @@ App_State :: struct {
 	vec_transform_ephemeral: bool,
 	vec_transform_start_mm:  Vec2_f64,
 	vec_grab_mm:             Vec2_f64,
-	vec_node_epoch:          u64,
 	vec_spacing_start_dist:  f64,
 	vec_spacing_scale:       f64,
 	scaling_text:            bool,
@@ -1174,8 +1289,6 @@ app_w_select_begin_vector :: proc(app: ^App_State) {
 
 app_apply_vector_radius_selection :: proc(app: ^App_State, origin_mm: Vec2_f64, radius_mm: f64) -> int {
 	app.undo_synced = false
-	app.vector_cache.artwork.refresh_selection = true
-	app.rebuild_epoch += 1
 	app.vector_cache.inspector.valid = false
 	app.vector_cache.links_valid = false
 	vs := &app.vector_space
@@ -1451,7 +1564,7 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 		return !c.ephemeral
 	case Cmd_Add_Label:
 		return !c.ephemeral
-	case Cmd_Remove_Flat, Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats,
+	case Cmd_Remove_Flat, Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats, Cmd_Commit_Transform,
 	     Cmd_Add_Sheet, Cmd_Resize_Sheet, Cmd_Set_Sheet_Rank,
 	     Cmd_Format_Text, Cmd_Set_Label_Height, Cmd_Set_Label_Anchor, Cmd_Set_Flat_Parent,
 	     Cmd_Edit_Selected, Cmd_Set_Flat_Transform, Cmd_Delete_Selected_Flats, Cmd_Flip_Flat_Side, Cmd_Set_Flat_Face,
@@ -1506,6 +1619,7 @@ app_init :: proc(
 		brep_blobs    = make([dynamic]BRep_Blob_Entry, 0, 4, allocator),
 		undo_stack    = make([dynamic]Undo_Entry, 0, 32, allocator),
 		undo_cursor   = -1,
+		pending_undo_deltas = make([dynamic]Undo_Delta_Slot, 0, 0, allocator),
 	}
 
 	instr_init(app)
@@ -1528,8 +1642,20 @@ app_init :: proc(
 		delete(app.cmd_queue)
 		return false
 	}
+	if !io_worker_init(&app.io, wake_proc, wake_ctx, allocator) {
+		worker_pool_destroy(&app.pool)
+		version_store_destroy(&app.versions)
+		vector_space_destroy(&app.vector_space)
+		delete(app.undo_stack)
+		delete(app.brep_blobs)
+		instr_destroy(&app.instr)
+		free(app.studio_panels, allocator)
+		delete(app.cmd_queue)
+		return false
+	}
 	startup_mark("workers")
 	if !ui_init(&app.ui, defer_font) {
+		io_worker_destroy(&app.io)
 		worker_pool_destroy(&app.pool)
 		version_store_destroy(&app.versions)
 		vector_space_destroy(&app.vector_space)
@@ -1552,8 +1678,8 @@ app_init :: proc(
 async_load_cleanup_unconsumed :: proc(st: ^Async_Load_State, alloc: mem.Allocator) {
 	vector_cache_destroy(&st.result_cache)
 	if st.result_baseline != nil { delete(st.result_baseline,alloc) }
-	for entry in st.retired_undo {
-		if len(entry.items) > 0 { delete(entry.items,alloc) }
+	for &entry in st.retired_undo {
+		undo_entry_destroy(&entry, alloc)
 	}
 	delete(st.retired_undo)
 	for b in st.owned_blobs {
@@ -1633,6 +1759,7 @@ app_destroy :: proc(app: ^App_State) {
 	profile_finish(&app.profiler, true)
 	ingest_server_stop(&app.server)
 	worker_pool_destroy(&app.pool)
+	io_worker_destroy(&app.io)
 	delete(app.scores.parts)
 	delete(app.scores.curves)
 	delete(app.scores.contours)
@@ -1652,7 +1779,6 @@ app_destroy :: proc(app: ^App_State) {
 	warp_free(app)
 	delete(app.warp_cache.samples,app.allocator)
 	joint_clear(&app.tab_slots)
-	if app.rebuild != nil { draw_free_rebuild(app.rebuild) }
 	if app.export_job.in_flight { _ = app_finish_export(app) }
 	delete(app.headless_clipboard, app.allocator)
 	app_clear_flat_job(app)
@@ -1663,6 +1789,7 @@ app_destroy :: proc(app: ^App_State) {
 	app_publish_snapshot(app, nil, false)
 	app_clear_undo_history(app)
 	delete(app.undo_stack)
+	delete(app.pending_undo_deltas)
 	delete(app.brep_blobs)
 	version_store_destroy(&app.versions)
 	vector_space_destroy(&app.vector_space)
@@ -1672,8 +1799,17 @@ app_destroy :: proc(app: ^App_State) {
 	delete(app.cmd_queue)
 }
 
+app_wait_idle :: proc(app: ^App_State) {
+	worker_pool_wait_idle(&app.pool)
+	io_worker_wait_idle(&app.io)
+}
+
 app_is_loading :: proc(app: ^App_State) -> bool {
 	return app.joint_job.model != nil || app.export_job.in_flight || app.async_load.in_flight || app.async_save.in_flight || worker_pool_active_job(&app.pool) != .None
+}
+
+app_has_completed_export :: proc(app: ^App_State) -> bool {
+	return app.export_job.in_flight && intrinsics.atomic_load_explicit(&app.export_job.done, .Acquire)
 }
 
 app_has_completed_async_load :: proc(app: ^App_State) -> bool {
@@ -1737,7 +1873,7 @@ spmd_project_parts_job :: proc(user_data: rawptr) {
 		} else {
 			t.proj, t.err = project_planar_face(model, t.face_id, out)
 		}
-		if ctx := lane_ctx(); ctx != nil && ctx.pool != nil { arena_reset(&ctx.scratch) }
+		if ctx := lane_ctx(); ctx != nil && ctx.pool != nil { arena_reset(&ctx.scratch[0]) }
 	}
 }
 
@@ -1866,7 +2002,6 @@ app_flat_item_search_text :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, alloc
 	case .Part:  return fmt.tprintf("%s %s", cid, flat_item_name(vs, it))
 	case .Label: return fmt.tprintf("Label %s", cid)
 	case .Group: return flat_item_name(vs, it)
-	case .Artwork: return fmt.tprintf("%v %d",it.curve.kind,it.id)
 	}
 	return ""
 }
@@ -1914,19 +2049,11 @@ Pick_Block :: struct {
 
 PICK_BLOCK_SIZE :: 32
 
-vector_prepare_pick_blocks :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache,changed: [2]int = {},slots: []int = nil) {
-	if (cache.pick_revision != vs.revision || cache.pick_count != len(vs.items) || cache.pick_items != raw_data(vs.items)) {
-		if changed.y > 0 && (cache.pick_revision+1 != vs.revision || cache.pick_count != len(vs.items) ||
-		   cache.pick_items != raw_data(vs.items)) { return }
+vector_prepare_pick_blocks :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache) {
+	if cache.pick_revision != vs.revision || cache.pick_count != len(vs.items) || cache.pick_items != raw_data(vs.items) {
 		if cache.pick.allocator.procedure == nil { cache.pick = make([dynamic]Pick_Block,vs.allocator) }
 		resize(&cache.pick,(len(vs.items)+PICK_BLOCK_SIZE-1)/PICK_BLOCK_SIZE)
-		first,end := 0,len(cache.pick)
-		if changed.y > 0 { first,end = changed.x/PICK_BLOCK_SIZE,(changed.y-1)/PICK_BLOCK_SIZE+1 }
-		last := -1
-		for k in 0 ..< (len(slots) > 0 ? len(slots) : end-first) {
-			index := len(slots) > 0 ? slots[k]/PICK_BLOCK_SIZE : first+k
-			if index == last { continue }
-			last = index
+		for index in 0 ..< len(cache.pick) {
 			block := &cache.pick[index]
 			block^ = {}
 			for &it in vs.items[index*PICK_BLOCK_SIZE:min((index+1)*PICK_BLOCK_SIZE,len(vs.items))] {
@@ -2045,6 +2172,16 @@ app_compute_transform_participants :: proc(vs: ^Vector_Space_State) -> int {
 				it.label_anchor = .Free
 			}
 		}
+	}
+	for &c in vs.curves {
+		sel := art_selected(&c)
+		if !sel && c.parent_id != FLAT_ITEM_NONE {
+			if pi := vector_space_find_by_id(vs, c.parent_id); pi >= 0 {
+				sel = vs.items[pi].selected || flat_item_has_selected_group_ancestor(vs, &vs.items[pi])
+			}
+		}
+		art_set_in_transform(&c, sel)
+		if sel { cnt += 1 }
 	}
 	return cnt
 }
@@ -2462,7 +2599,7 @@ app_build_render_params :: proc(
 		vec2d_list      = vec2d_list,
 		ui_draw_list    = draw_list,
 	}
-	if draw_list != nil { score_refresh(app,snap,&p) }
+	if draw_list != nil && app.studio != .Instructions { score_refresh(app,snap,&p) }
 
 	active_hunk_curr := max(u32)
 	active_hunk_prev := max(u32)
@@ -2690,10 +2827,9 @@ app_empty_workspace :: proc(app: ^App_State) -> bool {
 // The panel tree has resolved capture and the current viewport. Consume
 // the pointer once, before emitting either part geometry or artwork.
 app_vector_pointer :: proc(app: ^App_State,input: UI_Input) {
-	overlay_open := app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
-	focused_node := panel_is_leaf(app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
-	text_editing := app.draw_pending || app.offset_edit.active || app.offset_edit.scrubbing || app.slot_mode || app.fx.field != 0 || app.fx.picking || (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
-	vec_modal_active := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active || app.instr.edit.mode != .None
+	overlay_open := app_is_overlay_modal(app)
+	text_editing := app_is_text_editing(app)
+	vec_modal_active := app_is_vec_modal(app)
 	// --- 2D Vector Space Selection Controls (LMB = Pick / Box-Select, Ctrl/Shift+LMB = Additive, Ctrl+Box = Deselect) ---
 	if !overlay_open && !vec_modal_active {
 		vr := app.ui.vector_rect
@@ -2810,10 +2946,10 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 
 	warp_poll(app)
 	joint_consume(app)
-	if app.export_job.in_flight && worker_pool_active_job(&app.pool) == .None { _ = app_finish_export(app) }
+	if app_has_completed_export(app) { _ = app_finish_export(app) }
 	if app.export_job.print.page_count > 0 && intrinsics.atomic_load(&app.export_job.print.state) == .Running {
-		done := intrinsics.atomic_load_explicit(&app.pool.progress_done,.Relaxed)
-		total := intrinsics.atomic_load_explicit(&app.pool.progress_total,.Relaxed)
+		done := intrinsics.atomic_load_explicit(&app.io.progress_done,.Relaxed)
+		total := intrinsics.atomic_load_explicit(&app.io.progress_total,.Relaxed)
 		if total > 0 { app_set_status(app,"Publishing %d pages · %d%%",app.export_job.print.page_count,100*done/total) }
 	}
 	app_consume_flat_job(app)
@@ -2857,9 +2993,8 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		input.mouse_left_dn,input.mouse_right_dn = false,false
 	}
 
-	overlay_open := app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
-	focused_node: ^Panel_Node = panel_is_leaf(app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
-	text_editing := app.draw_pending || app.offset_edit.active || app.offset_edit.scrubbing || app.slot_mode || app.fx.field != 0 || app.fx.picking || (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
+	overlay_open := app_is_overlay_modal(app)
+	text_editing := app_is_text_editing(app)
 	if !input.a_held {
 		app.vec_align.suppressed_until_up = false
 	}
@@ -2996,10 +3131,9 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	}
 
 	snap := app_get_snapshot(app)
-	overlay_open = app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
-	focused_node = panel_is_leaf(app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
-	text_editing = app.draw_pending || app.offset_edit.active || app.offset_edit.scrubbing || app.slot_mode || app.fx.field != 0 || app.fx.picking || (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
-	vec_modal_active := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active || app.instr.edit.mode != .None
+	overlay_open = app_is_overlay_modal(app)
+	text_editing = app_is_text_editing(app)
+	vec_modal_active := app_is_vec_modal(app)
 	if app.draw.tool != .Off || !input.w_held || overlay_open || text_editing || vec_modal_active {
 		app.w_select.active = false
 		app.w_select.radius_mode = false
@@ -3236,16 +3370,18 @@ startup_footprint :: proc(app: ^App_State) {
 	}
 	if worker_pool_active_job(&app.pool) == .None {
 		for &lane in app.pool.lanes[:app.pool.lane_count] {
-			for block := lane.scratch.curr_block; block != nil; block = block.prev {
-				startup.worker_reserved += block.reserved
-				startup.worker_committed += block.committed
+			for &sc in lane.scratch {
+				for block := sc.curr_block; block != nil; block = block.prev {
+					startup.worker_reserved += block.reserved
+					startup.worker_committed += block.committed
+				}
 			}
 		}
 	}
 	for s in ([2]^Render_Snapshot{app_get_snapshot(app), app.prev_snapshot}) {
 		if s != nil { startup.snapshots += int(s.arena.total_used) }
 	}
-	for e in app.undo_stack { startup.undo += len(e.items)*size_of(Packed_Flat_Item) }
+	for e in app.undo_stack { startup.undo += len(e.items)*size_of(Packed_Flat_Item) + len(e.deltas)*size_of(Undo_Delta_Slot) }
 	startup.ui = cap(app.vector_vertices)*size_of(Vector_2D_Vertex) + int(app.ui.persist_arena.total_used + app.ui.frame_arena.total_used) + cap(app.ui.draw_storage)*size_of(UI_Quad)
 	r := &app.renderer
 	pixels := int(r.width)*int(r.height)

@@ -505,9 +505,6 @@ app_emit_vec_outliner_children :: proc(
 		v_ic_col := ui_theme_color(ui, .Text)
 		v_name := flat_item_name(vs, it)
 		switch it.kind {
-		case .Artwork:
-			v_name = fmt.tprintf("%v %d",it.curve.kind,it.id)
-			v_ic_col = arrange_layer_color(it.curve.layer)
 		case .Sheet:
 			v_icon = .Sheet
 			v_name = (len(cid) > 0) ? fmt.tprintf("Sheet %s (%.0fx%.0f)", cid, it.size_mm.x, it.size_mm.y) : fmt.tprintf("Sheet %.0fx%.0f", it.size_mm.x, it.size_mm.y)
@@ -1221,13 +1218,21 @@ app_build_view_contents :: proc(
 				if !number.ready {
 					first := true
 					frames := path_frames(&app.vector_space)
-					for &it,i in app.vector_space.items {
+					for &it in app.vector_space.items {
 						if !it.selected { continue }
 						v, valid := inspector_number(&it, field)
-						if it.kind == .Artwork { v = path_number(frames[i],field) }
 						if !valid { return }
 						if first { value = v; first = false }
 						if math.abs(v-value) > 1e-8 { mixed = true; break }
+					}
+					if !mixed {
+						for &ac, ci in app.vector_space.curves {
+							if !art_selected(&ac) { continue }
+							if field != .Pos_X && field != .Pos_Y && field != .Rot_Deg { return }
+							v := path_number(frames[ci], field)
+							if first { value = v; first = false }
+							if math.abs(v-value) > 1e-8 { mixed = true; break }
+						}
 					}
 					number.ready, number.value, number.mixed = true, value, mixed
 				}
@@ -1285,7 +1290,11 @@ app_build_view_contents :: proc(
 				val_str = mixed ? fmt.tprintf("%+.2f", delta) : fmt.tprintf("%.2f", value+delta)
 				app.inspector_edit.scrub_field = field
 				app.inspector_edit.scrub_delta = delta
-				if sig.released { app_push_command(app, inspector_scrub_command(&app.inspector_edit)) }
+				app.preview = Preview_Delta{kind = .Scrub_Field, field = field, scrub_delta = delta}
+				if sig.released {
+					app_preview_clear(app)
+					app_push_command(app, inspector_scrub_command(&app.inspector_edit))
+				}
 			}
 			ui_push_parent(ui, row)
 			k_lbl := ui_make_box(ui, fmt.tprintf("%s###insp_rk_%d_%d_%d", label, panel_id, item_id, int(field)), {.Draw_Text})
@@ -1332,14 +1341,18 @@ app_build_view_contents :: proc(
 
 		summary := &app.vector_cache.inspector
 		items := app.vector_space.items
+		curves := app.vector_space.curves
 		refresh := !summary.valid || summary.revision != app.vector_space.revision ||
-		           summary.items != raw_data(items) || summary.count != len(items) || summary.snapshot != snap ||
+		           summary.items != raw_data(items) || summary.count != len(items) ||
+		           summary.curves != raw_data(curves) || summary.curve_count != len(curves) || summary.snapshot != snap ||
 		           (app.vec_transform_active && !app.gpu_preview)
 		sel_it: ^Flat_Item
+		sel_curve: ^Art_Curve
 		if refresh {
 			summary^ = Inspector_Summary{valid = !app.vec_transform_active || app.gpu_preview,
 			                            revision = app.vector_space.revision, items = raw_data(items),
-			                            count = len(items), snapshot = snap, same_kind = true, same_group = true}
+			                            curves = raw_data(curves), count = len(items), curve_count = len(curves),
+			                            first = -1, first_curve = -1, snapshot = snap, same_kind = true, same_group = true}
 			for &it, idx in app.vector_space.items {
 				if !it.selected { continue }
 				if sel_it == nil { sel_it = &it; summary.first = idx }
@@ -1350,8 +1363,15 @@ app_build_view_contents :: proc(
 				summary.mixed_parent = summary.mixed_parent || it.parent_id != sel_it.parent_id
 				summary.mixed_anchor = summary.mixed_anchor || it.label_anchor != sel_it.label_anchor
 			}
+			for &c, ci in app.vector_space.curves {
+				if !art_selected(&c) { continue }
+				if sel_curve == nil { sel_curve = &c; summary.first_curve = ci }
+				inspector_count_curve(summary, &c)
+				if sel_it != nil { summary.same_kind = false; summary.same_group = false }
+			}
 		} else if summary.sel_cnt > 0 {
-			sel_it = &items[summary.first]
+			if summary.first >= 0 && summary.first < len(items) { sel_it = &items[summary.first] }
+			if summary.first_curve >= 0 && summary.first_curve < len(curves) { sel_curve = &curves[summary.first_curve] }
 		}
 		sel_cnt := summary.sel_cnt
 		same_kind := summary.same_kind
@@ -1376,18 +1396,23 @@ app_build_view_contents :: proc(
 				}
 			}
 		}
-		if sel_it != nil {
+		if sel_it != nil || sel_curve != nil {
 			{
-				cid := flat_item_computed_id(sel_it)
+				cid := sel_it != nil ? flat_item_computed_id(sel_it) : ""
+				sel_id := sel_it != nil ? sel_it.id : sel_curve.id
 				h_icon := UI_Icon.Flat_Part
 				h_ic_col := ui_theme_color(ui, .Text)
-				h_title := flat_item_name(&app.vector_space, sel_it)
-				switch sel_it.kind {
-				case .Sheet: h_icon = .Sheet; h_title = "Sheet"
-				case .Part:  h_icon = .Flat_Part
-				case .Label: h_icon = .Tag; h_title = "Label"
-				case .Group: h_icon = .Assembly
-				case .Artwork: h_title = fmt.tprintf("%v %d",sel_it.curve.kind,sel_it.id)
+				h_title := ""
+				if sel_it != nil {
+					h_title = flat_item_name(&app.vector_space, sel_it)
+					switch sel_it.kind {
+					case .Sheet: h_icon = .Sheet; h_title = "Sheet"
+					case .Part:  h_icon = .Flat_Part
+					case .Label: h_icon = .Tag; h_title = "Label"
+					case .Group: h_icon = .Assembly
+					}
+				} else {
+					h_title = fmt.tprintf("%v %d", sel_curve.kind, sel_curve.id)
 				}
 				badge_txt := cid
 				if sel_cnt > 1 {
@@ -1396,11 +1421,16 @@ app_build_view_contents :: proc(
 					badge_txt = fmt.tprintf("%d items", sel_cnt)
 				}
 
-				if sel_cnt == 1 && sel_it.kind == .Group {
+				if sel_cnt == 1 && sel_it != nil && sel_it.kind == .Group {
 					if refresh {
 						mcnt := 0
 						for &ch in app.vector_space.items {
 							if ch.kind != .Group && flat_item_is_descendant_of(&app.vector_space, ch.id, sel_it.id) {
+								mcnt += 1
+							}
+						}
+						for &c in app.vector_space.curves {
+							if c.parent_id == sel_it.id || (c.parent_id != FLAT_ITEM_NONE && flat_item_is_descendant_of(&app.vector_space, c.parent_id, sel_it.id)) {
 								mcnt += 1
 							}
 						}
@@ -1431,15 +1461,15 @@ app_build_view_contents :: proc(
 					ui_section_header(ui, fmt.tprintf("insp_tr_h_%d", panel_id), "POSITION", "mm")
 					_ = ui_card_begin(ui, fmt.tprintf("###insp_tr_card_%d", panel_id))
 					{
-						insp_pair(app, panel_id, sel_it.id, false)
-						insp_field_row(app, panel_id, sel_it.id, .Rot_Deg, "Rotation (deg)")
+						insp_pair(app, panel_id, sel_id, false)
+						insp_field_row(app, panel_id, sel_id, .Rot_Deg, "Rotation (deg)")
 					}
 					ui_pop_parent(ui)
 				}
 
-				if same_kind {
+				if same_kind && sel_it != nil {
 				switch sel_it.kind {
-				case .Group,.Artwork:
+				case .Group:
 				case .Sheet:
 					ui_section_header(ui, fmt.tprintf("insp_sh_h_%d", panel_id), "SHEET SIZE", "mm", .Sheet)
 					_ = ui_card_begin(ui, fmt.tprintf("###insp_sh_card_%d", panel_id))
@@ -2864,12 +2894,14 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 	}
 
 	// Inspector commands preserve item order and IDs. Share the index and label
-	// cache, but always evaluate relative expressions against committed items.
+	// cache, but always evaluate relative expressions against committed items/curves.
 	vs := &app.vector_space
-	items, revision := vs.items, vs.revision
+	items, curves, revision := vs.items, vs.curves, vs.revision
 	vs.items = make([dynamic]Flat_Item, len(items), context.temp_allocator)
 	copy(vs.items[:], items[:])
-	defer { vs.items, vs.revision = items, revision }
+	vs.curves = make([dynamic]Art_Curve, len(curves), context.temp_allocator)
+	copy(vs.curves[:], curves[:])
+	defer { vs.items, vs.curves, vs.revision = items, curves, revision }
 	ed.previewing = true
 	_ = app_execute_command_inner(app, cmd)
 	// Successive previews and the eventual commit can have the same revision.
@@ -2985,6 +3017,7 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 		ui.input.mouse_wheel = 0
 	}
 	app.inspector_edit.scrub_field = .None
+	if app.preview.kind == .Scrub_Field { app_preview_clear(app) }
 
 	// 1. Custom Borderless Top Bar (NO native OS titlebar, NO action buttons, uniform window buttons)
 	ui.titlebar_h = math.round(ui.font_size * 2.05)

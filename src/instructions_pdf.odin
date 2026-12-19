@@ -183,7 +183,7 @@ instr_export :: proc(app: ^App_State, cmd: Cmd_Instr_PDF, png := false) -> bool 
 	job := &app.export_job
 	job^ = {in_flight=true,snap=snap,path=strings.clone(app_resolve_out_path(app,path),alloc),print=p}
 	if app.headless { lane_run_inline(instr_pdf_job,job) }
-	else if worker_pool_dispatch(&app.pool,{kind=.Custom,proc_fn=instr_pdf_job,user_data=job}) {
+	else if io_worker_dispatch(&app.io,{kind=.Custom,proc_fn=instr_pdf_job,user_data=job}) {
 		app_set_status(app,"Exporting %d illustrations",count)
 		return true
 	}
@@ -193,6 +193,7 @@ instr_export :: proc(app: ^App_State, cmd: Cmd_Instr_PDF, png := false) -> bool 
 instr_pdf_job :: proc(data: rawptr) {
 	if lane_idx() != 0 { return }
 	job := cast(^Export_Job)data
+	defer intrinsics.atomic_store_explicit(&job.done, true, .Release)
 	job.ok = instr_write_pdf(job)
 }
 

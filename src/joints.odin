@@ -48,7 +48,9 @@ Joint_Pair :: struct { tab, slot: u32 }
 Joint_Job :: struct {
 	snap: ^Render_Snapshot,
 	view: BRP0_Model,
-	receivers, mates, flats: []bool,
+	receivers, mates: []bool,
+	flat_ids: []u32,
+	has_flat_scope: bool,
 	slot_count: int,
 	classify: bool,
 	model: ^BRP0_Model,
@@ -1125,7 +1127,7 @@ joint_consume :: proc(app: ^App_State) {
 	if snap == nil || snap.generation != r.generation { joint_clear(r); return }
 	changed := false
 	effect_restore_sources(&app.vector_space)
-	vector_refresh_holes(&app.vector_space,snap,job.flats,job.model,&changed)
+	vector_refresh_holes(&app.vector_space,snap,job.has_flat_scope,job.flat_ids,job.model,&changed)
 	changed = effect_refresh(app) || changed
 	if changed {
 		app.vector_space.revision += 1
@@ -1577,10 +1579,10 @@ joint_detect :: proc(app: ^App_State, clearance: f64, instructions := false) -> 
 	flat := app_has_selected_flat_part(app)
 	if !instructions && (flat || app_selected_part_count(app) > 0) {
 		r.scoped = true
+		job.has_flat_scope = true
 		alloc := arena_allocator(&r.arena)
 		job.receivers = make([]bool,len(snap.model.bodies),alloc)
 		job.mates = make([]bool,len(snap.model.bodies),alloc)
-		job.flats = make([]bool,len(app.vector_space.items),alloc)
 		components := make([]bool,len(snap.model.components),alloc)
 		if !flat {
 			for b,i in snap.model.bodies {
@@ -1595,7 +1597,8 @@ joint_detect :: proc(app: ^App_State, clearance: f64, instructions := false) -> 
 				if it.kind==.Part && it.selected { selected[component_key(&it)] = true }
 			}
 		}
-		for &it,i in app.vector_space.items {
+		target_ids := make([dynamic]u32,context.temp_allocator)
+		for &it in app.vector_space.items {
 			if it.kind != .Part { continue }
 			ci,bi := it.source_comp_idx,it.source_body_id
 			if flat {
@@ -1603,7 +1606,11 @@ joint_detect :: proc(app: ^App_State, clearance: f64, instructions := false) -> 
 				if int(ci)<len(components) { components[ci] = true }
 				else if int(bi)<len(job.receivers) { job.receivers[bi] = true }
 			} else if !slot_design_selected(app,&it,components) { continue }
-			job.flats[i] = true
+			append(&target_ids,it.id)
+		}
+		if len(target_ids) > 0 {
+			job.flat_ids = make([]u32,len(target_ids),alloc)
+			copy(job.flat_ids,target_ids[:])
 		}
 		for b,i in snap.model.bodies {
 			if (flat || brep_body_is_flat_only(&snap.model,u32(i))) &&

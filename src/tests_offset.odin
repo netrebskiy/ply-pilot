@@ -546,7 +546,7 @@ test_offset_far_joins :: proc(t: ^testing.T) {
 			testing.expect(t,ready)
 			ms := timer_elapsed_ms(start)
 			fmt.printf("far %v %g %.3f ms %d edges\n",style,r,ms,len(out))
-			if style==.Bevel { testing.expect(t,app.vector_cache.artwork.solve.prepared.bevel_fast) }
+			if style==.Bevel { testing.expect(t,app.vector_cache.solve.prepared.bevel_fast) }
 			verify_offset_invariants(t,out)
 			if r==5 {
 				serial := draw_offset_at(src,{-1,-1},1,style,r)

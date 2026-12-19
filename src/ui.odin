@@ -146,24 +146,12 @@ UI_Draw_List :: struct {
 	quads: []UI_Quad,
 	count: int,
 	storage: ^[dynamic]UI_Quad,
-	offset, chrome_start: int,
+	chrome_start: int,
 	strokes: []UI_Quad,
 	warp: ^Warp_Constants,
-	projected: []UI_Quad,
-	projected_first, projected_start: int,
-	projected_generation: u64,
-	projected_pan: Vec2,
-	projected_scale: f32,
 	projected_clip: Rect,
-	part_poses, part_pose_first, part_pose_count: u32,
-	masked_sources: [2]u32,
 	stroke_start: int,
-	stroke_trim: [2]int, // Leading and trailing offscreen records in the resident buffer.
-	stroke_anchors: bool,
-	paired_anchors: bool,
 	stroke_generation: u64,
-	stroke_pan: Vec2,
-	stroke_scale: f32,
 }
 
 UI_Glyph :: struct {
@@ -229,6 +217,111 @@ UI_Input :: struct {
 	viewport_w:      f32,
 	viewport_h:      f32,
 	dt:              f32,
+}
+
+// Flat consumed Input_Event[64] queue for 4-stage I1 event routing
+// (Text -> Active_Modal -> Global/UI Chrome -> Focused Studio).
+INPUT_MAX_EVENTS :: 64
+
+Input_Event_Kind :: enum u8 {
+	None,
+	Key,
+	Mouse_Down,
+	Mouse_Up,
+	Mouse_Double,
+	Mouse_Move,
+	Mouse_Wheel,
+	Focus_Lost,
+}
+
+Input_Mouse_Button :: enum u8 {
+	None,
+	Left,
+	Right,
+	Middle,
+}
+
+Input_Event :: struct {
+	kind:      Input_Event_Kind,
+	button:    Input_Mouse_Button,
+	consumed:  bool,
+	key:       UI_Key_Event,
+	mouse_pos: Vec2,
+	delta:     Vec2,
+	wheel:     f32,
+	ctrl:      bool,
+	shift:     bool,
+	alt:       bool,
+}
+
+Input_Queue :: struct {
+	events: [INPUT_MAX_EVENTS]Input_Event,
+	count:  int,
+}
+
+input_queue_push :: proc(q: ^Input_Queue, ev: Input_Event) {
+	if q.count >= INPUT_MAX_EVENTS { return }
+	q.events[q.count] = ev
+	q.count += 1
+}
+
+input_event_consume :: proc(ev: ^Input_Event) {
+	ev.consumed = true
+}
+
+input_queue_unconsumed_count :: proc(q: ^Input_Queue, kind: Input_Event_Kind = .None) -> int {
+	n := 0
+	for i in 0 ..< q.count {
+		if q.events[i].consumed { continue }
+		if kind == .None || q.events[i].kind == kind { n += 1 }
+	}
+	return n
+}
+
+input_queue_from_ui_input :: proc(input: UI_Input) -> Input_Queue {
+	q: Input_Queue
+	if input.focus_lost {
+		input_queue_push(&q, Input_Event{kind = .Focus_Lost, mouse_pos = input.mouse_pos})
+	}
+	for i in 0 ..< min(input.key_count, UI_MAX_KEY_EVENTS) {
+		ke := input.keys[i]
+		input_queue_push(&q, Input_Event{
+			kind      = .Key,
+			key       = ke,
+			mouse_pos = input.mouse_pos,
+			ctrl      = ke.ctrl,
+			shift     = ke.shift,
+			alt       = ke.alt,
+		})
+	}
+	if input.mouse_left_dn {
+		input_queue_push(&q, Input_Event{kind = .Mouse_Down, button = .Left, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
+	}
+	if input.mouse_left_dbl {
+		input_queue_push(&q, Input_Event{kind = .Mouse_Double, button = .Left, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
+	}
+	if input.mouse_left_up {
+		input_queue_push(&q, Input_Event{kind = .Mouse_Up, button = .Left, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
+	}
+	if input.mouse_right_dn {
+		input_queue_push(&q, Input_Event{kind = .Mouse_Down, button = .Right, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
+	}
+	if input.mouse_right_up {
+		input_queue_push(&q, Input_Event{kind = .Mouse_Up, button = .Right, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
+	}
+	if input.mouse_middle_dn {
+		input_queue_push(&q, Input_Event{kind = .Mouse_Down, button = .Middle, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
+	}
+	if input.mouse_middle_up {
+		input_queue_push(&q, Input_Event{kind = .Mouse_Up, button = .Middle, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
+	}
+	if input.mouse_wheel != 0 {
+		input_queue_push(&q, Input_Event{kind = .Mouse_Wheel, mouse_pos = input.mouse_pos, wheel = input.mouse_wheel, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
+	}
+	if input.mouse_delta != {} {
+		input_queue_push(&q, Input_Event{kind = .Mouse_Move, mouse_pos = input.mouse_pos, delta = input.mouse_delta, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
+	}
+	return q
 }
 
 UI_Signal :: struct {
@@ -1241,20 +1334,15 @@ ui_layout_positions :: proc(box: ^UI_Box, axis: UI_Axis) {
 
 // --- Single-Draw-Call Quad Emitter ---
 
-ui_reserve_quads :: proc(dl: ^UI_Draw_List,n: int) {
-	if dl.count+n <= len(dl.quads) { return }
+ui_reserve_quads :: proc(dl: ^UI_Draw_List, n: int) {
+	if dl.count + n <= len(dl.quads) { return }
 	assert(dl.storage != nil)
-	resize(dl.storage,max(dl.offset+dl.count+n,2*len(dl.storage^)))
-	dl.quads = dl.storage^[dl.offset:]
-}
-
-ui_append_quads :: proc(dl: ^UI_Draw_List,src: []UI_Quad) {
-	ui_reserve_quads(dl,len(src))
-	dl.count += copy(dl.quads[dl.count:],src)
+	resize(dl.storage, max(dl.count + n, 2 * len(dl.storage^)))
+	dl.quads = dl.storage^[:]
 }
 
 ui_push_quad :: proc(dl: ^UI_Draw_List, q: UI_Quad) {
-	if dl.count >= len(dl.quads) { ui_reserve_quads(dl,1) }
+	if dl.count >= len(dl.quads) { ui_reserve_quads(dl, 1) }
 	dl.quads[dl.count] = q
 	dl.count += 1
 }

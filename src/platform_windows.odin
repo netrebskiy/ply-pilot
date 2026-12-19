@@ -1117,10 +1117,13 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 	// Idle-friendly main loop: 0.0% idle CPU via WaitMessage()
 	msg: windows.MSG
 	for win.running {
-		active := app_is_loading(&app) || app.flat_job.snap != nil
+		pool_idle := worker_pool_active_job(&app.pool) == .None
 		has_pending_ingest := ingest_server_has_pending(&app.server)
-		has_async_ready := app_has_completed_async_load(&app) || app_has_completed_async_save(&app)
-		should_sleep := !app.ui.animating && !app.needs_redraw && !active && !win.needs_redraw && !has_pending_ingest && !has_async_ready && len(app.cmd_queue) == 0
+		has_async_ready := app_has_completed_async_load(&app) || app_has_completed_async_save(&app) ||
+			app_has_completed_export(&app) ||
+			(pool_idle && (app.flat_job.snap != nil || app.joint_job.model != nil ||
+			               app.warp_job != nil || app.draw.pending))
+		should_sleep := !app.ui.animating && !app.needs_redraw && !win.needs_redraw && !has_pending_ingest && !has_async_ready && len(app.cmd_queue) == 0
 
 		if should_sleep || win.recovery_failed {
 			if windows.WaitMessage() == false {

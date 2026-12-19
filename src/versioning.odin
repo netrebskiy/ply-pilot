@@ -262,7 +262,7 @@ version_store_append :: proc(
 	new_id := vstore.next_version_id
 	label_id := str_pool_intern(&vs.str_pool, label)
 	start := u32(len(vstore.items.id))
-	count := u32(len(vs.items))
+	count := u32(vector_space_total_count(vs))
 
 	m_copy := meta
 	h := hash_bytes_simd((^[size_of(Version_Meta)]u8)(&m_copy)[:])
@@ -316,6 +316,7 @@ version_store_append :: proc(
 
 version_store_extract_items :: proc(vstore: ^Version_Store, slot: int, vs: ^Vector_Space_State) {
 	clear(&vs.items)
+	clear(&vs.curves)
 	if slot < 0 || slot >= len(vstore.ids) {
 		return
 	}
@@ -891,6 +892,7 @@ scene_deserialize_v1_v3 :: proc(
 
 	delete(vs.items)
 	vs.items = new_items
+	clear(&vs.curves)
 	vs.next_item_id = next_item_id
 	vs.next_part_group_id = next_part_group_id
 	vs.selected_item = selected_item
@@ -1386,6 +1388,7 @@ plyp_parse_and_unpack :: proc(
 			delete(res.blobs)
 			return {}, false
 		}
+		str_pool_rebuild_index(&vs.str_pool)
 	}
 
 	// 2. Proj_Pool
@@ -1437,7 +1440,7 @@ plyp_parse_and_unpack :: proc(
 			return {}, false
 		}
 		clear(&vs.items)
-		reserve(&vs.items, count)
+		clear(&vs.curves)
 		for _ in 0 ..< count {
 			p,ok_item := bin_read_val(&scr,Packed_Flat_Item)
 			alignment := p.label_anchor & TEXT_ALIGN_MASK

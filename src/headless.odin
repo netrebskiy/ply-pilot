@@ -20,8 +20,8 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 		return false
 	}
 
-	// 2. Vector Space v2 invariants (Flat_Item: unique IDs, unique sheet_rank, valid acyclic parent_id, no NaNs)
-	for it in app.vector_space.items { if it.kind == .Artwork && !draw_valid(it.curve, stored = true) { return false } }
+	// 2. Vector Space v2 invariants (Flat_Item + Art_Curve: unique IDs, unique sheet_rank, valid acyclic parent_id, no NaNs)
+	for &ac in app.vector_space.curves { if !draw_valid(art_to_draw(&ac), stored = true) { return false } }
 	sheet_ranks_used: [MAX_SHEET_COUNT]bool
 	for it, i in app.vector_space.items {
 		if it.id == FLAT_ITEM_NONE {
@@ -391,7 +391,7 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		"  \"last_export\": \"%s\",\n" +
 		"  \"status\": \"%s\"\n" +
 		"}}\n",
-		vector_space_count_kind(&app.vector_space,.Artwork),
+		len(app.vector_space.curves),
 		app.command_count,
 		gen,
 		esc_src,
@@ -408,7 +408,7 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		patterns, bends, extents, cylinders, registered,
 		panel_leaf_count(app.panels),
 		vector_space_count_kind(&app.vector_space, .Part),
-		len(app.vector_space.items),
+		vector_space_total_count(&app.vector_space),
 		vector_space_count_kind(&app.vector_space, .Sheet),
 		vector_space_count_kind(&app.vector_space, .Part),
 		vector_space_count_kind(&app.vector_space, .Label),
@@ -1298,9 +1298,6 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		return app_execute_command(app, Cmd_Profiler{action=.Start})
 	case "profile_stop":
 		return app_execute_command(app, Cmd_Profiler{action=.Stop})
-	case "profile_invalidation": return app_execute_command(app,Cmd_Profiler{action=.Invalidation})
-	case "profile_freshness": return app_execute_command(app,Cmd_Profiler{action=.Freshness})
-	case "experiment_c": return app_execute_command(app,Cmd_Profiler{action=.Experiment_C})
 	case "profile_freeze": return app_execute_command(app,Cmd_Profiler{action=.Freeze})
 	case "profile_frame":
 		if len(toks) != 2 { return false }

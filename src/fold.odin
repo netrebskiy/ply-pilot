@@ -645,8 +645,8 @@ score_worker :: proc(data: rawptr) {
 
 score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_Params) {
 	j,vs := &app.scores,&app.vector_space
-	if snap == nil || app.hide_markings || !p.has_design_rect || len(vs.items) == 0 { return }
-	key := Score_Key{snap.generation,vs.revision,raw_data(vs.items),len(vs.items)}
+	if snap == nil || app.hide_markings || !p.has_design_rect || vector_space_total_count(vs) == 0 { return }
+	key := Score_Key{snap.generation,vs.revision,raw_data(vs.items),vector_space_total_count(vs)}
 	if j.pending {
 		if worker_pool_active_job(&app.pool) != .None {
 			score_publish_live(j, snap, p)
@@ -672,7 +672,7 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 	// never flicker out while edits, drags, or background score rebuilds are in flight.
 	score_publish_live(j, snap, p)
 	if j.ready { return }
-	if !app.headless && (app.vec_transform_active || app_is_loading(app) || app.rebuild != nil) { return }
+	if !app.headless && (app.vec_transform_active || app_is_loading(app)) { return }
 	if j.parts.allocator.procedure == nil {
 		j.parts = make([dynamic]Score_Part,app.allocator)
 		j.curves = make([dynamic]Draw_Curve,app.allocator)
@@ -694,17 +694,22 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 	j.body_count = len(snap.model.bodies)
 	m := &snap.model
 	start := timer_start()
-	for j.cursor < len(vs.items) {
+	total_scan := len(vs.items) + len(vs.curves)
+	for j.cursor < total_scan {
 		if !app.headless && j.cursor%256 == 0 && timer_elapsed_ms(start) > 0.6 {
 			app.needs_redraw = true
 			return
 		}
-		it := &vs.items[j.cursor]
-		j.cursor += 1
-		if it.kind == .Artwork && (it.curve.layer == .Score || it.curve.layer == .Engrave) {
-			append(&j.curves,draw_from_item(it))
+		if j.cursor >= len(vs.items) {
+			ac := &vs.curves[j.cursor - len(vs.items)]
+			j.cursor += 1
+			if ac.layer == .Score || ac.layer == .Engrave {
+				append(&j.curves, art_to_draw(ac))
+			}
 			continue
 		}
+		it := &vs.items[j.cursor]
+		j.cursor += 1
 		if it.kind != .Part || it.detached || it.diff_kind == .Removed || int(it.source_body_id) >= len(m.bodies) { continue }
 		b := m.bodies[it.source_body_id]
 		if b.component_idx != it.source_comp_idx { continue }

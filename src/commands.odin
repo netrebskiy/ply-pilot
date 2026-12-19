@@ -84,14 +84,28 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			return false
 		}
 	}
-	// Save borrows immutable arrays. Detach only when an overlapping edit can change them.
+	// Save borrows immutable arrays. Detach on any potentially mutating command.
 	if app.async_save.in_flight && !app.async_save.owns_pools {
 		#partial switch _ in cmd {
-		case Cmd_Create_Version, Cmd_Delete_Version, Cmd_Ingest_Buffer, Cmd_Offset_Thickness,
-		     Cmd_Flip_Flat_Side, Cmd_Set_Flat_Face, Cmd_Resolve_Diff_Relink,
-		     Cmd_Resolve_Diff_Send_Flat, Cmd_Sync_Updated_Flats, Cmd_Accept_Diff, Cmd_Stop_Flat_Face_Select, Cmd_Remove_Slot, Cmd_Edit_Slots,
-		     Cmd_Effect, Cmd_Detect_Tab_Slots, Cmd_Duplicate_Selected_Flats, Cmd_Pattern_Selected_Flats,
-		     Cmd_Remove_Flat, Cmd_Delete_Selected_Flats, Cmd_Resolve_Diff_Delete_Vector, Cmd_Resolve_Diff_Accept:
+		case Cmd_Set_Camera, Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera, Cmd_Reset_Camera,
+		     Cmd_Frame_Selection, Cmd_End_Eagle, Cmd_Pan_Zoom_Vector, Cmd_Scroll_Mode,
+		     Cmd_Set_Font_Size, Cmd_Open_Palette, Cmd_Begin_KB_Insert, Cmd_Dismiss_Flat_Prompt,
+		     Cmd_Toggle_Outliner_Section, Cmd_Toggle_Vector_Branch, Cmd_Collapse_All_Child_Nodes,
+		     Cmd_Toggle_Hide_Selected, Cmd_Toggle_Markings, Cmd_Isolate_Selection, Cmd_Show_All,
+		     Cmd_Isolate_Laid, Cmd_Isolate_Unlaid, Cmd_Resize_Split, Cmd_Resize_Part_List,
+		     Cmd_Select_Tab, Cmd_Move_Tab, Cmd_Dock_Tab_Split, Cmd_Close_Tab, Cmd_Split_Panel,
+		     Cmd_Close_Panel, Cmd_Focus_Panel, Cmd_Focus_Panel_Cycle, Cmd_Focus_Panel_Dir,
+		     Cmd_Toggle_Zoom_Panel, Cmd_Open_View, Cmd_Toggle_Tab_Bar_Side, Cmd_Toggle_Pane_Search,
+		     Cmd_Reset_Layout, Cmd_Switch_Studio, Cmd_Open_Font_Menu, Cmd_Slot_Mode,
+		     Cmd_Begin_Flat_Face_Select, Cmd_Begin_Relink_Picker, Cmd_Cancel_Relink_Picker,
+		     Cmd_Set_Diff_Mode, Cmd_Select_Diff_Change, Cmd_Next_Diff_Change, Cmd_Prev_Diff_Change,
+		     Cmd_Preview_Spacing, Cmd_Cancel_Spacing, Cmd_Toggle_Spacing,
+		     Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection, Cmd_Select_All_Parts,
+		     Cmd_Select_Component, Cmd_Select_Flat, Cmd_Select_Node, Cmd_Box_Select,
+		     Cmd_Hierarchy_Select_Step, Cmd_Enter_Radius_Select, Cmd_Select_Radius,
+		     Cmd_Profiler, Cmd_Diag_Dump, Cmd_Render_PNG, Cmd_Save_Project, Cmd_Save_BRP0,
+		     Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Copy_SVG, Cmd_Instr_PDF, Cmd_Instr_PNG:
+		case:
 			app.vector_space.proj_pool = proj_pool_clone(&app.vector_space.proj_pool, app.allocator)
 			app.versions = version_store_clone(&app.versions, app.allocator)
 			app.async_save.owns_pools = true
@@ -129,7 +143,9 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	}
 	app.command_count += 1
 	app.vector_space.pose_range = {}
-	app.vector_cache.artwork.edit_slots = false
+	if _, is_commit_tx := cmd.(Cmd_Commit_Transform); !is_commit_tx {
+		clear(&app.pending_undo_deltas)
+	}
 	// Undo can restore a snapshot from before the receiver was selected.
 	// Keep the editing scope while the same assembly and flat items exist.
 	frozen: []bool
@@ -156,8 +172,6 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		}
 	}
 	old_tool,old_owner := app.draw.tool,app.vector_space.warp.owner
-	previous_cursor,previous_revision := app.undo_cursor,app.vector_space.revision
-	exact_before := app.undo_synced && app.undo_revision == previous_revision && app.vector_space.undo_selection.y == 0
 	ok := app_execute_command_inner(app, cmd)
 	if ok && app.draw.parts_only {
 		#partial switch _ in cmd {
@@ -168,7 +182,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	if ok && app.vector_space.effect_id != 0 {
 		#partial switch _ in cmd {
 		case Cmd_Flip_Flat_Side, Cmd_Set_Flat_Face, Cmd_Remove_Slot, Cmd_Edit_Slots, Cmd_Resolve_Diff_Accept,
-		     Cmd_Sync_Updated_Flats, Cmd_Accept_Diff, Cmd_Resolve_Diff_Send_Flat, Cmd_Resolve_Diff_Relink,
+		     Cmd_Sync_Updated_Flats, Cmd_Accept_Diff, Cmd_Review_Branch, Cmd_Resolve_Diff_Send_Flat, Cmd_Resolve_Diff_Relink,
 		     Cmd_Duplicate_Selected_Flats, Cmd_Pattern_Selected_Flats, Cmd_Remove_Flat,
 		     Cmd_Delete_Selected_Flats, Cmd_Resolve_Diff_Delete_Vector:
 			_ = effect_refresh(app)
@@ -192,10 +206,8 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		slot_set_mode(app,keep,app.tab_mode,app.notch_mode)
 	}
 	pose: [2]int
-	selection := false
 	tracked_selection := false
 	presentation := false
-	node_edit := false
 	if ok {
 		#partial switch event in cmd {
 		case Cmd_Undo: app.profiler.sample.event = "Undo"
@@ -211,38 +223,27 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		#partial switch c in cmd {
 		case Cmd_Undo, Cmd_Redo:
 			pose = app.vector_space.pose_range
-			node_edit = pose.y > 0
 		case Cmd_Set_Flat_Transform:
 			vs := &app.vector_space
-			i := vector_space_find_by_id(vs,c.item_id)
-			if i >= 0 && vs.items[i].kind == .Artwork { pose = {i,i+1} }
+			if ci := vector_space_find_curve_by_id(vs, c.item_id); ci >= 0 {
+				slot := len(vs.items) + ci
+				pose = {slot, slot + 1}
+			}
 		case Cmd_Select_Flat, Cmd_Clear_Selection:
-			selection,tracked_selection = true,true
-		case Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats, Cmd_Snap_Transform, Cmd_Align_Selected_Flats:
+			tracked_selection = true
+		case Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats, Cmd_Snap_Transform, Cmd_Align_Selected_Flats, Cmd_Commit_Transform:
 			pose = app.vector_space.pose_range
-		case Cmd_Box_Select, Cmd_Select_Component,
-		     Cmd_Select_Radius, Cmd_Select_Face, Cmd_Select_Part, Cmd_Select_Node, Cmd_Select_All_Parts:
-			selection = true
 		case Cmd_Draw:
 			presentation = !app.draw.changed && old_owner == 0 && app.vector_space.warp.owner == 0 &&
 			               (c.action == .Mode && old_tool == .Nodes ||
 			                c.action == .Tool && (old_tool == .Off || old_tool == .Nodes) && (c.tool == .Nodes || c.tool == .Off))
-			selection = presentation || !app.draw.changed && (c.action in bit_set[Draw_Action]{.Auto_Select,.Select,.Frame_Source,.Connected,.All,.Box} ||
-			            c.action == .Point && app.draw.tool == .Nodes ||
-			            c.action == .Tool && app.vector_cache.artwork.point_epoch == app.rebuild_epoch+1)
-			tracked_selection = selection
+			tracked_selection = presentation || !app.draw.changed && (c.action in bit_set[Draw_Action]{.Auto_Select,.Select,.Frame_Source,.Connected,.All,.Box} ||
+			                    c.action == .Point && app.draw.tool == .Nodes)
 			if c.action == .Transform {
 				pose = app.vector_space.pose_range
-				node_edit = app.draw.tool == .Nodes && !c.whole && app.vector_cache.artwork.edit_slots
 			}
 		}
 	}
-	slots: []int
-	if app.vector_cache.artwork.edit_slots && pose.y > 0 {
-		slots = app.vector_cache.artwork.node_slots[:]
-		node_edit = true
-	}
-	patched := app.vector_cache.artwork.edit_slots && pose.y == 0 || draw_patch_range(app,pose,node_edit,slots)
 	if app.tab_slots.valid {
 		snap := app_get_snapshot(app)
 		if snap == nil || snap.generation != app.tab_slots.generation { joint_clear(&app.tab_slots) }
@@ -256,46 +257,22 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			// No edit to the vector layer. Its cache key covers viewport changes.
 		case:
 			// Restore determines whether the new history cursor is exact.
-			if pose.y == 0 && !tracked_selection && !patched {
+			if pose.y == 0 && !tracked_selection {
 				#partial switch _ in cmd {
 				case Cmd_Undo, Cmd_Redo:
 				case: app.undo_synced = false
 				}
 			}
-			cache := &app.vector_cache
-			local := patched && cache.artwork.edit_slots || selection && cache.artwork.point_epoch == app.rebuild_epoch+1
-			if !presentation || local { app.rebuild_epoch += 1 }
-			if local {
-				// The retained base contains parts, sheets and labels only.
-				if cache.key.revision == previous_revision { cache.key.revision = app.vector_space.revision }
-				if cache.tree_revision == previous_revision { cache.tree_revision = app.vector_space.revision }
-			} else if !presentation || cache.artwork.other_selected { app.renderer.vectors_valid = false }
+			app.renderer.vectors_valid = false
 			app.vector_cache.inspector.valid = false
-			clear(&app.vector_cache.artwork.edit_paths)
-			draw,is_draw := cmd.(Cmd_Draw)
-			if !patched && !app.vec_transform_active && !(is_draw && draw_reuse_selection(app,draw)) {
-				cache := &app.vector_cache.artwork
-				if selection && !cache.dragging {
-					cache.refresh_selection = true
-				} else { cache.ready = false }
-			}
+			clear(&app.vector_cache.edit_paths)
 			app.vector_cache.links_valid = false
 		}
 	}
 	if ok && !app.restoring_undo && app_command_should_record_undo(app, cmd) {
 		is_initial := len(app.undo_stack) == 0 && (app_is_model_load_command(cmd) || len(app.vector_space.items) == 0)
-		app_push_undo_snapshot(app,is_initial,pose=pose,node_slots=slots)
-		if patched { app.rebuild_requested = false }
-	}
-	if ok && !patched && exact_before && app.rebuild_requested && app.undo_synced && old_tool == .Off {
-		#partial switch _ in cmd {
-		case Cmd_Undo, Cmd_Redo:
-			if abs(app.undo_cursor-previous_cursor) == 1 {
-				draw_patch_pending_source(app,previous_revision,max(previous_cursor,app.undo_cursor))
-			}
-		case Cmd_Set_Flat_Transform:
-			if pose.y > 0 { draw_patch_pending_source(app,previous_revision,app.undo_cursor) }
-		}
+		draw,is_draw := cmd.(Cmd_Draw)
+		app_push_undo_snapshot(app,is_initial,pose=pose,node_edit=is_draw && draw.action == .Transform && app.draw.tool == .Nodes)
 	}
 	if app.flat_face_select_active && (app.flat_face_from_design ? app_selected_part_count(app) == 0 : !app_has_selected_flat_part(app)) {
 		_, is_del := cmd.(Cmd_Delete_Selected_Flats)
@@ -897,11 +874,15 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Select_Flat:
+		if cidx := vector_space_find_curve_by_id(&app.vector_space, c.flat_id); cidx >= 0 {
+			if app.draw.parts_only { return false }
+			return draw_execute(app, {action = .Select, index = cidx, additive = c.additive})
+		}
 		idx := vector_space_find_by_id(&app.vector_space, c.flat_id)
 		if idx < 0 { return false }
 		vector_note_selection(&app.vector_space,idx)
 		it := &app.vector_space.items[idx]
-		if app.draw.parts_only && (it.kind == .Artwork || it.kind == .Group && it.token_str_id != 0) { return false }
+		if app.draw.parts_only && (it.kind == .Group && it.token_str_id != 0) { return false }
 		if it.kind == .Group && it.token_str_id != 0 && app.draw.tool == .Off {
 			m: Warp_Mesh
 			if warp_read(&app.vector_space,it,&m) && m.suspended == 0 {
@@ -909,11 +890,6 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 				warp_select_children(&app.vector_space,it.id,true)
 				return true
 			}
-		}
-		if it.kind == .Artwork {
-			n := 0
-			for other in app.vector_space.items[:idx] { if other.kind == .Artwork { n += 1 } }
-			return draw_execute(app,{action=.Select,index=n,additive=c.additive})
 		}
 		if app.draw.tool == .Nodes {
 			app_set_status(app,"Press Tab to select arranged items")
@@ -943,54 +919,135 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_frame_linked_parts(app)
 		return true
 
+	case Cmd_Commit_Transform:
+		vs := &app.vector_space
+		if c.whole_move || c.pose.y > 0 {
+			cache := &app.vector_cache
+			if cache.tree_revision == vs.revision { cache.tree_revision += 1 }
+			if cache.links_revision == vs.revision { cache.links_revision += 1 }
+			vs.revision += 1
+			vs.pose_range = c.pose
+		} else {
+			vector_space_recompute_ids(vs)
+		}
+		if len(app.pending_undo_deltas) > 0 {
+			valid := true
+			total := vector_space_total_count(vs)
+			for &d in app.pending_undo_deltas {
+				if d.slot < 0 || d.slot >= total { valid = false; break }
+				d.after = pack_undo_item(vs, d.slot)
+				if d.before.kind != PACKED_ART && d.after.parent_id != d.before.parent_id {
+					valid = false
+					break
+				}
+			}
+			if !valid { clear(&app.pending_undo_deltas) }
+		}
+		app_set_status(app, "Confirmed transform")
+		return true
+
 	case Cmd_Translate_Selected_Flats:
 		if app.draw.tool == .Nodes { return draw_execute(app,{action=.Transform,drag=c.delta_mm,scale=1}) }
 		if app_compute_transform_participants(&app.vector_space) == 0 { return true }
+		vs := &app.vector_space
 		art_only := true
-		for &it,i in app.vector_space.items {
+		sheet_moved := false
+		for &it,i in vs.items {
 			if !it.in_transform { continue }
-			if it.kind != .Artwork { art_only = false }
-			vector_include_slot(&app.vector_space.pose_range,i)
-			if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
-				_, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
+			if it.kind == .Sheet { sheet_moved = true }
+			append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_undo_item(vs, i)})
+			it.in_transform = false
+			art_only = false
+			vector_include_slot(&vs.pose_range,i)
+			if pidx := flat_item_geometric_parent_idx(vs, &it); pidx >= 0 {
+				_, p_rot := flat_item_world_pose(vs, &vs.items[pidx])
 				it.pos_mm += rotate_vec2_cw_deg(c.delta_mm, -p_rot)
 			} else {
 				it.pos_mm += c.delta_mm
 			}
 		}
-		if art_only { app.vector_space.revision += 1 } else {
-			app.vector_space.pose_range = {}
-			vector_space_recompute_ids(&app.vector_space)
+		base := len(vs.items)
+		for &ac, ci in vs.curves {
+			if !art_in_transform(&ac) { continue }
+			slot := base + ci
+			append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = slot, before = pack_undo_item(vs, slot)})
+			art_set_in_transform(&ac, false)
+			vector_include_slot(&vs.pose_range, slot)
+			art_curve_translate(&ac, c.delta_mm)
+		}
+		if art_only {
+			vs.revision += 1
+			for &d in app.pending_undo_deltas { d.after = pack_undo_item(vs, d.slot) }
+		} else {
+			vs.pose_range = {}
+			vector_space_recompute_ids(vs)
+			if sheet_moved {
+				clear(&app.pending_undo_deltas)
+			} else {
+				valid := true
+				for &d in app.pending_undo_deltas {
+					d.after = pack_undo_item(vs, d.slot)
+					if d.before.kind != PACKED_ART && d.after.parent_id != d.before.parent_id { valid = false; break }
+				}
+				if !valid { clear(&app.pending_undo_deltas) }
+			}
 		}
 		return true
 
 	case Cmd_Rotate_Selected_Flats:
 		if app.draw.tool == .Nodes {
-			_,b,ok := draw_node_bounds(&app.vector_space,slots=draw_node_slots(app))
+			_,b,ok := draw_node_bounds(&app.vector_space)
 			return ok && draw_execute(app,{action=.Transform,p=c.custom ? c.pivot : (b.min+b.max)*0.5,angle=c.delta_deg,scale=1})
 		}
 		if app_compute_transform_participants(&app.vector_space) == 0 { return true }
-		if pivot, ok := vector_space_selected_midpoint_mm(&app.vector_space); ok {
+		vs := &app.vector_space
+		if pivot, ok := vector_space_selected_midpoint_mm(vs); ok {
 			if c.custom { pivot = c.pivot }
 			art_only := true
-			for &it,i in app.vector_space.items {
+			sheet_moved := false
+			for &it,i in vs.items {
 				if !it.in_transform { continue }
-				if it.kind != .Artwork { art_only = false }
-				vector_include_slot(&app.vector_space.pose_range,i)
-				if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
-					p_pos, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
-					p_center := p_pos + flat_item_local_size_mm(&app.vector_space, &app.vector_space.items[pidx]) * 0.5
+				if it.kind == .Sheet { sheet_moved = true }
+				append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_undo_item(vs, i)})
+				it.in_transform = false
+				art_only = false
+				vector_include_slot(&vs.pose_range,i)
+				if pidx := flat_item_geometric_parent_idx(vs, &it); pidx >= 0 {
+					p_pos, p_rot := flat_item_world_pose(vs, &vs.items[pidx])
+					p_center := p_pos + flat_item_local_size_mm(vs, &vs.items[pidx]) * 0.5
 					base_wc := p_center + rotate_vec2_cw_deg(it.pos_mm, p_rot)
 					rot_wc := pivot + rotate_vec2_cw_deg(base_wc - pivot, c.delta_deg)
 					it.pos_mm = rotate_vec2_cw_deg(rot_wc - p_center, -p_rot)
 					it.rot_deg = normalize_deg_180(it.rot_deg + c.delta_deg)
 				} else {
-					flat_apply_rotation_around_pivot(&app.vector_space, &it, it.pos_mm, it.rot_deg, pivot, c.delta_deg)
+					flat_apply_rotation_around_pivot(vs, &it, it.pos_mm, it.rot_deg, pivot, c.delta_deg)
 				}
 			}
-			if art_only { app.vector_space.revision += 1 } else {
-				app.vector_space.pose_range = {}
-				vector_space_recompute_ids(&app.vector_space)
+			base := len(vs.items)
+			for &ac, ci in vs.curves {
+				if !art_in_transform(&ac) { continue }
+				slot := base + ci
+				append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = slot, before = pack_undo_item(vs, slot)})
+				art_set_in_transform(&ac, false)
+				vector_include_slot(&vs.pose_range, slot)
+				art_curve_rotate_around(&ac, pivot, c.delta_deg)
+			}
+			if art_only {
+				vs.revision += 1
+				for &d in app.pending_undo_deltas { d.after = pack_undo_item(vs, d.slot) }
+			} else {
+				vs.pose_range = {}
+				vector_space_recompute_ids(vs)
+				if sheet_moved {
+					clear(&app.pending_undo_deltas)
+				} else {
+					valid := true
+					for &d in app.pending_undo_deltas {
+						d.after = pack_undo_item(vs, d.slot)
+						if d.before.kind != PACKED_ART && d.after.parent_id != d.before.parent_id { valid = false; break }
+					}
+					if !valid { clear(&app.pending_undo_deltas) }
+				}
 			}
 		}
 		return true
@@ -1169,17 +1226,41 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Set_Flat_Transform:
-		idx := vector_space_find_by_id(&app.vector_space, c.item_id)
+		vs := &app.vector_space
+		if cidx := vector_space_find_curve_by_id(vs, c.item_id); cidx >= 0 {
+			slot := len(vs.items) + cidx
+			before := pack_undo_item(vs, slot)
+			ac := &vs.curves[cidx]
+			b := draw_bounds(art_to_draw(ac))
+			delta := c.pos_mm - b.min
+			if delta != {} { art_curve_translate(ac, delta) }
+			drot := normalize_deg_180(c.rot_deg - ac.rot_deg)
+			if math.abs(drot) > 1e-12 {
+				nb := draw_bounds(art_to_draw(ac))
+				art_curve_rotate_around(ac, (nb.min + nb.max) * 0.5, drot)
+			}
+			ac.rot_deg = normalize_deg_180(c.rot_deg)
+			vs.revision += 1
+			append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = slot, before = before, after = pack_undo_item(vs, slot)})
+			return true
+		}
+		idx := vector_space_find_by_id(vs, c.item_id)
 		if idx < 0 { return false }
-		it := &app.vector_space.items[idx]
+		it := &vs.items[idx]
+		is_sheet := it.kind == .Sheet
+		before := pack_undo_item(vs, idx)
 		it.pos_mm = c.pos_mm
 		it.rot_deg = normalize_deg_180(c.rot_deg)
 		if it.kind == .Label && it.label_anchor == .Bottom_Right {
 			it.label_anchor = .Free
 		}
-		// Artwork poses cannot change sheet membership, item slots or part IDs.
-		if it.kind == .Artwork { app.vector_space.revision += 1 }
-		else { vector_space_recompute_ids(&app.vector_space) }
+		vector_space_recompute_ids(vs)
+		if !is_sheet {
+			after := pack_undo_item(vs, idx)
+			if after.parent_id == before.parent_id {
+				append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = idx, before = before, after = after})
+			}
+		}
 		return true
 
 	case Cmd_Duplicate_Selected_Flats:
@@ -1203,7 +1284,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 
 	case Cmd_Align_Selected_Flats:
 		if app.draw.tool == .Nodes {
-			_,b,ok := draw_node_bounds(&app.vector_space,slots=draw_node_slots(app))
+			_,b,ok := draw_node_bounds(&app.vector_space)
 			return ok && draw_execute(app,{action=.Transform,p=b.min,drag=b.max,align=c.mode})
 		}
 		moved, _, ok := vector_space_align_selected(&app.vector_space, c.mode, &app.pool)
@@ -1325,13 +1406,13 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		vs := &app.vector_space
 		frames := path_frames(vs)
 		values := make([]f64, len(vs.items), context.temp_allocator)
+		curve_values := make([]f64, len(vs.curves), context.temp_allocator)
 		expr := strings.to_lower(c.expression, context.temp_allocator)
 		// Validate the entire selection before changing any item.
 		changed := false
 		for &it, i in vs.items {
 			if !it.selected { continue }
 			old, compatible := inspector_number(&it, c.field)
-			if it.kind == .Artwork { old = path_number(frames[i],c.field) }
 			if !compatible { return false }
 			e := Number_Expr{expr, old}
 			v, ok := expr_value(&e, 0, 0)
@@ -1344,18 +1425,29 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			values[i] = v
 			changed = changed || v != old
 		}
+		for &ac, ci in vs.curves {
+			if !art_selected(&ac) { continue }
+			if c.field != .Pos_X && c.field != .Pos_Y && c.field != .Rot_Deg { return false }
+			old := path_number(frames[ci], c.field)
+			e := Number_Expr{expr, old}
+			v, ok := expr_value(&e, 0, 0)
+			if !ok || len(e.rest) != 0 || math.abs(v) > 1e9 {
+				app_set_status(app, "Invalid expression or value outside field limits")
+				return false
+			}
+			curve_values[ci] = v
+			changed = changed || v != old
+		}
 		if !changed { return true }
+		record_delta := !app.inspector_edit.previewing
+		art_only := true
+		has_sheet := false
 		for &it, i in vs.items {
 			if !it.selected { continue }
+			art_only = false
+			if it.kind == .Sheet { has_sheet = true }
+			if record_delta { append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_undo_item(vs, i)}) }
 			v := values[i]
-			if it.kind == .Artwork {
-				frame := frames[i]
-				delta := v-path_number(frame,c.field)
-				if c.field == .Pos_X { it.pos_mm.x += delta }
-				if c.field == .Pos_Y { it.pos_mm.y += delta }
-				if c.field == .Rot_Deg { flat_apply_rotation_around_pivot(vs,&it,it.pos_mm,it.rot_deg,(frame.box.min+frame.box.max)*0.5,delta) }
-				continue
-			}
 			#partial switch c.field {
 			case .Pos_X: it.pos_mm.x = v
 			case .Pos_Y: it.pos_mm.y = v
@@ -1366,7 +1458,37 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			}
 			if it.kind == .Label && c.field != .Label_Height { it.label_anchor = .Free }
 		}
-		vector_space_recompute_ids(vs)
+		base := len(vs.items)
+		for &ac, ci in vs.curves {
+			if !art_selected(&ac) { continue }
+			if record_delta { append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = base + ci, before = pack_undo_item(vs, base + ci)}) }
+			v := curve_values[ci]
+			frame := frames[ci]
+			delta := v - path_number(frame, c.field)
+			if c.field == .Pos_X { art_curve_translate(&ac, {delta, 0}) }
+			if c.field == .Pos_Y { art_curve_translate(&ac, {0, delta}) }
+			if c.field == .Rot_Deg { art_curve_rotate_around(&ac, (frame.box.min + frame.box.max) * 0.5, delta) }
+		}
+		if art_only {
+			vs.revision += 1
+			if record_delta {
+				for &d in app.pending_undo_deltas { d.after = pack_undo_item(vs, d.slot) }
+			}
+		} else {
+			vector_space_recompute_ids(vs)
+			if record_delta {
+				if has_sheet {
+					clear(&app.pending_undo_deltas)
+				} else {
+					valid := true
+					for &d in app.pending_undo_deltas {
+						d.after = pack_undo_item(vs, d.slot)
+						if d.before.kind != PACKED_ART && d.after.parent_id != d.before.parent_id { valid = false; break }
+					}
+					if !valid { clear(&app.pending_undo_deltas) }
+				}
+			}
+		}
 		return true
 	case Cmd_Snap_Transform:
 		if !c.rotate {
@@ -1804,6 +1926,13 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 					bbox2_expand_point(&bounds, box.max, &found)
 				}
 			}
+			for &cv in vs.curves {
+				if !c.eagle && !art_selected(&cv) { continue }
+				if box, ok := art_curve_world_bounds(vs, &cv); ok {
+					bbox2_expand_point(&bounds, box.min, &found)
+					bbox2_expand_point(&bounds, box.max, &found)
+				}
+			}
 			if !found { return true }
 			vr := app_vector_rect_or_default(app)
 			w, h := rect_width(vr), rect_height(vr)
@@ -1950,7 +2079,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app_set_status(app, "Nothing to undo")
 			return false
 		}
-		if !app_restore_undo_entry(app, app.undo_cursor - 1,node_pose=true) {
+		if !app_restore_undo_entry(app, app.undo_cursor - 1) {
 			app_set_status(app, "Undo failed")
 			return false
 		}
@@ -1962,7 +2091,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app_set_status(app, "Nothing to redo")
 			return false
 		}
-		if !app_restore_undo_entry(app, app.undo_cursor + 1,node_pose=true) {
+		if !app_restore_undo_entry(app, app.undo_cursor + 1) {
 			app_set_status(app, "Redo failed")
 			return false
 		}
@@ -2495,20 +2624,21 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 			return draw_execute(app,{action=.Box,p=box.min,drag=box.max,additive=c.additive,subtract=c.deselect,crossing=crossing})
 		}
 		rotated := make(map[[2]u64]BBox2_f64, context.temp_allocator)
-		hits := make([]bool,len(app.vector_space.items),context.temp_allocator)
+		hits := make([]bool, len(app.vector_space.items), context.temp_allocator)
+		curve_hits := make([]bool, len(app.vector_space.curves), context.temp_allocator)
 		// Only editable originals participate in box selection.
-		for &it,i in app.vector_space.items {
-			if !app.draw.parts_only && it.kind == .Artwork && it.curve.group == 0 {
-				hits[i] = draw_box_hit(draw_from_item(&it),box,crossing)
+		if !app.draw.parts_only {
+			for &ac, ci in app.vector_space.curves {
+				if ac.group == 0 {
+					curve_hits[ci] = draw_box_hit(art_to_draw(&ac), box, crossing)
+				}
 			}
 		}
-		warp_expand_hits(&app.vector_space,hits)
-		for &it,i in app.vector_space.items {
+		warp_expand_hits(&app.vector_space, hits, curve_hits)
+		for &it in app.vector_space.items {
 			if it.kind == .Group { continue }
 			matched := false
-			if it.kind == .Artwork {
-				matched = hits[i]
-			} else if it.kind == .Part {
+			if it.kind == .Part {
 				old, current := flat_visible_projections(&it, app.diff.active, app.diff.mode)
 				for id in ([2]u32{current, old}) {
 					if id == PROJ_ID_NONE { continue }
@@ -2548,6 +2678,15 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 				}
 			}
 		}
+		for &ac, ci in app.vector_space.curves {
+			if !curve_hits[ci] { continue }
+			if c.deselect {
+				art_set_selected(&ac, false)
+			} else {
+				art_set_selected(&ac, true)
+				app.vector_space.selected_item = ac.id
+			}
+		}
 		if draw_selected(&app.vector_space) {
 			art := draw_collect(&app.vector_space)
 			path_expand(art[:],!c.deselect)
@@ -2560,6 +2699,11 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 				if !it.selected { continue }
 				if it.id == app.vector_space.selected_item { sel_still_valid = true }
 				fallback_id = it.id
+			}
+			for &ac in app.vector_space.curves {
+				if !art_selected(&ac) { continue }
+				if ac.id == app.vector_space.selected_item { sel_still_valid = true }
+				fallback_id = ac.id
 			}
 			if !sel_still_valid {
 				app.vector_space.selected_item = fallback_id

@@ -100,8 +100,11 @@ warp_verify :: proc(vs: ^Vector_Space_State) -> bool {
 		if m.suspended != 0 { continue }
 		count := u32(0)
 		for it in vs.items {
-			if it.parent_id != g.id { continue }
-			if it.kind != .Artwork || it.curve.group != 0 { return false }
+			if it.parent_id == g.id { return false }
+		}
+		for &c in vs.curves {
+			if c.parent_id != g.id { continue }
+			if c.group != 0 { return false }
 			count += 1
 		}
 		if count != m.count || count == 0 { return false }
@@ -274,7 +277,7 @@ warp_bind :: proc(app: ^App_State,e: ^Warp_Edit,vr: Rect) -> bool {
 		cb.offsets[i] = {f32(v.x),f32(v.y)}
 	}
 	dl.warp,dl.strokes,dl.stroke_start = cb,cache.samples,dl.count
-	dl.stroke_generation,dl.stroke_scale,dl.projected_clip = cache.generation | (u64(1)<<63),1,vr
+	dl.stroke_generation,dl.projected_clip = cache.generation,vr
 	return true
 }
 
@@ -355,18 +358,26 @@ warp_free :: proc(app: ^App_State) {
 	app.warp_job = nil
 }
 
-warp_parent :: proc(vs: ^Vector_Space_State,it: ^Flat_Item) -> int {
-	if it.parent_id == FLAT_ITEM_NONE { return -1 }
-	i := vector_space_find_by_id(vs,it.parent_id)
+warp_parent_id :: proc(vs: ^Vector_Space_State, parent_id: u32) -> int {
+	if parent_id == FLAT_ITEM_NONE { return -1 }
+	i := vector_space_find_by_id(vs, parent_id)
 	if i < 0 || vs.items[i].kind != .Group || vs.items[i].token_str_id == 0 { return -1 }
 	if vs.items[i].warp_first != 0 { return i }
-	data := str_pool_get(&vs.str_pool,vs.items[i].token_str_id)
+	data := str_pool_get(&vs.str_pool, vs.items[i].token_str_id)
 	if len(data) >= 4+size_of(Warp_Header) && data[:4] == "WRP1" {
 		h: Warp_Header
-		mem.copy(&h,raw_data(data[4:]),size_of(h))
+		mem.copy(&h, raw_data(data[4:]), size_of(h))
 		if h.suspended == 0 { return i }
 	}
 	return -1
+}
+
+warp_parent :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> int {
+	return warp_parent_id(vs, it.parent_id)
+}
+
+warp_parent_curve :: proc(vs: ^Vector_Space_State, c: ^Art_Curve) -> int {
+	return warp_parent_id(vs, c.parent_id)
 }
 
 warp_select_children :: proc(vs: ^Vector_Space_State,id: u32,value: bool) {
@@ -377,16 +388,24 @@ warp_select_children :: proc(vs: ^Vector_Space_State,id: u32,value: bool) {
 		if value { vs.selected_item = it.id }
 		else if vs.selected_item == it.id { vs.selected_item = FLAT_ITEM_NONE }
 	}
+	base := len(vs.items)
+	for &c,i in vs.curves {
+		if c.parent_id != id { continue }
+		vector_note_selection(vs, base + i)
+		art_set_selected(&c, value)
+		if value { vs.selected_item = c.id }
+		else if vs.selected_item == c.id { vs.selected_item = FLAT_ITEM_NONE }
+	}
 }
 
-warp_expand_hits :: proc(vs: ^Vector_Space_State,hits: []bool) {
-	for &it,i in vs.items {
-		if !hits[i] || it.kind != .Artwork { continue }
-		if parent := warp_parent(vs,&it); parent >= 0 { hits[parent] = true }
+warp_expand_hits :: proc(vs: ^Vector_Space_State, hits: []bool, curve_hits: []bool) {
+	for &c, i in vs.curves {
+		if !curve_hits[i] { continue }
+		if parent := warp_parent_curve(vs, &c); parent >= 0 { hits[parent] = true }
 	}
-	for &it,i in vs.items {
-		if it.kind != .Artwork || it.parent_id == FLAT_ITEM_NONE { continue }
-		if p := vector_space_find_by_id(vs,it.parent_id); p >= 0 && hits[p] { hits[i] = true }
+	for &c, i in vs.curves {
+		if c.parent_id == FLAT_ITEM_NONE { continue }
+		if p := vector_space_find_by_id(vs, c.parent_id); p >= 0 && hits[p] { curve_hits[i] = true }
 	}
 }
 
@@ -401,18 +420,28 @@ warp_selected :: proc(vs: ^Vector_Space_State) -> int {
 					if i := vector_space_find_by_id(vs,id); i >= 0 && vs.items[i].kind == .Group && vs.items[i].token_str_id != 0 { return i }
 				}
 			}
+		} else if cslot := vector_space_find_curve_by_id(vs, vs.selected_item); cslot >= 0 {
+			c := &vs.curves[cslot]
+			if art_selected(c) && c.parent_id != FLAT_ITEM_NONE {
+				if i := vector_space_find_by_id(vs, c.parent_id); i >= 0 && vs.items[i].kind == .Group && vs.items[i].token_str_id != 0 { return i }
+			}
 		}
 	}
 	for i in vs.warp_groups {
 		g := &vs.items[i]
 		if g.selected { return i }
-		if first := int(g.warp_first)-1; first >= 0 && first < len(vs.items) && vs.items[first].parent_id == g.id && vs.items[first].selected { return i }
+		if first := int(g.warp_first)-1; first >= 0 && first < len(vs.curves) && vs.curves[first].parent_id == g.id && art_selected(&vs.curves[first]) { return i }
 	}
 	for &it in vs.items {
 		if !it.selected { continue }
 		id := it.kind == .Group ? it.id : it.parent_id
 		if id == FLAT_ITEM_NONE { continue }
 		i := vector_space_find_by_id(vs,id)
+		if i >= 0 && vs.items[i].kind == .Group && vs.items[i].token_str_id != 0 { return i }
+	}
+	for &c in vs.curves {
+		if !art_selected(&c) || c.parent_id == FLAT_ITEM_NONE { continue }
+		i := vector_space_find_by_id(vs, c.parent_id)
 		if i >= 0 && vs.items[i].kind == .Group && vs.items[i].token_str_id != 0 { return i }
 	}
 	return -1
@@ -425,8 +454,11 @@ warp_edit_target :: proc(vs: ^Vector_Space_State) -> int {
 	if vs.warp_group_count != 1 { return -1 }
 	idx := -1
 	for &it,i in vs.items {
-		if it.selected || it.kind == .Artwork && it.curve.group == 0 && !it.curve.warp_output { return -1 }
+		if it.selected { return -1 }
 		if it.kind == .Group && it.warp_first != 0 { idx = i }
+	}
+	for &c in vs.curves {
+		if art_selected(&c) || (c.group == 0 && !art_warp_output(&c)) { return -1 }
 	}
 	return idx
 }
@@ -434,10 +466,10 @@ warp_edit_target :: proc(vs: ^Vector_Space_State) -> int {
 warp_pose :: proc(vs: ^Vector_Space_State,idx: int,e: ^Warp_Edit) -> bool {
 	g := &vs.items[idx]
 	first := int(g.warp_first)-1
-	if first < 0 || first >= len(vs.items) || vs.items[first].parent_id != g.id { return false }
+	if first < 0 || first >= len(vs.curves) || vs.curves[first].parent_id != g.id { return false }
 	if !warp_read(vs,g,&e.mesh) || e.mesh.suspended != 0 { return false }
 	e.owner,e.first,e.scale = g.id,first,1
-	c := draw_from_item(&vs.items[first])
+	c := art_to_draw(&vs.curves[first])
 	d := (c.kind == .Circle ? c.u : c.b)-c.a
 	base := e.mesh.b-e.mesh.a
 	if draw_len(base) > 1e-10 {
@@ -533,23 +565,25 @@ warp_enter :: proc(app: ^App_State,idx: int) -> bool {
 	vs := &app.vector_space
 	e: Warp_Edit
 	if !warp_pose(vs,idx,&e) { return false }
-	n := u32(0)
-	for &it,i in vs.items {
+	for &it in vs.items {
 		if it.kind == .Part { e.has_parts = true }
-		if it.parent_id != e.owner {
-			if it.kind == .Artwork && it.curve.group == 0 { e.other_art = true }
+		if it.parent_id == e.owner { return false }
+	}
+	n := u32(0)
+	for &c,i in vs.curves {
+		if c.parent_id != e.owner {
+			if c.group == 0 { e.other_art = true }
 			continue
 		}
-		if it.kind != .Artwork { return false }
 		e.end = i+1
 		n += 1
 	}
 	if e.end-e.first != int(n) { e.first,e.end = 0,0 }
 	if n != e.mesh.count || n == 0 || !(e.scale > 1e-10) { app_set_status(app,"Warp children changed. Undo the child edit to restore the lattice."); return false }
 	vector_space_clear_selection(vs)
-	for &it in vs.items {
-		if it.kind == .Artwork { it.curve.nodes,it.curve.targets = 0,0 }
-		if it.parent_id == e.owner { it.selected = true; vs.selected_item = it.id }
+	for &c in vs.curves {
+		c.nodes, c.targets = 0, 0
+		if c.parent_id == e.owner { art_set_selected(&c, true); vs.selected_item = c.id }
 	}
 	vs.warp = e
 	app.draw = {tool=.Nodes,mode=1,layer=app.draw.layer,join=app.draw.join}
@@ -569,25 +603,27 @@ warp_originals :: proc(app: ^App_State,remove: bool) -> bool {
 	if len(data) == 0 || len(data)%size_of(Packed_Flat_Item) != 0 { return false }
 	src := make([]Packed_Flat_Item,len(data)/size_of(Packed_Flat_Item),context.temp_allocator)
 	mem.copy(raw_data(src),raw_data(data),len(data))
-	items := make([]Flat_Item,len(src),context.temp_allocator)
-	for p,i in src {
-		it: Flat_Item
+	labels := make([dynamic]Flat_Item, 0, len(src), context.temp_allocator)
+	curves := make([dynamic]Art_Curve, 0, len(src), context.temp_allocator)
+	parent := remove ? g.parent_id : g.id
+	for p in src {
 		if p.kind == PACKED_ART && draw_record_valid(p) {
 			c := draw_unpack(p)
 			c.a,c.b = warp_world(e,c.a),warp_world(e,c.b)
 			if c.kind != .Line { c.u = warp_world(e,c.u) }
 			if c.kind == .Cubic { c.v = warp_world(e,c.v) }
-			it = draw_item(c,0)
+			c.selected = true
+			append(&curves, art_from_draw(c, 0, parent))
 		} else if p.kind == u8(Flat_Item_Kind.Label) {
-			it = unpack_flat_item(p)
+			it := unpack_flat_item(p)
 			h := flat_item_local_size_mm(vs,&it)*0.5
 			it.pos_mm = warp_world(e,it.pos_mm+h)-h*e.scale
 			it.rot_deg += e.angle
 			it.text_height_mm *= e.scale
+			it.selected = true
+			it.parent_id = parent
+			append(&labels, it)
 		} else { return false }
-		it.selected = true
-		it.parent_id = remove ? g.parent_id : g.id
-		items[i] = it
 	}
 	if !remove {
 		m := &e.mesh
@@ -596,24 +632,36 @@ warp_originals :: proc(app: ^App_State,remove: bool) -> bool {
 		vs.items[idx].token_str_id = warp_store(vs,m)
 	}
 	vector_space_clear_selection(vs)
-	at,n := -1,0
-	for it in vs.items {
-		if it.parent_id == g.id {
-			if at < 0 { at = n }
-		} else if !remove || it.id != g.id { vs.items[n] = it; n += 1 }
+	if remove {
+		ordered_remove(&vs.items, idx)
 	}
-	if at < 0 { return false }
-	resize(&vs.items,n+len(items))
-	for i := n-1; i >= at; i -= 1 { vs.items[i+len(items)] = vs.items[i] }
-	for it,i in items {
+	at_c, nc := -1, 0
+	for c in vs.curves {
+		if c.parent_id == g.id {
+			if at_c < 0 { at_c = nc }
+		} else {
+			vs.curves[nc] = c
+			nc += 1
+		}
+	}
+	if at_c < 0 { at_c = nc }
+	resize(&vs.curves, nc + len(curves))
+	for i := nc-1; i >= at_c; i -= 1 { vs.curves[i+len(curves)] = vs.curves[i] }
+	for c, i in curves {
 		vs.next_item_id += 1
-		vs.items[at+i] = it
-		vs.items[at+i].id = vs.next_item_id
+		vs.curves[at_c+i] = c
+		vs.curves[at_c+i].id = vs.next_item_id
+		vs.selected_item = vs.next_item_id
+	}
+	for it in labels {
+		vs.next_item_id += 1
+		lbl := it
+		lbl.id = vs.next_item_id
+		append(&vs.items, lbl)
 		vs.selected_item = vs.next_item_id
 	}
 	was_nodes := app.draw.tool == .Nodes
-	has_label := false
-	for it in items { if it.kind == .Label { has_label = true; break } }
+	has_label := len(labels) > 0
 	vs.warp = {}
 	vector_space_recompute_ids(vs)
 	if !remove && was_nodes && !has_label {
@@ -701,9 +749,9 @@ warp_mirror_group :: proc(vs: ^Vector_Space_State,idx: int,origin,axis: Vec2_f64
 		orig_out[i] = out_p
 	}
 	children := make([dynamic]Draw_Curve,context.temp_allocator)
-	for &it in vs.items {
-		if it.parent_id != g.id || it.kind != .Artwork { continue }
-		c := draw_mirror(draw_from_item(&it),origin,axis)
+	for &ac in vs.curves {
+		if ac.parent_id != g.id { continue }
+		c := draw_mirror(art_to_draw(&ac),origin,axis)
 		c.selected = true
 		append(&children,c)
 	}
@@ -711,7 +759,7 @@ warp_mirror_group :: proc(vs: ^Vector_Space_State,idx: int,origin,axis: Vec2_f64
 	tags := make(map[u32]u32,context.temp_allocator)
 	next := vs.next_item_id+2
 	for &c in children {
-		path_retag_curve(&c,&tags,next)
+		path_retag_tags(&c.compound,&c.island,&tags,next)
 		next += 1
 	}
 	first := children[0]
@@ -733,11 +781,10 @@ warp_mirror_group :: proc(vs: ^Vector_Space_State,idx: int,origin,axis: Vec2_f64
 	})
 	for c in children {
 		vs.next_item_id += 1
-		it := draw_item(c,vs.next_item_id)
-		it.parent_id = new_owner
-		it.selected = true
-		append(&vs.items,it)
-		vs.selected_item = it.id
+		ac := art_from_draw(c, vs.next_item_id, new_owner)
+		art_set_selected(&ac, true)
+		append(&vs.curves, ac)
+		vs.selected_item = ac.id
 	}
 	return true
 }
@@ -750,11 +797,13 @@ warp_mirror_selected :: proc(vs: ^Vector_Space_State,s: Draw_State,p: Vec2_f64) 
 		if !it.selected { continue }
 		if it.kind == .Group && it.warp_first != 0 {
 			if !seen[i] { seen[i] = true; append(&groups,i) }
-		} else if it.kind == .Artwork && it.curve.warp_output {
-			if parent := warp_parent(vs,&it); parent >= 0 && !seen[parent] {
-				seen[parent] = true
-				append(&groups,parent)
-			}
+		}
+	}
+	for &ac in vs.curves {
+		if !art_selected(&ac) || !art_warp_output(&ac) { continue }
+		if parent := warp_parent_curve(vs, &ac); parent >= 0 && !seen[parent] {
+			seen[parent] = true
+			append(&groups, parent)
 		}
 	}
 	if len(groups) == 0 { return false,false }
@@ -764,9 +813,9 @@ warp_mirror_selected :: proc(vs: ^Vector_Space_State,s: Draw_State,p: Vec2_f64) 
 		if s.count == 0 || draw_len(axis) < 1e-8 { return true,false }
 	} else if s.mode == 3 { axis = {1,0} }
 	ordinary := make([dynamic]Draw_Curve,context.temp_allocator)
-	for &it in vs.items {
-		if it.kind == .Artwork && it.selected && it.curve.group == 0 && !it.curve.warp_output {
-			c := draw_mirror(draw_from_item(&it),origin,axis)
+	for &ac in vs.curves {
+		if art_selected(&ac) && ac.group == 0 && !art_warp_output(&ac) {
+			c := draw_mirror(art_to_draw(&ac),origin,axis)
 			c.selected = true
 			append(&ordinary,c)
 		}
@@ -780,10 +829,10 @@ warp_mirror_selected :: proc(vs: ^Vector_Space_State,s: Draw_State,p: Vec2_f64) 
 		tags := make(map[u32]u32,context.temp_allocator)
 		next := vs.next_item_id+1
 		for &c in ordinary {
-			path_retag_curve(&c,&tags,next)
+			path_retag_tags(&c.compound,&c.island,&tags,next)
 			next += 1
 			vs.next_item_id += 1
-			append(&vs.items,draw_item(c,vs.next_item_id))
+			append(&vs.curves, art_from_draw(c, vs.next_item_id))
 			vs.selected_item = vs.next_item_id
 		}
 		mirrored = true
@@ -799,14 +848,7 @@ warp_collect :: proc(vs: ^Vector_Space_State,e: ^Warp_Edit,initial: bool,initial
 	for &it,i in vs.items {
 		if initial ? !it.selected : it.parent_id != e.owner { continue }
 		p := pack_workspace_item(vs,i)
-		if it.kind == .Artwork && it.curve.group == 0 {
-			c := draw_from_item(&it)
-			c.a,c.b = warp_local(e,c.a),warp_local(e,c.b)
-			if c.kind != .Line { c.u = warp_local(e,c.u) }
-			if c.kind == .Cubic { c.v = warp_local(e,c.v) }
-			p.pos_mm,p.size_mm,p.rot_deg,p.delta_w_mm,p.delta_h_mm,p.text_height_mm = c.a,c.b,c.u.x,c.u.y,c.v.x,c.v.y
-			append(&curves,c)
-		} else if it.kind == .Label && it.name_str_id != 0 && flat_item_geometric_parent_idx(vs,&it) < 0 {
+		if it.kind == .Label && it.name_str_id != 0 && flat_item_geometric_parent_idx(vs,&it) < 0 {
 			proj := vector_space_get_label_proj(vs,&it)
 			if proj == nil { return false }
 			h := (proj.bbox.max-proj.bbox.min)*0.5
@@ -827,6 +869,19 @@ warp_collect :: proc(vs: ^Vector_Space_State,e: ^Warp_Edit,initial: bool,initial
 				}
 			}
 		} else { return false }
+		append(&originals,p)
+	}
+	base := len(vs.items)
+	for &ac, i in vs.curves {
+		if initial ? !art_selected(&ac) : ac.parent_id != e.owner { continue }
+		if ac.group != 0 { return false }
+		p := pack_workspace_item(vs, base + i)
+		c := art_to_draw(&ac)
+		c.a,c.b = warp_local(e,c.a),warp_local(e,c.b)
+		if c.kind != .Line { c.u = warp_local(e,c.u) }
+		if c.kind == .Cubic { c.v = warp_local(e,c.v) }
+		p.pos_mm,p.size_mm,p.rot_deg,p.delta_w_mm,p.delta_h_mm,p.text_height_mm = c.a,c.b,c.u.x,c.u.y,c.v.x,c.v.y
+		append(&curves,c)
 		append(&originals,p)
 	}
 	if len(curves) == 0 { return false }
@@ -867,6 +922,11 @@ warp_create :: proc(app: ^App_State) -> bool {
 		if found && parent != it.parent_id { app_set_status(app,"Select artwork with a common parent"); return false }
 		parent,found = it.parent_id,true
 	}
+	for &c in vs.curves {
+		if !art_selected(&c) { continue }
+		if found && parent != c.parent_id { app_set_status(app,"Select artwork with a common parent"); return false }
+		parent,found = c.parent_id,true
+	}
 	curves: [dynamic]Draw_Curve
 	if !found || warp_selected(vs) >= 0 || !warp_collect(vs,&e,true,&curves) {
 		app_set_status(app,"Select free artwork or standalone text")
@@ -875,6 +935,7 @@ warp_create :: proc(app: ^App_State) -> bool {
 	vs.next_item_id += 1
 	e.owner = vs.next_item_id
 	for &it in vs.items { if it.selected { it.parent_id = e.owner } }
+	for &c in vs.curves { if art_selected(&c) { c.parent_id = e.owner } }
 	append(&vs.items,Flat_Item{id=e.owner,parent_id=parent,kind=.Group,name_str_id=str_pool_intern(&vs.str_pool,"Warp Group")})
 	vector_space_recompute_ids(vs)
 	vs.warp = e
@@ -910,29 +971,39 @@ warp_install :: proc(app: ^App_State,e: ^Warp_Edit,curves: []Draw_Curve) -> bool
 	vs.items[idx].token_str_id = warp_store(vs,m)
 	// Replace in drawing order, retaining existing child IDs where possible.
 	ids := make([dynamic]u32,context.temp_allocator)
-	at,n := -1,0
 	e.has_parts,e.other_art = false,false
+	ni := 0
 	for it in vs.items {
 		if it.kind == .Part { e.has_parts = true }
 		if it.parent_id == e.owner {
-			if at < 0 { at = n }
-			append(&ids,it.id)
+			append(&ids, it.id)
 		} else {
-			if it.kind == .Artwork && it.curve.group == 0 { e.other_art = true }
-			vs.items[n] = it; n += 1
+			vs.items[ni] = it
+			ni += 1
 		}
 	}
-	if at < 0 { return false }
-	resize(&vs.items,n+len(curves))
-	for i := n-1; i >= at; i -= 1 { vs.items[i+len(curves)] = vs.items[i] }
-	for c,i in curves {
-		if i >= len(ids) { vs.next_item_id += 1; append(&ids,vs.next_item_id) }
-		it := draw_item(c,ids[i])
-		it.selected = true
-		it.parent_id = e.owner
-		vs.items[at+i] = it
+	resize(&vs.items, ni)
+	at, nc := -1, 0
+	for c in vs.curves {
+		if c.parent_id == e.owner {
+			if at < 0 { at = nc }
+			append(&ids, c.id)
+		} else {
+			if c.group == 0 { e.other_art = true }
+			vs.curves[nc] = c
+			nc += 1
+		}
 	}
-	e.first,e.end = at,at+len(curves)
+	if at < 0 { at = nc }
+	resize(&vs.curves, nc + len(curves))
+	for i := nc-1; i >= at; i -= 1 { vs.curves[i+len(curves)] = vs.curves[i] }
+	for c, i in curves {
+		if i >= len(ids) { vs.next_item_id += 1; append(&ids, vs.next_item_id) }
+		ac := art_from_draw(c, ids[i], e.owner)
+		art_set_selected(&ac, true)
+		vs.curves[at+i] = ac
+	}
+	e.first, e.end = at, at + len(curves)
 	vs.selected_item = ids[0]
 	vs.warp = e^
 	vector_space_recompute_ids(vs)
@@ -945,6 +1016,7 @@ warp_unwrap :: proc(app: ^App_State) {
 	if idx < 0 { return }
 	g := vs.items[idx]
 	for &it in vs.items { if it.parent_id == g.id { it.parent_id = g.parent_id } }
+	for &c in vs.curves { if c.parent_id == g.id { c.parent_id = g.parent_id } }
 	ordered_remove(&vs.items,idx)
 	vs.warp = {}
 	app.draw.tool = .Off
@@ -1193,7 +1265,7 @@ warp_edit_handles_test :: proc(t: ^testing.T) {
 	for i in 0 ..< 130 {
 		a := Vec2_f64{10,10+f64(i)}
 		vs.next_item_id += 1
-		append(&vs.items,draw_item({a=a,b=a+{100,0},selected=i < 129},vs.next_item_id))
+		append(&vs.curves,art_from_draw({a=a,b=a+{100,0},selected=i < 129},vs.next_item_id))
 	}
 	vector_space_recompute_ids(vs)
 	testing.expect(t,app_execute_command(&app,Cmd_Warp{action=.Create}))
@@ -1201,10 +1273,6 @@ warp_edit_handles_test :: proc(t: ^testing.T) {
 	testing.expect(t,app_execute_command(&app,Cmd_Clear_Selection{}))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes}))
 	testing.expect(t,vs.warp.owner == 0)
-	cache := &app.vector_cache.artwork
-	draw_update_selection(vs,cache)
-	// The line-only GPU shortcut would generate two handles per segment.
-	testing.expect(t,!cache.lines_only)
 	art := draw_collect(vs)
 	i,_ := draw_edit_hit(art[:],{10,10},10,1)
 	testing.expect(t,i == -1)
@@ -1229,7 +1297,7 @@ warp_preview_test :: proc(t: ^testing.T) {
 	for i in 0 ..< count {
 		a := Vec2_f64{f64(i%1000),f64(i/1000)*5}
 		vs.next_item_id += 1
-		append(&vs.items,draw_item({a=a,b=a+{0.8,0.4},selected=true},vs.next_item_id))
+		append(&vs.curves,art_from_draw({a=a,b=a+{0.8,0.4},selected=true},vs.next_item_id))
 	}
 	vector_space_recompute_ids(vs)
 	testing.expect(t,app_execute_command(&app,Cmd_Warp{action=.Create}))
@@ -1267,7 +1335,7 @@ warp_async_test :: proc(t: ^testing.T) {
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	vs.next_item_id += 1
-	append(&vs.items,draw_item({a={10,40},b={110,40},selected=true},vs.next_item_id))
+	append(&vs.curves,art_from_draw({a={10,40},b={110,40},selected=true},vs.next_item_id))
 	vector_space_recompute_ids(vs)
 	testing.expect(t,app_execute_command(&app,Cmd_Warp{action=.Create}))
 	app.headless = false
@@ -1342,7 +1410,7 @@ warp_mirror_and_edit_test :: proc(t: ^testing.T) {
 	defer app_destroy(&app)
 	vs := &app.vector_space
 	vs.next_item_id += 1
-	append(&vs.items,draw_item({a={10,40},b={110,40},selected=true},vs.next_item_id))
+	append(&vs.curves,art_from_draw({a={10,40},b={110,40},selected=true},vs.next_item_id))
 	vector_space_recompute_ids(vs)
 	testing.expect(t,app_execute_command(&app,Cmd_Warp{action=.Create}))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p={60,40}}))
@@ -1386,9 +1454,9 @@ warp_unified_edit_and_visual_controls_test :: proc(t: ^testing.T) {
 	vs := &app.vector_space
 	vs.zoom = 2
 	vs.next_item_id += 1
-	append(&vs.items,draw_item({a={10,40},b={110,40},selected=true},vs.next_item_id))
+	append(&vs.curves,art_from_draw({a={10,40},b={110,40},selected=true},vs.next_item_id))
 	vs.next_item_id += 1
-	append(&vs.items,draw_item({a={10,80},b={110,80},selected=false},vs.next_item_id))
+	append(&vs.curves,art_from_draw({a={10,80},b={110,80},selected=false},vs.next_item_id))
 	vector_space_recompute_ids(vs)
 	testing.expect(t,app_execute_command(&app,Cmd_Warp{action=.Create}))
 	vr := Rect{0,0,800,600}
@@ -1432,12 +1500,12 @@ mirror_unique_curve_edit_test :: proc(t: ^testing.T) {
 	for i in 0 ..< 130 {
 		a := Vec2_f64{10,10+f64(i)*2}
 		vs.next_item_id += 1
-		append(&vs.items,draw_item({a=a,b=a+{20,0},selected=i == 0},vs.next_item_id))
+		append(&vs.curves,art_from_draw({a=a,b=a+{20,0},selected=i == 0},vs.next_item_id))
 	}
 	vs.next_item_id += 1
-	append(&vs.items,draw_item({kind=.Arc,a={60,20},b={70,30},u={60,30},v={math.PI*0.5,0},selected=true},vs.next_item_id))
+	append(&vs.curves,art_from_draw({kind=.Arc,a={60,20},b={70,30},u={60,30},v={math.PI*0.5,0},selected=true},vs.next_item_id))
 	vs.next_item_id += 1
-	append(&vs.items,draw_item({kind=.Circle,a={90,20},b={90,20},u={80,20},v={2*math.PI,0},selected=true},vs.next_item_id))
+	append(&vs.curves,art_from_draw({kind=.Circle,a={90,20},b={90,20},u={80,20},v={2*math.PI,0},selected=true},vs.next_item_id))
 	vector_space_recompute_ids(vs)
 	app_push_undo_snapshot(&app,true)
 	// Mirror the selected curves and edit them, then undo/redo and edit again.
@@ -1464,7 +1532,7 @@ warp_move_perf_test :: proc(t: ^testing.T) {
 	for i in 0 ..< 10000 {
 		a := Vec2_f64{f64(i%100)*5,f64(i/100)*5}
 		vs.next_item_id += 1
-		append(&vs.items,draw_item({a=a,b=a+{3,1},selected=i < 1000},vs.next_item_id))
+		append(&vs.curves,art_from_draw({a=a,b=a+{3,1},selected=i < 1000},vs.next_item_id))
 	}
 	vector_space_recompute_ids(vs)
 	testing.expect(t,app_execute_command(&app,Cmd_Warp{action=.Create}))
@@ -1487,11 +1555,11 @@ warp_move_perf_test :: proc(t: ^testing.T) {
 	// 2. Moving ordinary artwork in Normal mode while a Warp Group exists.
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Off}))
 	vector_space_clear_selection(vs)
-	vs.items[len(vs.items)-1].selected = true
-	vs.selected_item = vs.items[len(vs.items)-1].id
+	art_set_selected(&vs.curves[len(vs.curves)-1], true)
+	vs.selected_item = vs.curves[len(vs.curves)-1].id
 	app_begin_vector_transform(&app,{300,300})
 	app.ui.draw_list.count = 0
-	draw_canvas(&app,vr) // warm retained cache
+	draw_canvas(&app,vr)
 	t1 := timer_start()
 	for i in 0 ..< 20 {
 		app.ui.draw_list.count = 0
@@ -1503,11 +1571,11 @@ warp_move_perf_test :: proc(t: ^testing.T) {
 	app_cancel_vector_transform(&app)
 	// 3. Moving ordinary artwork in Edit mode while a Warp Group exists.
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes}))
-	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p=vs.items[len(vs.items)-1].curve.a}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p=vs.curves[len(vs.curves)-1].a}))
 	app_begin_vector_transform(&app,{300,300})
 	app.draw.dragging = true
 	app.ui.draw_list.count = 0
-	draw_canvas(&app,vr) // warm retained cache
+	draw_canvas(&app,vr)
 	t2 := timer_start()
 	for i in 0 ..< 20 {
 		app.ui.draw_list.count = 0
@@ -1542,15 +1610,16 @@ warp_canvas :: proc(app: ^App_State,vr: Rect) {
 	if !preview || e.other_art {
 		vmin := vector_screen_to_mm(vs,vr,{vr.x0,vr.y0})
 		vmax := vector_screen_to_mm(vs,vr,{vr.x1,vr.y1})
-		for k := 0; k < len(vs.items); k += 1 {
-			if preview && k == e.first && e.end > k && e.end <= len(vs.items) && vs.items[k].parent_id == e.owner {
+		for k := 0; k < len(vs.curves); k += 1 {
+			if preview && k == e.first && e.end > k && e.end <= len(vs.curves) && vs.curves[k].parent_id == e.owner {
 				k = e.end-1
 				continue
 			}
-			it := &vs.items[k]
-			if it.kind != .Artwork || it.curve.group != 0 || preview && it.parent_id == e.owner { continue }
-			if it.rot_deg == 0 && (it.pos_mm.x+it.size_mm.x < vmin.x || it.pos_mm.x > vmax.x || it.pos_mm.y+it.size_mm.y < vmin.y || it.pos_mm.y > vmax.y) { continue }
-			c := draw_from_item(it)
+			ac := &vs.curves[k]
+			if ac.group != 0 || preview && ac.parent_id == e.owner { continue }
+			c := art_to_draw(ac)
+			b := draw_bounds(c)
+			if b.max.x < vmin.x || b.min.x > vmax.x || b.max.y < vmin.y || b.min.y > vmax.y { continue }
 			draw_curve_ui(app,vr,c,true,false,{},arrange_layer_color(c.layer))
 		}
 	}
@@ -1627,6 +1696,16 @@ warp_suspended_pill :: proc(vs: ^Vector_Space_State,vr: Rect,owner: u32) -> (box
 	for &it in vs.items {
 		if it.parent_id != owner { continue }
 		b,valid := flat_item_world_bbox_mm(vs,&it)
+		if !valid { continue }
+		p0 := vector_mm_to_screen(vs,vr,b.min)
+		p1 := vector_mm_to_screen(vs,vr,b.max)
+		lo.x,lo.y = min(lo.x,p0.x,p1.x),min(lo.y,p0.y,p1.y)
+		hi.x,hi.y = max(hi.x,p0.x,p1.x),max(hi.y,p0.y,p1.y)
+		ok = true
+	}
+	for &ac in vs.curves {
+		if ac.parent_id != owner { continue }
+		b, valid := art_curve_world_bounds(vs, &ac)
 		if !valid { continue }
 		p0 := vector_mm_to_screen(vs,vr,b.min)
 		p1 := vector_mm_to_screen(vs,vr,b.max)
@@ -1728,13 +1807,13 @@ warp_hit_group :: proc(vs: ^Vector_Space_State,p: Vec2_f64) -> u32 {
 	if vs.warp_group_count == 0 { return 0 }
 	best := 8.0/f64(max(vs.zoom,0.01))
 	hit_owner := u32(0)
-	for &it in vs.items {
-		if it.kind != .Artwork || !it.curve.warp_output { continue }
-		c := draw_from_item(&it)
+	for &ac in vs.curves {
+		if !art_warp_output(&ac) { continue }
+		c := art_to_draw(&ac)
 		b := draw_bounds(c)
 		if p.x < b.min.x-best || p.x > b.max.x+best || p.y < b.min.y-best || p.y > b.max.y+best { continue }
 		if d := draw_len(draw_eval(c,draw_near(c,p))-p); d <= best {
-			best,hit_owner = d,it.parent_id
+			best,hit_owner = d,ac.parent_id
 		}
 	}
 	if hit_owner != 0 { return hit_owner }
@@ -1769,13 +1848,17 @@ warp_double_click :: proc(app: ^App_State,vr: Rect,mouse_pos: Vec2) -> bool {
 		on_child := false
 		for &it in vs.items {
 			if it.parent_id != owner { continue }
-			if it.kind == .Artwork {
-				c := draw_from_item(&it)
-				if draw_len(draw_eval(c,draw_near(c,p))-p) <= tol { on_child = true; break }
-			} else if it.kind == .Label {
+			if it.kind == .Label {
 				if b,ok := flat_item_world_bbox_mm(vs,&it); ok && p.x >= b.min.x-tol && p.x <= b.max.x+tol && p.y >= b.min.y-tol && p.y <= b.max.y+tol {
 					on_child = true; break
 				}
+			}
+		}
+		if !on_child {
+			for &ac in vs.curves {
+				if ac.parent_id != owner { continue }
+				c := art_to_draw(&ac)
+				if draw_len(draw_eval(c,draw_near(c,p))-p) <= tol { on_child = true; break }
 			}
 		}
 		if !on_child {

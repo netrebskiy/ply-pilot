@@ -355,12 +355,12 @@ test_arrange_offsets :: proc(t: ^testing.T) {
 		for c in inset { testing.expect_value(t,c.kind,Draw_Kind.Line) }
 	}
 	// Exercise changing distances as well as idle preview frames on the same curve chain.
-	vs := Vector_Space_State{allocator=context.allocator,items=make([dynamic]Flat_Item,context.allocator)}
+	vs := Vector_Space_State{allocator=context.allocator,items=make([dynamic]Flat_Item,context.allocator),curves=make([dynamic]Art_Curve,context.allocator)}
 	defer vector_space_destroy(&vs)
 	for i in 0 ..< 64 {
 		x := f64(i)*25
 		c := Draw_Curve{kind=.Cubic,a={x,0},b={x+25,0},u={x+8,8},v={x+17,-8},selected=true}
-		append(&vs.items,draw_item(c,u32(i+1)))
+		append(&vs.curves,art_from_draw(c,u32(i+1)))
 	}
 	for cached in ([2]bool{false,true}) {
 		start := timer_start()
@@ -461,7 +461,7 @@ test_path_operations_and_import :: proc(t: ^testing.T) {
 	testing.expect(t,app_dispatch_async_load(&app,.Artwork,"tests/golden/artwork.svg"))
 	worker_pool_wait_idle(&app.pool)
 	app_consume_async_load(&app)
-	testing.expect_value(t,vector_space_count_kind(&app.vector_space,.Artwork),8)
+	testing.expect_value(t,len(app.vector_space.curves),8)
 	testing.expect(t,app_dispatch_async_load(&app,.Artwork,"tests/golden/artwork.dxf"))
 	worker_pool_wait_idle(&app.pool)
 	app_consume_async_load(&app)
@@ -477,171 +477,7 @@ test_path_operations_and_import :: proc(t: ^testing.T) {
 	testing.expect(t,app_dispatch_async_load(&app,.Artwork,"Combine paths",nil,operands[13:],.Intersect))
 	worker_pool_wait_idle(&app.pool)
 	app_consume_async_load(&app)
-	testing.expect_value(t,vector_space_count_kind(&app.vector_space,.Artwork),17)
-}
-
-@(test)
-test_artwork_viewport :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
-	defer app_destroy(&app)
-	vs := &app.vector_space
-	project :: #config(VIEWPORT_PROJECT,"")
-	when project != "" {
-		testing.expect(t,app_execute_command(&app,Cmd_Load_Project{path=project}))
-	} else {
-		testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
-		testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
-		testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
-		idx := vector_space_find_by_body(vs,0)
-		if idx < 0 { testing.expect(t,false); return }
-		testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.items[idx].id}))
-		testing.expect(t,app_execute_command(&app,Cmd_Duplicate_Selected_Flats{}))
-		pos := Vec2_f64{-3170,-120}
-		for &it,i in vs.items {
-			if it.kind == .Part { it.pos_mm = i == idx ? pos : pos+{0,130} }
-		}
-		for i in len(vs.items) ..< 1536 {
-			a := pos+Vec2_f64{-10,f64(i%900)*0.1}
-			curve := Draw_Curve{kind=.Cubic,a=a,b=a+{160,0},u=a+{40,8},v=a+{120,-8},layer=.Score}
-			if i%64 == 0 { curve = {kind=.Circle,u=a+{40,0},a=a+{43,0},layer=.Engrave} }
-			append(&vs.items,draw_item(curve,vs.next_item_id+u32(i)))
-		}
-	}
-	vr := Rect{400,40,1600,1040}
-	ui_begin_frame(&app.ui,UI_Input{viewport_w=1920,viewport_h=1080})
-	dl := &app.ui.draw_list
-	fmt.printf("viewport fixture: %d items, %d artwork\n",len(vs.items),vector_space_count_kind(vs,.Artwork))
-	for zoom in ([2]bool{false,true}) {
-		vs.pan_mm,vs.zoom = {3576.6718,371.8475},1.326894
-		dl.count = 0
-		draw_retained_canvas(&app,vr)
-		start := timer_start()
-		for _ in 0 ..< 12 {
-			if zoom { vs.zoom *= 0.90 } else { vs.pan_mm += {25,-30} }
-			dl.count = 0
-			draw_retained_canvas(&app,vr)
-			free_all(context.temp_allocator)
-		}
-		fmt.printf("viewport zoom=%v %.3f ms/frame, %d quads\n",zoom,timer_elapsed_ms(start)/12,dl.count)
-	}
-	// A camera round trip must restore every pixel-space record, including
-	// material mask offsets, even if the original view was completely empty.
-	before := hash_bytes_simd(transmute([]u8)dl.quads[:dl.count])
-	cache := &app.vector_cache.artwork
-	when project == "" {
-		testing.expect(t,dl.count > 1536 && len(cache.replicas) > 0)
-		pan := vs.pan_mm
-		vs.pan_mm = {1e6,1e6}
-		dl.count = 0
-		draw_retained_canvas(&app,vr)
-		testing.expect_value(t,dl.count,0)
-		vs.pan_mm = pan
-	}
-	dl.count = 0
-	draw_retained_canvas(&app,vr)
-	testing.expect_value(t,hash_bytes_simd(transmute([]u8)dl.quads[:dl.count]),before)
-	cache.ready = false
-	dl.count = 0
-	draw_retained_canvas(&app,vr)
-	testing.expect_value(t,hash_bytes_simd(transmute([]u8)dl.quads[:dl.count]),before)
-	when project == "" {
-		// Simulate completed vector uploads. CPU timing excludes presentation.
-		initialized := app.renderer.initialized
-		app.renderer.initialized = true
-		defer { app.renderer.initialized,app.renderer.vectors_valid = initialized,false }
-		start := timer_start()
-		for i in 0 ..< 23 {
-			if i == 3 { start = timer_start() }
-			testing.expect(t,app_execute_command(&app,Cmd_Pan_Zoom_Vector{dpan_px={3,-2},wheel_delta=1}))
-			testing.expect(t,cache.ready && cache.partitioned)
-			stream := Vector_2D_Draw_List{verts=app_vector_vertices(&app)}
-			app_build_ui(&app,{viewport_w=1920,viewport_h=1080,dt=0.016},&stream)
-			app.renderer.vectors_valid = stream.retained
-			free_all(context.temp_allocator)
-		}
-		fmt.printf("viewport UI with commands %.3f ms/frame\n",timer_elapsed_ms(start)/20)
-	}
-}
-
-@(test)
-test_retained_artwork_drag :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	app: App_State
-	testing.expect(t,app_init(&app,true,0,nil,nil,".build/out",context.allocator))
-	defer app_destroy(&app)
-	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
-	testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
-	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
-	vs := &app.vector_space
-	index := vector_space_find_by_body(vs,0)
-	testing.expect(t,index >= 0)
-	if index < 0 { return }
-	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.items[index].id}))
-	testing.expect(t,app_execute_command(&app,Cmd_Duplicate_Selected_Flats{}))
-	testing.expect(t,app_execute_command(&app,Cmd_Translate_Selected_Flats{delta_mm={0,110}}))
-	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.items[index].id}))
-	pos := vs.items[index].pos_mm
-	vs.pan_mm,vs.zoom = -pos,2
-	vr := Rect{0,0,900,750}
-	ui_begin_frame(&app.ui,UI_Input{viewport_w=1400,viewport_h=800})
-	dl := &app.ui.draw_list
-	// Only the moving part reaches this stroke. Its hole splits the replica.
-	append(&vs.items,draw_item({a=pos+{290,45},b=pos+{450,45},layer=.Score},vs.next_item_id+1))
-	base := len(vs.items)
-	for count in ([2]int{1000,200000}) {
-		reserve(&vs.items,base+count)
-		for i in len(vs.items)-base ..< count {
-			a := Vec2_f64{10000+f64(i%500)*3,10000+f64(i/500)*3}
-			if i&1 != 0 { a.x = -a.x }
-			if i&2 != 0 { a.y = -a.y }
-			append(&vs.items,draw_item({a=a,b=a+{1,1},layer=.Score},vs.next_item_id+u32(i)+2))
-		}
-		start := timer_start()
-		// Exercise the retained command stream without creating a D3D device.
-		initialized := app.renderer.initialized
-		app.renderer.initialized = true
-		app_begin_vector_transform(&app,{})
-		app.renderer.initialized = initialized
-		testing.expect(t,app.gpu_preview)
-		dl.count = 0
-		draw_canvas(&app,vr)
-		setup := timer_elapsed_ms(start)
-		rest := dl.count
-		testing.expect_value(t,len(app.vector_cache.artwork.extents),count+1)
-		app_update_vector_transform(&app,{},true,false,app.vec_transform_start_mm+{30,-20},true)
-		testing.expect(t,draw_len(app.preview_delta-Vec2_f64{25,-25}) < 1e-6)
-		start = timer_start()
-		for i in 0 ..< 50 {
-			app_update_vector_transform(&app,{},false,false,app.vec_transform_start_mm+{f64(i%20),0},true)
-			dl.count = 0
-			draw_canvas(&app,vr)
-			testing.expect_value(t,dl.count,rest)
-			free_all(context.temp_allocator)
-		}
-		fmt.printf("%d distant curves, begin + first canvas %.3f ms, drag canvas %.4f ms/frame\n",count,setup,timer_elapsed_ms(start)/50)
-		app_update_vector_transform(&app,{},false,false,app.vec_transform_start_mm+{300,0},true)
-		dl.count = 0
-		draw_canvas(&app,vr)
-		testing.expect_value(t,dl.count,rest+2)
-		testing.expect(t,vs.items[index].pos_mm == pos)
-		// Include Outliner, Inspector and the retained vector stream. Simulate
-		// successful upload after each build without measuring GPU presentation.
-		app.renderer.initialized = true
-		for i in 0 ..< 23 {
-			if i == 3 { start = timer_start() }
-			app_update_vector_transform(&app,{},false,false,app.vec_transform_start_mm+{f64(i),0},true)
-			stream := Vector_2D_Draw_List{verts=app_vector_vertices(&app)}
-			app_build_ui(&app,{viewport_w=1400,viewport_h=800,dt=0.016},&stream)
-			if i >= 3 { testing.expect(t,stream.reuse) }
-			app.renderer.vectors_valid = stream.retained
-			free_all(context.temp_allocator)
-		}
-		fmt.printf("%d distant curves, retained UI %.4f ms/frame\n",count,timer_elapsed_ms(start)/20)
-		app.renderer.initialized,app.renderer.vectors_valid = initialized,false
-		app_cancel_vector_transform(&app)
-	}
+	testing.expect_value(t,len(app.vector_space.curves),17)
 }
 
 @(test)
@@ -825,7 +661,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	if part < 0 { return }
 	id := vs.items[part].id
 	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=id}))
-	n := vector_space_count_kind(vs,.Artwork)
+	n := len(vs.curves)
 	frame(&app,p,{},'Q')
 	frame(&app,p,{shift=true},0x10)
 	frame(&app,p,{shift=true},'C')
@@ -836,10 +672,10 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	frame(&app,fill,{mouse_left_dn=true,mouse_left=true})
 	frame(&app,fill,{mouse_left_up=true})
 	testing.expect_value(t,app.draw.tool,Draw_Tool.Nodes)
-	testing.expect(t,vector_space_count_kind(vs,.Artwork)>n && !vs.items[part].selected)
+	testing.expect(t,len(vs.curves)>n && !vs.items[part].selected)
 	frame(&app,p,{},VK_TAB)
 	frame(&app,p,{},'X')
-	testing.expect_value(t,vector_space_count_kind(vs,.Artwork),n)
+	testing.expect_value(t,len(vs.curves),n)
 	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=id}))
 	testing.expect(t,app_execute_command(&app,Cmd_Duplicate_Selected_Flats{}))
 	testing.expect(t,app_execute_command(&app,Cmd_Translate_Selected_Flats{delta_mm={0,110}}))
@@ -850,11 +686,11 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	// With nothing selected, both the overhang and the hole still pick the original.
 	for x in ([2]f64{-5,70}) {
 		idx,target := draw_pick(vs,pos+{x,45})
-		testing.expect(t,idx == vector_space_count_kind(vs,.Artwork)-1 && target == -1)
+		testing.expect(t,idx == len(vs.curves)-1 && target == -1)
 	}
 	originals := 0
 	for piece in path_display(vs) {
-		if piece.source != len(vs.items)-1 || piece.target >= 0 { continue }
+		if piece.source != len(vs.curves)-1 || piece.target >= 0 { continue }
 		testing.expect(t,piece.curve.a == line[0].a && piece.curve.b == line[0].b)
 		originals += 1
 	}
@@ -870,7 +706,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	pieces := path_project(vs,{action=.Transform,whole=true,scale=1,drag={0,5}})
 	hits := 0
 	for piece in pieces {
-		if piece.source == len(vs.items)-1 && piece.target != piece.origin {
+		if piece.source == len(vs.curves)-1 && piece.target != piece.origin {
 			testing.expect(t,math.abs(piece.curve.a.y-pos.y-160)<1e-6)
 			hits += 1
 		}
@@ -882,7 +718,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 		app_begin_vector_transform(&app,p)
 		app_update_vector_transform(&app,p,false,false,app.vec_transform_start_mm+{10,10},true)
 		for piece in path_project(vs) {
-			if piece.target == i && piece.source == len(vs.items)-1 {
+			if piece.target == i && piece.source == len(vs.curves)-1 {
 				testing.expect(t,math.abs(piece.curve.a.y-pos.y-165)<1e-6)
 			}
 		}
@@ -891,7 +727,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 		app_apply_vector_rotation_delta(&app,90)
 		rotated := 0
 		for piece in path_project(vs) {
-			if piece.target == i && piece.source == len(vs.items)-1 {
+			if piece.target == i && piece.source == len(vs.curves)-1 {
 				testing.expect(t,math.abs(piece.curve.a.x-piece.curve.b.x)<1e-6)
 				rotated += 1
 			}
@@ -931,31 +767,6 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t,free,1)
 	testing.expect_value(t,masked,1)
-	// Replaying at a different UI offset must rebase both the parity edges
-	// and their part masks. Verify a cold build followed by a cache hit.
-	app.draw.tool = .Off
-	for start in ([2]int{7,29}) {
-		dl := &app.ui.draw_list
-		dl.count = start
-		draw_retained_canvas(&app,vr)
-		free,masked = 0,0
-		for q in dl.quads[start:dl.count] {
-			if q.flags_border != 128 || q.color != pack_rgba8(176,101,246,98) { continue }
-			testing.expect(t,int(q.uv_rect.x) >= start && int(q.uv_rect.y) <= dl.count)
-			testing.expect_value(t,dl.quads[int(q.uv_rect.x)].flags_border,256)
-			if q.uv_rect.w > 0 {
-				testing.expect(t,int(q.uv_rect.z) >= start && int(q.uv_rect.w) <= dl.count)
-				testing.expect_value(t,dl.quads[int(q.uv_rect.z)].flags_border,256)
-				testing.expect_value(t,int(q.uv_rect.y-q.uv_rect.x),3)
-				masked += 1
-			} else {
-				testing.expect_value(t,int(q.uv_rect.y-q.uv_rect.x),6)
-				free += 1
-			}
-		}
-		testing.expect_value(t,free,1)
-		testing.expect_value(t,masked,1)
-	}
 }
 
 @(test)
@@ -1067,7 +878,7 @@ test_delete_edit_points :: proc(t: ^testing.T) {
 	testing.expect_value(t,result[0].v,curves[2].v)
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Box,p={-1,-1},drag={1,1}}))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Delete_Nodes}))
-	testing.expect_value(t,vector_space_count_kind(vs,.Artwork),0)
+	testing.expect_value(t,len(vs.curves),0)
 }
 
 @(test)
@@ -4167,7 +3978,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(app.versions.ids), 1)
 		testing.expect(t, app_execute_command(&app, Cmd_Create_Version{label = "after dispatch", trigger = .Manual_Checkpoint}))
 		testing.expect(t, app.async_save.owns_pools, "concurrent version edit detaches save storage")
-		worker_pool_wait_idle(&app.pool)
+		app_wait_idle(&app)
 		testing.expect(t, app_has_completed_async_save(&app), "async save completed")
 		app_consume_async_save(&app)
 		testing.expect(t, !app_project_is_dirty(&app), "clean after async save consume")
@@ -4176,7 +3987,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		parent := app.versions.active_id
 		testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = bad_path}))
 		testing.expect(t, !app.async_save.owns_pools, "save starts without geometry/history copies")
-		worker_pool_wait_idle(&app.pool)
+		app_wait_idle(&app)
 		app_consume_async_save(&app)
 		testing.expect_value(t, app.versions.active_id, parent)
 		testing.expect_value(t, len(app.versions.ids), 2)
@@ -4184,7 +3995,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		svg_path := ".build/out/async_project.svg"
 		defer _ = os.remove(svg_path)
 		testing.expect(t, app_execute_command(&app, Cmd_Export_SVG{face_id = max(u32), out_path = svg_path}))
-		worker_pool_wait_idle(&app.pool)
+		app_wait_idle(&app)
 		testing.expect(t, app_finish_export(&app))
 		data, read_err := os.read_entire_file(svg_path, context.temp_allocator)
 		testing.expect(t, read_err == nil && string(data) == svg_orig, "async matches inline export")
@@ -5127,4 +4938,371 @@ test_diagnostics_crash_report_and_minidump :: proc(t: ^testing.T) {
 	manual_base := fmt.tprintf("%s/manual_dump", test_dir)
 	testing.expect(t, app_execute_command(&app, Cmd_Diag_Dump{out_path = manual_base, include_minidump = false}))
 	testing.expect(t, os.is_file(fmt.tprintf("%s.txt", manual_base)))
+}
+
+@(test)
+test_compute_pool_ring_cancel_and_dual_scratch :: proc(t: ^testing.T) {
+	pool: Compute_Pool
+	if !testing.expect(t, worker_pool_init(&pool, 4)) { return }
+	defer worker_pool_destroy(&pool)
+
+	// 1. Enqueue 8 jobs back-to-back into the 16-slot ring buffer; cancel half via cancel_epoch.
+	Ring_Job :: struct {
+		slot:  int,
+		order: ^[8]i32,
+		seq:   ^i32,
+		ok:    ^[8]bool,
+	}
+	order: [8]i32
+	ran: [8]bool
+	seq: i32 = 0
+	epoch: u64 = 1
+	jobs: [8]Ring_Job
+	for i in 0 ..< 8 {
+		jobs[i] = Ring_Job{slot = i, order = &order, seq = &seq, ok = &ran}
+	}
+	ring_fn :: proc(ud: rawptr) {
+		j := cast(^Ring_Job)ud
+		// Exercise dual scratch arenas: allocate in scratch[1], reset scratch[0], read scratch[1].
+		buf := make([]u32, 64, lane_scratch())
+		for &v, k in buf { v = u32(j.slot * 100 + k) }
+		free_all(context.temp_allocator)
+		valid := buf[0] == u32(j.slot * 100) && buf[63] == u32(j.slot * 100 + 63)
+		lane_sync()
+		if lane_idx() == 0 {
+			j.seq^ += 1
+			j.order[j.slot] = j.seq^
+			j.ok[j.slot] = valid
+		}
+	}
+	// Dispatch 4 with stale epoch 0 (already cancelled) and 4 with live epoch 1.
+	for i in 0 ..< 8 {
+		exp := (i % 2 == 0) ? u64(1) : u64(0)
+		testing.expect(t, worker_pool_dispatch(&pool, Job_Request{
+			kind           = .Custom,
+			proc_fn        = ring_fn,
+			user_data      = &jobs[i],
+			cancel_epoch   = &epoch,
+			expected_epoch = exp,
+		}))
+	}
+	worker_pool_wait_idle(&pool)
+	testing.expect_value(t, worker_pool_active_job(&pool), Job_Kind.None)
+	testing.expect_value(t, seq, i32(4))
+	for i in 0 ..< 8 {
+		if i % 2 == 0 {
+			testing.expect(t, ran[i] && order[i] == i32(i/2 + 1))
+		} else {
+			testing.expect(t, !ran[i] && order[i] == 0)
+		}
+	}
+}
+
+@(test)
+test_io_worker_serial_order_and_overlap :: proc(t: ^testing.T) {
+	io: IO_Worker
+	if !testing.expect(t, io_worker_init(&io)) { return }
+	defer io_worker_destroy(&io)
+
+	IO_Step :: struct {
+		val:   i32,
+		log:   ^[6]i32,
+		count: ^i32,
+	}
+	log_buf: [6]i32
+	count: i32 = 0
+	steps: [6]IO_Step
+	for i in 0 ..< 6 {
+		steps[i] = IO_Step{val = i32(i + 1), log = &log_buf, count = &count}
+	}
+	io_fn :: proc(ud: rawptr) {
+		s := cast(^IO_Step)ud
+		lane_progress_set_total(6)
+		// Verify temp_allocator and secondary scratch are usable on IO_Worker
+		tmp := make([]u8, 256, context.temp_allocator)
+		alt := make([]u8, 256, lane_scratch())
+		tmp[0] = u8(s.val)
+		alt[0] = u8(s.val)
+		if tmp[0] == alt[0] {
+			idx := s.count^
+			s.log[idx] = s.val
+			s.count^ = idx + 1
+		}
+		lane_progress_add(1)
+	}
+	for i in 0 ..< 6 {
+		testing.expect(t, io_worker_dispatch(&io, Job_Request{
+			kind      = .Save_Project,
+			proc_fn   = io_fn,
+			user_data = &steps[i],
+		}))
+	}
+	io_worker_wait_idle(&io)
+	testing.expect(t, !io_worker_is_busy(&io))
+	testing.expect_value(t, count, i32(6))
+	for i in 0 ..< 6 {
+		testing.expect_value(t, log_buf[i], i32(i + 1))
+	}
+}
+
+@(test)
+test_artifact_cache_lru_and_budget :: proc(t: ^testing.T) {
+	c: Artifact_Cache
+	ac_init(&c, max_entries = 8, max_bytes = 4096)
+	defer ac_destroy(&c)
+
+	// Insert 4 slices of 1024 bytes each (exact budget = 4096 bytes)
+	keys: [5]AC_Key
+	payload: [256]u32
+	for i in 0 ..< 5 {
+		h := ac_hash_begin(.Custom)
+		ac_hash_val(&h, i)
+		keys[i] = ac_hash_finish(h)
+	}
+	for i in 0 ..< 4 {
+		for &v, k in payload { v = u32(i * 1000 + k) }
+		stored := ac_put_slice(&c, keys[i], payload[:])
+		testing.expect_value(t, len(stored), 256)
+	}
+	testing.expect_value(t, c.count, 4)
+	testing.expect_value(t, c.used_bytes, 4096)
+
+	// Touch key 0 so key 1 becomes the LRU victim
+	hit0, ok0 := ac_get_slice(&c, keys[0], u32)
+	testing.expect(t, ok0 && len(hit0) == 256 && hit0[0] == 0 && hit0[255] == 255)
+
+	// Inserting key 4 must evict key 1 (LRU), keeping key 0
+	for &v, k in payload { v = u32(4000 + k) }
+	_ = ac_put_slice(&c, keys[4], payload[:])
+	testing.expect_value(t, c.count, 4)
+	testing.expect(t, c.used_bytes <= 4096 && c.evictions >= 1)
+	_, ok1 := ac_get_slice(&c, keys[1], u32)
+	testing.expect(t, !ok1, "LRU entry should be evicted")
+	hit0_again, ok0_again := ac_get_slice(&c, keys[0], u32)
+	testing.expect(t, ok0_again && hit0_again[0] == 0, "recently touched entry should remain")
+	hit4, ok4 := ac_get_slice(&c, keys[4], u32)
+	testing.expect(t, ok4 && hit4[0] == 4000)
+}
+
+@(test)
+test_string_pool_hash_and_compact :: proc(t: ^testing.T) {
+	sp: String_Pool
+	str_pool_init(&sp)
+	defer str_pool_destroy(&sp)
+
+	ids: [300]u32
+	for i in 0 ..< 300 {
+		s := fmt.tprintf("component_token_%04d_payload", i)
+		ids[i] = str_pool_intern(&sp, s)
+		testing.expect(t, ids[i] == u32(i + 1))
+	}
+	// Deduplication via open-addressed hash table
+	for i in 0 ..< 300 {
+		s := fmt.tprintf("component_token_%04d_payload", i)
+		testing.expect_value(t, str_pool_intern(&sp, s), ids[i])
+	}
+	bytes_before := len(sp.bytes)
+	// Keep only even-numbered strings and compact dead bytes
+	marks := make([]u8, len(sp.hashes), context.temp_allocator)
+	for i in 0 ..< 300 {
+		if i % 2 == 0 { marks[i] = 1 }
+	}
+	freed := str_pool_compact_bytes(&sp, marks)
+	testing.expect(t, freed > 0 && len(sp.bytes) < bytes_before)
+	for i in 0 ..< 300 {
+		if i % 2 == 0 {
+			expected := fmt.tprintf("component_token_%04d_payload", i)
+			testing.expect_value(t, str_pool_get(&sp, ids[i]), expected)
+			// Re-interning a live string returns its exact stable ID
+			testing.expect_value(t, str_pool_intern(&sp, expected), ids[i])
+		} else {
+			testing.expect_value(t, str_pool_get(&sp, ids[i]), "")
+		}
+	}
+}
+
+@(test)
+test_art_curve_storage_and_contour_table :: proc(t: ^testing.T) {
+	testing.expect_value(t, size_of(Art_Curve), 104)
+	vs: Vector_Space_State
+	vector_space_init(&vs)
+	defer vector_space_destroy(&vs)
+
+	// Add 1 closed rectangle (4 lines) + 1 open line + 1 circle directly into vs.curves
+	rect := [4]Draw_Curve{
+		{a = {0, 0}, b = {20, 0}, layer = .Engrave},
+		{a = {20, 0}, b = {20, 10}, layer = .Engrave},
+		{a = {20, 10}, b = {0, 10}, layer = .Engrave},
+		{a = {0, 10}, b = {0, 0}, layer = .Engrave},
+	}
+	for c in rect {
+		vs.next_item_id += 1
+		append(&vs.curves, art_from_draw(c, vs.next_item_id))
+	}
+	vs.next_item_id += 1
+	append(&vs.curves, art_from_draw(Draw_Curve{a = {50, 0}, b = {80, 0}, layer = .Score}, vs.next_item_id))
+	vs.next_item_id += 1
+	append(&vs.curves, art_from_draw(Draw_Curve{kind = .Circle, a = {110, 0}, b = {110, 0}, u = {100, 0}, v = {2 * math.PI, 0}, layer = .Engrave}, vs.next_item_id))
+	vector_space_recompute_ids(&vs)
+
+	// vs.items holds only the seeded sheet + label (no .Artwork bloat)
+	testing.expect_value(t, len(vs.items), 2)
+	testing.expect_value(t, len(vs.curves), 6)
+
+	contour_table_sync(&vs)
+	testing.expect_value(t, len(vs.contours.contours), 3)
+	testing.expect_value(t, len(vs.contours.curve_indices), 6)
+	closed_cnt, open_cnt := 0, 0
+	for ct in vs.contours.contours {
+		if (ct.flags & CONTOUR_CLOSED) != 0 { closed_cnt += 1 } else { open_cnt += 1 }
+	}
+	testing.expect_value(t, closed_cnt, 2)
+	testing.expect_value(t, open_cnt, 1)
+	// Syncing again with unchanged revision is an O(1) no-op
+	rev := vs.contours.revision
+	contour_table_sync(&vs)
+	testing.expect_value(t, vs.contours.revision, rev)
+}
+
+@(test)
+test_i1_four_stage_input_routing_and_modals :: proc(t: ^testing.T) {
+	app: App_State
+	testing.expect(t, app_init(&app, true, 1))
+	defer app_destroy(&app)
+	defer free_all(context.temp_allocator)
+
+	app.ui.has_vector_rect = true
+	app.ui.vector_rect = {0, 0, 800, 600}
+	vs := &app.vector_space
+	vs.next_item_id += 1
+	cid := vs.next_item_id
+	c := art_from_draw(Draw_Curve{a = {10, 10}, b = {60, 10}, selected = true, layer = .Engrave}, cid)
+	append(&vs.curves, c)
+	vs.selected_item = cid
+	vector_space_recompute_ids(vs)
+
+	send_key :: proc(app: ^App_State, ke: UI_Key_Event) {
+		inp := UI_Input{mouse_pos = {200, 200}, key_count = 1, keys = {0 = ke}}
+		app_process_keyboard(app, inp)
+		_ = app_drain_commands(app)
+	}
+
+	// Stage 1 (Text): Inspector inline edit consumes typing & editing keys before studio shortcuts
+	app_inspector_begin_edit(&app, .Pos_X, cid, "10.00")
+	testing.expect_value(t, app_active_modal(&app), Active_Modal.Text_Inspector)
+	testing.expect(t, app_is_text_modal(app_active_modal(&app)))
+	send_key(&app, UI_Key_Event{vk = 'G', char_rune = 'g'})
+	testing.expect(t, app.last_input_queue.count == 1 && app.last_input_queue.events[0].consumed)
+	testing.expect(t, !app.vec_transform_active, "Stage 1 text must block Stage 4 Move ('G')")
+	send_key(&app, UI_Key_Event{vk = VK_ESCAPE})
+	testing.expect_value(t, app_active_modal(&app), Active_Modal.None)
+
+	// Stage 4 -> Stage 2 (Modal): 'G' enters Move transform, then 'T' is swallowed by modal, 'X' locks axis, Esc exits
+	send_key(&app, UI_Key_Event{vk = 'G'})
+	testing.expect_value(t, app_active_modal(&app), Active_Modal.Modal_Transform)
+	send_key(&app, UI_Key_Event{vk = 'X'})
+	testing.expect_value(t, app.vec_axis_lock, Vec_Axis_Lock.X)
+	send_key(&app, UI_Key_Event{vk = 'T'})
+	testing.expect(t, !app.vec_pattern.active, "Stage 2 Transform modal must block Stage 4 Pattern ('T')")
+	send_key(&app, UI_Key_Event{vk = VK_ESCAPE})
+	testing.expect_value(t, app_active_modal(&app), Active_Modal.None)
+
+	// Stage 3 (Global): Space opens Command Palette, Stage 1 consumes subsequent typing, Esc closes
+	send_key(&app, UI_Key_Event{vk = VK_SPACE})
+	testing.expect_value(t, app_active_modal(&app), Active_Modal.Text_Palette)
+	send_key(&app, UI_Key_Event{vk = 'V', char_rune = 'v'})
+	testing.expect(t, !app.visual_mode, "Palette text input must not leak to Visual chord")
+	testing.expect_value(t, ui_text_input_str(&app.palette.input), "v")
+	send_key(&app, UI_Key_Event{vk = VK_ESCAPE})
+	testing.expect_value(t, app_active_modal(&app), Active_Modal.None)
+
+	// Stage 4 (Studio): 'V' opens Visual chord when no text/modal is active
+	send_key(&app, UI_Key_Event{vk = 'V'})
+	testing.expect_value(t, app_active_modal(&app), Active_Modal.Modal_Visual_Chord)
+	send_key(&app, UI_Key_Event{vk = VK_ESCAPE})
+	testing.expect_value(t, app_active_modal(&app), Active_Modal.None)
+}
+
+@(test)
+test_c3_preview_delta_and_ok_delta_undo :: proc(t: ^testing.T) {
+	app: App_State
+	testing.expect(t, app_init(&app, true, 1))
+	defer app_destroy(&app)
+	defer free_all(context.temp_allocator)
+
+	app.ui.has_vector_rect = true
+	app.ui.vector_rect = {0, 0, 800, 600}
+	vs := &app.vector_space
+
+	// Populate 2,000 curves and select only curve 0
+	for i in 0 ..< 2000 {
+		vs.next_item_id += 1
+		x := f64(i * 10)
+		append(&vs.curves, art_from_draw(Draw_Curve{a = {x, 0}, b = {x + 5, 0}, selected = (i == 0), layer = .Engrave}, vs.next_item_id))
+	}
+	vs.selected_item = vs.curves[0].id
+	vector_space_recompute_ids(vs)
+	app_push_undo_snapshot(&app, set_as_clean_baseline = true)
+	base_cursor := app.undo_cursor
+	orig_a := vs.curves[0].a
+	orig_b := vs.curves[0].b
+
+	// 1. Preview_Delta + clean cancel leaves committed document and undo stack untouched
+	app_begin_vector_transform(&app, {100, 100})
+	testing.expect_value(t, app.preview.kind, Preview_Kind.Move)
+	app_update_vector_transform(&app, {150, 120}, false, false)
+	app_cancel_vector_transform(&app)
+	testing.expect_value(t, app.preview.kind, Preview_Kind.None)
+	testing.expect_value(t, vs.curves[0].a, orig_a)
+	testing.expect_value(t, vs.curves[0].b, orig_b)
+	testing.expect_value(t, app.undo_cursor, base_cursor)
+
+	// 2. O(K) Delta Undo for Translate and Rotate on 1 of 2,000 curves
+	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {25, -10}}))
+	e1 := &app.undo_stack[app.undo_cursor]
+	testing.expect_value(t, len(e1.deltas), 1)
+	testing.expect_value(t, len(e1.items), 0)
+	after_move_a := vs.curves[0].a
+	testing.expect(t, math.abs(after_move_a.x - (orig_a.x + 25)) < 1e-9 && math.abs(after_move_a.y - (orig_a.y - 10)) < 1e-9)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Rotate_Selected_Flats{delta_deg = 90}))
+	e2 := &app.undo_stack[app.undo_cursor]
+	testing.expect_value(t, len(e2.deltas), 1)
+	testing.expect_value(t, len(e2.items), 0)
+	after_rot_a := vs.curves[0].a
+	after_rot_b := vs.curves[0].b
+
+	// 3. O(K) single-step Undo x2 and Redo x2 roundtrip exact coordinates
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
+	testing.expect(t, math.abs(vs.curves[0].a.x - after_move_a.x) < 1e-9 && math.abs(vs.curves[0].a.y - after_move_a.y) < 1e-9)
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
+	testing.expect(t, math.abs(vs.curves[0].a.x - orig_a.x) < 1e-9 && math.abs(vs.curves[0].a.y - orig_a.y) < 1e-9)
+	testing.expect(t, math.abs(vs.curves[0].b.x - orig_b.x) < 1e-9 && math.abs(vs.curves[0].b.y - orig_b.y) < 1e-9)
+
+	testing.expect(t, app_execute_command(&app, Cmd_Redo{}))
+	testing.expect(t, math.abs(vs.curves[0].a.x - after_move_a.x) < 1e-9 && math.abs(vs.curves[0].a.y - after_move_a.y) < 1e-9)
+	testing.expect(t, app_execute_command(&app, Cmd_Redo{}))
+	testing.expect(t, math.abs(vs.curves[0].a.x - after_rot_a.x) < 1e-9 && math.abs(vs.curves[0].a.y - after_rot_a.y) < 1e-9)
+	testing.expect(t, math.abs(vs.curves[0].b.x - after_rot_b.x) < 1e-9 && math.abs(vs.curves[0].b.y - after_rot_b.y) < 1e-9)
+
+	// 4. Interactive confirm routes through Cmd_Commit_Transform and produces an O(K) delta entry
+	cmd_before := app.command_count
+	app_begin_vector_transform(&app, {100, 100})
+	app_update_vector_transform(&app, {120, 100}, false, false, app.vec_transform_start_mm + {15, 5}, true)
+	app_confirm_vector_transform(&app)
+	testing.expect(t, app.command_count == cmd_before + 1)
+	e3 := &app.undo_stack[app.undo_cursor]
+	testing.expect_value(t, len(e3.deltas), 1)
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
+	testing.expect(t, math.abs(vs.curves[0].a.x - after_rot_a.x) < 1e-9 && math.abs(vs.curves[0].a.y - after_rot_a.y) < 1e-9)
+
+	// 5. Inspector scrub live preview keeps committed artwork curves immutable
+	saved_a := vs.curves[0].a
+	app.inspector_edit.scrub_field = .Pos_X
+	app.inspector_edit.scrub_delta = 33.0
+	ui_begin_frame(&app.ui, UI_Input{viewport_w = 800, viewport_h = 600})
+	dl := Vector_2D_Draw_List{verts = app_vector_vertices(&app)}
+	app_emit_inspector_preview(&app, app.ui.vector_rect, &dl)
+	app.inspector_edit.scrub_field = .None
+	testing.expect_value(t, vs.curves[0].a, saved_a)
 }

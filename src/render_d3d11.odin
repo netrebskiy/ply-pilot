@@ -96,17 +96,9 @@ UI_Globals_CB :: struct #align(16) {
 	hover:         u32,
 	zoom_delta:    f32,
 	dim_artwork:   [2]u32,
-	stroke_pan: Vec2,
-	stroke_scale: f32,
-	stroke_start, stroke_count, stroke_anchors: u32,
-	projected_start, projected_count: u32,
-	projected_pan: Vec2,
-	projected_scale: f32,
-	projected_first: u32,
+	stroke_start, stroke_count: u32,
+	_pad1:         [2]u32,
 	projected_clip: Rect,
-	part_poses, part_pose_first, part_pose_count: u32,
-	stroke_first: u32,
-	masked_sources: [2]u32,
 }
 
 SSAO_Globals_CB :: struct #align(16) {
@@ -164,7 +156,8 @@ Vector_2D_Draw_List :: struct {
 }
 
 #assert(size_of(Scene_Globals_CB) == 112)
-#assert(size_of(UI_Globals_CB) == 160)
+#assert(size_of(UI_Globals_CB) == 96)
+#assert(offset_of(UI_Globals_CB, projected_clip) == 80)
 #assert(size_of(SSAO_Globals_CB) == 32)
 #assert(size_of(Outline_Globals_CB) == 32)
 #assert(size_of(Vector_2D_Vertex) == 20)
@@ -220,7 +213,8 @@ Frame_Profile :: struct {
 	gpu_ms, present_ms, ui_ms, submit_ms: f64,
 	design_submit_ms, vector_submit_ms: f64,
 	vector_bytes, vector_draws: int,
-	projected_bytes, stroke_bytes, ui_bytes, projected_instances: int,
+	stroke_bytes, ui_bytes: int,
+	stroke_instances: int,
 }
 
 // Sample completed frames only. Never flush or spin waiting for a timestamp.
@@ -309,10 +303,6 @@ D3D11_Renderer :: struct {
 	stroke_buf: ^d3d11.IBuffer,
 	stroke_srv: ^d3d11.IShaderResourceView,
 	stroke_generation: u64,
-	staged_bytes: [2]int,
-	projected_buf: ^d3d11.IBuffer,
-	projected_srv: ^d3d11.IShaderResourceView,
-	projected_generation: u64,
 	ui_quad_srv:           ^d3d11.IShaderResourceView,
 	font_tex:              ^d3d11.ITexture2D,
 	font_srv:              ^d3d11.IShaderResourceView,
@@ -452,11 +442,7 @@ render_release_size_targets :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.msaa_depth_srv)
 	safe_release(&r.msaa_dsv)
 	safe_release(&r.msaa_depth_tex)
-	safe_release(&r.pick_dsv)
-	safe_release(&r.pick_depth_tex)
-	safe_release(&r.pick_rtv)
 	r.pick_pending, r.pick_valid = false, false
-	safe_release(&r.pick_tex)
 }
 
 render_create_size_targets :: proc(r: ^D3D11_Renderer, w, h: u32) -> bool {
@@ -608,112 +594,13 @@ render_upload_font_atlas :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	return true
 }
 
-Upload_Device :: ^d3d11.IDevice
-
-render_capture_device :: proc(r: ^D3D11_Renderer,c: ^Draw_Retained) {
-	c.upload_device = r.device
-	if c.upload_device != nil { c.upload_device->AddRef() }
-}
-
-// The device is multithreaded. Only the main thread touches its immediate context.
-render_allocate_scene :: proc(c: ^Draw_Retained) {
-	if c.upload_device == nil || len(c.strokes)+len(c.projected) <= SCENE_BATCH { return }
-	r := D3D11_Renderer{device=c.upload_device}
-	for src,i in ([2][]UI_Quad{c.strokes[:],c.projected[:]}) {
-		u := &c.upload[i]
-		if len(src) == 0 || !render_reserve_quads(&r,len(src),src,stage=u) { continue }
-		desc := d3d11.BUFFER_DESC{ByteWidth=u32(len(src)*size_of(UI_Quad)),Usage=.STAGING,CPUAccessFlags={.WRITE}}
-		data := d3d11.SUBRESOURCE_DATA{pSysMem=raw_data(src)}
-		_ = r.device->CreateBuffer(&desc,&data,&u.source)
-	}
-}
-
-Quad_Upload :: struct {
-	source: ^d3d11.IBuffer,
-	buf: ^d3d11.IBuffer,
-	srv: ^d3d11.IShaderResourceView,
-	cursor: int,
-}
-
-render_drop_upload :: proc(u: ^Quad_Upload) {
-	safe_release(&u.source)
-	safe_release(&u.srv)
-	safe_release(&u.buf)
-	u^ = {}
-}
-
-// Keep the displayed generation intact until both streams are complete.
-SCENE_BATCH :: (2 << 20)/size_of(UI_Quad)
-render_stage_scene :: proc(r: ^D3D11_Renderer,c: ^Draw_Retained) -> bool {
-	if c.upload_device != r.device {
-		for &part in c.upload { render_drop_upload(&part) }
-		safe_release(&c.upload_device)
-		render_capture_device(r,c)
-	}
-	if r.device == nil || len(c.strokes)+len(c.projected) <= SCENE_BATCH { return true }
-	left := SCENE_BATCH
-	for src,i in ([2][]UI_Quad{c.strokes[:],c.projected[:]}) {
-		u := &c.upload[i]
-		if len(src) == u.cursor { continue }
-		if left == 0 { return false }
-		if u.buf == nil && !render_reserve_quads(r,len(src),src,stage=u) {
-			// Fall back to the normal per-generation upload on allocation failure.
-			for &part in c.upload { render_drop_upload(&part) }
-			return true
-		}
-		n := min(left,len(src)-u.cursor)
-		box := d3d11.BOX{left=u32(u.cursor*size_of(UI_Quad)),right=u32((u.cursor+n)*size_of(UI_Quad)),bottom=1,back=1}
-		if u.source != nil {
-			r.ctx->CopySubresourceRegion(u.buf,0,box.left,0,0,u.source,0,&box)
-		} else { r.ctx->UpdateSubresource(u.buf,0,&box,&src[u.cursor],0,0) }
-		u.cursor += n
-		r.staged_bytes[i] += n*size_of(UI_Quad)
-		left -= n
-		if u.cursor < len(src) { return false }
-	}
-	return true
-}
-
-render_publish_scene :: proc(r: ^D3D11_Renderer,c,retired: ^Draw_Retained) {
-	safe_release(&c.upload_device)
-	for &u,i in c.upload {
-		if u.buf == nil { continue }
-		if i == 0 {
-			r.stroke_buf,u.buf = u.buf,r.stroke_buf
-			r.stroke_srv,u.srv = u.srv,r.stroke_srv
-			r.stroke_generation = c.stroke_generation
-		} else {
-			r.projected_buf,u.buf = u.buf,r.projected_buf
-			r.projected_srv,u.srv = u.srv,r.projected_srv
-			r.projected_generation = c.generation
-		}
-		retired.upload[i],u = u,{}
-	}
-}
-
-render_patch_quad :: proc(r: ^D3D11_Renderer,c: ^Draw_Retained,index: int,projected := false) {
-	if r.ctx == nil { return }
-	buf,src,channel := r.stroke_buf,c.strokes[:],0
-	if projected {
-		if r.projected_generation != c.generation { return }
-		buf,src,channel = r.projected_buf,c.projected[:],1
-	} else if r.stroke_generation != c.stroke_generation { return }
-	if buf == nil { return }
-	offset := u32(index*size_of(UI_Quad))
-	box := d3d11.BOX{left=offset,right=offset+size_of(UI_Quad),bottom=1,back=1}
-	r.ctx->UpdateSubresource(buf,0,&box,&src[index],0,0)
-	r.staged_bytes[channel] += size_of(UI_Quad)
-}
-
-render_reserve_quads :: proc(r: ^D3D11_Renderer,needed: int,initial: []UI_Quad = nil,projected := false,stage: ^Quad_Upload = nil) -> bool {
+render_reserve_quads :: proc(r: ^D3D11_Renderer, needed: int, initial: []UI_Quad = nil) -> bool {
 	retained := len(initial) > 0
 	if !retained && needed <= r.ui_quad_capacity { return true }
-	// Fill references are absolute, integer-valued f32 indices.
 	if needed > 1<<24 { return false }
 	count := retained ? needed : min(1<<24,max(needed,2*r.ui_quad_capacity))
 	buf: ^d3d11.IBuffer
 	srv: ^d3d11.IShaderResourceView
-	// UI changes every frame. Retained buffers accept sparse pose updates.
 	quad_buf_desc := d3d11.BUFFER_DESC{
 		ByteWidth           = u32(count * size_of(UI_Quad)),
 		Usage               = .DYNAMIC,
@@ -730,18 +617,8 @@ render_reserve_quads :: proc(r: ^D3D11_Renderer,needed: int,initial: []UI_Quad =
 	quad_srv_desc := d3d11.SHADER_RESOURCE_VIEW_DESC{Format = .UNKNOWN, ViewDimension = .BUFFER}
 	quad_srv_desc.Buffer.NumElements = u32(count)
 	if r.device->CreateShaderResourceView(buf, &quad_srv_desc, &srv) < 0 { buf->Release(); return false }
-	if retained && stage == nil {
-		// Initial data passed to CreateBuffer can serialize the driver on a
-		// cold device. Queue the copy separately for unstaged generations.
+	if retained {
 		r.ctx->UpdateSubresource(buf,0,nil,raw_data(initial),0,0)
-	}
-	if stage != nil {
-		stage.buf,stage.srv = buf,srv
-	} else if projected {
-		safe_release(&r.projected_srv)
-		safe_release(&r.projected_buf)
-		r.projected_buf,r.projected_srv = buf,srv
-	} else if retained {
 		safe_release(&r.stroke_srv)
 		safe_release(&r.stroke_buf)
 		r.stroke_buf,r.stroke_srv = buf,srv
@@ -1136,14 +1013,16 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.ui_quad_buf)
 	safe_release(&r.stroke_srv)
 	safe_release(&r.stroke_buf)
-	safe_release(&r.projected_srv)
-	safe_release(&r.projected_buf)
 	safe_release(&r.ui_cb)
 	safe_release(&r.warp_cb)
 	safe_release(&r.ui_ps)
 	safe_release(&r.ui_vs)
 
 	safe_release(&r.pick_staging)
+	safe_release(&r.pick_dsv)
+	safe_release(&r.pick_depth_tex)
+	safe_release(&r.pick_rtv)
+	safe_release(&r.pick_tex)
 	render_release_size_targets(r)
 	safe_release(&r.swapchain)
 	safe_release(&r.ctx)
@@ -1437,8 +1316,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	r.profile.gpu_frame = 0
 	timer := gpu_timer_begin(r)
 	r.profile.vector_bytes, r.profile.vector_draws = 0, 0
-	r.profile.projected_bytes,r.profile.stroke_bytes,r.profile.ui_bytes,r.profile.projected_instances = r.staged_bytes.y,r.staged_bytes.x,0,0
-	r.staged_bytes = {}
+	r.profile.stroke_bytes, r.profile.ui_bytes, r.profile.stroke_instances = 0, 0, 0
 	render_upload_brep_buffers(
 		r, p.curr_snap, &r.uploaded_gen,
 		&r.mesh_vb, &r.mesh_ib, &r.mesh_index_count,
@@ -1718,27 +1596,13 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->Draw(3, 0)
 	}
 
-	projected_count := 0
-	if dl := p.ui_draw_list; dl != nil && len(dl.projected) > 0 {
-		if r.projected_generation != dl.projected_generation && render_reserve_quads(r,len(dl.projected),dl.projected,projected=true) {
-			r.projected_generation = dl.projected_generation
-			r.profile.projected_bytes += len(dl.projected)*size_of(UI_Quad)
-		}
-		if r.projected_generation == dl.projected_generation { projected_count = len(dl.projected)-dl.projected_first }
-		r.profile.projected_instances = projected_count
-	}
 	stroke_count := 0
-	paired := false
 	if dl := p.ui_draw_list; dl != nil && len(dl.strokes) > 0 {
 		if r.stroke_generation != dl.stroke_generation && render_reserve_quads(r,len(dl.strokes),dl.strokes) {
 			r.stroke_generation = dl.stroke_generation
 			r.profile.stroke_bytes += len(dl.strokes)*size_of(UI_Quad)
 		}
 		if r.stroke_generation == dl.stroke_generation { stroke_count = len(dl.strokes) }
-		if stroke_count > 0 && dl.warp == nil { stroke_count -= dl.stroke_trim.x+dl.stroke_trim.y }
-		paired = dl.stroke_anchors && dl.paired_anchors && dl.warp == nil &&
-		         (p.vec2d_list == nil || p.vec2d_list.constants.dim_artwork.x == 0)
-		if dl.stroke_anchors && !paired { stroke_count *= 3 }
 		if dl.warp != nil {
 			mapped: d3d11.MAPPED_SUBRESOURCE
 			if r.ctx->Map(r.warp_cb,0,.WRITE_DISCARD,{},&mapped) >= 0 {
@@ -1748,26 +1612,16 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			} else { stroke_count = 0 }
 		}
 	}
+	r.profile.stroke_instances = stroke_count
 	mapped_cb: d3d11.MAPPED_SUBRESOURCE
 	if r.ctx->Map(r.ui_cb, 0, .WRITE_DISCARD, {}, &mapped_cb) >= 0 {
 		ucb := cast(^UI_Globals_CB)mapped_cb.pData
 		ucb^ = {}
 		if p.vec2d_list != nil { ucb^ = p.vec2d_list.constants }
 		ucb.viewport_size = {f32(r.width), f32(r.height)}
-		if projected_count > 0 {
-			dl := p.ui_draw_list
-			ucb.projected_start,ucb.projected_count = u32(dl.projected_start),u32(projected_count)
-			ucb.projected_pan,ucb.projected_scale = dl.projected_pan,dl.projected_scale
-			ucb.projected_first,ucb.projected_clip = u32(dl.projected_first),dl.projected_clip
-			ucb.part_poses,ucb.part_pose_first,ucb.part_pose_count = dl.part_poses,dl.part_pose_first,dl.part_pose_count
-			ucb.masked_sources = dl.masked_sources
-		}
 		if stroke_count > 0 {
 			dl := p.ui_draw_list
-			ucb.stroke_pan,ucb.stroke_scale = dl.stroke_pan,dl.stroke_scale
 			ucb.stroke_start,ucb.stroke_count = u32(dl.stroke_start),u32(stroke_count)
-			if dl.warp == nil { ucb.stroke_first = u32(dl.stroke_trim.x) }
-			ucb.stroke_anchors = paired ? 3 : dl.warp != nil ? 2 : u32(dl.stroke_anchors)
 			ucb.projected_clip = dl.projected_clip
 		}
 		r.ctx->Unmap(r.ui_cb, 0)
@@ -1911,7 +1765,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 
 	// --- Pass 2: Single-Draw-Call Pixel-Snapped UI Overlay ---
 	r.ctx->OMSetRenderTargets(1, &r.rtv, nil)
-	if p.ui_draw_list != nil && p.ui_draw_list.count+stroke_count+projected_count > 0 {
+	if p.ui_draw_list != nil && p.ui_draw_list.count+stroke_count > 0 {
 		dl := p.ui_draw_list
 		first := 0
 		if !render_reserve_quads(r,dl.count) {
@@ -1943,15 +1797,11 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->PSSetSamplers(0, 1, &r.font_samp)
 
 		r.ctx->VSSetShaderResources(2, 1, &r.stroke_srv)
-		r.ctx->VSSetShaderResources(3, 1, &r.projected_srv)
-		r.ctx->PSSetShaderResources(3, 1, &r.projected_srv)
-		r.ctx->DrawInstanced(4, u32(q_count+stroke_count+projected_count), 0, 0)
+		r.ctx->DrawInstanced(4, u32(q_count+stroke_count), 0, 0)
 
 		null_srv: ^d3d11.IShaderResourceView = nil
 		r.ctx->VSSetShaderResources(0, 1, &null_srv)
 		r.ctx->VSSetShaderResources(2, 1, &null_srv)
-		r.ctx->VSSetShaderResources(3, 1, &null_srv)
-		r.ctx->PSSetShaderResources(3, 1, &null_srv)
 		r.ctx->PSSetShaderResources(0, 1, &null_srv)
 	}
 

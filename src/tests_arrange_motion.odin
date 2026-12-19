@@ -55,8 +55,9 @@ test_arrange_motion_history :: proc(t: ^testing.T) {
 	}
 	slice.sort(times[:])
 	fmt.printf("Interaction motion creation n=%d median %.3f max %.3f ms\n",len(times),times[len(times)/2],times[len(times)-1])
-	if !testing.expect_value(t,len(vs.items),target+3) { return }
-	line,ring := vs.items[target+1].curve,vs.items[target+2].curve
+	if !testing.expect_value(t,len(vs.items),target+1) { return }
+	if !testing.expect_value(t,len(vs.curves),2) { return }
+	line,ring := art_to_draw(&vs.curves[0]),art_to_draw(&vs.curves[1])
 	testing.expect_value(t,line.layer,.Score)
 	testing.expect_value(t,ring.layer,.Engrave)
 	commands := [?]Command{
@@ -78,20 +79,21 @@ test_arrange_motion_history :: proc(t: ^testing.T) {
 		testing.expect_value(t,vs.items[idx].pos_mm,pos+delta)
 		testing.expect_value(t,vs.items[target].pos_mm,pos+{0,110})
 		// History restores selection independently of the fixed geometry.
-		line.selected,ring.selected = vs.items[target+1].curve.selected,vs.items[target+2].curve.selected
-		testing.expect_value(t,vs.items[target+1].curve,line)
-		testing.expect_value(t,vs.items[target+2].curve,ring)
+		c0, c1 := art_to_draw(&vs.curves[0]), art_to_draw(&vs.curves[1])
+		line.selected, ring.selected = c0.selected, c1.selected
+		testing.expect_value(t, c0, line)
+		testing.expect_value(t, c1, ring)
 		score,engraving := 0,0
 		for piece in path_project(vs) {
 			if piece.target != target { continue }
 			testing.expect_value(t,piece.origin,idx)
-			if piece.source == target+1 {
+			if piece.source == 0 {
 				score += 1
 				// The 140 mm panel has a centred 28 mm hole at y=45.
 				x := f64(score-1)*84
 				testing.expect(t,draw_len(piece.curve.a-(pos+{x,155})) < 1e-9)
 				testing.expect(t,draw_len(piece.curve.b-(pos+{x+56,155})) < 1e-9)
-			} else if piece.source == target+2 {
+			} else if piece.source == 1 {
 				engraving += 1
 				testing.expect(t,draw_len(piece.curve.a-(ring.a-delta+{0,110})) < 1e-9)
 				testing.expect(t,draw_len(piece.curve.u-(ring.u-delta+{0,110})) < 1e-9)

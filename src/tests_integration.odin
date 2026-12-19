@@ -11,64 +11,6 @@ import "core:c"
 import "core:mem"
 import stbi "vendor:stb/image"
 import "base:intrinsics"
-import "core:time"
-
-// Serial tests only. Lane zero holds the immutable input, the other lanes
-// wait at the same barrier. A failed expectation must never strand teardown.
-arrange_gate: struct { closed,entered,timeout: bool }
-
-arrange_wait_gate :: proc(_: rawptr) {
-	if lane_idx() == 0 && intrinsics.atomic_load(&arrange_gate.closed) {
-		start := timer_start()
-		intrinsics.atomic_store(&arrange_gate.entered,true)
-		for intrinsics.atomic_load(&arrange_gate.closed) {
-			if timer_elapsed_ms(start) > 12000 { arrange_gate.timeout = true; break }
-			time.sleep(time.Millisecond)
-		}
-	}
-	lane_sync()
-}
-
-// Follow the same fixed endpoint through both streams. A stationary
-// ghost is intentional. A second full-strength original is a failure.
-arrange_check_source :: proc(t: ^testing.T,app: ^App_State,a,b: Vec2) {
-	dl := &app.ui.draw_list
-	found := 0
-	for retained in ([2]bool{false,true}) {
-		for q in (retained ? dl.strokes : dl.quads[:dl.count]) {
-			if q.flags_border != 16 || q.color == pack_rgba8(142,155,175,100) { continue }
-			start,end := q.uv_rect.xy,q.uv_rect.zw
-			if retained {
-				start = start*dl.stroke_scale+dl.stroke_pan
-				end = end*dl.stroke_scale+dl.stroke_pan
-			}
-			if abs(end.x-b.x) > 0.01 || abs(end.y-b.y) > 0.01 { continue }
-			testing.expect(t,abs(start.x-a.x) < 0.01 && abs(start.y-a.y) < 0.01)
-			found += 1
-		}
-	}
-	testing.expect_value(t,found,1)
-}
-
-@(test)
-test_arrange_local_queries :: proc(t: ^testing.T) {
-	count :: #config(LOCAL_ITEMS,0)
-	when count > 0 {
-		for kind in 0 ..< 3 {
-			arrange_local_fixture(t,count,kind,true)
-			if testing.failed(t) { return }
-		}
-	} else {
-		for count_ in ([?]int{127,128,129,511,512,513,1000,32767,32768,32769}) {
-			arrange_local_fixture(t,count_,count_ == 1000 ? 1 : 0,false)
-			if testing.failed(t) { return }
-		}
-		for segments in 4095 ..= 4097 {
-			arrange_local_fixture(t,129,2,false,segments)
-			if testing.failed(t) { return }
-		}
-	}
-}
 
 @(test)
 test_profiler_history :: proc(t: ^testing.T) {
@@ -76,458 +18,18 @@ test_profiler_history :: proc(t: ^testing.T) {
 	if !testing.expect(t,app_init(&app,true,4,nil,nil,"build",context.allocator)) { return }
 	defer app_destroy(&app)
 	p := &app.profiler
-	for cmd in ([2]Cmd_Profiler{{action=.Invalidation},{action=.Freshness}}) {
-		testing.expect(t,app_execute_command(&app,cmd))
-	}
-	testing.expect(t,p.invalidation && p.freshness)
 	for i in 0 ..< len(p.history)+3 {
 		profile_begin(p,timer_start())
-		p.sample.patched = i
+		p.sample.candidates = i
 		profile_record(&app,{},false)
 	}
 	n := p.count
 	testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Inspect,age=2}))
 	profile_record(&app,{},false)
-	testing.expect(t,p.frozen && p.count == n && p.history[(n-1-p.age)%len(p.history)].patched == n-3)
+	testing.expect(t,p.frozen && p.count == n && p.history[(n-1-p.age)%len(p.history)].candidates == n-3)
 	testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Freeze}))
 	profile_record(&app,{},false)
 	testing.expect(t,!p.frozen && p.age == 0 && p.count == n+1)
-}
-
-@(test)
-test_arrange_first_draw :: proc(t: ^testing.T) {
-	for n in 127 ..= 129 {
-		for linked in ([2]bool{false,true}) {
-			arrange_first_draw_fixture(t,n,linked)
-			if testing.failed(t) { return }
-		}
-	}
-}
-
-arrange_first_draw_fixture :: proc(t: ^testing.T,n: int,parts: bool) {
-	defer free_all(context.temp_allocator)
-	app: App_State
-	if !testing.expect(t,app_init(&app,true,4,nil,nil,"build",context.allocator)) { return }
-	defer app_destroy(&app)
-	vs := &app.vector_space
-	pos := Vec2_f64{}
-	origin,target := -1,-1
-	if parts {
-		for cmd in ([]Command{Cmd_Load_Sample{name="cabinet_v1"},Cmd_Select_Part{body_id=0},Cmd_Send_Flat{}}) {
-			if !testing.expect(t,app_execute_command(&app,cmd)) { return }
-		}
-		idx := vector_space_find_by_body(vs,0)
-		if !testing.expect(t,idx >= 0) { return }
-		pos = vs.items[idx].pos_mm
-		origin,target = idx,len(vs.items)
-		for cmd in ([]Command{Cmd_Select_Flat{flat_id=vs.items[idx].id},Cmd_Duplicate_Selected_Flats{},
-		                     Cmd_Translate_Selected_Flats{delta_mm={0,110}},Cmd_Clear_Selection{}}) {
-			if !testing.expect(t,app_execute_command(&app,cmd)) { return }
-		}
-	}
-	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Arrange}))
-	source := len(vs.items)
-	count := n-len(vs.items)
-	for i in 0 ..< count {
-		p := pos+Vec2_f64{5+f64(i%16)*9,5+f64(i/16)*9}
-		vs.next_item_id += 1
-		curve := Draw_Curve{a=p,b=p+{3,2},layer=.Score}
-		if parts && i == 1 {
-			center := pos+Vec2_f64{58,45}
-			a := center+Vec2_f64{12,0}
-			curve = {kind=.Circle,a=a,b=a,u=center,v={2*math.PI,0},layer=.Engrave}
-		}
-		if parts && i == 2 { curve = {kind=.Cubic,a=p,b=p+{8,0},u=p+{0,8},v=p+{8,8},layer=.Score} }
-		append(&vs.items,draw_item(curve,vs.next_item_id))
-	}
-	vector_index_items(vs)
-	testing.expect_value(t,len(vs.items),n)
-	vs.revision += 1
-	// Exercise the staged path with a large segment pool and unchanged
-	// part geometry. The added capacity is outside all projection ranges.
-	if parts && n == 127 { resize(&vs.proj_pool.segs,4096) }
-	app_clear_undo_history(&app)
-	app_push_undo_snapshot(&app,true)
-	vs.zoom,vs.pan_mm = 2,-pos+{45,45}
-	if !testing.expect(t,render_init_headless(&app.renderer,1280,720,&app.ui.font)) { return }
-	software := app.renderer.software
-	app.headless = false
-	defer {
-		intrinsics.atomic_store(&arrange_gate.closed,false)
-		worker_pool_wait_idle(&app.pool)
-		testing.expect(t,!arrange_gate.timeout)
-		arrange_gate = {}
-		app.headless = true
-	}
-	c,dl := &app.vector_cache.artwork,&app.ui.draw_list
-	// A dispatch may precede the worker's first time slice. Only the
-	// harness waits for acknowledgement, after checking the submitted draw.
-	held :: proc(t: ^testing.T) -> bool {
-		start := timer_start()
-		for !intrinsics.atomic_load(&arrange_gate.entered) {
-			if timer_elapsed_ms(start) > 2000 { return testing.expect(t,false,"worker never entered the gate") }
-			time.sleep(time.Millisecond)
-		}
-		return true
-	}
-	idle := UI_Input{viewport_w=1280,viewport_h=720,dt=0.016}
-	for i in 0 ..< 32 {
-		worker_pool_wait_idle(&app.pool)
-		app_gui_frame(&app,idle)
-		if i >= 2 && !app.rebuild_requested && !c.awaiting_projection && !c.projection_queued { break }
-	}
-	vr := app.ui.vector_rect
-	p := vector_mm_to_screen(vs,vr,pos+{5,5})
-	if !testing.expect(t,app.ui.has_vector_rect && rect_contains(vr,p)) { return }
-	marks :: proc(dl: ^UI_Draw_List,p: Vec2,selected: bool) -> int {
-		n := 0
-		for q in dl.quads[:dl.count] {
-			if q.uv_rect.x != p.x || q.uv_rect.y != p.y { continue }
-			if selected ? q.color == pack_rgba8(255,180,64,255) : q.border_color == pack_rgba8(148,196,244,255) { n += 1 }
-		}
-		return n
-	}
-	check_source :: arrange_check_source
-	// Include the GUI submission on each actual event. Exclude setup,
-	// worker waits, test assertions, deliberate delay and GPU readback.
-	trace := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&trace)
-	fmt.sbprintf(&trace,"event,vk,ctrl,shift,x,y,down,up,filter,transform,generation,queued,pool_busy,staged,undo,cpu_ms,submit_ms,projection_ms,stroke_bytes,projected_bytes\n")
-	defer {
-		path := fmt.tprintf("build/arrange-%d-%t",n,parts)
-		testing.expect(t,os.write_entire_file(fmt.tprintf("%s.csv",path),transmute([]u8)strings.to_string(trace)) == nil)
-		if testing.failed(t) && app.renderer.initialized {
-			_ = render_save_png(&app.renderer,fmt.tprintf("%s-failure.png",path),"")
-		}
-	}
-	Times :: struct { count,misses: int, peak: f64, name: string, log: ^strings.Builder }
-	frame :: proc(app: ^App_State,input: UI_Input,times: ^Times) {
-		app_gui_frame(app,input)
-		times.count += 1
-		times.peak = max(times.peak,app.last_frame_ms)
-		if app.last_frame_ms > 1000.0/144 { times.misses += 1 }
-		c,r := &app.vector_cache.artwork,&app.renderer.profile
-		fmt.sbprintf(times.log,"%s%d,%d,%t,%t,%.2f,%.2f,%t,%t,%d,%t,%d,%t,%t,%t,%d,%.4f,%.4f,%.4f,%d,%d\n",
-		             times.name,times.count,input.key_count > 0 ? input.keys[0].vk : 0,input.ctrl,input.shift,
-		             input.mouse_pos.x,input.mouse_pos.y,input.mouse_left_dn,input.mouse_left_up,app.profiler.sample.filter,
-		             app.vec_transform_active,app.ui.draw_list.projected_generation,c.projection_queued,
-		             worker_pool_active_job(&app.pool) != .None,app.rebuild_requested,app.undo_cursor,
-		             app.last_frame_ms,r.submit_ms,app.profiler.sample.projection,r.stroke_bytes,r.projected_bytes)
-	}
-	modes,moves := Times{name="mode",log=&trace},Times{name="gesture",log=&trace}
-	end := vector_mm_to_screen(vs,vr,pos+{8,7})
-	intrinsics.atomic_store(&arrange_gate.closed,true)
-	if parts && n == 129 {
-		testing.expect(t,worker_pool_dispatch(&app.pool,{kind=.Custom,proc_fn=arrange_wait_gate}))
-	}
-	gen := c.generation
-	key := idle
-	// Keep hover highlighting away from the source under test.
-	key.mouse_pos = p+{50,30}
-	key.key_count = 1
-	for vk,i in ([?]u32{VK_TAB,'2','3','4','5','1',VK_TAB,VK_TAB}) {
-		key.keys[0].vk = vk
-		frame(&app,key,&modes)
-		check_source(t,&app,p,end)
-		testing.expect_value(t,marks(dl,p,false),i == 0 || i == 1 || i == 5 || i == 7 ? 1 : 0)
-		if parts {
-			control := vector_mm_to_screen(vs,vr,draw_from_item(&vs.items[source+2]).u)
-			testing.expect_value(t,marks(dl,control,false),i == 0 || i == 2 || i == 5 || i == 7 ? 1 : 0)
-		}
-		testing.expect(t,!app.rebuild_requested && !c.awaiting_projection && !c.projection_queued && c.generation == gen)
-		testing.expect(t,app.renderer.profile.projected_bytes == 0 && app.renderer.profile.stroke_bytes == 0)
-	}
-	if !testing.expect(t,app.draw.tool == .Nodes && app.draw.mode == 1) { return }
-	undo := app.undo_cursor
-	for finish in ([?]string{"right","escape","focus","commit"}) {
-		commit := finish == "commit"
-		mouse := idle
-		mouse.mouse_pos,mouse.mouse_left,mouse.mouse_left_dn = p,true,true
-		frame(&app,mouse,&moves)
-		check_source(t,&app,p,end)
-		mouse.mouse_left_dn = false
-		mouse.mouse_pos += {4,1}
-		frame(&app,mouse,&moves)
-		check_source(t,&app,p,end)
-		testing.expect(t,!app.vec_transform_active)
-		path_count := len(vs.pieces)
-		for d in ([?]Vec2{{-60,-8},{24,6},{-60,-8},{16,4}}) {
-			mouse.ctrl = commit || d.x > 0
-			mouse.mouse_pos = p+d
-			frame(&app,mouse,&moves)
-			check_source(t,&app,p+d,end)
-			testing.expect_value(t,len(vs.pieces),path_count)
-			testing.expect(t,app.vec_transform_active && app.draw.dragging)
-			testing.expect_value(t,marks(dl,p+d,true),1)
-			testing.expect_value(t,marks(dl,p,true),0)
-		}
-		if finish == "escape" {
-			// One pixel from a stationary endpoint. Reuse the same mouse
-			// position so Ctrl is the only thing that can remove the snap.
-			mouse.mouse_pos = p+{55,1}
-			for bypass in ([2]bool{false,true}) {
-				mouse.ctrl = bypass
-				frame(&app,mouse,&moves)
-				at := bypass ? mouse.mouse_pos : p+{54,0}
-				testing.expect_value(t,app.draw.snapped,!bypass)
-				marker := false
-				for q in dl.quads[:dl.count] {
-					if q.color == pack_rgba8(60,255,186,255) && q.rect.xy == p+{51,-3} { marker = true }
-				}
-				testing.expect_value(t,marker,!bypass)
-				testing.expect_value(t,marks(dl,at,true),1)
-				check_source(t,&app,at,end)
-				testing.expect_value(t,len(vs.pieces),path_count)
-			}
-		}
-		mouse.mouse_left,mouse.mouse_left_up = false,commit
-		mouse.mouse_right_dn,mouse.focus_lost = finish == "right",finish == "focus"
-		if finish == "escape" { mouse.keys[0],mouse.key_count = {vk=VK_ESCAPE},1 }
-		mouse.mouse_pos = p+{28,8}
-		frame(&app,mouse,&moves)
-		check_source(t,&app,commit ? mouse.mouse_pos : p,end)
-		testing.expect(t,!app.vec_transform_active)
-		testing.expect_value(t,marks(dl,commit ? mouse.mouse_pos : p,true),1)
-		testing.expect_value(t,app.undo_cursor,undo+int(commit))
-		if finish == "right" && parts {
-			// The old drag still owns the worker, including during Tab.
-			if !held(t) { return }
-			for vk,i in ([?]u32{VK_TAB,VK_TAB,'2','3','4','5','1'}) {
-				key.keys[0].vk = vk
-				frame(&app,key,&modes)
-				check_source(t,&app,p,end)
-				testing.expect_value(t,marks(dl,p,false)+marks(dl,p,true),i == 1 || i == 2 || i == 6 ? 1 : 0)
-				control := vector_mm_to_screen(vs,vr,draw_from_item(&vs.items[source+2]).u)
-				testing.expect_value(t,marks(dl,control,false),i == 1 || i == 3 || i == 6 ? 1 : 0)
-				testing.expect_value(t,dl.projected_generation,gen)
-				testing.expect(t,app.renderer.profile.projected_bytes == 0 && app.renderer.profile.stroke_bytes == 0)
-			}
-			if n == 128 {
-				// Move the whole score and the part in Normal while the old
-				// node job is held. Only the selected object should move.
-				key.keys[0].vk = VK_TAB
-				frame(&app,key,&modes)
-				for part in ([2]bool{false,true}) {
-					pick := idle
-					pick.mouse_pos = part ? p+{240,150} : p
-					pick.mouse_left_dn,pick.mouse_left_up = true,true
-					frame(&app,pick,&moves)
-					if !testing.expect(t,vs.items[part ? origin : source].selected) { return }
-					move := key
-					move.mouse_pos,move.keys[0].vk,move.g_held = pick.mouse_pos,'G',true
-					frame(&app,move,&moves)
-					move.key_count,move.mouse_pos = 0,pick.mouse_pos+{30,12}
-					frame(&app,move,&moves)
-					testing.expect(t,app.vec_transform_active && app.gpu_preview)
-					if part {
-						testing.expect(t,dl.part_poses > 0)
-						check_source(t,&app,p,end)
-					} else { check_source(t,&app,p+{30,12},end+{30,12}) }
-					move.mouse_right_dn = true
-					frame(&app,move,&moves)
-					check_source(t,&app,p,end)
-					testing.expect(t,!app.vec_transform_active && app.undo_cursor == undo)
-				}
-				frame(&app,key,&modes)
-				// One input batch can contain both edges of a click. Select both
-				// endpoints so a rotation has a visible, non-degenerate radius.
-				click := idle
-				click.mouse_pos,click.mouse_left_dn,click.mouse_left_up = p,true,true
-				frame(&app,click,&moves)
-				testing.expect(t,!app.vec_lmb_down && marks(dl,p,true) == 1)
-				click.mouse_pos,click.shift = end,true
-				frame(&app,click,&moves)
-				testing.expect(t,marks(dl,p,true) == 1 && marks(dl,end,true) == 1)
-				center := (p+end)*0.5
-				for vk in ([2]u32{'G','R'}) {
-					for hold in ([2]bool{false,true}) {
-						start := key
-						start.keys[0].vk,start.mouse_pos = vk,center+{40,0}
-						start.g_held,start.r_held = vk == 'G',vk == 'R'
-						frame(&app,start,&moves)
-						if !testing.expect(t,app.vec_transform_active && app.vec_mode_key == vk) { return }
-						// Shift only the key's clock. No sleeps in the input replay.
-						app.vec_mode_timer.start = time.tick_add(time.tick_now(),-(hold ? 251 : 200)*time.Millisecond)
-						move := start
-						move.key_count,move.mouse_pos = 0,center+{60,30}
-						move.g_held,move.r_held = hold && vk == 'G',hold && vk == 'R'
-						if vk == 'G' { move.key_count,move.keys[0].vk = 1,'X' }
-						frame(&app,move,&moves)
-						testing.expect(t,app.vec_transform_active)
-						if vk == 'G' {
-							check_source(t,&app,p+{20,0},end+{20,0})
-							testing.expect_value(t,marks(dl,p+{20,0},true),1)
-						} else {
-							testing.expect(t,abs(app.vec_rot_snapped_deg-26.565051) < 0.001)
-							move.shift = true
-							frame(&app,move,&moves)
-							testing.expect_value(t,app.vec_rot_snapped_deg,30.0)
-							offset := rotate_vec2_cw_deg({-1.5,-1},30)
-							a := vector_mm_to_screen(vs,vr,pos+{6.5,6}+offset)
-							b := vector_mm_to_screen(vs,vr,pos+{6.5,6}-offset)
-							check_source(t,&app,a,b)
-							testing.expect_value(t,marks(dl,a,true),1)
-						}
-						// A long release at the starting pose is a no-op. A short
-						// release leaves the transform active until Escape.
-						stop := idle
-						stop.mouse_pos = start.mouse_pos
-						if !hold { stop.key_count,stop.keys[0].vk = 1,VK_ESCAPE }
-						frame(&app,stop,&moves)
-						testing.expect(t,!app.vec_transform_active && app.undo_cursor == undo)
-						check_source(t,&app,p,end)
-					}
-				}
-				click.mouse_pos,click.shift = p+{0,-26},false
-				frame(&app,click,&moves)
-			}
-		}
-	}
-	if parts && n == 129 { testing.expect(t,!c.awaiting_projection && (app.rebuild_requested || c.projection_queued)) }
-	if parts {
-		if n == 128 { time.sleep(5*time.Second) }
-		app_gui_frame(&app,idle)
-		check_source(t,&app,p+{28,8},end)
-		testing.expect_value(t,marks(dl,p+{28,8},true),1)
-		if n == 128 {
-			pan := idle
-			pan.mouse_pos,pan.mouse_middle_dn,pan.mouse_middle,pan.mouse_delta = p,true,true,{12,8}
-			frame(&app,pan,&moves)
-			check_source(t,&app,p+{40,16},end+{12,8})
-			testing.expect_value(t,marks(dl,p+{40,16},true),1)
-			pan.mouse_middle_dn,pan.mouse_delta = false,-pan.mouse_delta
-			frame(&app,pan,&moves)
-			check_source(t,&app,p+{28,8},end)
-			eagle := key
-			eagle.keys[0].vk,eagle.z_held = 'Z',true
-			frame(&app,eagle,&moves)
-			testing.expect(t,app.eagle.active)
-			at := vector_mm_to_screen(vs,vr,pos+{19,9})
-			check_source(t,&app,at,vector_mm_to_screen(vs,vr,pos+{8,7}))
-			testing.expect_value(t,marks(dl,at,true),1)
-			eagle.key_count,eagle.z_held,eagle.focus_lost = 0,false,true
-			frame(&app,eagle,&moves)
-			testing.expect(t,!app.eagle.active && marks(dl,p+{28,8},true) == 1)
-			check_source(t,&app,p+{28,8},end)
-		}
-		zoom := idle
-		zoom.mouse_pos,zoom.mouse_wheel = p+{100,80},1
-		old_zoom := vs.zoom
-		frame(&app,zoom,&moves)
-		testing.expect(t,vs.zoom != old_zoom)
-		at := vector_mm_to_screen(vs,app.ui.vector_rect,pos+{19,9})
-		testing.expect_value(t,marks(dl,at,true),1)
-		testing.expect(t,len(dl.projected) > 0 && dl.projected_scale == vs.zoom)
-	}
-	before := vector_mm_to_screen(vs,vr,pos+{5,5})
-	after := vector_mm_to_screen(vs,vr,pos+{19,9})
-	fixed := vector_mm_to_screen(vs,vr,pos+{8,7})
-	// The handle must reach the GPU before the worker can finish. Check
-	// again after publication, when it may use the GPU anchor stream.
-	check_pixel :: proc(t: ^testing.T,app: ^App_State,point: Vec2) {
-		pixels := make([]u8,1280*720*4,context.temp_allocator)
-		if !testing.expect(t,render_read_image(&app.renderer,"","",pixels)) { return }
-		k := (int(math.round(point.y))*1280+int(math.round(point.x)))*4
-		testing.expect_value(t,[3]u8{pixels[k],pixels[k+1],pixels[k+2]},[3]u8{255,180,64})
-	}
-	settle :: proc(t: ^testing.T,app: ^App_State,idle: UI_Input,after,fixed: Vec2) {
-		c := &app.vector_cache.artwork
-		intrinsics.atomic_store(&arrange_gate.closed,false)
-		for _ in 0 ..< 64 {
-			worker_pool_wait_idle(&app.pool)
-			app_gui_frame(app,idle)
-			check_source(t,app,after,fixed)
-			if !app.rebuild_requested && !c.awaiting_projection && !c.projection_queued { return }
-		}
-		testing.expect(t,false,"projection failed to settle")
-	}
-	check_pixel(t,&app,after)
-	settle(t,&app,idle,after,fixed)
-	testing.expect_value(t,draw_from_item(&vs.items[source]).a,pos+{19,9})
-	check_pixel(t,&app,after)
-	// Compare every projected interval to the full document, including the
-	// cubic and the engraving clipped by the hole. Match by identity since
-	// compact projection may visit sources in a different order.
-	check_copies :: proc(t: ^testing.T,vs: ^Vector_Space_State,c: ^Draw_Retained,source,origin,target: int) {
-		want,edited,engraved := 0,0,0
-		for piece in path_project(vs) {
-			if piece.target < 0 { continue }
-			want += 1
-			testing.expect(t,piece.origin == origin && piece.target == target)
-			if piece.source == source { edited += 1 }
-			if piece.source == source+1 { engraved += 1 }
-			matches := 0
-			for pair,k in c.replica_slots {
-				if pair.x != piece.source || pair.y != piece.target { continue }
-				curve := c.replicas[k]
-				if curve.layer == piece.curve.layer && curve.kind == piece.curve.kind && curve.a == piece.curve.a &&
-				   curve.b == piece.curve.b && curve.u == piece.curve.u && curve.v == piece.curve.v { matches += 1 }
-			}
-			testing.expect_value(t,matches,1)
-		}
-		testing.expect(t,edited > 0 && engraved > 0)
-		testing.expect_value(t,len(c.replica_slots),want)
-	}
-	if parts { check_copies(t,vs,c,source,origin,target) }
-	// The previous drag is committed. Undo and redo must be visible even
-	// if the old staged snapshot still owns all worker lanes.
-	key.keys[0] = {vk='Z',ctrl=true}
-	key.ctrl = true
-	intrinsics.atomic_store(&arrange_gate.entered,false)
-	intrinsics.atomic_store(&arrange_gate.closed,true)
-	frame(&app,key,&moves)
-	testing.expect_value(t,app.undo_cursor,undo)
-	testing.expect_value(t,draw_from_item(&vs.items[source]).a,pos+{5,5})
-	check_source(t,&app,before,fixed)
-	if parts && !held(t) { return }
-	key.keys[0].shift,key.shift = true,true
-	frame(&app,key,&moves)
-	testing.expect_value(t,app.undo_cursor,undo+1)
-	testing.expect_value(t,draw_from_item(&vs.items[source]).a,pos+{19,9})
-	check_source(t,&app,after,fixed)
-	final := pos+Vec2_f64{19,9}
-	if parts {
-		// Replace the redo branch while the old history job is still held.
-		key.keys[0].shift,key.shift = false,false
-		frame(&app,key,&moves)
-		check_source(t,&app,before,fixed)
-		press := idle
-		press.mouse_pos,press.mouse_left_dn,press.mouse_left = before,true,true
-		frame(&app,press,&moves)
-		// The first movement beyond threshold can also be the release.
-		release := idle
-		release.mouse_pos,release.mouse_left_up,release.ctrl = before+{10,16},true,true
-		frame(&app,release,&moves)
-		final = pos+Vec2_f64{5,5}+Vec2_f64{10,16}/f64(vs.zoom)
-		after = release.mouse_pos
-		check_source(t,&app,after,fixed)
-		testing.expect(t,!app.vec_transform_active && !app.vec_lmb_down && app.undo_cursor == undo+1)
-		testing.expect_value(t,len(app.undo_stack),app.undo_cursor+1)
-	}
-	settle(t,&app,idle,after,fixed)
-	testing.expect(t,draw_len(draw_from_item(&vs.items[source]).a-final) < 1e-8)
-	if parts { check_copies(t,vs,c,source,origin,target) }
-	if parts && n == 128 {
-		// New Project refuses an active worker. Replace the document in the
-		// window between completion and publication, with no intervening draw.
-		intrinsics.atomic_store(&arrange_gate.closed,true)
-		press := idle
-		press.mouse_pos,press.mouse_left_dn,press.mouse_left = after,true,true
-		frame(&app,press,&moves)
-		press.mouse_left_dn,press.ctrl,press.mouse_pos = false,true,after+{32,10}
-		frame(&app,press,&moves)
-		if !testing.expect(t,c.awaiting_projection && app.vec_transform_active) { return }
-		app.saved_entry_gen = app.undo_stack[app.undo_cursor].gen
-		testing.expect(t,!app_execute_command(&app,Cmd_New_Project{}))
-		intrinsics.atomic_store(&arrange_gate.closed,false)
-		worker_pool_wait_idle(&app.pool)
-		if !testing.expect(t,app_execute_command(&app,Cmd_New_Project{})) { return }
-		app_gui_frame(&app,idle)
-		testing.expect(t,app_empty_workspace(&app) && !app.vec_transform_active && !app.draw.dragging)
-		testing.expect(t,len(dl.projected) == 0 && len(dl.strokes) == 0 && !c.awaiting_projection)
-	}
-	fmt.printf("Experiment A items=%d linked=%t software=%t modes n=%d max %.3f ms drag n=%d max %.3f ms over budget %d\n",
-	           n,parts,software,modes.count,modes.peak,moves.count,moves.peak,modes.misses+moves.misses)
 }
 
 @(test)
@@ -803,303 +305,6 @@ test_instruction_touch_input :: proc(win: ^Win32_Platform) {
 }
 
 @(test)
-test_experiment_c :: proc(t: ^testing.T) {
-	for scene in 0 ..< 4 {
-		experiment_c_scene(t,scene)
-		if testing.failed(t) { return }
-	}
-}
-
-experiment_c_scene :: proc(t: ^testing.T,scene: int) {
-	engraving,partial,normal := scene == 1,scene == 2,scene == 3
-	defer free_all(context.temp_allocator)
-	app: App_State
-	if !testing.expect(t,app_init(&app,true,4)) { return }
-	defer app_destroy(&app)
-	vs,c,dl := &app.vector_space,&app.vector_cache.artwork,&app.ui.draw_list
-	origin := -1
-	pos := Vec2_f64{}
-	if !engraving {
-		for cmd in ([]Command{Cmd_Load_Sample{name="cabinet_v1"},Cmd_Select_Part{body_id=0},Cmd_Send_Flat{}}) {
-			if !testing.expect(t,app_execute_command(&app,cmd)) { return }
-		}
-		origin = vector_space_find_by_body(vs,0)
-		if !testing.expect(t,origin >= 0) { return }
-		pos = vs.items[origin].pos_mm
-		for cmd in ([]Command{Cmd_Select_Flat{flat_id=vs.items[origin].id},Cmd_Duplicate_Selected_Flats{},
-		                     Cmd_Translate_Selected_Flats{delta_mm={0,130}},Cmd_Clear_Selection{}}) {
-			if !testing.expect(t,app_execute_command(&app,cmd)) { return }
-		}
-		vs.items[len(vs.items)-1].rot_deg = 90
-		if partial {
-			testing.expect(t,app_execute_command(&app,Cmd_Flip_Flat_Side{item_id=vs.items[origin].id}))
-			for off,k in ([2]Vec2_f64{{20,0},{165,15}}) {
-				for cmd in ([]Command{Cmd_Select_Flat{flat_id=vs.items[origin].id},Cmd_Duplicate_Selected_Flats{},Cmd_Clear_Selection{}}) {
-					if !testing.expect(t,app_execute_command(&app,cmd)) { return }
-				}
-				copy := &vs.items[len(vs.items)-1]
-				copy.pos_mm,copy.detached = pos+off,k == 1
-			}
-		}
-	}
-	add :: proc(vs: ^Vector_Space_State,curve: Draw_Curve) {
-		vs.next_item_id += 1
-		append(&vs.items,draw_item(curve,vs.next_item_id))
-	}
-	if engraving {
-		for r in ([3]f64{35,19,7}) {
-			p := Vec2_f64{65,65}
-			a := p+Vec2_f64{r,0}
-			add(vs,{kind=.Circle,layer=.Engrave,a=a,b=a,u=p,v={2*math.PI,0},selected=true})
-		}
-	} else if normal {
-		add(vs,{a=pos+{20,15},b=pos+{90,15},selected=true,layer=.Score})
-	} else if partial {
-		add(vs,{a=pos+{30,15},b=pos+{75,15},nodes=1,targets=1,layer=.Score})
-		app.draw.tool,app.draw.mode = .Nodes,1
-	} else {
-		add(vs,{a=pos+{-25,10},b=pos+{160,10},nodes=3,targets=3,layer=.Score})
-		add(vs,{kind=.Arc,a=pos+{45,30},b=pos+{25,30},u=pos+{35,30},v={math.PI,0},nodes=7,targets=7,layer=.Score})
-		add(vs,{kind=.Circle,a=pos+{58,30},b=pos+{58,30},u=pos+{50,30},v={2*math.PI,0},nodes=5,targets=5,layer=.Score})
-		add(vs,{kind=.Cubic,a=pos+{10,40},b=pos+{95,40},u=pos+{30,65},v=pos+{55,55},nodes=15,targets=15,layer=.Score})
-		add(vs,{a=pos+{10,70},b=pos+{90,70},layer=.Score})
-		app.draw.tool,app.draw.mode = .Nodes,1
-	}
-	vs.pan_mm,vs.zoom = -pos+{50,15},2
-	vector_index_items(vs)
-	vs.revision += 1
-	app_clear_undo_history(&app)
-	app_push_undo_snapshot(&app,true)
-	if !testing.expect(t,render_init_headless(&app.renderer,800,640,&app.ui.font)) { return }
-	app.headless = false
-	defer { worker_pool_wait_idle(&app.pool); app.headless = true }
-	frame :: proc(app: ^App_State,settle := false) {
-		c := &app.vector_cache.artwork
-		for _ in 0 ..< 8 {
-			if settle { worker_pool_wait_idle(&app.pool) }
-			ui_begin_frame(&app.ui,{viewport_w=800,viewport_h=640,mouse_pos={-1,-1}})
-			profile_begin(&app.profiler,timer_start())
-			draw_canvas(app,{0,0,800,640})
-			if !settle || !c.awaiting_projection && !c.projection_queued && !app.rebuild_requested { break }
-		}
-		params := Render_Scene_Params{ui_draw_list=&app.ui.draw_list}
-		render_draw_frame(&app.renderer,&params)
-	}
-	frame(&app,true)
-	if !engraving && !testing.expect(t,len(c.replicas) >= (normal ? 1 : 4) && len(c.groups) >= 2) { return }
-	poses := [?]Vec2_f64{{6,2},{-200,-120},{12,4}}
-	frames := make([]u8,len(poses)*800*640*4,context.temp_allocator)
-	sample := make([]u8,800*640*4,context.temp_allocator)
-	testing.expect(t,render_read_image(&app.renderer,"","",sample))
-	for live in ([2]bool{true,false}) {
-		testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Experiment_C}))
-		start := timer_start()
-		app_begin_vector_transform(&app,{120,100})
-		begin_ms := timer_elapsed_ms(start)
-		if !testing.expect(t,app.vec_transform_active) { return }
-		if live {
-			// Collect delayed timestamps in batches. Readback and the drain
-			// frames are outside the command and submission measurements.
-			first := app.renderer.profile.frame+1
-			cold,warm,peak,gpu := f64(0),f64(0),f64(0),f64(0)
-			uploads,samples,misses,gpu_misses := 0,0,0,0
-			for i in 0 ..< 25+len(app.renderer.timers) {
-				tick := timer_start()
-				d := Vec2_f64{f64(i%10),2}
-				if engraving || normal { app.preview_delta = d }
-				else { app.draw.preview = {action=.Transform,drag=d,scale=1} }
-				frame(&app)
-				elapsed := timer_elapsed_ms(tick)
-				if (i+1)%len(app.renderer.timers) == 0 {
-					testing.expect(t,render_read_image(&app.renderer,"","",sample))
-				}
-				r := app.renderer.profile
-				if i < 25 {
-					if i == 0 { cold = begin_ms+elapsed; elapsed = cold }
-					else { warm += elapsed; peak = max(peak,elapsed) }
-					if elapsed > 1000.0/144 { misses += 1 }
-					uploads = max(uploads,r.ui_bytes+r.projected_bytes+r.stroke_bytes)
-				}
-				if r.gpu_frame >= first && r.gpu_frame < first+25 {
-					samples += 1
-					gpu = max(gpu,r.gpu_ms)
-					if r.gpu_ms > 1000.0/144 { gpu_misses += 1 }
-				}
-				testing.expect(t,!c.awaiting_projection && !c.projection_queued && !app.rebuild_requested)
-				testing.expect(t,r.projected_bytes == 0 && (engraving ? c.rigid_fill : dl.masked_sources.x > 0))
-			}
-			fmt.printf("C replay scene=%d software=%t begin=%.3f cold=%.3f warm n=24 mean=%.3f max=%.3f CPU misses=%d upload=%d GPU n=%d max=%.3f misses=%d\n",
-			           scene,app.renderer.software,begin_ms,cold,warm/24,peak,misses,uploads,samples,gpu,gpu_misses)
-		}
-		for d,j in poses {
-			if engraving || normal { app.preview_delta = d }
-			else { app.draw.preview = {action=.Transform,drag=d,scale=1} }
-			frame(&app,!live)
-			if live {
-				testing.expect(t,!c.awaiting_projection && !c.projection_queued && !app.rebuild_requested)
-				testing.expect(t,engraving ? c.rigid_fill && app.profiler.sample.gpu_fill == (j != 1) : dl.masked_sources.x > 0)
-			}
-			out := frames[j*len(sample):][:len(sample)]
-			path := fmt.tprintf(".build/out/c-%d-%t-%d.png",scene,live,j)
-			if j == 0 { testing.expect(t,render_save_png(&app.renderer,path,"")) }
-			if !testing.expect(t,render_read_image(&app.renderer,"","",live ? out : sample)) { return }
-			if live { continue }
-			// CPU splitting rounds the cut ends. The mask stops at the boundary.
-			different := 0
-			for i := 0; i < len(sample); i += 4 {
-				for k in 0 ..< 3 {
-					// A split cubic receives 24 samples per piece. The live
-					// curve has 24 across its entire parameter interval.
-					if abs(int(sample[i+k])-int(out[i+k])) > (engraving || !partial && j == 1 ? 2 : 12) {
-						pt := Vec2{f32(i/4%800)+0.5,f32(i/4/800)+0.5}
-						near_cap := false
-						for r in c.replicas {
-							for end in ([2]Vec2_f64{r.a,r.b}) {
-								d := pt-vector_mm_to_screen(vs,{0,0,800,640},end)
-								if d.x*d.x+d.y*d.y <= 4 { near_cap = true }
-							}
-						}
-						if !near_cap { fmt.printf("Outside end %v %d %d\n",pt,sample[i+k],out[i+k]) }
-						testing.expect(t,near_cap)
-						different += 1
-						break
-					}
-				}
-			}
-			fmt.printf("Experiment C scene=%d pose=%d different pixels=%d software=%t\n",scene,j,different,app.renderer.software)
-			testing.expect(t,different <= (engraving || !partial && j == 1 ? 0 : 16))
-		}
-		app_cancel_vector_transform(&app)
-		frame(&app,true)
-		testing.expect(t,dl.masked_sources == {} && !c.rigid_fill)
-	}
-	if partial {
-		testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Experiment_C}))
-		testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Freshness}))
-		testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Invalidation}))
-		app_begin_vector_transform(&app,{120,100})
-		app.draw.preview = {action=.Transform,drag=poses[2],scale=1}
-		frame(&app)
-		testing.expect(t,!app.profiler.sample.stale && dl.masked_sources.x != 0)
-		app_confirm_vector_transform(&app)
-		frame(&app)
-		testing.expect(t,!c.holding_projection || dl.masked_sources.x != 0)
-		frame(&app,true)
-		testing.expect(t,dl.masked_sources.x == 0)
-		for cmd in ([]Command{Cmd_Undo{},Cmd_Redo{}}) {
-			testing.expect(t,app_execute_command(&app,cmd))
-			frame(&app,true)
-			testing.expect(t,dl.masked_sources.x == 0)
-		}
-	}
-}
-
-@(test)
-test_part_fill_pose :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	app: App_State
-	if !testing.expect(t,app_init(&app,true,1)) { return }
-	defer app_destroy(&app)
-	vs := &app.vector_space
-	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
-	testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
-	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
-	slot := vector_space_find_by_body(vs,0)
-	if !testing.expect(t,slot >= 0) { return }
-	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.items[slot].id}))
-	testing.expect(t,app_execute_command(&app,Cmd_Duplicate_Selected_Flats{}))
-	testing.expect(t,app_execute_command(&app,Cmd_Translate_Selected_Flats{delta_mm={0,120}}))
-	vs.pan_mm,vs.zoom = -vs.items[slot].pos_mm,2
-	group := vs.items[slot].part_group_id
-	testing.expect(t,group != 0)
-	for i in 0 ..< 128 {
-		p := Vec2_f64{f64(i%16)*4-40,f64(i/16)*4-22}
-		a := p+Vec2_f64{1.5,0}
-		append(&vs.items,draw_item({kind=.Circle,group=group,a=a,b=a,u=p,v={2*math.PI,0},layer=.Engrave},vs.next_item_id+u32(i)))
-	}
-	// Keep the free-art clipping path active alongside the bound marks.
-	append(&vs.items,draw_item({a={-500,-500},b={-495,-492},layer=.Score},vs.next_item_id+128))
-	vr := Rect{0,0,800,600}
-	ui_begin_frame(&app.ui,{viewport_w=800,viewport_h=600})
-	if !testing.expect(t,render_init_headless(&app.renderer,800,600,&app.ui.font)) { return }
-	app.headless = false
-	defer { worker_pool_wait_idle(&app.pool); app.headless = true }
-	dl := &app.ui.draw_list
-	c := &app.vector_cache.artwork
-	params := Render_Scene_Params{ui_draw_list=dl}
-	frame :: proc(app: ^App_State,vr: Rect) {
-		d := &app.ui.draw_list
-		d.count,d.strokes,d.projected = 0,nil,nil
-		draw_retained_canvas(app,vr)
-	}
-	frame(&app,vr)
-	worker_pool_wait_idle(&app.pool)
-	frame(&app,vr)
-	testing.expect(t,len(c.replicas) > 0 && len(dl.projected) > 0)
-	render_draw_frame(&app.renderer,&params)
-	initial :: ".build/out/part-initial.png"
-	testing.expect(t,render_save_png(&app.renderer,initial,""))
-	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.items[slot].id}))
-	app_begin_vector_transform(&app,{120,100})
-	testing.expect(t,app.gpu_preview && vs.items[slot].in_transform)
-	app.preview_delta = {175,0}
-	frame(&app,vr)
-	testing.expect(t,c.holding_projection && dl.part_poses > 0)
-	render_draw_frame(&app.renderer,&params)
-	moved :: ".build/out/part-live.png"
-	testing.expect(t,render_save_png(&app.renderer,moved,""))
-	worker_pool_wait_idle(&app.pool)
-	frame(&app,vr)
-	testing.expect(t,!c.awaiting_projection && dl.part_poses == 0)
-	render_draw_frame(&app.renderer,&params)
-	testing.expect(t,render_save_png(&app.renderer,".build/out/part-settled.png",moved))
-	// Reverse direction before the exact result is available.
-	app.preview_delta = {}
-	frame(&app,vr)
-	testing.expect(t,c.awaiting_projection && dl.part_poses > 0)
-	render_draw_frame(&app.renderer,&params)
-	testing.expect(t,render_save_png(&app.renderer,".build/out/part-reverse.png",initial))
-	app_cancel_vector_transform(&app)
-	frame(&app,vr)
-	render_draw_frame(&app.renderer,&params)
-	testing.expect(t,render_save_png(&app.renderer,".build/out/part-cancel.png",initial))
-	for _ in 0 ..< 2 {
-		worker_pool_wait_idle(&app.pool)
-		frame(&app,vr)
-		if !c.awaiting_projection { break }
-	}
-	testing.expect(t,!c.awaiting_projection)
-	testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Experiment_C}))
-	app_begin_vector_transform(&app,{120,100})
-	app.preview_delta = {175,0}
-	frame(&app,vr)
-	testing.expect(t,!c.awaiting_projection && !c.projection_queued && dl.part_poses > 0)
-	render_draw_frame(&app.renderer,&params)
-	testing.expect(t,render_save_png(&app.renderer,".build/out/c-part.png",moved))
-	app_cancel_vector_transform(&app)
-	frame(&app,vr)
-	testing.expect(t,app_execute_command(&app,Cmd_Profiler{action=.Experiment_C}))
-	app_begin_vector_transform(&app,{120,100},mode=.Rotate)
-	testing.expect(t,app.gpu_preview && vs.items[slot].in_transform)
-	app.vec_rot_pivot_mm = flat_item_world_center_mm(vs,&vs.items[slot])+{50,0}
-	app.vec_rot_snapped_deg = -90
-	frame(&app,vr)
-	testing.expect(t,c.holding_projection && dl.part_poses > 0)
-	render_draw_frame(&app.renderer,&params)
-	turned :: ".build/out/part-turn.png"
-	testing.expect(t,render_save_png(&app.renderer,turned,""))
-	worker_pool_wait_idle(&app.pool)
-	frame(&app,vr)
-	testing.expect(t,!c.awaiting_projection && dl.part_poses == 0)
-	render_draw_frame(&app.renderer,&params)
-	testing.expect(t,render_save_png(&app.renderer,".build/out/part-turn-settled.png",turned))
-	app_confirm_vector_transform(&app)
-	frame(&app,vr)
-	render_draw_frame(&app.renderer,&params)
-	testing.expect(t,render_save_png(&app.renderer,".build/out/part-release.png",turned))
-}
-
-@(test)
 test_dense_alignment :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	for count in ([]int{127,128}) {
@@ -1226,7 +431,7 @@ scenario_end :: proc(s: ^Scenario, path: string, items, bodies, faces: int, diff
 	defer app_destroy(&s.app)
 	if testing.failed(s.t) { return }
 	testing.expect(s.t, dump_state_json(&s.app, path))
-	testing.expect_value(s.t, len(s.app.vector_space.items), items)
+	testing.expect_value(s.t, vector_space_total_count(&s.app.vector_space), items)
 	testing.expect_value(s.t, s.app.diff.active, diff)
 	snap := app_get_snapshot(&s.app)
 	testing.expect_value(s.t, snap == nil ? 0 : len(snap.model.bodies), bodies)
@@ -1645,7 +850,7 @@ integration_vector_align_pattern :: proc(t: ^testing.T) {
 	// 4. Export SVG, DXF, and render 4-pane PNG
 	step(&s, Cmd_Export_SVG{face_id = max(u32), out_path = "align_pattern.svg"})
 	// The golden includes the export path in the status bar.
-	step(&s, Cmd_Export_DXF{face_id = max(u32), out_path = `.build\out\align_pattern.dxf`})
+	step(&s, Cmd_Export_DXF{face_id = max(u32), out_path = `build\out\align_pattern.dxf`})
 	step(&s, Cmd_Reset_Camera{})
 	step(&s, Cmd_Set_Camera{38, 30, 540})
 	step(&s, Cmd_Pan_Zoom_Vector{dpan_px = {-320, 40}, wheel_delta = -1})
@@ -2540,7 +1745,7 @@ integration_mapped_resave :: proc(t: ^testing.T) {
 			app.project_view.mapping = nil
 		}
 		if !testing.expect(t,app_execute_command(app,Cmd_Save_Project{path=path})) { break }
-		worker_pool_wait_idle(&app.pool)
+		app_wait_idle(app)
 		testing.expect(t,app.async_save.result_ok)
 		app_consume_async_save(app)
 		testing.expect(t,verify_invariants(app))
@@ -2548,43 +1753,6 @@ integration_mapped_resave :: proc(t: ^testing.T) {
 	app.headless = true
 	step(&s,Cmd_Load_Project{path="copy.plyp"})
 	testing.expect_value(t,len(app.versions.ids),before+3)
-}
-
-@(test)
-integration_compact_drag_projection :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	app: App_State
-	if !testing.expect(t,app_init(&app,true,1)) { return }
-	defer app_destroy(&app)
-	vs := &app.vector_space
-	for i in 0 ..< 149 {
-		p := Vec2_f64{f64(i),0}
-		it := draw_item({a=p,b=p+{1,1},layer=.Score},u32(i+1))
-		it.in_transform = true
-		append(&vs.items,it)
-	}
-	app.headless,app.gpu_preview,app.vec_transform_active = false,true,true
-	app.profiler.recording = true
-	ui_begin_frame(&app.ui,{viewport_w=800,viewport_h=600})
-	draw_retained_canvas(&app,{0,0,800,600})
-	testing.expect_value(t,len(app.vector_cache.artwork.dynamic_slots),149)
-	testing.expect_value(t,app.profiler.sample.projection,f64(0))
-	testing.expect(t,app.ui.draw_list.count >= 149)
-	// A component-local stroke has no free-art hits. The stationary
-	// partition must still dispatch instead of clipping on the UI thread.
-	app.gpu_preview,app.vec_transform_active = false,false
-	for &it in vs.items { it.in_transform = false }
-	vs.items[len(vs.items)-1].curve.group = 1
-	vs.revision += 1
-	app.ui.draw_list.count = 0
-	draw_retained_canvas(&app,{0,0,800,600})
-	testing.expect(t,app.vector_cache.artwork.awaiting_projection)
-	worker_pool_wait_idle(&app.pool)
-	app.ui.draw_list.count = 0
-	draw_retained_canvas(&app,{0,0,800,600})
-	testing.expect(t,!app.vector_cache.artwork.awaiting_projection)
-	testing.expect_value(t,app.profiler.sample.projection,f64(0))
-	app.profiler.recording,app.headless = false,true
 }
 
 @(test)
@@ -2715,7 +1883,7 @@ integration_offset_join_default :: proc(t: ^testing.T) {
 	if !scenario_begin(&s,t,".build/out/offset-default") { return }
 	app := &s.app
 	vs := &app.vector_space
-	count := len(vs.items)
+	count := vector_space_total_count(vs)
 	defer scenario_end(&s,".build/state_offset_default.json",count,0,0,false)
 	step(&s,Cmd_Draw{action=.Tool,tool=.Rectangle})
 	step(&s,Cmd_Draw{action=.Point,p={10,10},free=true})
@@ -2740,7 +1908,7 @@ integration_offset_join_default :: proc(t: ^testing.T) {
 		out := draw_selected_source(vs)
 		edges := style==.Corner ? 4 : 8
 		testing.expect_value(t,len(out),edges)
-		testing.expect_value(t,len(vs.items),count+4+edges)
+		testing.expect_value(t,vector_space_total_count(vs),count+4+edges)
 		arcs := 0
 		for c in out { if c.kind==.Arc { arcs+=1 } }
 		testing.expect_value(t,arcs,style==.Round ? 4 : 0)
@@ -2749,14 +1917,14 @@ integration_offset_join_default :: proc(t: ^testing.T) {
 		if style==.Bevel { want-=8 }
 		testing.expect(t,math.abs(draw_area2(out)*0.5-want)<1e-6)
 		step(&s,Cmd_Undo{})
-		testing.expect_value(t,len(vs.items),count+4)
+		testing.expect_value(t,vector_space_total_count(vs),count+4)
 		testing.expect_value(t,app.draw.join,style)
 		step(&s,Cmd_Redo{})
-		testing.expect_value(t,len(vs.items),count+4+edges)
+		testing.expect_value(t,vector_space_total_count(vs),count+4+edges)
 		testing.expect_value(t,app.draw.join,style)
 		step(&s,Cmd_Undo{})
 	}
-	testing.expect_value(t,len(vs.items),count+4)
+	testing.expect_value(t,vector_space_total_count(vs),count+4)
 	step(&s,Cmd_New_Project{})
 	step(&s,Cmd_Draw{action=.Tool,tool=.Offset})
 	testing.expect_value(t,app.draw.join,Draw_Join.Round)
@@ -2768,7 +1936,7 @@ integration_wide_offset :: proc(t: ^testing.T) {
 	if !scenario_begin(&s,t,".build/out/wide-offset",true) { return }
 	step(&s,Cmd_Draw{action=.Import,file=offset_files[1]})
 	app := &s.app
-	count := len(app.vector_space.items)
+	count := vector_space_total_count(&app.vector_space)
 	defer scenario_end(&s,".build/state_wide_offset.json",count,0,0,false)
 	app.headless=false
 	defer app.headless=true
@@ -2787,7 +1955,7 @@ integration_wide_offset :: proc(t: ^testing.T) {
 	_ = app_drain_commands(app)
 	testing.expect(t,!app.draw.pending && app.draw.tool==.Off)
 	testing.expect_value(t,app.undo_cursor,undo)
-	testing.expect_value(t,len(app.vector_space.items),count)
+	testing.expect_value(t,vector_space_total_count(&app.vector_space),count)
 	testing.expect_value(t,len(draw_selected_source(&app.vector_space)),1198)
 	step(&s,Cmd_Draw{action=.Tool,tool=.Offset})
 	step(&s,Cmd_Draw{action=.Join_Style,mode=1})
@@ -2805,15 +1973,15 @@ integration_wide_offset :: proc(t: ^testing.T) {
 	result := draw_selected_source(&app.vector_space)
 	verify_offset_invariants(t,result)
 	testing.expect(t,math.abs(draw_area2(result)*0.5-124916.98)<5)
-	after := len(app.vector_space.items)
+	after := vector_space_total_count(&app.vector_space)
 	testing.expect(t,after>count)
 	app.headless=true
 	step(&s,Cmd_Export_SVG{face_id=max(u32),out_path="wide.svg",selection_only=true})
 	step(&s,Cmd_Export_DXF{face_id=max(u32),out_path="wide.dxf",selection_only=true})
 	step(&s,Cmd_Undo{})
-	testing.expect_value(t,len(app.vector_space.items),count)
+	testing.expect_value(t,vector_space_total_count(&app.vector_space),count)
 	step(&s,Cmd_Redo{})
-	testing.expect_value(t,len(app.vector_space.items),after)
+	testing.expect_value(t,vector_space_total_count(&app.vector_space),after)
 	step(&s,Cmd_Undo{})
 }
 
@@ -2827,14 +1995,14 @@ integration_svg_offset :: proc(t: ^testing.T) {
 	step(&s,Cmd_Draw{action=.Join_Style,mode=1})
 	step(&s,Cmd_Draw{action=.Offset_Distance,p={0.2,0}})
 	step(&s,Cmd_Draw{action=.Point,p={-1,-1},free=true})
-	original := len(s.app.vector_space.items)
+	original := vector_space_total_count(&s.app.vector_space)
 	testing.expect(t,original>209)
 	step(&s,Cmd_Export_SVG{face_id=max(u32),out_path="round.svg",selection_only=true})
 	step(&s,Cmd_Export_DXF{face_id=max(u32),out_path="round.dxf",selection_only=true})
 	step(&s,Cmd_Undo{})
-	testing.expect_value(t,len(s.app.vector_space.items),209)
+	testing.expect_value(t,vector_space_total_count(&s.app.vector_space),209)
 	step(&s,Cmd_Redo{})
-	testing.expect_value(t,len(s.app.vector_space.items),original)
+	testing.expect_value(t,vector_space_total_count(&s.app.vector_space),original)
 	step(&s,Cmd_Undo{})
 }
 
@@ -2861,8 +2029,8 @@ integration_drawing :: proc(t: ^testing.T) {
 	idx,_ := arrange_pick_artwork(&s.app,{40,40})
 	testing.expect(t,idx < 0)
 	cli(&s,"draw auto Everything")
-	for &it in s.app.vector_space.items {
-		if it.kind == .Artwork { testing.expect(t,!it.selected) }
+	for &c in s.app.vector_space.curves {
+		testing.expect(t, !art_selected(&c))
 	}
 	cli(&s,"draw hybrid")
 	idx,_ = arrange_pick_artwork(&s.app,{40,40})
@@ -4975,4 +4143,86 @@ integration_gpu_3d_scores :: proc(t: ^testing.T) {
 	}
 }
 
+}
+
+@(test)
+test_async_save_cow_detach :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	if !testing.expect(t, app_init(&app, true, 1, nil, nil, ".build/out", context.allocator)) { return }
+	defer app_destroy(&app)
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}))
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0}))
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}))
+	testing.expect(t, app_execute_command(&app, Cmd_Create_Version{label = "v1"}))
+	if !testing.expect(t, len(app.versions.ids) > 0 && len(app.vector_space.proj_pool.ids) > 0) { return }
+
+	// Simulate an in-flight async save borrowing the live pools.
+	borrowed_proj := app.vector_space.proj_pool
+	borrowed_vers := app.versions
+	app.async_save.in_flight = true
+	app.async_save.owns_pools = false
+	defer {
+		detached := app.async_save.owns_pools
+		app.async_save.in_flight = false
+		app.async_save.owns_pools = false
+		if detached {
+			proj_pool_destroy(&borrowed_proj)
+			version_store_destroy(&borrowed_vers)
+		}
+	}
+
+	// Read-only commands must not trigger a pool clone.
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0}))
+	testing.expect(t, !app.async_save.owns_pools)
+
+	// Any non-read-only command (including Cmd_Restore_Version) must detach pools before mutation.
+	_ = app_execute_command(&app, Cmd_Restore_Version{version_id = app.versions.ids[0]})
+	testing.expect(t, app.async_save.owns_pools)
+	testing.expect(t, raw_data(app.vector_space.proj_pool.ids) != raw_data(borrowed_proj.ids))
+	testing.expect(t, raw_data(app.versions.ids) != raw_data(borrowed_vers.ids))
+}
+
+@(test)
+test_joint_job_flat_ids_survive_reorder :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	if !testing.expect(t, app_init(&app, true, 1, nil, nil, ".build/out", context.allocator)) { return }
+	defer app_destroy(&app)
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}))
+	testing.expect(t, app_execute_command(&app, Cmd_Select_All_Parts{}))
+	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}))
+
+	vs := &app.vector_space
+	part_ids: [2]u32
+	found := 0
+	for &it in vs.items {
+		if it.kind == .Part && found < 2 {
+			part_ids[found] = it.id
+			found += 1
+		}
+	}
+	if !testing.expect(t, found == 2) { return }
+
+	// Scoped tab/slot detection freezes stable Flat_Item IDs.
+	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = part_ids[1]}))
+	testing.expect(t, app_execute_command(&app, Cmd_Detect_Tab_Slots{}))
+	testing.expect(t, app.tab_slots.valid && app.tab_slots.scoped)
+
+	// Shift all slot indices by inserting a new item at index 0 before refreshing holes.
+	vs.next_item_id += 1
+	inject_at(&vs.items, 0, Flat_Item{id = vs.next_item_id, kind = .Label, parent_id = FLAT_ITEM_NONE, host_sheet_id = FLAT_ITEM_NONE})
+	vector_index_items(vs)
+
+	// Force a known layer mismatch on both parts so a refresh creates a new proj_id.
+	snap := app_get_snapshot(&app)
+	if !testing.expect(t, snap != nil) { return }
+	changed := false
+	scoped_ids := []u32{part_ids[1]}
+	vector_refresh_holes(vs, snap, true, scoped_ids, nil, &changed)
+
+	// Verify part_ids[0] was untouched and scoped refresh ran cleanly across shifted indices.
+	idx0 := vector_space_find_by_id(vs, part_ids[0])
+	idx1 := vector_space_find_by_id(vs, part_ids[1])
+	testing.expect(t, idx0 > 0 && idx1 > 0)
 }

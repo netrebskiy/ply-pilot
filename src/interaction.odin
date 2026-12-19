@@ -11,10 +11,12 @@ import "core:strings"
 inspector_count_item :: proc(summary: ^Inspector_Summary,it: ^Flat_Item) {
 	summary.sel_cnt += 1
 	if it.kind == .Part { summary.parts += 1 }
-	if it.kind == .Artwork {
-		if it.curve.group != 0 { summary.bound_art += 1 }
-		else if !it.curve.warp_output { summary.free_art += 1 }
-	}
+}
+
+inspector_count_curve :: proc(summary: ^Inspector_Summary, c: ^Art_Curve) {
+	summary.sel_cnt += 1
+	if c.group != 0 { summary.bound_art += 1 }
+	else if !art_warp_output(c) { summary.free_art += 1 }
 }
 
 selection_has_multiple_paths :: proc(vs: ^Vector_Space_State) -> bool {
@@ -294,10 +296,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Close Active Tab", "Ctrl+W", Cmd_Close_Tab{panel_id = target, tab_idx = -1}},
 		Palette_Item{"Start Profiling", "", Cmd_Profiler{action=.Start}},
 		Palette_Item{"Stop Profiling", "", Cmd_Profiler{action=.Stop}},
-		Palette_Item{"Profiler / Toggle Arrange Invalidation", "", Cmd_Profiler{action=.Invalidation}},
-		Palette_Item{"Profiler / Toggle Arrange Freshness", "", Cmd_Profiler{action=.Freshness}},
 		Palette_Item{"Profiler / Freeze or Resume Timeline", "", Cmd_Profiler{action=.Freeze}},
-		Palette_Item{"Experiment C / Toggle GPU Previews", "", Cmd_Profiler{action=.Experiment_C}},
 		Palette_Item{"Write Diagnostic Dump", "", Cmd_Diag_Dump{include_minidump = true}},
 		Palette_Item{"Reset Layout (4-Pane Default)", "", Cmd_Reset_Layout{}},
 		Palette_Item{"Frame Selection", "Shift+F", Cmd_Frame_Selection{arrange = app_vector_pane_active(app, app.ui.input.mouse_pos)}},
@@ -309,9 +308,10 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 	vs := &app.vector_space
 	sel := &app.vector_cache.inspector
 	local: Inspector_Summary
-	if !sel.valid || sel.revision != vs.revision || sel.items != raw_data(vs.items) || sel.count != len(vs.items) {
+	if !sel.valid || sel.revision != vs.revision || sel.items != raw_data(vs.items) || sel.count != len(vs.items) || sel.curves != raw_data(vs.curves) || sel.curve_count != len(vs.curves) {
 		sel = &local
 		for &it in vs.items { if it.selected { inspector_count_item(sel,&it) } }
+		for &c in vs.curves { if art_selected(&c) { inspector_count_curve(sel,&c) } }
 	}
 	if sel.free_art >= 2 && !sel.paths_checked {
 		sel.multiple_paths = selection_has_multiple_paths(vs)
@@ -550,8 +550,7 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 		return
 	}
 	// GPU previews keep the original poses intact between picks.
-	local_nodes := app.draw.tool == .Nodes && draw_local_nodes(app)
-	if !local_nodes && (!app.gpu_preview || s.reset_poses) {
+	if !app.gpu_preview || s.reset_poses {
 		for &it in vs.items {
 			if !it.in_transform { continue }
 			if it.pos_mm != it.tx_origin_mm || it.rot_deg != it.tx_origin_deg {
@@ -559,6 +558,14 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 				it.pos_mm, it.rot_deg = it.tx_origin_mm, it.tx_origin_deg
 			}
 			it.sub_origin_mm, it.sub_origin_deg = it.pos_mm, it.rot_deg
+		}
+		for &tx in vs.curve_tx {
+			c := &vs.curves[tx.curve_idx]
+			if c.a != tx.orig_a || c.b != tx.orig_b || c.u != tx.orig_u || c.v != tx.orig_v || c.rot_deg != tx.orig_rot_deg {
+				app.renderer.vectors_valid = false
+				c.a, c.b, c.u, c.v, c.rot_deg = tx.orig_a, tx.orig_b, tx.orig_u, tx.orig_v, tx.orig_rot_deg
+			}
+			tx.sub_a, tx.sub_b, tx.sub_u, tx.sub_v, tx.sub_rot_deg = c.a, c.b, c.u, c.v, c.rot_deg
 		}
 		s.reset_poses = false
 	}
@@ -570,26 +577,9 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 			if e.selected[i] == (s.stage == .Origin) { snap_candidate(s,mouse,warp_control(e,i),&best) }
 		}
 	}
-	nearby: []int
-	if local_nodes {
-		start := timer_start()
-		c := &app.vector_cache.artwork
-		box := BBox2_f64{mouse-{best,best},mouse+{best,best}}
-		slots := make([dynamic]int,context.temp_allocator)
-		draw_extent_query(c.extents[:],box,nil,&slots)
-		draw_extent_query(c.controls[:],box,nil,&slots)
-		if s.stage != .Origin {
-			draw_extent_query(c.placements[:],box,nil,&slots)
-			append(&slots,..c.snap_others[:])
-		}
-		nearby = draw_unique_slots(slots[:])
-		app.profiler.sample.spatial += timer_elapsed_ms(start)
-		app.profiler.sample.candidates += len(nearby)
-	}
 	indexed := app.gpu_preview && len(vs.items) >= 128
 	if indexed { vector_prepare_pick_blocks(vs, &app.vector_cache) }
-	for cursor := 0; cursor < (local_nodes ? len(nearby) : len(vs.items)); cursor += 1 {
-		idx := local_nodes ? nearby[cursor] : cursor
+	for idx := 0; idx < len(vs.items); idx += 1 {
 		if indexed && idx%PICK_BLOCK_SIZE == 0 {
 			block := &app.vector_cache.pick[idx/PICK_BLOCK_SIZE]
 			near := block.has_group
@@ -597,41 +587,10 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 				if block.valid[k] && mouse.x >= b.min.x-best && mouse.x <= b.max.x+best &&
 				   mouse.y >= b.min.y-best && mouse.y <= b.max.y+best { near = true; break }
 			}
-			if !near { cursor += PICK_BLOCK_SIZE-1; continue }
+			if !near { idx += PICK_BLOCK_SIZE-1; continue }
 		}
 		it := &vs.items[idx]
 		if vs.warp.owner != 0 && it.parent_id == vs.warp.owner { continue }
-		if it.kind == .Artwork && it.curve.group == 0 {
-			c := draw_from_item(it)
-			if s.stage == .Origin {
-				if app.draw.tool == .Nodes {
-					if c.nodes == 0 { continue }
-					for pt,j in draw_points(c) {
-						if c.nodes & (u8(1)<<uint(j)) != 0 { snap_candidate(s,mouse,pt,&best) }
-					}
-					if !c.selected && c.nodes & 3 != 3 { continue }
-				} else if !it.in_transform { continue }
-			}
-			if c.kind == .Line {
-				snap_line(s,mouse,c.a,c.b,&best,edge)
-			} else {
-				snap_candidate(s,mouse,c.a,&best)
-				snap_candidate(s,mouse,c.b,&best)
-				snap_candidate(s,mouse,draw_eval(c,0.5),&best)
-				if c.kind == .Circle { snap_candidate(s,mouse,c.u,&best) }
-				if edge {
-					t := draw_near(c,mouse)
-					pt := draw_eval(c,t)
-					dir := draw_perp(pt-c.u)
-					if c.kind == .Cubic {
-						u := 1-t
-						dir = u*u*(c.u-c.a)+2*u*t*(c.v-c.u)+t*t*(c.b-c.v)
-					}
-					snap_candidate(s,mouse,pt,&best,dir)
-				}
-			}
-			continue
-		}
 		if s.stage == .Origin && app.draw.tool == .Nodes { continue }
 		if s.stage == .Origin && !it.in_transform && !flat_item_has_selected_group_ancestor(vs, it) { continue }
 		pos, deg := flat_item_world_pose(vs, it)
@@ -690,6 +649,38 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 			}
 		}
 	}
+	for &ac in vs.curves {
+		if vs.warp.owner != 0 && ac.parent_id == vs.warp.owner { continue }
+		if ac.group != 0 { continue }
+		c := art_to_draw(&ac)
+		if s.stage == .Origin {
+			if app.draw.tool == .Nodes {
+				if c.nodes == 0 { continue }
+				for pt, j in draw_points(c) {
+					if c.nodes & (u8(1)<<uint(j)) != 0 { snap_candidate(s, mouse, pt, &best) }
+				}
+				if !c.selected && c.nodes & 3 != 3 { continue }
+			} else if !art_in_transform(&ac) { continue }
+		}
+		if c.kind == .Line {
+			snap_line(s, mouse, c.a, c.b, &best, edge)
+		} else {
+			snap_candidate(s, mouse, c.a, &best)
+			snap_candidate(s, mouse, c.b, &best)
+			snap_candidate(s, mouse, draw_eval(c, 0.5), &best)
+			if c.kind == .Circle { snap_candidate(s, mouse, c.u, &best) }
+			if edge {
+				t := draw_near(c, mouse)
+				pt := draw_eval(c, t)
+				dir := draw_perp(pt - c.u)
+				if c.kind == .Cubic {
+					u := 1 - t
+					dir = u*u*(c.u - c.a) + 2*u*t*(c.v - c.u) + t*t*(c.b - c.v)
+				}
+				snap_candidate(s, mouse, pt, &best, dir)
+			}
+		}
+	}
 	if s.stage == .Target && rot {
 		ref := s.reference-s.origin
 		d := (s.found ? s.hit : mouse)-s.origin
@@ -734,22 +725,20 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 
 app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: bool = false, mode: Vec_Transform_Mode = .Move) {
 	nodes := app.draw.tool == .Nodes
-	local_nodes := nodes && !ephemeral && draw_local_nodes(app)
 	scale_text := !nodes && mode == .Spacing && selected_text(&app.vector_space) != nil
 	if mode == .Spacing && !nodes && !scale_text && !path_scale_active(&app.vector_space) && vector_space_selected_count(&app.vector_space) < 2 { return }
 	count := 0
 	pivot := Vec2_f64{}
 	app.profiler.gesture = {}
-	// The ordered selection and original curves belong to this command
-	// epoch. A document or selection replacement cancels the gesture.
-	app.vec_node_epoch = local_nodes ? app.rebuild_epoch+1 : 0
 	if nodes {
 		app.vec_grab_mm = vector_screen_to_mm(&app.vector_space,app_vector_rect_or_default(app),mouse_pos)
-		n,b,_ := draw_node_bounds(&app.vector_space,slots=draw_node_slots(app),gesture=&app.profiler.gesture,grab=&app.vec_grab_mm)
+		n,b,_ := draw_node_bounds(&app.vector_space,gesture=&app.profiler.gesture,grab=&app.vec_grab_mm)
 		count,pivot = n,(b.min+b.max)*0.5
 		app.vec_edit_base = {action=.Transform,p=pivot,scale=1}
 		app.draw.preview = {}
-		if !local_nodes { for &it in app.vector_space.items { it.in_transform = false } }
+		for &it in app.vector_space.items { it.in_transform = false }
+		for &c in app.vector_space.curves { art_set_in_transform(&c, false) }
+		clear(&app.vector_space.curve_tx)
 	} else { count = app_compute_transform_participants(&app.vector_space) }
 	if count == 0 || (mode == .Spacing && count < 2 && !scale_text && !path_scale_active(&app.vector_space)) {
 		if nodes { app_set_status(app,"Select editable geometry to transform") }
@@ -762,47 +751,64 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 		pivot, ok = vector_space_selected_midpoint_mm(&app.vector_space)
 		if !ok { return }
 	}
-	app.preview_art_slot = 0
 	if !nodes {
-		for &it,i in app.vector_space.items {
+		for &it in app.vector_space.items {
 			if !it.in_transform { continue }
 			if app.profiler.gesture.x == 0 { app.profiler.gesture.y = int(it.id) }
 			app.profiler.gesture.x += 1
-			if count == 1 && it.kind == .Artwork && !ephemeral && mode != .Spacing {
-				app.preview_art_slot = i+1
-			}
 			it.tx_origin_mm = it.pos_mm
 			it.tx_origin_deg = it.rot_deg
 			it.tx_origin_anchor = it.label_anchor
 			it.sub_origin_mm = it.pos_mm
 			it.sub_origin_deg = it.rot_deg
 		}
+		if app.vector_space.curve_tx.allocator.procedure == nil && len(app.vector_space.curves) > 0 {
+			app.vector_space.curve_tx = make([dynamic]Art_Curve_Tx, 0, 16, app.vector_space.allocator)
+		}
+		clear(&app.vector_space.curve_tx)
+		for &c, ci in app.vector_space.curves {
+			if !art_in_transform(&c) { continue }
+			if app.profiler.gesture.x == 0 { app.profiler.gesture.y = int(c.id) }
+			app.profiler.gesture.x += 1
+			append(&app.vector_space.curve_tx, Art_Curve_Tx{
+				curve_idx    = ci,
+				orig_a       = c.a,
+				orig_b       = c.b,
+				orig_u       = c.u,
+				orig_v       = c.v,
+				orig_rot_deg = c.rot_deg,
+				sub_a        = c.a,
+				sub_b        = c.b,
+				sub_u        = c.u,
+				sub_v        = c.v,
+				sub_rot_deg  = c.rot_deg,
+			})
+		}
 	}
 	app.vec_snap = {}
 	app.vec_mode_key = 0
-	app.gpu_preview = !nodes && (!app.headless || len(app.vector_space.items) >= 128) && app.renderer.initialized && !app.diff.active
-	art_cache := &app.vector_cache.artwork
-	live_materials := app.gpu_preview && draw_live_materials(app)
-	live_score := live_materials && app.preview_art_slot > 0 && app.vector_space.items[app.preview_art_slot-1].curve.layer == .Score
-	if !app.gpu_preview || !art_cache.preloaded && !live_score || art_cache.refresh_selection ||
-	   !draw_retained_valid(art_cache,&app.vector_space) { app.preview_art_slot = 0 }
-	if app.preview_art_slot == 0 && !local_nodes && !live_materials {
-		art_cache.partitioned = false
-		if art_cache.selected || art_cache.moving_art { art_cache.ready = false }
-	}
+	app.gpu_preview = !nodes && (!app.headless || vector_space_total_count(&app.vector_space) >= 128) && app.renderer.initialized && !app.diff.active
 	if app.gpu_preview {
+		if len(app.vector_space.curve_tx) > 0 && mode == .Spacing {
+			app.gpu_preview = false
+		}
 		for &it in app.vector_space.items {
-			if app.preview_art_slot == 0 && it.kind == .Artwork && (it.selected || it.in_transform) { art_cache.ready = false }
-			if it.in_transform && (it.kind == .Group || (it.kind == .Artwork && mode == .Spacing) || (it.kind != .Label && flat_item_geometric_parent_idx(&app.vector_space, &it) >= 0)) {
+			if it.in_transform && (it.kind == .Group || (it.kind != .Label && flat_item_geometric_parent_idx(&app.vector_space, &it) >= 0)) {
 				app.gpu_preview = false
 				break
 			}
 		}
 	}
 	app.preview_delta = {}
+	app.preview = Preview_Delta{
+		kind       = mode == .Rotate ? .Rotate : (mode == .Spacing ? .Spacing : .Move),
+		pivot_mm   = pivot,
+		scale      = 1.0,
+		gpu_active = app.gpu_preview,
+	}
 	app.scaling_text = scale_text
-	if scale_text { app.gpu_preview = false }
-	if !local_nodes { app.renderer.vectors_valid = false }
+	if scale_text { app.gpu_preview = false; app.preview.gpu_active = false }
+	app.renderer.vectors_valid = false
 	app.vec_transform_active = true
 	app.vec_transform_mode = mode
 	app.vec_transform_rotating = (mode == .Rotate)
@@ -834,7 +840,7 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 
 app_transform_midpoint :: proc(app: ^App_State) -> (Vec2_f64,bool) {
 	if app.draw.tool != .Nodes { return vector_space_selected_midpoint_mm(&app.vector_space) }
-	_,b,ok := draw_node_bounds(&app.vector_space,app.draw.preview,draw_node_slots(app))
+	_,b,ok := draw_node_bounds(&app.vector_space,app.draw.preview)
 	return (b.min+b.max)*0.5,ok
 }
 
@@ -848,6 +854,10 @@ app_rebase_transform :: proc(app: ^App_State) {
 	}
 	for &it in app.vector_space.items {
 		if it.in_transform { it.sub_origin_mm,it.sub_origin_deg = it.pos_mm,it.rot_deg }
+	}
+	for &tx in app.vector_space.curve_tx {
+		c := &app.vector_space.curves[tx.curve_idx]
+		tx.sub_a, tx.sub_b, tx.sub_u, tx.sub_v, tx.sub_rot_deg = c.a, c.b, c.u, c.v, c.rot_deg
 	}
 }
 
@@ -886,10 +896,19 @@ app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos:
 	}
 	app.preview_delta = {}
 	app.gpu_preview = resume_gpu
+	app.preview = Preview_Delta{
+		kind       = want_rotating ? .Rotate : .Move,
+		pivot_mm   = app.vec_rot_pivot_mm,
+		scale      = 1.0,
+		gpu_active = app.gpu_preview,
+	}
 }
 
 app_apply_vector_rotation_delta :: proc(app: ^App_State, applied_deg: f64, update_hosts := true) {
 	app.vec_rot_snapped_deg = applied_deg
+	app.preview.kind = .Rotate
+	app.preview.angle_deg = applied_deg
+	app.preview.pivot_mm = app.vec_rot_pivot_mm
 	if app.draw.tool == .Nodes {
 		base := app.vec_edit_base
 		offset := base.p+base.drag-app.vec_rot_pivot_mm
@@ -911,6 +930,9 @@ app_apply_vector_rotation_delta :: proc(app: ^App_State, applied_deg: f64, updat
 			flat_apply_rotation_around_pivot(&app.vector_space, &it, it.sub_origin_mm, it.sub_origin_deg, app.vec_rot_pivot_mm, applied_deg)
 		}
 	}
+	for &tx in app.vector_space.curve_tx {
+		art_curve_set_from_origin_rotate(&app.vector_space.curves[tx.curve_idx], &tx, app.vec_rot_pivot_mm, applied_deg)
+	}
 	if update_hosts { vector_update_hosts(&app.vector_space, true) }
 }
 
@@ -928,14 +950,16 @@ app_begin_rot_edge_align :: proc(app: ^App_State) {
 	if indices.allocator.procedure == nil { indices^ = make([dynamic]int,app.vector_space.allocator) }
 	clear(indices)
 	for &it,i in app.vector_space.items {
-		if it.kind == .Artwork && it.curve.group == 0 {
-			if app.draw.tool == .Nodes {
-				if it.curve.nodes & 3 != 3 { continue }
-			} else if !it.in_transform { continue }
-		} else if it.kind != .Part || !it.in_transform { continue }
+		if it.kind != .Part || !it.in_transform { continue }
 		append(indices,i)
 	}
-	app.vector_cache.artwork.ready = false
+	for &c, ci in app.vector_space.curves {
+		if c.group != 0 { continue }
+		if app.draw.tool == .Nodes {
+			if c.nodes & 3 != 3 { continue }
+		} else if !art_in_transform(&c) { continue }
+		append(indices, -(ci + 1))
+	}
 	app.renderer.vectors_valid = false
 	app.vec_align.suppressed_until_up = true
 }
@@ -952,15 +976,15 @@ app_update_rot_edge_align :: proc(app: ^App_State, mouse_pos: Vec2) {
 	found := false
 
 	for idx in app.vector_cache.align_items {
-		it := &app.vector_space.items[idx]
-		if it.kind == .Artwork {
-			c := path_preview(draw_from_item(it),app.draw.preview)
+		if idx < 0 {
+			c := path_preview(art_to_draw(&app.vector_space.curves[-(idx + 1)]), app.draw.preview)
 			if c.kind != .Line || draw_len(c.a-c.b) < 1e-3 { continue }
 			if d := point_to_segment_dist2d(cur_mm,c.a,c.b); d <= hit_tol_mm && d < best_dist {
 				best_dist,best_p0,best_p1,found = d,c.a,c.b,true
 			}
 			continue
 		}
+		it := &app.vector_space.items[idx]
 		slot := proj_pool_slot(pp, it.proj_id)
 		if slot < 0 { continue }
 		pb := pp.bboxes[slot]
@@ -1014,7 +1038,6 @@ app_update_rot_edge_align :: proc(app: ^App_State, mouse_pos: Vec2) {
 
 app_end_rot_edge_align :: proc(app: ^App_State) {
 	if !app.vec_rot_align.active { return }
-	app.vector_cache.artwork.ready = false
 	app.renderer.vectors_valid = false
 	if app.vec_rot_align.has_edge {
 		app_apply_vector_rotation_delta(app, app.vec_rot_align.delta_deg)
@@ -1141,10 +1164,6 @@ app_apply_spacing :: proc(app: ^App_State) {
 
 app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held: bool, freeze_rot_angle: bool, exact := Vec2_f64{}, use_exact := false, free := false) {
 	if !app.vec_transform_active { return }
-	if app.vec_node_epoch != 0 && app.vec_node_epoch != app.rebuild_epoch+1 {
-		app_cancel_vector_transform(app)
-		return
-	}
 	vr := app_vector_rect_or_default(app)
 	cur_mm := use_exact ? exact : vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
 
@@ -1168,6 +1187,7 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 		inc :: f64(15.0)
 		free_angle := shift_held != (app.draw.tool == .Nodes)
 		applied_deg := free_angle ? raw_deg : (math.round(raw_deg / inc) * inc)
+		app.preview = Preview_Delta{kind = .Rotate, angle_deg = applied_deg, pivot_mm = app.vec_rot_pivot_mm, gpu_active = app.gpu_preview}
 		if app.gpu_preview { app.vec_rot_snapped_deg = applied_deg; return }
 		app_apply_vector_rotation_delta(app, applied_deg)
 		return
@@ -1192,7 +1212,7 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 					anchor = draw_transform_point(app.vec_grab_mm,app.vec_edit_base)
 				}
 				to := anchor+delta_mm
-				snap := draw_snap(&app.vector_space,to,true,&app.vector_cache.artwork)
+				snap := draw_snap(&app.vector_space,to,true)
 				if snap != to && (!locked || draw_on_ray(snap-anchor,delta_mm)) {
 					delta_mm = locked ? draw_lock_delta(snap-anchor) : snap-anchor
 					snap = anchor+delta_mm
@@ -1209,6 +1229,7 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 			app.draw.preview.drag += delta_mm
 			return
 		}
+		app.preview = Preview_Delta{kind = .Move, delta_mm = delta_mm, axis = axis, gpu_active = app.gpu_preview}
 		if app.gpu_preview { app.preview_delta = delta_mm; return }
 		for &it in app.vector_space.items {
 			if !it.in_transform { continue }
@@ -1219,6 +1240,9 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 				it.pos_mm = it.sub_origin_mm + delta_mm
 			}
 		}
+		for &tx in app.vector_space.curve_tx {
+			art_curve_set_from_origin_translate(&app.vector_space.curves[tx.curve_idx], &tx, delta_mm)
+		}
 	case .Spacing:
 		scale := f64(1.0)
 		if app.vec_spacing_start_dist > 1.0 {
@@ -1228,6 +1252,7 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 			scale = max(0.0, 1.0 + (cur_mm.x - app.vec_transform_start_mm.x) / 100.0)
 		}
 		app.vec_spacing_scale = scale
+		app.preview = Preview_Delta{kind = .Spacing, pivot_mm = app.vec_rot_pivot_mm, scale = scale, axis = app.vec_axis_lock, gpu_active = app.gpu_preview}
 		if app.scaling_text {
 			if it := selected_text(&app.vector_space); it != nil {
 				app.vec_spacing_scale = max(scale,1.0/it.text_height_mm)
@@ -1241,7 +1266,7 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 		if app.gpu_preview { return }
 		if app.spacing_equal || app.spacing_group { app_apply_spacing(app); return }
 		frames := path_frames(&app.vector_space,true)
-		for &it,i in app.vector_space.items {
+		for &it in app.vector_space.items {
 			if !it.in_transform { continue }
 			if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
 				p_pos, p_rot := flat_item_world_pose(&app.vector_space, &app.vector_space.items[pidx])
@@ -1253,12 +1278,28 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 				it.pos_mm = it.sub_origin_mm + rotate_vec2_cw_deg(offset, -p_rot)
 			} else {
 				base_wc := it.sub_origin_mm + flat_item_local_size_mm(&app.vector_space, &it) * 0.5
-				if len(frames)>0 && frames[i].valid { base_wc = (frames[i].box.min+frames[i].box.max)*0.5 }
 				offset := (base_wc - app.vec_rot_pivot_mm) * (scale - 1.0)
 				if app.vec_axis_lock == .X { offset.y = 0 }
 				if app.vec_axis_lock == .Y { offset.x = 0 }
 				it.pos_mm = it.sub_origin_mm + offset
 			}
+		}
+		for &tx in app.vector_space.curve_tx {
+			ci := tx.curve_idx
+			c := &app.vector_space.curves[ci]
+			base_wc: Vec2_f64
+			if ci < len(frames) && frames[ci].valid {
+				base_wc = (frames[ci].box.min + frames[ci].box.max) * 0.5
+			} else {
+				tmp := c^
+				tmp.a, tmp.b, tmp.u, tmp.v = tx.sub_a, tx.sub_b, tx.sub_u, tx.sub_v
+				b := draw_bounds(art_to_draw(&tmp))
+				base_wc = (b.min + b.max) * 0.5
+			}
+			offset := (base_wc - app.vec_rot_pivot_mm) * (scale - 1.0)
+			if app.vec_axis_lock == .X { offset.y = 0 }
+			if app.vec_axis_lock == .Y { offset.x = 0 }
+			art_curve_set_from_origin_translate(c, &tx, offset)
 		}
 	}
 	vector_update_hosts(&app.vector_space, true)
@@ -1288,15 +1329,21 @@ app_materialize_preview :: proc(app: ^App_State, committing := false) {
 		}
 		it.pos_mm = it.sub_origin_mm+delta
 	}
+	for &tx in app.vector_space.curve_tx {
+		c := &app.vector_space.curves[tx.curve_idx]
+		delta := app.preview_delta
+		if app.vec_transform_mode == .Spacing {
+			b := draw_bounds(art_to_draw(c))
+			delta = ((b.min + b.max) * 0.5 - app.vec_rot_pivot_mm) * (app.vec_spacing_scale - 1)
+			if app.vec_axis_lock == .X { delta.y = 0 }
+			if app.vec_axis_lock == .Y { delta.x = 0 }
+		}
+		art_curve_set_from_origin_translate(c, &tx, delta)
+	}
 }
 
 app_confirm_vector_transform :: proc(app: ^App_State) {
 	app.draw.dragging,app.draw.snapped = false,false
-	if app.vec_transform_active && app.vec_node_epoch != 0 && app.vec_node_epoch != app.rebuild_epoch+1 {
-		app_cancel_vector_transform(app)
-		return
-	}
-	app.vec_node_epoch = 0
 	if app.vec_transform_active && app.scaling_text {
 		app.scaling_text,app.vec_transform_active = false,false
 		app.vec_mode_key,app.vec_transform_mode,app.vec_axis_lock = 0,.Move,.None
@@ -1309,9 +1356,9 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	if app.vec_transform_active && (app.draw.tool == .Nodes || app.draw.preview.whole) {
 		if app.vec_rot_align.active { app_end_rot_edge_align(app) }
 		app.vec_snap = {}
-		if app.draw.tool != .Nodes || app.vec_transform_ephemeral || !draw_local_nodes(app) {
-			for &it in app.vector_space.items { it.in_transform,it.ephemeral,it.prev_selected = false,false,false }
-		}
+		for &it in app.vector_space.items { it.in_transform,it.ephemeral,it.prev_selected = false,false,false }
+		for &c in app.vector_space.curves { art_set_in_transform(&c, false); art_set_ephemeral(&c, false); art_set_prev_selected(&c, false) }
+		clear(&app.vector_space.curve_tx)
 		app.vec_transform_ephemeral = false
 		app.vec_transform_active,app.vec_transform_rotating,app.vec_transform_standalone_rot = false,false,false
 		app.vec_mode_key,app.vec_transform_mode,app.vec_axis_lock = 0,.Move,.None
@@ -1321,8 +1368,6 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	}
 	// Rigid transforms preserve containment when all sheets and parts move together.
 	whole_move := app.gpu_preview && app.vec_transform_mode != .Spacing && !app.vec_transform_ephemeral
-	art_cache := &app.vector_cache.artwork
-	keep_sources := app.gpu_preview && !app.vec_transform_ephemeral && !art_cache.moving_art && draw_retained_valid(art_cache,&app.vector_space)
 	app_materialize_preview(app, true)
 	if !app.vec_transform_active { return }
 	app.vec_mode_key = 0
@@ -1332,12 +1377,24 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	}
 	pose: [2]int
 	art_only := !app.vec_transform_ephemeral
+	sheet_moved := false
 	changed := app.vec_transform_ephemeral
+	clear(&app.pending_undo_deltas)
+	record_delta := !app.vec_transform_ephemeral
 	for &it,i in app.vector_space.items {
 		if (it.kind == .Part || it.kind == .Sheet) && !it.in_transform { whole_move = false }
 		if it.in_transform {
-			if it.pos_mm != it.tx_origin_mm || it.rot_deg != it.tx_origin_deg || it.label_anchor != it.tx_origin_anchor { changed = true }
-			if it.kind != .Artwork { art_only = false }
+			if it.kind == .Sheet { sheet_moved = true }
+			if it.pos_mm != it.tx_origin_mm || it.rot_deg != it.tx_origin_deg || it.label_anchor != it.tx_origin_anchor {
+				changed = true
+				if record_delta && !sheet_moved {
+					orig := it
+					orig.pos_mm, orig.rot_deg, orig.label_anchor = it.tx_origin_mm, it.tx_origin_deg, it.tx_origin_anchor
+					orig.in_transform, orig.ephemeral, orig.prev_selected = false, false, false
+					append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_flat_item(orig)})
+				}
+			}
+			art_only = false
 			if pose.y == 0 { pose.x = i }
 			pose.y = i+1
 		}
@@ -1345,6 +1402,33 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 		it.ephemeral = false
 		it.prev_selected = false
 	}
+	base := len(app.vector_space.items)
+	for &tx in app.vector_space.curve_tx {
+		c := &app.vector_space.curves[tx.curve_idx]
+		slot := base + tx.curve_idx
+		if c.a != tx.orig_a || c.b != tx.orig_b || c.u != tx.orig_u || c.v != tx.orig_v || c.rot_deg != tx.orig_rot_deg {
+			changed = true
+			if record_delta && !sheet_moved {
+				orig := c^
+				orig.a, orig.b, orig.u, orig.v, orig.rot_deg = tx.orig_a, tx.orig_b, tx.orig_u, tx.orig_v, tx.orig_rot_deg
+				art_set_in_transform(&orig, false)
+				art_set_ephemeral(&orig, false)
+				art_set_prev_selected(&orig, false)
+				before_p := draw_pack_curve(art_to_draw(&orig), orig.id, orig.parent_id)
+				before_p.flags |= orig.targets << 1
+				append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = slot, before = before_p})
+			}
+		}
+		if pose.y == 0 { pose.x = slot } else { pose.x = min(pose.x, slot) }
+		pose.y = max(pose.y, slot + 1)
+	}
+	if sheet_moved || !record_delta { clear(&app.pending_undo_deltas) }
+	for &c in app.vector_space.curves {
+		art_set_in_transform(&c, false)
+		art_set_ephemeral(&c, false)
+		art_set_prev_selected(&c, false)
+	}
+	clear(&app.vector_space.curve_tx)
 	app.vec_transform_active = false
 	app.vec_transform_rotating = false
 	app.vec_transform_standalone_rot = false
@@ -1352,42 +1436,20 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = false
 	app.vec_rot_align = Vec_Rot_Align_State{}
+	app_preview_clear(app)
 	if !changed {
-		if app.preview_art_slot != 0 {
-			if !draw_patch_pose(app,app.preview_art_slot-1,true) { art_cache.ready = false }
-			app.preview_art_slot = 0
-		}
+		clear(&app.pending_undo_deltas)
 		return
 	}
 	if !art_only { pose = {} }
-	if whole_move || pose.y > 0 {
-		// A rigid move of the entire layout preserves membership and tree order.
-		cache := &app.vector_cache
-		if cache.tree_revision == app.vector_space.revision { cache.tree_revision += 1 }
-		if cache.links_revision == app.vector_space.revision { cache.links_revision += 1 }
-		app.vector_space.revision += 1
-	} else {
-		vector_space_recompute_ids(&app.vector_space)
-	}
-	patched := draw_patch_range(app,pose)
-	if keep_sources && !patched && pose.y == 0 {
-		// Moving a placement invalidates its committed spatial bounds.
-		if app.profiler.experiment_c { art_cache.ready = false }
-		art_cache.revision = app.vector_space.revision
-		art_cache.partitioned = false
-	}
-	app.preview_art_slot = 0
-	app_push_undo_snapshot(app,pose=pose)
-	if patched { app.rebuild_requested = false }
-	app_set_status(app, "Confirmed transform")
+	_ = app_execute_command(app, Cmd_Commit_Transform{whole_move = whole_move, art_only = art_only, pose = pose})
 }
 
 app_cancel_vector_transform :: proc(app: ^App_State) {
 	app.scaling_text = false
-	app.vec_node_epoch = 0
+	app_preview_clear(app)
 	app.draw.preview,app.draw.dragging,app.draw.snapped = {},false,false
 	unchanged := app.gpu_preview && !app.vec_transform_ephemeral
-	local_nodes := app.draw.tool == .Nodes && !app.vec_transform_ephemeral && draw_local_nodes(app)
 	app.gpu_preview = false
 	if !app.vec_transform_active { return }
 	app.vec_mode_key = 0
@@ -1397,6 +1459,11 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 			if app.vector_space.items[i].ephemeral {
 				flat_item_destroy(&app.vector_space.items[i], app.vector_space.allocator)
 				ordered_remove(&app.vector_space.items, i)
+			}
+		}
+		for i := len(app.vector_space.curves) - 1; i >= 0; i -= 1 {
+			if art_ephemeral(&app.vector_space.curves[i]) {
+				ordered_remove(&app.vector_space.curves, i)
 			}
 		}
 		app.vector_space.selected_item = FLAT_ITEM_NONE
@@ -1409,19 +1476,36 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 				app.vector_space.selected_item = it.id
 			}
 		}
+		for &c in app.vector_space.curves {
+			sel := art_prev_selected(&c)
+			art_set_selected(&c, sel)
+			art_set_prev_selected(&c, false)
+			art_set_in_transform(&c, false)
+			art_set_ephemeral(&c, false)
+			if sel { app.vector_space.selected_item = c.id }
+		}
+		clear(&app.vector_space.curve_tx)
 		draw_adopt_strokes(app)
 		vector_index_items(&app.vector_space)
 		if app.vector_space.effect_id != 0 { _ = effect_refresh(app) }
 		app_set_status(app, "Cancelled")
-	} else if !local_nodes {
+	} else {
 		for &it in app.vector_space.items {
-			if it.in_transform {
+			if it.in_transform && app.draw.tool != .Nodes {
 				it.pos_mm = it.tx_origin_mm
 				it.rot_deg = it.tx_origin_deg
 				it.label_anchor = it.tx_origin_anchor
 			}
 			it.in_transform = false
 		}
+		if app.draw.tool != .Nodes {
+			for &tx in app.vector_space.curve_tx {
+				c := &app.vector_space.curves[tx.curve_idx]
+				c.a, c.b, c.u, c.v, c.rot_deg = tx.orig_a, tx.orig_b, tx.orig_u, tx.orig_v, tx.orig_rot_deg
+			}
+		}
+		for &c in app.vector_space.curves { art_set_in_transform(&c, false) }
+		clear(&app.vector_space.curve_tx)
 	}
 	app.vec_transform_active = false
 	app.vec_transform_rotating = false
@@ -1430,11 +1514,7 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = false
 	app.vec_rot_align = Vec_Rot_Align_State{}
-	if !unchanged && !local_nodes { vector_space_recompute_ids(&app.vector_space) }
-	if app.preview_art_slot != 0 {
-		if !draw_patch_pose(app,app.preview_art_slot-1,true) { app.vector_cache.artwork.ready = false }
-		app.preview_art_slot = 0
-	}
+	if !unchanged { vector_space_recompute_ids(&app.vector_space) }
 }
 
 ALIGN_DEADZONE_PX :: f32(12.0)
@@ -1453,21 +1533,24 @@ align_mode_label :: proc(m: Align_Mode) -> string {
 }
 
 app_restore_vector_align_origins :: proc(app: ^App_State) {
-	// Preview poses change without a document revision. Rebuild only on direction
-	// changes or cancellation, never for pointer movement within a direction.
 	app.renderer.vectors_valid = false
-	app.vector_cache.artwork.ready = false
 	for &it in app.vector_space.items {
 		it.pos_mm = it.tx_origin_mm
 		it.rot_deg = it.tx_origin_deg
 		it.label_anchor = it.tx_origin_anchor
+	}
+	for &tx in app.vector_space.curve_tx {
+		if tx.curve_idx >= 0 && tx.curve_idx < len(app.vector_space.curves) {
+			c := &app.vector_space.curves[tx.curve_idx]
+			c.a, c.b, c.u, c.v, c.rot_deg = tx.orig_a, tx.orig_b, tx.orig_u, tx.orig_v, tx.orig_rot_deg
+		}
 	}
 }
 
 app_begin_vector_align :: proc(app: ^App_State, mouse_pos: Vec2, center_mode: bool) {
 	_, ref_b, ok := vector_space_align_target_info(&app.vector_space)
 	if app.draw.tool == .Nodes {
-		n,b,_ := draw_node_bounds(&app.vector_space,slots=draw_node_slots(app))
+		n,b,_ := draw_node_bounds(&app.vector_space)
 		ref_b,ok = b,n >= 2
 	}
 	if !ok {
@@ -1479,6 +1562,20 @@ app_begin_vector_align :: proc(app: ^App_State, mouse_pos: Vec2, center_mode: bo
 		it.tx_origin_mm = it.pos_mm
 		it.tx_origin_deg = it.rot_deg
 		it.tx_origin_anchor = it.label_anchor
+	}
+	if app.vector_space.curve_tx.allocator.procedure == nil && len(app.vector_space.curves) > 0 {
+		app.vector_space.curve_tx = make([dynamic]Art_Curve_Tx, 0, len(app.vector_space.curves), app.vector_space.allocator)
+	}
+	clear(&app.vector_space.curve_tx)
+	for &c, ci in app.vector_space.curves {
+		append(&app.vector_space.curve_tx, Art_Curve_Tx{
+			curve_idx    = ci,
+			orig_a       = c.a,
+			orig_b       = c.b,
+			orig_u       = c.u,
+			orig_v       = c.v,
+			orig_rot_deg = c.rot_deg,
+		})
 	}
 	vr := app_vector_rect_or_default(app)
 	app.vec_lmb_down = false
@@ -1548,11 +1645,13 @@ app_confirm_vector_align :: proc(app: ^App_State, suppress_until_up: bool) {
 		app_restore_vector_align_origins(app)
 	}
 	app.vec_align = Vec_Align_State{suppressed_until_up = suppress_until_up}
+	clear(&app.vector_space.curve_tx)
 }
 
 app_cancel_vector_align :: proc(app: ^App_State, suppress_until_up: bool) {
 	if !app.vec_align.active { return }
 	app_restore_vector_align_origins(app)
+	clear(&app.vector_space.curve_tx)
 	app.vec_align = Vec_Align_State{suppressed_until_up = suppress_until_up}
 	app.draw.preview = {}
 	app_set_status(app, "Align cancelled")
@@ -1614,7 +1713,7 @@ app_pattern_recalc_axis_step :: proc(app: ^App_State, axis: u8) {
 }
 
 app_begin_vector_pattern :: proc(app: ^App_State, mouse_pos: Vec2) {
-	include, any_sel := vector_space_collect_include_mask(&app.vector_space, context.temp_allocator)
+	include, include_curves, any_sel := vector_space_collect_include_masks(&app.vector_space, context.temp_allocator)
 	if !any_sel {
 		app_set_status(app, "Pattern: select item(s) in Arrange first")
 		return
@@ -1623,7 +1722,7 @@ app_begin_vector_pattern :: proc(app: ^App_State, mouse_pos: Vec2) {
 		app_set_status(app, "Pattern failed: sheet limit reached")
 		return
 	}
-	base_bbox, init := vector_pattern_bounds(&app.vector_space, include)
+	base_bbox, init := vector_pattern_bounds(&app.vector_space, include, include_curves)
 	if !init { return }
 
 	vr := app_vector_rect_or_default(app)
@@ -1943,11 +2042,25 @@ app_inspector_command :: proc(app: ^App_State) -> Command {
 	if ed.field == .None { return nil }
 
 	idx := vector_space_find_by_id(&app.vector_space, ed.item_id)
-	if idx < 0 { return nil }
-	it := &app.vector_space.items[idx]
 	txt := ui_text_input_str(&ed.input)
+	if idx < 0 {
+		cidx := vector_space_find_curve_by_id(&app.vector_space, ed.item_id)
+		if cidx < 0 { return nil }
+		c := &app.vector_space.curves[cidx]
+		#partial switch ed.field {
+		case .Pos_X, .Pos_Y, .Rot_Deg:
+			if !art_selected(c) || txt == "$" { return nil }
+			if vector_space_selected_count(&app.vector_space) == 1 {
+				frames := path_frames(&app.vector_space)
+				if cidx < len(frames) && frames[cidx].valid && txt == fmt.tprintf("%.2f", path_number(frames[cidx], ed.field)) { return nil }
+			}
+			return Cmd_Edit_Selected{ed.field, txt}
+		}
+		return nil
+	}
+	it := &app.vector_space.items[idx]
 	if app.vector_space.warp.owner == it.id && (ed.field == .Pos_X || ed.field == .Pos_Y) {
-		_,b,ok := draw_node_bounds(&app.vector_space,slots=draw_node_slots(app))
+		_,b,ok := draw_node_bounds(&app.vector_space)
 		if !ok { return nil }
 		axis := ed.field == .Pos_X ? 0 : 1
 		old := (b.min[axis]+b.max[axis])*0.5
@@ -2027,718 +2140,809 @@ font_menu_results :: proc(c: ^Font_Catalog) -> []string {
 	return matches[:count]
 }
 
-app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
+// --- I1: 4-Stage Consumed Input_Event Routing (Text -> Active_Modal -> Global/Chrome -> Focused Studio) ---
+
+app_route_stage_text :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^Panel_Node) -> bool {
+	if ev.consumed || ev.kind != .Key { return false }
+	ke := &ev.key
+	if app.studio == .Instructions && (app.instr.editing_note || app.instr.editing_color) {
+		s := &app.instr
+		if ke.vk == VK_ESCAPE { s.editing_note, s.editing_color = false, false }
+		else if ke.vk == VK_TAB || ke.vk == VK_RETURN {
+			label := ui_text_input_str(&s.note)
+			if s.editing_color {
+				if _, ok := instr_color(label); !ok { app_set_status(app, "Use #RRGGBB or Auto"); input_event_consume(ev); return true }
+				app_push_command(app, Cmd_Instr{action = .Color, text = label})
+			} else {
+				if len(label) > 96 { app_set_status(app, "Note exceeds 96 bytes"); input_event_consume(ev); return true }
+				if label != "" {
+					cmd := Cmd_Instr{action = .Note, text = strings.clone(label, context.temp_allocator), delta = instr_center(s, {96, 24})}
+					if s.note_target >= 0 { cmd.action, cmd.id = .Edit_Note, u32(s.note_target) }
+					app_push_command(app, cmd)
+				}
+			}
+			s.editing_note, s.editing_color = false, false
+		} else { _, _ = ui_text_input_handle_key(&s.note, ke^) }
+		input_event_consume(ev)
+		return true
+	}
+	if ed := &app.offset_edit; ed.active || ed.scrubbing {
+		if ke.vk == VK_ESCAPE {
+			_ = app_execute_command(app, Cmd_Draw{action = .Offset_Distance, p = {ed.original, 0}})
+			ed^ = {}
+			app.ui.active_key = 0
+		} else if ed.active {
+			_, changed := ui_text_input_handle_key(&ed.input, ke^)
+			if changed || ke.vk == VK_RETURN {
+				v, ok := parse_length_mm(ui_text_input_str(&ed.input), ed.original)
+				if ok && app_execute_command(app, Cmd_Draw{action = .Offset_Distance, p = {v, 0}}) {
+					if ke.vk == VK_RETURN { ed.active = false }
+				} else if ke.vk == VK_RETURN { app_set_status(app, "Enter a nonnegative distance") }
+			}
+		}
+		input_event_consume(ev)
+		return true
+	}
+	if app.fx.field != 0 {
+		if ke.vk == VK_ESCAPE { app.fx.field = 0 }
+		else if ke.vk == VK_RETURN { effect_commit_input(app) }
+		else { _, _ = ui_text_input_handle_key(&app.fx.input, ke^) }
+		input_event_consume(ev)
+		return true
+	}
+	if app.palette.kind != .None {
+		if ke.vk == VK_ESCAPE {
+			app_push_command(app, Cmd_Open_Palette{kind = .None})
+		} else if ke.vk == VK_UP {
+			app.palette.sel_idx = max(0, app.palette.sel_idx - 1)
+		} else if ke.vk == VK_DOWN {
+			app.palette.sel_idx += 1
+		} else if ke.vk == VK_RETURN {
+			items := app_build_palette_items(app)
+			q := ui_text_input_str(&app.palette.input)
+			matched_idx := 0
+			for item in items {
+				if fuzzy_match_ci(item.title, q) {
+					if matched_idx == app.palette.sel_idx {
+						if ke.ctrl {
+							if open_cmd, is_open := item.cmd.(Cmd_Open_View); is_open {
+								app_push_command(app, Cmd_Begin_KB_Insert{
+									view_kind    = open_cmd.view_kind,
+									target_panel = open_cmd.panel_id,
+								})
+								break
+							}
+						}
+						palette_choose(app, item.cmd)
+						break
+					}
+					matched_idx += 1
+				}
+			}
+		} else {
+			_, changed := ui_text_input_handle_key(&app.palette.input, ke^)
+			if changed { app.palette.sel_idx = 0 }
+		}
+		input_event_consume(ev)
+		return true
+	}
+	// Exclusive overlay modals (slot/prompt/kb_insert) sit above pane search, font menu, and inspector fields.
+	if app.slot_mode || app.flat_prompt.active || app.kb_insert.active {
+		return false
+	}
+	if focused_node != nil && focused_node.search_open {
+		vk := (focused_node.tab_count > 0) ? focused_node.tabs[focused_node.selected_tab].kind : View_Kind.Design_Space
+		if ke.ctrl && ke.vk == 'F' {
+			if ke.shift {
+				app_push_command(app, Cmd_Toggle_Zoom_Panel{panel_id = app.panels.focused})
+			} else {
+				app_push_command(app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
+			}
+			input_event_consume(ev)
+			return true
+		}
+		if ke.vk == VK_ESCAPE {
+			app_push_command(app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
+			input_event_consume(ev)
+			return true
+		}
+		if ke.vk == VK_UP || ke.vk == VK_DOWN {
+			q := ui_text_input_str(&focused_node.search_input)
+			mcnt := app_pane_search_match_count(app, vk, q)
+			if mcnt > 0 {
+				delta := (ke.vk == VK_DOWN) ? 1 : -1
+				focused_node.search_sel_idx = (focused_node.search_sel_idx + delta + mcnt) % mcnt
+				app_pane_search_activate(app, vk, q, focused_node.search_sel_idx, false)
+			}
+			input_event_consume(ev)
+			return true
+		}
+		if ke.vk == VK_RETURN {
+			q := ui_text_input_str(&focused_node.search_input)
+			mcnt := app_pane_search_match_count(app, vk, q)
+			if mcnt > 0 {
+				idx := clamp(focused_node.search_sel_idx, 0, mcnt - 1)
+				app_pane_search_activate(app, vk, q, idx, true, ke.ctrl)
+			}
+			input_event_consume(ev)
+			return true
+		}
+		if consumed, changed := ui_text_input_handle_key(&focused_node.search_input, ke^); consumed {
+			if changed { focused_node.search_sel_idx = 0 }
+			input_event_consume(ev)
+			return true
+		}
+		if !ke.ctrl && !ke.alt {
+			input_event_consume(ev)
+			return true
+		}
+	}
+	if app.font_menu_item != 0 {
+		if app.vector_space.selected_item != app.font_menu_item {
+			app.font_menu_item = 0
+		} else {
+			if ke.vk == VK_ESCAPE {
+				app.font_menu_item = 0
+			} else if ke.vk == VK_UP || ke.vk == VK_DOWN {
+				app.font_catalog.cursor = max(0, app.font_catalog.cursor + (ke.vk == VK_UP ? -1 : 1))
+				app.font_catalog.reveal = true
+			} else if ke.vk == VK_RETURN && font_catalog_ready(&app.font_catalog) {
+				names := font_menu_results(&app.font_catalog)
+				if len(names) > 0 {
+					name := names[min(app.font_catalog.cursor, len(names)-1)]
+					app_push_command(app, Cmd_Format_Text{family = name, mask = TEXT_FONT_MASK})
+					app.font_menu_item = 0
+				}
+			} else if _, changed := ui_text_input_handle_key(&app.font_catalog.search, ke^); changed {
+				app.font_catalog.cursor, app.font_catalog.reveal = 0, true
+			}
+			input_event_consume(ev)
+			return true
+		}
+	}
+	if app.inspector_edit.field != .None {
+		if ke.vk == VK_ESCAPE {
+			app.inspector_edit.field = .None
+			input_event_consume(ev)
+			return true
+		}
+		if ke.vk == VK_RETURN {
+			if app.inspector_edit.field == .Label_Text && !ke.ctrl {
+				_ = ui_text_input_insert_str(&app.inspector_edit.input, "\n")
+			} else {
+				app_inspector_commit_edit(app)
+			}
+			input_event_consume(ev)
+			return true
+		}
+		if consumed, _ := ui_text_input_handle_key(&app.inspector_edit.input, ke^); consumed {
+			input_event_consume(ev)
+			return true
+		}
+		if !ke.ctrl && !ke.alt {
+			input_event_consume(ev)
+			return true
+		}
+	}
+	if app.vec_pattern.active && ke.char_rune != 0 && !ke.ctrl && !ke.alt {
+		r := ke.char_rune
+		p := &app.vec_pattern
+		formula := p.num_is_count || (p.num_len > 0 && (p.num_buf[0] == '=' || p.num_buf[0] == '$'))
+		if r == 'x' || r == 'X' || (r == '*' && !formula) {
+			p.num_is_count = true
+			p.num_len = 0
+			input_event_consume(ev)
+			return true
+		}
+		if r == 't' && p.num_len == 0 { input_event_consume(ev); return true }
+		is_num_ch := (r >= '0' && r <= '9') || strings.contains_rune("abcimnopqrstw.-\"+*/^(),$=", r)
+		if is_num_ch {
+			if p.num_len == 0 {
+				count := p.active_axis == 0 ? p.count_1 : p.count_2
+				step := p.active_axis == 0 ? p.step_1_mm : p.step_2_mm
+				p.num_original = p.active_axis == 0 ? p.gap_1_mm : p.gap_2_mm
+				if p.distribute_mode { p.num_original = math.hypot(step.x, step.y)*f64(count-1) }
+				if p.num_is_count { p.num_original = f64(count) }
+			}
+			if p.num_len < len(p.num_buf) {
+				p.num_buf[p.num_len] = u8(r)
+				p.num_len += 1
+				app_pattern_apply_typed_buffer(app)
+			}
+			input_event_consume(ev)
+			return true
+		}
+	}
+	return false
+}
+
+app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^Panel_Node, input: UI_Input) -> bool {
+	if ev.consumed || ev.kind != .Key { return false }
+	ke := &ev.key
+	if app.fx.scrub != 0 && ke.vk == VK_ESCAPE {
+		app.ui.active_key = 0
+		app.fx.scrub = 0
+		input_event_consume(ev)
+		return true
+	}
+	if app.fx.picking && ke.vk == VK_ESCAPE {
+		app.fx.picking = false
+		input_event_consume(ev)
+		return true
+	}
+	if app.slot_mode && app.palette.kind == .None {
+		if ke.vk == VK_ESCAPE {
+			app_push_command(app, Cmd_Slot_Mode{})
+		} else if ke.vk == 'R' && !ke.ctrl && !ke.alt && !ke.repeated {
+			app_push_command(app, Cmd_Edit_Slots{action = .Reset})
+		} else if ke.ctrl && ke.vk == 'Z' && !ke.shift {
+			app_push_command(app, Cmd_Undo{})
+		} else if ke.ctrl && (ke.vk == 'Y' || ke.vk == 'Z') {
+			app_push_command(app, Cmd_Redo{})
+		} else if ke.ctrl && ke.vk == 'S' {
+			app_push_command(app, Cmd_Save_Project{force_dialog = ke.shift})
+		}
+		input_event_consume(ev)
+		return true
+	}
+	if app.flat_prompt.active {
+		if ke.vk == VK_RETURN && app.flat_prompt.valid_count > 0 {
+			app_push_command(app, Cmd_Send_Flat{skip_non_flat = true})
+		} else if ke.vk == VK_ESCAPE || ke.vk == VK_SPACE {
+			app_push_command(app, Cmd_Dismiss_Flat_Prompt{})
+		}
+		input_event_consume(ev)
+		return true
+	}
+	if app.kb_insert.active {
+		if ke.vk != 0 {
+			target := app.kb_insert.target_panel
+			vk := app.kb_insert.view_kind
+			if ke.vk == VK_SPACE { ke.vk = VK_RETURN }
+			switch ke.vk {
+			case 'A', 'H', VK_LEFT:
+				app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Left, view_kind = vk})
+				app.kb_insert.active = false
+			case 'S', 'J', VK_DOWN:
+				app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Down, view_kind = vk})
+				app.kb_insert.active = false
+			case 'W', 'K', VK_UP:
+				app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Up, view_kind = vk})
+				app.kb_insert.active = false
+			case 'D', 'L', VK_RIGHT:
+				app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Right, view_kind = vk})
+				app.kb_insert.active = false
+			case VK_RETURN:
+				app_push_command(app, Cmd_Open_View{panel_id = target, view_kind = vk})
+				app.kb_insert.active = false
+			case VK_ESCAPE, VK_SPACE:
+				app.kb_insert.active = false
+				app_set_status(app, "Cancelled pane insert")
+			}
+		}
+		input_event_consume(ev)
+		return true
+	}
+	if ke.vk == 0 {
+		input_event_consume(ev)
+		return true
+	}
+	if ke.ctrl && !ke.shift && !ke.alt && (ke.vk == '1' || ke.vk == '2') {
+		if !ke.repeated { app_push_command(app, Cmd_Switch_Studio{ke.vk == '1' ? .Arrange : .Instructions}) }
+		input_event_consume(ev)
+		return true
+	}
+	if app.studio == .Instructions {
+		if ke.scan != 0 { ke.vk = studio_key(ke.scan) }
+		if ke.repeated || ke.vk == 0 { input_event_consume(ev); return true }
+		if instr_key(app, ke^, focused_node, input.mouse_pos) { input_event_consume(ev); return true }
+		if !ke.ctrl {
+			if ke.vk == VK_TAB { app_push_command(app, Cmd_Focus_Panel_Cycle{delta = ke.shift ? -1 : 1}) }
+			if ke.vk == VK_SPACE { app_push_command(app, Cmd_Open_Palette{kind = .Command, target_panel = app.panels.focused}) }
+			input_event_consume(ev)
+			return true
+		}
+		if ke.vk != 'E' && ke.vk != '1' && ke.vk != '2' && ke.vk != 'G' && ke.vk != 'R' && ke.vk != 'Z' && ke.vk != 'S' && ke.vk != 'F' && ke.vk != 'T' && ke.vk != 'W' && ke.vk != VK_TAB {
+			input_event_consume(ev)
+			return true
+		}
+		return false
+	}
+	if app.visual_mode {
+		if ke.vk == 0x10 || ke.vk == 0x11 || ke.vk == 0x12 { input_event_consume(ev); return true }
+		app.visual_mode = false
+		switch ke.vk {
+		case 'E': app_push_command(app, Cmd_Isolate_Selection{})
+		case 'A': app_push_command(app, Cmd_Show_All{})
+		case 'F': app_push_command(app, Cmd_Isolate_Unlaid{})
+		case 'D': app_push_command(app, Cmd_Isolate_Laid{})
+		case 'S': app_push_command(app, Cmd_Toggle_Markings{})
+		case VK_ESCAPE, VK_SPACE: app_set_status(app, "Visual mode cancelled")
+		}
+		input_event_consume(ev)
+		return true
+	}
+	if app.draw_pending {
+		if ke.repeated || ke.vk == 0x10 { input_event_consume(ev); return true }
+		app.draw_pending = false
+		tool := draw_tool_key(int(ke.vk))
+		if ke.shift && ke.vk == 'C' { tool = .Contours }
+		if !ke.ctrl && !ke.alt && tool != .Off { _ = app_execute_command(app, Cmd_Draw{action = .Tool, tool = tool}) }
+		input_event_consume(ev)
+		return true
+	}
+	if ke.vk == 'Z' && !ke.ctrl && !ke.shift && !ke.alt && !ke.repeated && !app.auto_select_pending &&
+	   !input.focus_lost && !app.ui.mouse_over_ui && !input.mouse_middle && !input.mouse_right {
+		arrange := app.ui.has_vector_rect && rect_contains(app.ui.vector_rect, input.mouse_pos)
+		if arrange || (app.ui.has_design_rect && rect_contains(app.ui.design_rect, input.mouse_pos)) {
+			_ = app_execute_command(app, Cmd_Frame_Selection{arrange = arrange, eagle = true})
+		}
+		input_event_consume(ev)
+		return true
+	}
+	if app.vec_transform_active {
+		switch ke.vk {
+		case 'E', 'G':
+			if !ke.ctrl && !ke.alt && !ke.repeated && app.vec_transform_mode == .Spacing {
+				_ = app_execute_command(app, Cmd_Toggle_Spacing{group = ke.vk == 'G'})
+			}
+		case 'F':
+			if ke.ctrl || ke.alt || app.vec_snap.stage != .Off || app.vec_rot_align.active { input_event_consume(ev); return true }
+			if app.vec_transform_mode == .Rotate {
+				app.vec_rot_accum_rad += math.PI
+				app.vec_rot_snapped_deg += 180
+				if !app.gpu_preview { app_apply_vector_rotation_delta(app, app.vec_rot_snapped_deg) }
+			} else if app.vec_transform_mode == .Move {
+				if app.draw.tool == .Nodes { app.draw.preview = app.vec_edit_base }
+				for &it in app.vector_space.items {
+					if it.in_transform { it.pos_mm = it.sub_origin_mm }
+				}
+				for &tx in app.vector_space.curve_tx {
+					c := &app.vector_space.curves[tx.curve_idx]
+					c.a, c.b, c.u, c.v, c.rot_deg = tx.sub_a, tx.sub_b, tx.sub_u, tx.sub_v, tx.sub_rot_deg
+				}
+				if mid, ok := app_transform_midpoint(app); ok {
+					app.vec_rot_pivot_mm = mid
+					app_apply_vector_rotation_delta(app, 180, false)
+					app_rebase_transform(app)
+					app.renderer.vectors_valid = false
+				}
+				app_update_vector_transform(app, input.mouse_pos, ke.shift, false)
+			}
+		case VK_TAB:
+			if app.draw.tool != .Off && !ke.ctrl && !ke.alt {
+				app_cancel_vector_transform(app)
+				_ = app_execute_command(app, Cmd_Draw{action = .Tool, tool = .Off})
+			}
+		case 'Q':
+			if app.vec_transform_mode == .Move && !ke.ctrl && !ke.alt {
+				if mid, ok := app_transform_midpoint(app); ok {
+					app_rebase_transform(app)
+					app.vec_transform_start_mm = mid
+					app.vec_axis_lock = .None
+					app.vec_snap = {}
+					app_update_vector_transform(app, input.mouse_pos, false, false)
+				}
+			}
+		case 'C':
+			if app.vec_transform_mode != .Spacing && app.vec_snap.stage == .Off && !app.vec_rot_align.active {
+				if app.draw.tool == .Nodes {
+					app.draw.preview, app.draw.snapped = {}, false
+					app.vec_edit_base = {action = .Transform, scale = 1}
+				}
+				app.preview_delta = {}
+				app.vec_rot_snapped_deg = 0
+				app.vec_snap = {stage = .Origin, reset_poses = true}
+				app.vec_mode_key = 0
+				app_set_status(app, "Pick a vertex or midpoint on the selection")
+			}
+		case 'A':
+			if app.vec_snap.stage == .Pivot {
+				if app.draw.tool == .Nodes { app.draw.preview = {} }
+				app.vec_align.suppressed_until_up = true
+				app.vec_rot_snapped_deg = 0
+				app.vec_snap.stage = .Reference
+				app_set_status(app, "Pick the reference direction")
+			}
+		case VK_RETURN:
+			if app.vec_snap.stage == .Off { app_confirm_vector_transform(app) }
+		case VK_ESCAPE, VK_SPACE:
+			app_cancel_vector_transform(app)
+		case 'X':
+			if !ke.ctrl && !ke.alt && app.vec_transform_mode != .Rotate {
+				app.vec_axis_lock = (app.vec_axis_lock == .X) ? .None : .X
+			}
+		case 'V', 'Y':
+			if !ke.ctrl && !ke.alt && app.vec_transform_mode != .Rotate {
+				app.vec_axis_lock = (app.vec_axis_lock == .Y) ? .None : .Y
+			}
+		}
+		if (ke.vk == 'X' || ke.vk == 'V' || ke.vk == 'Y') && (app.spacing_equal || app.spacing_group) { app_prepare_spacing(app) }
+		input_event_consume(ev)
+		return true
+	}
+	if app.vec_align.active {
+		switch ke.vk {
+		case VK_RETURN: app_confirm_vector_align(app, true)
+		case VK_ESCAPE, VK_SPACE: app_cancel_vector_align(app, true)
+		}
+		input_event_consume(ev)
+		return true
+	}
+	if app.vec_pattern.active {
+		switch ke.vk {
+		case 'F':
+			if !ke.ctrl && !ke.alt { app.vec_pattern.alternate_flip = !app.vec_pattern.alternate_flip }
+		case VK_RETURN:
+			app_confirm_vector_pattern(app)
+		case VK_ESCAPE, VK_SPACE:
+			app_cancel_vector_pattern(app)
+		case VK_TAB:
+			if ke.shift && app.vec_pattern.rectangular {
+				app.vec_pattern.rectangular = false
+				app.vec_pattern.active_axis = 0
+				app.vec_pattern.count_2 = 1
+				app.vec_pattern.has_typed_2 = false
+				app.vec_pattern.num_len = 0
+				app.vec_pattern.num_is_count = false
+			} else {
+				app_pattern_enter_or_toggle_rect(app, input.mouse_pos)
+			}
+		case 'T':
+			p := &app.vec_pattern
+			if !ke.ctrl && !ke.alt && (p.num_len == 0 || (p.num_buf[p.num_len-1] >= '0' && p.num_buf[p.num_len-1] <= '9')) {
+				app_pattern_enter_or_toggle_rect(app, input.mouse_pos)
+			}
+		case 'D':
+			if !ke.ctrl && !ke.alt { app_pattern_toggle_distribute(app) }
+		case VK_UP, 'G':
+			app_pattern_adjust_count(app, 1)
+		case VK_DOWN, 'V':
+			app_pattern_adjust_count(app, -1)
+		case VK_BACK:
+			p := &app.vec_pattern
+			if p.num_len > 0 {
+				p.num_len -= 1
+				app_pattern_apply_typed_buffer(app)
+			} else if p.num_is_count {
+				p.num_is_count = false
+			}
+		}
+		input_event_consume(ev)
+		return true
+	}
+	if app.auto_select_pending {
+		if ke.repeated || ke.vk == 0x10 { input_event_consume(ev); return true }
+		app.auto_select_pending = false
+		filter: Auto_Select
+		switch ke.vk {
+		case 'C': filter = .Components
+		case 'S': filter = .Sheets
+		case 'T': filter = .Text
+		case 'V', 'N': filter = .Nodes
+		case 'A':
+			filter = .Everything
+			app.vec_align.suppressed_until_up = true
+		case:
+			app_set_status(app, "Auto select cancelled")
+			input_event_consume(ev)
+			return true
+		}
+		_ = app_execute_command(app, Cmd_Draw{action = .Auto_Select, filter = filter})
+		input_event_consume(ev)
+		return true
+	}
+	return false
+}
+
+app_route_stage_global :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^Panel_Node) -> bool {
+	if ev.consumed || ev.kind != .Key { return false }
+	ke := &ev.key
+	if ke.ctrl && !ke.alt && ke.vk == 'A' && app.draw.tool == .Nodes {
+		_ = app_execute_command(app, Cmd_Draw{action = .All})
+		input_event_consume(ev)
+		return true
+	}
+	if ke.ctrl && ke.alt {
+		switch ke.vk {
+		case 'A', VK_LEFT:  app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Left})
+		case 'D', VK_RIGHT: app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Right})
+		case 'W', VK_UP:    app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Up})
+		case 'S', VK_DOWN:  app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Down})
+		}
+		input_event_consume(ev)
+		return true
+	}
+	if ke.ctrl {
+		switch ke.vk {
+		case 'Z':
+			if ke.shift { app_push_command(app, Cmd_Redo{}) } else { app_push_command(app, Cmd_Undo{}) }
+		case 'Y': app_push_command(app, Cmd_Redo{})
+		case 'S': app_push_command(app, Cmd_Save_Project{force_dialog = ke.shift})
+		case 'G', 'N': app_push_command(app, Cmd_New_Project{})
+		case 'R', 'O': app_push_command(app, Cmd_Load_Project{})
+		case 'T': app_push_command(app, Cmd_Open_Palette{kind = .Add_Tab, target_panel = app.panels.focused})
+		case 'F':
+			if ke.shift {
+				app_push_command(app, Cmd_Toggle_Zoom_Panel{panel_id = app.panels.focused})
+			} else {
+				app_push_command(app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
+			}
+		case 'E', VK_OEM_COMMA:
+			app_push_command(app, Cmd_Focus_Panel_Cycle{delta = ke.shift ? -1 : 1})
+		case VK_TAB:
+			if focused_node != nil && focused_node.tab_count > 1 {
+				nxt := (focused_node.selected_tab + (ke.shift ? -1 : 1) + focused_node.tab_count) % focused_node.tab_count
+				app_push_command(app, Cmd_Select_Tab{panel_id = app.panels.focused, tab_idx = nxt})
+			}
+		case 'W': app_push_command(app, Cmd_Close_Tab{panel_id = app.panels.focused, tab_idx = -1})
+		case '1', '2':
+			if ke.shift { app_push_command(app, Cmd_Set_Font_Size{delta_px = ke.vk == '2' ? 1 : -1}) }
+		case VK_OEM_PLUS:  app_push_command(app, Cmd_Set_Font_Size{delta_px = 1.0})
+		case VK_OEM_MINUS: app_push_command(app, Cmd_Set_Font_Size{delta_px = -1.0})
+		}
+		input_event_consume(ev)
+		return true
+	}
+	if ke.alt && app.diff.active && (ke.vk == 'D' || ke.vk == 'A') {
+		app_push_command(app, ke.vk == 'A' ? Command(Cmd_Prev_Diff_Change{unresolved_only = true}) : Command(Cmd_Next_Diff_Change{unresolved_only = true}))
+		input_event_consume(ev)
+		return true
+	}
+	if ke.vk == VK_SPACE {
+		app_push_command(app, Cmd_Open_Palette{kind = .Command, target_panel = app.panels.focused})
+		input_event_consume(ev)
+		return true
+	}
+	if ke.vk == VK_F7 {
+		app_push_command(app, ke.shift ? Command(Cmd_Prev_Diff_Change{unresolved_only = true}) : Command(Cmd_Next_Diff_Change{unresolved_only = true}))
+		input_event_consume(ev)
+		return true
+	}
+	return false
+}
+
+app_route_stage_studio :: proc(app: ^App_State, ev: ^Input_Event, input: UI_Input) -> bool {
+	if ev.consumed || ev.kind != .Key { return false }
+	ke := &ev.key
+	if !ke.ctrl && !ke.alt && (app_vector_pane_active(app, input.mouse_pos) || app.draw.tool != .Off) {
+		if ke.shift && ke.vk >= '1' && ke.vk <= '3' {
+			if !ke.repeated {
+				_ = app_execute_command(app, Cmd_Draw{action = .Tool, tool = ke.vk == '2' ? .Nodes : .Off, parts_only = ke.vk == '3'})
+			}
+			input_event_consume(ev)
+			return true
+		}
+		if ke.shift && ke.vk == 'G' && !app.vec_lmb_down {
+			app.auto_select_pending = true
+			input_event_consume(ev)
+			return true
+		}
+		if ke.vk == VK_TAB {
+			_ = app_execute_command(app, Cmd_Draw{action = .Tool, tool = app.draw.tool == .Off ? .Nodes : .Off})
+			input_event_consume(ev)
+			return true
+		}
+		if ke.vk == VK_ESCAPE {
+			if app.vec_lmb_down {
+				app.vec_lmb_down, app.ui.box_select.active = false, false
+				input_event_consume(ev)
+				return true
+			} else if (app.draw.tool == .Nodes || app.draw.tool == .Off) && warp_suspended(&app.vector_space) >= 0 {
+				_ = app_execute_command(app, Cmd_Warp{action = .Resume})
+				input_event_consume(ev)
+				return true
+			} else if app.draw.tool != .Off {
+				_ = app_execute_command(app, Cmd_Draw{action = .Tool, tool = .Nodes})
+				input_event_consume(ev)
+				return true
+			}
+		}
+		if ke.vk == 'Q' {
+			app.draw_pending = true
+			input_event_consume(ev)
+			return true
+		}
+		if ke.vk == 'V' && app.draw.tool != .Off {
+			_ = app_execute_command(app, Cmd_Draw{action = app.draw.tool == .Nodes ? .Mode : .Tool, mode = 1, tool = .Nodes})
+			input_event_consume(ev)
+			return true
+		}
+		last_mode := app.draw.tool == .Nodes ? u32('5') : u32('3')
+		if app.draw.tool != .Off && ke.vk >= '1' && ke.vk <= last_mode {
+			_ = app_execute_command(app, Cmd_Draw{action = .Mode, mode = int(ke.vk)-'0'})
+			input_event_consume(ev)
+			return true
+		}
+		if ke.vk == VK_DELETE || ke.vk == VK_BACK || ke.vk == 'X' {
+			if app.draw.tool != .Off {
+				app_push_command(app, Cmd_Draw{action = .Delete_Nodes})
+			} else if draw_selected(&app.vector_space) {
+				app_push_command(app, Cmd_Draw{action = .Delete})
+			} else if vector_space_selected_count(&app.vector_space) > 0 {
+				app_push_command(app, Cmd_Delete_Selected_Flats{})
+			}
+			input_event_consume(ev)
+			return true
+		}
+		if app.draw.tool != .Off && app.draw.tool != .Nodes {
+			switch ke.vk {
+			case 'T', 'B', 'L', 'F', 'Y', 'G', 'R', 'S', 'A':
+				input_event_consume(ev)
+				return true
+			case 'D', 'E':
+				if ke.shift { input_event_consume(ev); return true }
+			}
+		}
+	}
+	switch ke.vk {
+	case 'D':
+		if ke.shift && !ke.alt {
+			if (app_vector_pane_active(app, input.mouse_pos) || vector_space_selected_count(&app.vector_space) > 0) &&
+				vector_space_selected_count(&app.vector_space) > 0 {
+				if app_execute_command(app, Cmd_Duplicate_Selected_Flats{ephemeral = true}) {
+					app_begin_vector_transform(app, input.mouse_pos, true)
+				}
+			}
+			input_event_consume(ev)
+			return true
+		}
+	case 'A':
+		if app_vector_pane_active(app, input.mouse_pos) && !app.vec_align.suppressed_until_up {
+			app_begin_vector_align(app, input.mouse_pos, input.e_held)
+			app.vec_mode_key, app.vec_mode_timer = 'A', timer_start()
+			input_event_consume(ev)
+			return true
+		}
+	case 'S':
+		if selected_text(&app.vector_space) != nil || (app_vector_pane_active(app, input.mouse_pos) && (app.draw.tool == .Nodes || path_scale_active(&app.vector_space) || vector_space_selected_count(&app.vector_space) >= 2)) {
+			_ = app_execute_command(app, Cmd_Preview_Spacing{start_px = input.mouse_pos, end_px = input.mouse_pos})
+			if app.vec_transform_active { app.vec_mode_key, app.vec_mode_timer = ke.vk, timer_start() }
+			input_event_consume(ev)
+			return true
+		}
+	case 'F':
+		if ke.shift {
+			in_arrange := app.ui.has_vector_rect && rect_contains(app.ui.vector_rect, input.mouse_pos)
+			app_push_command(app, Cmd_Frame_Selection{arrange = in_arrange})
+			input_event_consume(ev)
+			return true
+		} else if !app.ui.has_vector_rect || !rect_contains(app.ui.vector_rect, input.mouse_pos) {
+			app_push_command(app, Cmd_Send_Flat{})
+			input_event_consume(ev)
+			return true
+		}
+	case 'E', 'Y':
+		if ke.vk == 'E' && !ke.shift { return false }
+		app_push_command(app, Cmd_Toggle_Hide_Selected{})
+		input_event_consume(ev)
+		return true
+	case 'V':
+		app.visual_mode = true
+		input_event_consume(ev)
+		return true
+	case 'R':
+		if input.w_held {
+			in_design := app.ui.has_design_rect && rect_contains(app.ui.design_rect, input.mouse_pos) && !app.ui.mouse_over_ui
+			in_vec := app.ui.has_vector_rect && rect_contains(app.ui.vector_rect, input.mouse_pos) && !app.ui.mouse_over_ui
+			if (app.w_select.active && app.w_select.in_vector) || (in_vec && !in_design) {
+				app_push_command(app, Cmd_Enter_Radius_Select{in_vector = true})
+			} else if in_design || app.w_select.active {
+				app_push_command(app, Cmd_Enter_Radius_Select{})
+			}
+			input_event_consume(ev)
+			return true
+		} else if app_vector_pane_active(app, input.mouse_pos) {
+			app_begin_vector_transform(app, input.mouse_pos, false, .Rotate)
+			if app.vec_transform_active { app.vec_mode_key, app.vec_mode_timer = ke.vk, timer_start() }
+			input_event_consume(ev)
+			return true
+		}
+	case 'B', 'L':
+		if ke.vk == 'B' && !ke.shift { return false }
+		if app_vector_pane_active(app, input.mouse_pos) {
+			pid := app.vector_space.selected_item
+			if pid == FLAT_ITEM_NONE {
+				for &it in app.vector_space.items {
+					if it.selected { pid = it.id; break }
+				}
+			}
+			if pid == FLAT_ITEM_NONE { pid = app.vector_space.hovered_item }
+			if pid != FLAT_ITEM_NONE {
+				if app_execute_command(app, Cmd_Add_Label{parent_id = pid, text_height_mm = 8.0, anchor = .Free, ephemeral = true}) {
+					app_begin_vector_transform(app, input.mouse_pos, true)
+				}
+			}
+			input_event_consume(ev)
+			return true
+		}
+	case 'G':
+		if app_vector_pane_active(app, input.mouse_pos) {
+			app_begin_vector_transform(app, input.mouse_pos, false)
+			if app.vec_transform_active { app.vec_mode_key, app.vec_mode_timer = ke.vk, timer_start() }
+			input_event_consume(ev)
+			return true
+		}
+	case 'T':
+		if app_vector_pane_active(app, input.mouse_pos) {
+			app_begin_vector_pattern(app, input.mouse_pos)
+			input_event_consume(ev)
+			return true
+		}
+	case VK_RETURN:
+		if app.flat_face_select_active {
+			app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = false})
+			input_event_consume(ev)
+			return true
+		}
+	case VK_ESCAPE:
+		app.visual_mode = false
+		app.w_select = W_Select_State{}
+		if app.diff.relink_active {
+			app_push_command(app, Cmd_Cancel_Relink_Picker{})
+		} else if app.flat_face_select_active {
+			app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = true})
+		} else if app.ui.drag_tab.active {
+			app.ui.drag_tab.active = false
+		} else {
+			closed_search := false
+			for i in 0 ..< PANEL_POOL_MAX {
+				if app.panels.nodes[i].alive && app.panels.nodes[i].search_open {
+					app.panels.nodes[i].search_open = false
+					ui_text_input_clear(&app.panels.nodes[i].search_input)
+					app.panels.nodes[i].search_sel_idx = 0
+					closed_search = true
+				}
+			}
+			if !closed_search && app.eagle.active {
+				_ = app_execute_command(app, Cmd_End_Eagle{cancel = true})
+			} else if !closed_search {
+				app_push_command(app, Cmd_Clear_Selection{})
+			}
+		}
+		input_event_consume(ev)
+		return true
+	}
+	return false
+}
+
+app_route_input_events :: proc(app: ^App_State, q: ^Input_Queue, input: UI_Input) {
 	focused_node: ^Panel_Node = panel_is_leaf(app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
 
 	if input.focus_lost || input.mouse_left_dn || input.mouse_right_dn {
-		app.draw_pending,app.visual_mode,app.auto_select_pending = false,false,false
+		app.draw_pending, app.visual_mode, app.auto_select_pending = false, false, false
 		app.instr.prefix = 0
 	}
-	for ki in 0 ..< input.key_count {
-		ev := input.keys[ki]
+	for i in 0 ..< q.count {
+		ev := &q.events[i]
+		if ev.consumed || ev.kind != .Key { continue }
 		// Keep native text and navigation events intact until the studio shortcut layer.
-		list_input := app.palette.kind != .None || app.font_menu_item != 0 || focused_node != nil && focused_node.search_open
-		if ev.ctrl && ev.vk == VK_SPACE {
-			ev.vk,ev.ctrl = VK_RETURN,ev.shift || app.inspector_edit.field == .Label_Text
-		} else if ev.alt && list_input && (ev.vk == 'W' || ev.vk == 'S') {
-			ev.vk,ev.alt = ev.vk == 'W' ? VK_UP : VK_DOWN,false
+		list_input := app.palette.kind != .None || app.font_menu_item != 0 || (focused_node != nil && focused_node.search_open)
+		if ev.key.ctrl && ev.key.vk == VK_SPACE {
+			ev.key.vk, ev.key.ctrl = VK_RETURN, ev.key.shift || app.inspector_edit.field == .Label_Text
+			ev.ctrl = ev.key.ctrl
+		} else if ev.key.alt && list_input && (ev.key.vk == 'W' || ev.key.vk == 'S') {
+			ev.key.vk, ev.key.alt = ev.key.vk == 'W' ? VK_UP : VK_DOWN, false
+			ev.alt = false
 		}
-		if app.instr.edit.mode != .None { instr_edit_key(app,ev); continue }
-		if app.studio == .Instructions && (app.instr.editing_note || app.instr.editing_color) {
-			s := &app.instr
-			if ev.vk == VK_ESCAPE { s.editing_note,s.editing_color = false,false }
-			else if ev.vk == VK_TAB || ev.vk == VK_RETURN {
-				label := ui_text_input_str(&s.note)
-				if s.editing_color {
-					if _,ok := instr_color(label); !ok { app_set_status(app,"Use #RRGGBB or Auto"); continue }
-					app_push_command(app,Cmd_Instr{action=.Color,text=label})
-				} else {
-					if len(label) > 96 { app_set_status(app,"Note exceeds 96 bytes"); continue }
-					if label != "" {
-						cmd := Cmd_Instr{action=.Note,text=strings.clone(label,context.temp_allocator),delta=instr_center(s,{96,24})}
-						if s.note_target >= 0 { cmd.action,cmd.id = .Edit_Note,u32(s.note_target) }
-						app_push_command(app,cmd)
-					}
-				}
-				s.editing_note,s.editing_color = false,false
-			} else { _,_ = ui_text_input_handle_key(&s.note,ev) }
+		if app.instr.edit.mode != .None {
+			instr_edit_key(app, ev.key)
+			input_event_consume(ev)
 			continue
 		}
-		if ed := &app.offset_edit; ed.active || ed.scrubbing {
-			if ev.vk == VK_ESCAPE {
-				_ = app_execute_command(app,Cmd_Draw{action=.Offset_Distance,p={ed.original,0}})
-				ed^ = {}
-				app.ui.active_key = 0
-			} else if ed.active {
-				_,changed := ui_text_input_handle_key(&ed.input,ev)
-				if changed || ev.vk == VK_RETURN {
-					v,ok := parse_length_mm(ui_text_input_str(&ed.input),ed.original)
-					if ok && app_execute_command(app,Cmd_Draw{action=.Offset_Distance,p={v,0}}) {
-						if ev.vk == VK_RETURN { ed.active = false }
-					} else if ev.vk == VK_RETURN { app_set_status(app,"Enter a nonnegative distance") }
-				}
-			}
-			continue
-		}
-
-		if app.fx.field != 0 {
-			if ev.vk == VK_ESCAPE { app.fx.field = 0 }
-			else if ev.vk == VK_RETURN { effect_commit_input(app) }
-			else { _,_ = ui_text_input_handle_key(&app.fx.input,ev) }
-			continue
-		}
-		if app.fx.scrub != 0 && ev.vk == VK_ESCAPE { app.ui.active_key = 0; app.fx.scrub = 0; continue }
-		if app.fx.picking && ev.vk == VK_ESCAPE { app.fx.picking = false; continue }
-		if app.slot_mode && app.palette.kind == .None {
-			if ev.vk == VK_ESCAPE {
-				app_push_command(app,Cmd_Slot_Mode{})
-			} else if ev.vk == 'R' && !ev.ctrl && !ev.alt && !ev.repeated {
-				app_push_command(app,Cmd_Edit_Slots{action=.Reset})
-			} else if ev.ctrl && ev.vk == 'Z' && !ev.shift {
-				app_push_command(app,Cmd_Undo{})
-			} else if ev.ctrl && (ev.vk == 'Y' || ev.vk == 'Z') {
-				app_push_command(app,Cmd_Redo{})
-			} else if ev.ctrl && ev.vk == 'S' {
-				app_push_command(app,Cmd_Save_Project{force_dialog=ev.shift})
-			}
-			continue
-		}
-
-		// 1. Unified Palette captures input when open (reuses shared UI_Text_Input schema)
-		if app.palette.kind != .None {
-			if ev.vk == VK_ESCAPE {
-				app_push_command(app, Cmd_Open_Palette{kind = .None})
-			} else if ev.vk == VK_UP {
-				app.palette.sel_idx = max(0, app.palette.sel_idx - 1)
-			} else if ev.vk == VK_DOWN {
-				app.palette.sel_idx += 1
-			} else if ev.vk == VK_RETURN {
-				items := app_build_palette_items(app)
-				q := ui_text_input_str(&app.palette.input)
-				matched_idx := 0
-				for item in items {
-					if fuzzy_match_ci(item.title, q) {
-						if matched_idx == app.palette.sel_idx {
-							if ev.ctrl {
-								if open_cmd, is_open := item.cmd.(Cmd_Open_View); is_open {
-									app_push_command(app, Cmd_Begin_KB_Insert{
-										view_kind    = open_cmd.view_kind,
-										target_panel = open_cmd.panel_id,
-									})
-									break
-								}
-							}
-							palette_choose(app,item.cmd)
-							break
-						}
-						matched_idx += 1
-					}
-				}
-			} else {
-				_, changed := ui_text_input_handle_key(&app.palette.input, ev)
-				if changed {
-					app.palette.sel_idx = 0
-				}
-			}
-			continue
-		}
-
-		// 1b. Non-lay-flattable confirmation prompt captures Enter / Esc when active
-		if app.flat_prompt.active {
-			if ev.vk == VK_RETURN && app.flat_prompt.valid_count > 0 {
-				app_push_command(app, Cmd_Send_Flat{skip_non_flat = true})
-			} else if ev.vk == VK_ESCAPE || ev.vk == VK_SPACE {
-				app_push_command(app, Cmd_Dismiss_Flat_Prompt{})
-			}
-			continue
-		}
-
-		// Split a new tab using the same directions in either studio.
-		if app.kb_insert.active {
-			if ev.vk != 0 {
-				target := app.kb_insert.target_panel
-				vk := app.kb_insert.view_kind
-				if ev.vk == VK_SPACE { ev.vk = VK_RETURN }
-				switch ev.vk {
-				case 'A', 'H', VK_LEFT:
-					app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Left, view_kind = vk})
-					app.kb_insert.active = false
-				case 'S', 'J', VK_DOWN:
-					app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Down, view_kind = vk})
-					app.kb_insert.active = false
-				case 'W', 'K', VK_UP:
-					app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Up, view_kind = vk})
-					app.kb_insert.active = false
-				case 'D', 'L', VK_RIGHT:
-					app_push_command(app, Cmd_Split_Panel{panel_id = target, dir = .Right, view_kind = vk})
-					app.kb_insert.active = false
-				case VK_RETURN:
-					app_push_command(app, Cmd_Open_View{panel_id = target, view_kind = vk})
-					app.kb_insert.active = false
-				case VK_ESCAPE, VK_SPACE:
-					app.kb_insert.active = false
-					app_set_status(app, "Cancelled pane insert")
-				}
-			}
-			continue
-		}
-
-		// 2. Per-pane Ctrl+F search captures text input + Up/Down arrow navigation (reuses shared UI_Text_Input schema)
-		if focused_node != nil && focused_node.search_open {
-			vk := (focused_node.tab_count > 0) ? focused_node.tabs[focused_node.selected_tab].kind : View_Kind.Design_Space
-			if ev.ctrl && ev.vk == 'F' {
-				if ev.shift {
-					app_push_command(app, Cmd_Toggle_Zoom_Panel{panel_id = app.panels.focused})
-				} else {
-					app_push_command(app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
-				}
-				continue
-			}
-			if ev.vk == VK_ESCAPE {
-				app_push_command(app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
-				continue
-			}
-			if ev.vk == VK_UP || ev.vk == VK_DOWN {
-				q := ui_text_input_str(&focused_node.search_input)
-				mcnt := app_pane_search_match_count(app, vk, q)
-				if mcnt > 0 {
-					delta := (ev.vk == VK_DOWN) ? 1 : -1
-					focused_node.search_sel_idx = (focused_node.search_sel_idx + delta + mcnt) % mcnt
-					app_pane_search_activate(app, vk, q, focused_node.search_sel_idx, false)
-				}
-				continue
-			}
-			if ev.vk == VK_RETURN {
-				q := ui_text_input_str(&focused_node.search_input)
-				mcnt := app_pane_search_match_count(app, vk, q)
-				if mcnt > 0 {
-					idx := clamp(focused_node.search_sel_idx, 0, mcnt - 1)
-					app_pane_search_activate(app, vk, q, idx, true, ev.ctrl)
-				}
-				continue
-			}
-			if consumed, changed := ui_text_input_handle_key(&focused_node.search_input, ev); consumed {
-				if changed {
-					focused_node.search_sel_idx = 0
-				}
-				continue
-			}
-			// Never let non-Ctrl/non-Alt keys leak from an input textbox into global hotkeys
-			if !ev.ctrl && !ev.alt {
-				continue
-			}
-		}
-
-		if app.font_menu_item != 0 {
-			if app.vector_space.selected_item != app.font_menu_item {
-				app.font_menu_item = 0
-			} else {
-				if ev.vk == VK_ESCAPE {
-					app.font_menu_item = 0
-				} else if ev.vk == VK_UP || ev.vk == VK_DOWN {
-					app.font_catalog.cursor = max(0,app.font_catalog.cursor + (ev.vk == VK_UP ? -1 : 1))
-					app.font_catalog.reveal = true
-				} else if ev.vk == VK_RETURN && font_catalog_ready(&app.font_catalog) {
-					names := font_menu_results(&app.font_catalog)
-					if len(names) > 0 {
-						name := names[min(app.font_catalog.cursor,len(names)-1)]
-						app_push_command(app,Cmd_Format_Text{family=name,mask=TEXT_FONT_MASK})
-						app.font_menu_item = 0
-					}
-				} else if _,changed := ui_text_input_handle_key(&app.font_catalog.search,ev); changed {
-					app.font_catalog.cursor,app.font_catalog.reveal = 0,true
-				}
-				continue
-			}
-		}
-
-		// 2a. Inspector inline edit field captures keys when active
-		if app.inspector_edit.field != .None {
-			if ev.vk == VK_ESCAPE {
-				app.inspector_edit.field = .None
-				continue
-			}
-			if ev.vk == VK_RETURN {
-				if app.inspector_edit.field == .Label_Text && !ev.ctrl {
-					_ = ui_text_input_insert_str(&app.inspector_edit.input,"\n")
-				} else {
-					app_inspector_commit_edit(app)
-				}
-				continue
-			}
-			if consumed, _ := ui_text_input_handle_key(&app.inspector_edit.input, ev); consumed {
-				continue
-			}
-			if !ev.ctrl && !ev.alt {
-				continue
-			}
-		}
-
-		// 2a1. Pattern Mode ('T') direct numeric / count rune typing (before vk == 0 skip)
-		if app.vec_pattern.active && ev.char_rune != 0 && !ev.ctrl && !ev.alt {
-			r := ev.char_rune
-			p := &app.vec_pattern
-			// Preserve the 5*3 gap/count shortcut. Leading '=' or '$' starts a formula.
-			formula := p.num_is_count || (p.num_len > 0 && (p.num_buf[0] == '=' || p.num_buf[0] == '$'))
-			if r == 'x' || r == 'X' || (r == '*' && !formula) {
-				p.num_is_count = true
-				p.num_len = 0
-				continue
-			}
-			// The T shortcut also generates a character event after starting a pattern.
-			if r == 't' && p.num_len == 0 { continue }
-			is_num_ch := (r >= '0' && r <= '9') || strings.contains_rune("abcimnopqrstw.-\"+*/^(),$=", r)
-			if is_num_ch {
-				if p.num_len == 0 {
-					count := p.active_axis == 0 ? p.count_1 : p.count_2
-					step := p.active_axis == 0 ? p.step_1_mm : p.step_2_mm
-					p.num_original = p.active_axis == 0 ? p.gap_1_mm : p.gap_2_mm
-					if p.distribute_mode { p.num_original = math.hypot(step.x, step.y)*f64(count-1) }
-					if p.num_is_count { p.num_original = f64(count) }
-				}
-				if p.num_len < len(p.num_buf) {
-					p.num_buf[p.num_len] = u8(r)
-					p.num_len += 1
-					app_pattern_apply_typed_buffer(app)
-				}
-				continue
-			}
-		}
-
-		if ev.vk == 0 { continue }
-
-		if ev.ctrl && !ev.shift && !ev.alt && (ev.vk == '1' || ev.vk == '2') {
-			if !ev.repeated { app_push_command(app, Cmd_Switch_Studio{ev.vk == '1' ? .Arrange : .Instructions}) }
-			continue
-		}
-		if app.studio == .Instructions {
-			if ev.scan != 0 { ev.vk = studio_key(ev.scan) }
-			if ev.repeated || ev.vk == 0 { continue }
-			if instr_key(app,ev,focused_node,input.mouse_pos) { continue }
-			if !ev.ctrl {
-				if ev.vk == VK_TAB { app_push_command(app, Cmd_Focus_Panel_Cycle{delta = ev.shift ? -1 : 1}) }
-				if ev.vk == VK_SPACE { app_push_command(app, Cmd_Open_Palette{kind = .Command, target_panel = app.panels.focused}) }
-				continue
-			}
-			if ev.vk != 'E' && ev.vk != '1' && ev.vk != '2' && ev.vk != 'G' && ev.vk != 'R' && ev.vk != 'Z' && ev.vk != 'S' && ev.vk != 'F' && ev.vk != 'T' && ev.vk != 'W' && ev.vk != VK_TAB { continue }
-		}
-
-		// 2a2. Visual mode chord
-		if app.visual_mode {
-			if ev.vk == 0x10 || ev.vk == 0x11 || ev.vk == 0x12 { continue } // ignore standalone Shift/Ctrl/Alt
-			app.visual_mode = false
-			switch ev.vk {
-			case 'E':
-				app_push_command(app, Cmd_Isolate_Selection{})
-			case 'A':
-				app_push_command(app, Cmd_Show_All{})
-			case 'F':
-				app_push_command(app, Cmd_Isolate_Unlaid{})
-			case 'D':
-				app_push_command(app, Cmd_Isolate_Laid{})
-			case 'S':
-				app_push_command(app, Cmd_Toggle_Markings{})
-			case VK_ESCAPE, VK_SPACE:
-				app_set_status(app, "Visual mode cancelled")
-			}
-			continue
-		}
-
-		if app.draw_pending {
-			if ev.repeated || ev.vk == 0x10 { continue }
-			app.draw_pending = false
-			tool := draw_tool_key(int(ev.vk))
-			if ev.shift && ev.vk == 'C' { tool = .Contours }
-			if !ev.ctrl && !ev.alt && tool != .Off { _ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=tool}) }
-			continue
-		}
-		if ev.vk == 'Z' && !ev.ctrl && !ev.shift && !ev.alt && !ev.repeated && !app.auto_select_pending &&
-		   !input.focus_lost && !app.ui.mouse_over_ui && !input.mouse_middle && !input.mouse_right {
-			arrange := app.ui.has_vector_rect && rect_contains(app.ui.vector_rect,input.mouse_pos)
-			if arrange || (app.ui.has_design_rect && rect_contains(app.ui.design_rect,input.mouse_pos)) {
-				_ = app_execute_command(app,Cmd_Frame_Selection{arrange=arrange,eagle=true})
-			}
-			continue
-		}
-		// 2b. Blender-style Vector Transform Mode keys (G=Move + Hold R=Rotate, R=Rotate, S=Spacing, X/Y=Axis Lock, Enter=Confirm, Esc/Space=Cancel)
-		if app.vec_transform_active {
-			switch ev.vk {
-			case 'E', 'G':
-				if !ev.ctrl && !ev.alt && !ev.repeated && app.vec_transform_mode == .Spacing {
-					_ = app_execute_command(app,Cmd_Toggle_Spacing{group = ev.vk == 'G'})
-				}
-			case 'F':
-				if ev.ctrl || ev.alt || app.vec_snap.stage != .Off || app.vec_rot_align.active { continue }
-				if app.vec_transform_mode == .Rotate {
-					app.vec_rot_accum_rad += math.PI
-					app.vec_rot_snapped_deg += 180
-					if !app.gpu_preview { app_apply_vector_rotation_delta(app, app.vec_rot_snapped_deg) }
-				} else if app.vec_transform_mode == .Move {
-					// Rotate the move baseline so subsequent mouse motion keeps the flip.
-					if app.draw.tool == .Nodes { app.draw.preview = app.vec_edit_base }
-					for &it in app.vector_space.items {
-						if it.in_transform { it.pos_mm = it.sub_origin_mm }
-					}
-					if mid, ok := app_transform_midpoint(app); ok {
-						app.vec_rot_pivot_mm = mid
-						app_apply_vector_rotation_delta(app, 180, false)
-						app_rebase_transform(app)
-						app.renderer.vectors_valid = false
-					}
-					app_update_vector_transform(app, input.mouse_pos, ev.shift, false)
-				}
-			case VK_TAB:
-				if app.draw.tool != .Off && !ev.ctrl && !ev.alt {
-					app_cancel_vector_transform(app)
-					_ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=.Off})
-				}
-			case 'Q':
-				if app.vec_transform_mode == .Move && !ev.ctrl && !ev.alt {
-					if mid, ok := app_transform_midpoint(app); ok {
-						app_rebase_transform(app)
-						app.vec_transform_start_mm = mid
-						app.vec_axis_lock = .None
-						app.vec_snap = {}
-						app_update_vector_transform(app, input.mouse_pos, false, false)
-					}
-				}
-			case 'C':
-				if app.vec_transform_mode != .Spacing && app.vec_snap.stage == .Off && !app.vec_rot_align.active {
-					if app.draw.tool == .Nodes {
-						app.draw.preview,app.draw.snapped = {},false
-						app.vec_edit_base = {action=.Transform,scale=1}
-					}
-					app.preview_delta = {}
-					app.vec_rot_snapped_deg = 0
-					app.vec_snap = {stage = .Origin, reset_poses = true}
-					app.vec_mode_key = 0
-					app_set_status(app, "Pick a vertex or midpoint on the selection")
-				}
-			case 'A':
-				if app.vec_snap.stage == .Pivot {
-					if app.draw.tool == .Nodes { app.draw.preview = {} }
-					app.vec_align.suppressed_until_up = true
-					app.vec_rot_snapped_deg = 0
-					app.vec_snap.stage = .Reference
-					app_set_status(app, "Pick the reference direction")
-				}
-			case VK_RETURN:
-				if app.vec_snap.stage == .Off { app_confirm_vector_transform(app) }
-			case VK_ESCAPE, VK_SPACE:
-				app_cancel_vector_transform(app)
-			case 'X':
-				if !ev.ctrl && !ev.alt && app.vec_transform_mode != .Rotate {
-					app.vec_axis_lock = (app.vec_axis_lock == .X) ? .None : .X
-				}
-			case 'V', 'Y':
-				if !ev.ctrl && !ev.alt && app.vec_transform_mode != .Rotate {
-					app.vec_axis_lock = (app.vec_axis_lock == .Y) ? .None : .Y
-				}
-			}
-			if (ev.vk == 'X' || ev.vk == 'V' || ev.vk == 'Y') && (app.spacing_equal || app.spacing_group) { app_prepare_spacing(app) }
-			continue
-		}
-
-		// 2c. Hold-'A' Align Mode keys (Enter = Confirm, Esc/Space = Cancel; swallow repeat keys)
-		if app.vec_align.active {
-			switch ev.vk {
-			case VK_RETURN:
-				app_confirm_vector_align(app, true)
-			case VK_ESCAPE, VK_SPACE:
-				app_cancel_vector_align(app, true)
-			}
-			continue
-		}
-
-		// 2d. 'T' Pattern Mode keys (T/Tab = 1D<->2D / toggle axis, D = Step/Distribute, Up/Down/+ = count, Enter = Confirm, Esc/Space = Cancel)
-		if app.vec_pattern.active {
-			switch ev.vk {
-			case 'F':
-				if !ev.ctrl && !ev.alt { app.vec_pattern.alternate_flip = !app.vec_pattern.alternate_flip }
-			case VK_RETURN:
-				app_confirm_vector_pattern(app)
-			case VK_ESCAPE, VK_SPACE:
-				app_cancel_vector_pattern(app)
-			case VK_TAB:
-				if ev.shift && app.vec_pattern.rectangular {
-					app.vec_pattern.rectangular = false
-					app.vec_pattern.active_axis = 0
-					app.vec_pattern.count_2 = 1
-					app.vec_pattern.has_typed_2 = false
-					app.vec_pattern.num_len = 0
-					app.vec_pattern.num_is_count = false
-				} else {
-					app_pattern_enter_or_toggle_rect(app, input.mouse_pos)
-				}
-			case 'T':
-				p := &app.vec_pattern
-				if !ev.ctrl && !ev.alt && (p.num_len == 0 || (p.num_buf[p.num_len-1] >= '0' && p.num_buf[p.num_len-1] <= '9')) {
-					app_pattern_enter_or_toggle_rect(app, input.mouse_pos)
-				}
-			case 'D':
-				if !ev.ctrl && !ev.alt {
-					app_pattern_toggle_distribute(app)
-				}
-			case VK_UP, 'G':
-				app_pattern_adjust_count(app, 1)
-			case VK_DOWN, 'V':
-				app_pattern_adjust_count(app, -1)
-			case VK_BACK:
-				p := &app.vec_pattern
-				if p.num_len > 0 {
-					p.num_len -= 1
-					app_pattern_apply_typed_buffer(app)
-				} else if p.num_is_count {
-					p.num_is_count = false
-				}
-			}
-			continue
-		}
-
-		if app.auto_select_pending {
-			if ev.repeated || ev.vk == 0x10 { continue }
-			app.auto_select_pending = false
-			filter: Auto_Select
-			switch ev.vk {
-			case 'C': filter = .Components
-			case 'S': filter = .Sheets
-			case 'T': filter = .Text
-			case 'V','N': filter = .Nodes
-			case 'A':
-				filter = .Everything
-				app.vec_align.suppressed_until_up = true
-			case:
-				app_set_status(app,"Auto select cancelled")
-				continue
-			}
-			_ = app_execute_command(app,Cmd_Draw{action=.Auto_Select,filter=filter})
-			continue
-		}
-		if ev.ctrl && !ev.alt && ev.vk == 'A' && app.draw.tool == .Nodes {
-			_ = app_execute_command(app,Cmd_Draw{action=.All})
-			continue
-		}
-		if !ev.ctrl && !ev.alt && (app_vector_pane_active(app,input.mouse_pos) || app.draw.tool != .Off) {
-			if ev.shift && ev.vk >= '1' && ev.vk <= '3' {
-				if !ev.repeated {
-					_ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=ev.vk == '2' ? .Nodes : .Off,parts_only=ev.vk == '3'})
-				}
-				continue
-			}
-			if ev.shift && ev.vk == 'G' && !app.vec_lmb_down {
-				app.auto_select_pending = true
-				continue
-			}
-			if ev.vk == VK_TAB {
-				_ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=app.draw.tool == .Off ? .Nodes : .Off})
-				continue
-			}
-			if ev.vk == VK_ESCAPE {
-				if app.vec_lmb_down {
-					app.vec_lmb_down,app.ui.box_select.active = false,false
-					continue
-				} else if (app.draw.tool == .Nodes || app.draw.tool == .Off) && warp_suspended(&app.vector_space) >= 0 {
-					_ = app_execute_command(app,Cmd_Warp{action=.Resume})
-					continue
-				} else if app.draw.tool != .Off {
-					_ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=.Nodes})
-					continue
-				}
-			}
-			if ev.vk == 'Q' {
-				app.draw_pending = true
-				continue
-			}
-			if ev.vk == 'V' && app.draw.tool != .Off {
-				_ = app_execute_command(app,Cmd_Draw{action=app.draw.tool == .Nodes ? .Mode : .Tool,mode=1,tool=.Nodes})
-				continue
-			}
-			last_mode := app.draw.tool == .Nodes ? u32('5') : u32('3')
-			if app.draw.tool != .Off && ev.vk >= '1' && ev.vk <= last_mode {
-				_ = app_execute_command(app,Cmd_Draw{action=.Mode,mode=int(ev.vk)-'0'})
-				continue
-			}
-			if ev.vk == VK_DELETE || ev.vk == VK_BACK || ev.vk == 'X' {
-				if app.draw.tool != .Off {
-					app_push_command(app,Cmd_Draw{action=.Delete_Nodes})
-				} else if draw_selected(&app.vector_space) {
-					app_push_command(app,Cmd_Draw{action=.Delete})
-				} else if vector_space_selected_count(&app.vector_space) > 0 {
-					app_push_command(app,Cmd_Delete_Selected_Flats{})
-				}
-				continue
-			}
-			// Construction tools own the pointer until cancelled. Do not start
-			// a competing whole-object transform on the last completed path.
-			if app.draw.tool != .Off && app.draw.tool != .Nodes {
-				switch ev.vk {
-				case 'T','B','L','F','Y','G','R','S','A': continue
-				case 'D','E': if ev.shift { continue }
-				}
-			}
-		}
-
-		// 3. Global & Pane Shortcuts (Space = Command Palette, F = Send Flat, Esc = Deselect)
-		if ev.ctrl && ev.alt {
-			switch ev.vk {
-			case 'A', VK_LEFT:  app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Left})
-			case 'D', VK_RIGHT: app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Right})
-			case 'W', VK_UP:    app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Up})
-			case 'S', VK_DOWN:  app_push_command(app, Cmd_Focus_Panel_Dir{dir = .Down})
-			}
-			continue
-		}
-
-		if ev.ctrl {
-			switch ev.vk {
-			case 'Z':
-				if ev.shift {
-					app_push_command(app, Cmd_Redo{})
-				} else {
-					app_push_command(app, Cmd_Undo{})
-				}
-			case 'Y':
-				app_push_command(app, Cmd_Redo{})
-			case 'S':
-				app_push_command(app, Cmd_Save_Project{force_dialog = ev.shift})
-			case 'G','N':
-				app_push_command(app, Cmd_New_Project{})
-			case 'R','O':
-				app_push_command(app, Cmd_Load_Project{})
-			case 'T':
-				app_push_command(app, Cmd_Open_Palette{kind = .Add_Tab, target_panel = app.panels.focused})
-			case 'F':
-				if ev.shift {
-					app_push_command(app, Cmd_Toggle_Zoom_Panel{panel_id = app.panels.focused})
-				} else {
-					app_push_command(app, Cmd_Toggle_Pane_Search{panel_id = app.panels.focused})
-				}
-			case 'E', VK_OEM_COMMA:
-				app_push_command(app, Cmd_Focus_Panel_Cycle{delta = ev.shift ? -1 : 1})
-			case VK_TAB:
-				if focused_node != nil && focused_node.tab_count > 1 {
-					nxt := (focused_node.selected_tab + (ev.shift ? -1 : 1) + focused_node.tab_count) % focused_node.tab_count
-					app_push_command(app, Cmd_Select_Tab{panel_id = app.panels.focused, tab_idx = nxt})
-				}
-			case 'W':
-				app_push_command(app, Cmd_Close_Tab{panel_id = app.panels.focused, tab_idx = -1})
-			case '1','2':
-				if ev.shift { app_push_command(app,Cmd_Set_Font_Size{delta_px=ev.vk == '2' ? 1 : -1}) }
-			case VK_OEM_PLUS:
-				app_push_command(app, Cmd_Set_Font_Size{delta_px = 1.0})
-			case VK_OEM_MINUS:
-				app_push_command(app, Cmd_Set_Font_Size{delta_px = -1.0})
-			}
-			continue
-		}
-
-		if ev.alt && app.diff.active && (ev.vk == 'D' || ev.vk == 'A') {
-			app_push_command(app,ev.vk == 'A' ? Command(Cmd_Prev_Diff_Change{unresolved_only=true}) : Command(Cmd_Next_Diff_Change{unresolved_only=true}))
-			continue
-		}
-		switch ev.vk {
-		case 'D':
-			if ev.shift && !ev.alt {
-				if (app_vector_pane_active(app, input.mouse_pos) || vector_space_selected_count(&app.vector_space) > 0) &&
-					vector_space_selected_count(&app.vector_space) > 0 {
-					if app_execute_command(app, Cmd_Duplicate_Selected_Flats{ephemeral = true}) {
-						app_begin_vector_transform(app, input.mouse_pos, true)
-					}
-				}
-			}
-		case 'A':
-			if app_vector_pane_active(app, input.mouse_pos) && !app.vec_align.suppressed_until_up {
-				app_begin_vector_align(app, input.mouse_pos, input.e_held)
-				app.vec_mode_key, app.vec_mode_timer = 'A', timer_start()
-			}
-		case 'S':
-			if selected_text(&app.vector_space) != nil || (app_vector_pane_active(app, input.mouse_pos) && (app.draw.tool == .Nodes || path_scale_active(&app.vector_space) || vector_space_selected_count(&app.vector_space) >= 2)) {
-				_ = app_execute_command(app, Cmd_Preview_Spacing{start_px = input.mouse_pos, end_px = input.mouse_pos})
-				if app.vec_transform_active { app.vec_mode_key, app.vec_mode_timer = ev.vk, timer_start() }
-			}
-		case 'F':
-			if ev.shift {
-				in_arrange := app.ui.has_vector_rect && rect_contains(app.ui.vector_rect, input.mouse_pos)
-				app_push_command(app, Cmd_Frame_Selection{arrange = in_arrange})
-			} else if !app.ui.has_vector_rect || !rect_contains(app.ui.vector_rect,input.mouse_pos) {
-				app_push_command(app, Cmd_Send_Flat{})
-			}
-		case 'E','Y':
-			if ev.vk == 'E' && !ev.shift { continue }
-			app_push_command(app, Cmd_Toggle_Hide_Selected{})
-		case 'V':
-			app.visual_mode = true
-		case 'R':
-			if input.w_held {
-				in_design := app.ui.has_design_rect && rect_contains(app.ui.design_rect, input.mouse_pos) && !app.ui.mouse_over_ui
-				in_vec := app.ui.has_vector_rect && rect_contains(app.ui.vector_rect, input.mouse_pos) && !app.ui.mouse_over_ui
-				if (app.w_select.active && app.w_select.in_vector) || (in_vec && !in_design) {
-					app_push_command(app, Cmd_Enter_Radius_Select{in_vector = true})
-				} else if in_design || app.w_select.active {
-					app_push_command(app, Cmd_Enter_Radius_Select{})
-				}
-			} else if app_vector_pane_active(app, input.mouse_pos) {
-				app_begin_vector_transform(app, input.mouse_pos, false, .Rotate)
-				if app.vec_transform_active { app.vec_mode_key, app.vec_mode_timer = ev.vk, timer_start() }
-			}
-		case 'B','L':
-			if ev.vk == 'B' && !ev.shift { continue }
-			if app_vector_pane_active(app, input.mouse_pos) {
-				pid := app.vector_space.selected_item
-				if pid == FLAT_ITEM_NONE {
-					for &it in app.vector_space.items {
-						if it.selected { pid = it.id; break }
-					}
-				}
-				if pid == FLAT_ITEM_NONE { pid = app.vector_space.hovered_item }
-				if pid != FLAT_ITEM_NONE {
-					if app_execute_command(app, Cmd_Add_Label{parent_id = pid, text_height_mm = 8.0, anchor = .Free, ephemeral = true}) {
-						app_begin_vector_transform(app, input.mouse_pos, true)
-					}
-				}
-			}
-		case VK_SPACE:
-			app_push_command(app, Cmd_Open_Palette{kind = .Command, target_panel = app.panels.focused})
-		case VK_F7:
-			app_push_command(app, ev.shift ? Command(Cmd_Prev_Diff_Change{unresolved_only = true}) : Command(Cmd_Next_Diff_Change{unresolved_only = true}))
-		case 'G':
-			if app_vector_pane_active(app, input.mouse_pos) {
-				app_begin_vector_transform(app, input.mouse_pos, false)
-				if app.vec_transform_active { app.vec_mode_key, app.vec_mode_timer = ev.vk, timer_start() }
-			}
-		case 'T':
-			if app_vector_pane_active(app, input.mouse_pos) {
-				app_begin_vector_pattern(app, input.mouse_pos)
-			}
-		case VK_RETURN:
-			if app.flat_face_select_active {
-				app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = false})
-			}
-		case VK_ESCAPE:
-			app.visual_mode = false
-			app.w_select = W_Select_State{}
-			if app.diff.relink_active {
-				app_push_command(app, Cmd_Cancel_Relink_Picker{})
-			} else if app.flat_face_select_active {
-				app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = true})
-			} else if app.ui.drag_tab.active {
-				app.ui.drag_tab.active = false
-			} else {
-				closed_search := false
-				for i in 0 ..< PANEL_POOL_MAX {
-					if app.panels.nodes[i].alive && app.panels.nodes[i].search_open {
-						app.panels.nodes[i].search_open = false
-						ui_text_input_clear(&app.panels.nodes[i].search_input)
-						app.panels.nodes[i].search_sel_idx = 0
-						closed_search = true
-					}
-				}
-				if !closed_search && app.eagle.active {
-					_ = app_execute_command(app, Cmd_End_Eagle{cancel = true})
-				} else if !closed_search {
-					app_push_command(app, Cmd_Clear_Selection{})
-				}
-			}
-		}
+		// Stage 1: Native text & inline input controls
+		if app_route_stage_text(app, ev, focused_node) { continue }
+		// Stage 2: Exclusive active modals & chords
+		if app_route_stage_modal(app, ev, focused_node, input) { continue }
+		// Stage 3: Global & UI chrome shortcuts
+		if app_route_stage_global(app, ev, focused_node) { continue }
+		// Stage 4: Focused studio shortcuts
+		_ = app_route_stage_studio(app, ev, input)
 	}
+}
+
+app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
+	q := input_queue_from_ui_input(input)
+	app_route_input_events(app, &q, input)
+	app.last_input_queue = q
 }

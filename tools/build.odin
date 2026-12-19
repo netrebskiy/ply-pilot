@@ -25,7 +25,7 @@ on_path :: proc(name: string) -> bool {
 	return err == nil && state.exit_code == 0
 }
 
-fusion :: proc() {
+ensure_msvc :: proc() {
 	if !on_path("cl.exe") {
 		vswhere := fmt.tprintf("%s/Microsoft Visual Studio/Installer/vswhere.exe", os.get_env("ProgramFiles(x86)", context.temp_allocator))
 		state, path, _, err := os.process_exec({command = {vswhere, "-latest", "-products", "*", "-requires",
@@ -49,6 +49,10 @@ fusion :: proc() {
 			if i > 0 { check(os.set_env(line[:i], line[i+1:]), line[:i]) }
 		}
 	}
+}
+
+fusion :: proc() {
+	ensure_msvc()
 	run("cl.exe", "/nologo", "/O2", "/MD", "/EHsc", "/std:c++17", "/W3", "/WX", "/UNDEBUG",
 	    "/DWIN32", "/D_WINDOWS", "/DUNICODE", "/D_UNICODE", "fusion_exporter/test_brp0.cpp",
 	    "/Fo.build/test_brp0.obj", "/Fe.build/test_brp0.exe", "/link", "ws2_32.lib")
@@ -72,9 +76,9 @@ fusion :: proc() {
 main :: proc() {
 	mode := len(os.args) > 1 ? os.args[1] : "verify"
 	switch mode {
-	case "verify", "debug", "release", "test", "shaders", "fusion":
+	case "verify", "debug", "release", "test", "shaders", "fusion", "tracy":
 	case:
-		fmt.eprintln("Usage: build.bat [verify|debug|release|test|shaders|fusion]")
+		fmt.eprintln("Usage: build.bat [verify|debug|release|test|shaders|fusion|tracy]")
 		os.exit(1)
 	}
 	check(os.make_directory_all(".build/out"), ".build/out")
@@ -96,6 +100,14 @@ main :: proc() {
 			rc = paths[len(paths)-1]
 		}
 		run(rc, "/nologo", "/fo", ".build/PlyPilot.res", "assets/PlyPilot.rc")
+		if mode == "tracy" {
+			run("odin", "build", "src", "-out:build/PlyPilot.exe", "-resource:.build/PlyPilot.res", "-collection:ext=./ext",
+			    "-subsystem:windows", "-o:speed", "-debug", "-vet", "-strict-style",
+			    "-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=65536",
+			    "-define:TRACY_ENABLE=true",
+			    "-extra-linker-flags:/delayload:d3d11.dll /delayload:comdlg32.dll delayimp.lib")
+			return
+		}
 		run("odin", "build", "src", "-out:build/PlyPilot.exe", "-resource:.build/PlyPilot.res", "-collection:ext=./ext",
 		    "-subsystem:windows", mode == "release" ? "-o:speed" : "-debug", "-vet", "-strict-style",
 		    "-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=65536",

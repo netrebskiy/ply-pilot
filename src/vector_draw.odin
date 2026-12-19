@@ -316,8 +316,8 @@ Vector_Cache_Key :: struct {
 Inspector_Summary :: struct {
 	valid: bool,
 	revision: u64,
-	items, snapshot: rawptr,
-	count, first, sel_cnt, members, instances: int,
+	items, curves, snapshot: rawptr,
+	count, curve_count, first, first_curve, sel_cnt, members, instances: int,
 	free_art, bound_art, parts: int,
 	paths_checked, multiple_paths: bool,
 	same_kind, same_group, has_group, mixed_parent, mixed_anchor: bool,
@@ -326,7 +326,8 @@ Inspector_Summary :: struct {
 }
 
 Vector_Cache :: struct {
-	artwork: Draw_Retained,
+	solve: Draw_Solve,
+	edit_paths: [dynamic]int,
 	inspector: Inspector_Summary,
 	links_revision: u64,
 	links_items: rawptr,
@@ -355,7 +356,8 @@ vector_cache_destroy :: proc(cache: ^Vector_Cache) {
 	delete(cache.tree)
 	delete(cache.pick)
 	delete(cache.align_items)
-	draw_retained_destroy(&cache.artwork)
+	delete(cache.edit_paths)
+	draw_solve_destroy(&cache.solve)
 	cache^ = {}
 }
 
@@ -398,7 +400,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	aligning := app.vec_rot_align.active && app.vec_transform_active && !nodes
 	ghost := aligning && app.vec_rot_align.has_edge
 	dl.retained = vs.preview_label == nil && (app.draw.tool == .Off || nodes) && app.renderer.initialized &&
-	              (!app.headless || len(vs.items) >= 128 || aligning || app.vec_align.active) && !app.diff.active && len(vs_search) == 0 &&
+	              (!app.headless || vector_space_total_count(vs) >= 128 || aligning || app.vec_align.active) && !app.diff.active && len(vs_search) == 0 &&
 	              (!app.vec_transform_active || app.gpu_preview || nodes || aligning)
 	miss := &app.profiler.sample.cache_miss
 	miss^ = "disabled"
@@ -409,7 +411,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	if !dl.retained && app.gpu_preview { app_materialize_preview(app) }
 	if dl.retained {
 		dl.constants.hover = vs.hovered_item
-		key := Vector_Cache_Key{vs.revision, len(vs.items), vs.zoom, vr, col_selected, app.gpu_preview,
+		key := Vector_Cache_Key{vs.revision, vector_space_total_count(vs), vs.zoom, vr, col_selected, app.gpu_preview,
 			hash_bytes_simd(transmute([]u8)app.selected_parts), app.bom_hover, app.vec_pattern, aligning}
 		if pat := &app.vec_pattern; pat.active && vector_pattern_dynamic(app) {
 			// Only cell counts and overlap color affect retained geometry.
