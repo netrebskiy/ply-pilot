@@ -3,8 +3,7 @@ package main
 import "core:slice"
 import "core:strings"
 
-// Paths are connected components of the endpoint graph. The root is a
-// temporary segment index, never a persisted array offset.
+// Temporary geometry from clipping and Boolean operations has no node IDs.
 path_root :: proc(parent: []int,i: int) -> int {
 	k := i
 	for parent[k] != k {
@@ -27,14 +26,15 @@ path_frames :: proc(vs: ^Vector_Space_State,origin := false) -> []Path_Frame {
 	if origin && len(vs.curve_tx) > 0 {
 		for &tx in vs.curve_tx {
 			if tx.curve_idx >= 0 && tx.curve_idx < len(art) {
-				art[tx.curve_idx].a = tx.sub_a
-				art[tx.curve_idx].b = tx.sub_b
+				art[tx.curve_idx].a = vs.node_tx[tx.ends.x].base
+				art[tx.curve_idx].b = vs.node_tx[tx.ends.y].base
 				art[tx.curve_idx].u = tx.sub_u
 				art[tx.curve_idx].v = tx.sub_v
 			}
 		}
 	}
-	ids := path_ids(art[:])
+	contour_table_sync(vs)
+	ids := vs.contours.path_ids[:]
 	frames := make([]Path_Frame,len(art),context.temp_allocator)
 	out := make([]Path_Frame,len(art),context.temp_allocator)
 	for &c,i in vs.curves {
@@ -73,19 +73,20 @@ path_retag_curves :: proc(curves: []Art_Curve) {
 
 path_ids :: proc(art: []Draw_Curve) -> []int {
 	ids := make([]int,len(art),context.temp_allocator)
-	ends := make(map[[4]i64]int,2*len(art),context.temp_allocator)
-	compound := make(map[u32]int,context.temp_allocator)
-	for c,i in art {
+	ends := make(map[[4]i64]int,len(art),context.temp_allocator)
+	compound := make(map[[2]u32]int,context.temp_allocator)
+	for &c,i in art {
 		ids[i] = i
 		if c.compound != 0 {
-			if j,ok := compound[c.compound]; ok { ids[i] = path_root(ids,j) }
-			else { compound[c.compound] = i }
+			tag := [2]u32{c.group,c.compound}
+			if j,ok := compound[tag]; ok { ids[i] = path_root(ids,j) }
+			else { compound[tag] = i }
 		}
 		if c.kind == .Circle { continue }
 		for pt in ([2]Vec2_f64{c.a,c.b}) {
 			key := draw_end_key(c,pt)
-			if j,ok := ends[key]; ok {
-				x,y := path_root(ids,i),path_root(ids,j)
+			if first,ok := ends[key]; ok {
+				x,y := path_root(ids,i),path_root(ids,first)
 				ids[max(x,y)] = min(x,y)
 			} else { ends[key] = i }
 		}
@@ -94,13 +95,26 @@ path_ids :: proc(art: []Draw_Curve) -> []int {
 	return ids
 }
 
-path_select :: proc(art: []Draw_Curve,index: int,selected: bool) {
-	ids := path_ids(art)
+// A compound may contain both closed loops and open branches. Peel chains
+// from their loose ends, leaving circles and paired loops intact.
+path_prune_open :: proc(art: []$T, links: []int) {
+	for mate,k in links {
+		c := &art[k/2]
+		if mate != -1 || c.layer != .Engrave || c.kind == .Circle { continue }
+		for j := k; j >= 0; {
+			next := links[j~1]
+			links[j],links[j~1] = -2,-2
+			j = next
+		}
+	}
+}
+
+path_select :: proc(art: []Draw_Curve,index: int,selected: bool,ids: []int) {
 	for &c,i in art { if ids[i] == ids[index] { c.selected = selected } }
 }
 
-path_expand :: proc(art: []Draw_Curve,selected := true) {
-	ids := path_ids(art)
+path_expand :: proc(art: []Draw_Curve,selected := true,roots: []int = nil) {
+	ids := roots != nil ? roots : path_ids(art)
 	for c,i in art { if c.selected == selected { art[ids[i]].selected = selected } }
 	for &c,i in art { c.selected = art[ids[i]].selected }
 }
@@ -262,35 +276,7 @@ path_result :: proc(src: []Draw_Curve,op: Path_Op,tag: u32) -> (result: []Draw_C
 	count := 0
 	for id,i in ids { if id == i { count += 1 } }
 	out := make([dynamic]Draw_Curve,0,len(src),context.temp_allocator)
-	if op == .Combine || op == .Break_Apart {
-		for c,i in src {
-			r := c
-			r.compound = op == .Combine ? tag : 0
-			r.island = op == .Combine ? tag : tag+u32(i)
-			append(&out,r)
-		}
-		return out[:],true
-	}
-	links,unbranched := draw_links(src)
-	if op == .Join || op == .Close {
-		if !unbranched { return }
-		open := make([dynamic]int,context.temp_allocator)
-		for mate,k in links { if mate < 0 && src[k/2].kind != .Circle { append(&open,k) } }
-		append(&out,..src)
-		for &c in out { c.island,c.compound = 0,0 }
-		best := f64(1e30)
-		bridge: Draw_Curve
-		for a,i in open {
-			for b in open[i+1:] {
-				if (ids[a/2] == ids[b/2]) != (op == .Close) { continue }
-				c := Draw_Curve{a=draw_points(src[a/2])[a%2],b=draw_points(src[b/2])[b%2],selected=true,layer=src[a/2].layer}
-				if d := draw_len(c.b-c.a); d < best { best,bridge = d,c }
-			}
-		}
-		if best == 1e30 { return }
-		if draw_valid(bridge) { append(&out,bridge) }
-		return out[:],true
-	}
+	links,_ := draw_links(src)
 	if count < 2 { return }
 	if op != .Cut {
 		for c,i in src {
@@ -316,14 +302,36 @@ path_insert :: proc(vs: ^Vector_Space_State,curves: []Draw_Curve,replace: bool) 
 		c := curve
 		c.nodes,c.selected = 0,true
 		vs.next_item_id += 1
-		append(&vs.curves,art_from_draw(c,vs.next_item_id))
+		append(&vs.curves,art_from_draw(vs,c,vs.next_item_id))
 		vs.selected_item = vs.next_item_id
 	}
 	vector_space_recompute_ids(vs)
+	contour_table_sync(vs)
 }
 
 path_combine :: proc(app: ^App_State,op: Path_Op) -> bool {
 	vs := &app.vector_space
+	if op == .Join || op == .Close {
+		app.draw.changed = art_bridge_selection(vs,op == .Close)
+		if !app.draw.changed { app_set_status(app,"Select compatible open paths") }
+		return app.draw.changed
+	}
+	if op == .Combine || op == .Break_Apart {
+		tag := u32(0)
+		for &e in vs.curves {
+			if !art_selected(&e) { continue }
+			if e.group != 0 || art_warp_output(&e) { return false }
+			if tag == 0 { tag = e.id }
+		}
+		if tag == 0 { return false }
+		for &e in vs.curves {
+			if art_selected(&e) { e.compound = op == .Combine ? tag : 0 }
+		}
+		vs.contours.valid = false
+		vs.revision += 1
+		app.draw.changed = true
+		return true
+	}
 	src := make([dynamic]Draw_Curve,context.temp_allocator)
 	for c in draw_collect(vs) {
 		if !c.selected { continue }
@@ -346,11 +354,106 @@ Path_Piece :: struct {
 	source, target, origin: int,
 }
 
-path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_export := false,profile: ^Profile_Sample = nil,poses: ^App_State = nil) -> []Path_Piece {
+// A snap command names a specific destination node. Crossing a point
+// without a snap never edits the topology.
+art_snap_join :: proc(vs: ^Vector_Space_State,slots: []int,edited: []Draw_Curve,cmd: Cmd_Draw) -> (from,to: u32,ok: bool) {
+	if !cmd.join_endpoint { return }
+	for slot,i in slots {
+		e := &vs.curves[slot]
+		if e.kind == .Circle { continue }
+		for node,j in e.ends {
+			if e.nodes & (u8(1)<<uint(j)) == 0 { continue }
+			p := j == 0 ? edited[i].a : edited[i].b
+			if draw_len(p-cmd.snap_point) > 1e-6 { continue }
+			near := make([dynamic]int,context.temp_allocator)
+			draw_near_slots(vs,p,1e-6,&near)
+			for k in near {
+				other := &vs.curves[k]
+				if other.kind == .Circle || other.group != e.group || other.island != e.island || art_warp_output(other) { continue }
+				for dest,side in other.ends {
+					if node == dest || other.nodes & (u8(1)<<uint(side)) != 0 { continue }
+					if draw_len(vs.art_nodes[dest].position-p) <= 1e-6 { return node,dest,true }
+				}
+			}
+		}
+	}
+	return
+}
+
+path_preview_contours :: proc(app: ^App_State,slots: []int,edited: []Draw_Curve) -> ^Contour_Table {
+	vs := &app.vector_space
+	from,to,ok := art_snap_join(vs,slots,edited,app.draw.preview)
+	if !ok { return &vs.contours }
+	source := make([]Art_Curve,len(vs.curves),context.temp_allocator)
+	copy(source,vs.curves[:])
+	for k in art_incident(&vs.contours,from) { source[k/2].ends[k%2] = to }
+	ct := new(Contour_Table,context.temp_allocator)
+	contour_table_build(ct,source,len(vs.art_nodes),context.temp_allocator)
+	return ct
+}
+
+path_project :: proc(vs: ^Vector_Space_State,selection_export := false,profile: ^Profile_Sample = nil,include_originals := true) -> []Path_Piece {
 	begin := timer_start()
 	defer { if profile != nil { profile.projection += timer_elapsed_ms(begin) } }
-	art := draw_collect(vs,poses)
-	if preview.action == .Transform { for &c in art { c = path_preview(c,preview) } }
+	art := draw_collect(vs)
+	return path_project_curves(vs,art[:],selection_export,profile,include_originals)
+}
+
+// Inverse-map the pointer through eligible linked placements. Only nearby
+// candidates need exact interval endpoints for snapping and picking.
+path_near :: proc(vs: ^Vector_Space_State,p: Vec2_f64,radius: f64,editing := false) -> []Path_Piece {
+	warp := editing && vs.warp.owner != 0
+	Query :: struct { group: u32, p: Vec2_f64 }
+	queries := make([dynamic]Query,context.temp_allocator)
+	for &dst in vs.items {
+		if warp { break }
+		group := dst.part_group_id
+		if group == 0 || !draw_match(&dst,group) { continue }
+		box,ok := flat_item_world_bbox_mm(vs,&dst)
+		if !ok || snap_line_outside(p,box.min,box.max,radius) { continue }
+		local := draw_pose(vs,&dst,{a=p},true)
+		append(&queries,Query{group,local.a})
+		for &src in vs.items {
+			if src.id == dst.id || !draw_match(&src,group) { continue }
+			if src.proj_id != dst.proj_id && src.source_face_id != dst.source_face_id { continue }
+			append(&queries,Query{0,draw_pose(vs,&src,local).a})
+		}
+	}
+	indices := make([dynamic]int,context.temp_allocator)
+	candidates := make([dynamic]Draw_Curve,context.temp_allocator)
+	originals := make([dynamic]Path_Piece,context.temp_allocator)
+	near := make([dynamic]int,context.temp_allocator)
+	draw_near_slots(vs,p,radius,&near)
+	for q in queries { draw_near_slots(vs,q.p,radius,&near) }
+	for i in draw_unique_slots(near[:]) {
+		ac := vs.curves[i]
+		if warp && (ac.parent_id == vs.warp.owner || i >= vs.warp.first && i < vs.warp.end) { continue }
+		b := draw_bounds(art_to_draw(vs,&ac))
+		// Selected control handles can lie beyond the curve's own bounds.
+		if ac.group == 0 && (editing && ac.nodes != 0 || !snap_line_outside(p,b.min,b.max,radius)) {
+			append(&originals,Path_Piece{art_to_draw(vs,&ac),i,-1,-1})
+		}
+		if editing && ac.nodes != 0 { continue }
+		for q in queries {
+			if ac.group != q.group || snap_line_outside(q.p,b.min,b.max,radius) { continue }
+			append(&candidates,art_to_draw(vs,&ac))
+			append(&indices,i)
+			break
+		}
+	}
+	if len(indices) == 0 { return originals[:] }
+	out := make([dynamic]Path_Piece,context.temp_allocator)
+	for piece in path_project_curves(vs,candidates[:],false,nil) {
+		if piece.target < 0 { continue }
+		hit := piece
+		hit.source = indices[piece.source]
+		append(&out,hit)
+	}
+	append(&out,..originals[:])
+	return out[:]
+}
+
+path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_export: bool,profile: ^Profile_Sample,include_originals := true) -> []Path_Piece {
 	if len(art) == 0 { return nil }
 	out := make([dynamic]Path_Piece,0,len(art),context.temp_allocator)
 	bounds := make([]BBox2_f64,len(art),context.temp_allocator)
@@ -370,7 +473,6 @@ path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_exp
 	for &item,j in vs.items {
 		if item.kind != .Part || item.diff_kind == .Removed { continue }
 		part := item
-		if poses != nil { draw_preview_pose(poses,&part) }
 		group := part.part_group_id
 		has_copies := group != 0 && !part.detached && (first[group] != j+1 || next[j] != 0)
 		export_part := selection_export && part.selected
@@ -413,7 +515,6 @@ path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_exp
 					m := link-1
 					if j == m { continue }
 					copy_item := vs.items[m]
-					if poses != nil { draw_preview_pose(poses,&copy_item) }
 					if copy_item.proj_id != part.proj_id && copy_item.source_face_id != part.source_face_id { continue }
 					append(&out,Path_Piece{draw_pose(vs,&copy_item,local),i,m,j})
 				}
@@ -421,6 +522,7 @@ path_project :: proc(vs: ^Vector_Space_State,preview := Cmd_Draw{},selection_exp
 			}
 		}
 	}
+	if !include_originals { return out[:] }
 	// Emit the complete editable source exactly once, above any coincident copies.
 	for c,i in art {
 		if c.group == 0 { append(&out,Path_Piece{c,i,-1,-1}) }

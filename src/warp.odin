@@ -371,10 +371,6 @@ warp_parent_id :: proc(vs: ^Vector_Space_State, parent_id: u32) -> int {
 	return -1
 }
 
-warp_parent :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> int {
-	return warp_parent_id(vs, it.parent_id)
-}
-
 warp_parent_curve :: proc(vs: ^Vector_Space_State, c: ^Art_Curve) -> int {
 	return warp_parent_id(vs, c.parent_id)
 }
@@ -468,7 +464,7 @@ warp_pose :: proc(vs: ^Vector_Space_State,idx: int,e: ^Warp_Edit) -> bool {
 	if first < 0 || first >= len(vs.curves) || vs.curves[first].parent_id != g.id { return false }
 	if !warp_read(vs,g,&e.mesh) || e.mesh.suspended != 0 { return false }
 	e.owner,e.first,e.scale = g.id,first,1
-	c := art_to_draw(&vs.curves[first])
+	c := art_to_draw(vs,&vs.curves[first])
 	d := (c.kind == .Circle ? c.u : c.b)-c.a
 	base := e.mesh.b-e.mesh.a
 	if draw_len(base) > 1e-10 {
@@ -612,7 +608,7 @@ warp_originals :: proc(app: ^App_State,remove: bool) -> bool {
 			if c.kind != .Line { c.u = warp_world(e,c.u) }
 			if c.kind == .Cubic { c.v = warp_world(e,c.v) }
 			c.selected = true
-			append(&curves, art_from_draw(c, 0, parent))
+			append(&curves, art_from_draw(vs,c, 0, parent))
 		} else if p.kind == u8(Flat_Item_Kind.Label) {
 			it := unpack_flat_item(p)
 			h := flat_item_local_size_mm(vs,&it)*0.5
@@ -644,6 +640,7 @@ warp_originals :: proc(app: ^App_State,remove: bool) -> bool {
 		}
 	}
 	if at_c < 0 { at_c = nc }
+	vs.contours.valid = false
 	resize(&vs.curves, nc + len(curves))
 	for i := nc-1; i >= at_c; i -= 1 { vs.curves[i+len(curves)] = vs.curves[i] }
 	for c, i in curves {
@@ -750,7 +747,7 @@ warp_mirror_group :: proc(vs: ^Vector_Space_State,idx: int,origin,axis: Vec2_f64
 	children := make([dynamic]Draw_Curve,context.temp_allocator)
 	for &ac in vs.curves {
 		if ac.parent_id != g.id { continue }
-		c := draw_mirror(art_to_draw(&ac),origin,axis)
+		c := draw_mirror(art_to_draw(vs,&ac),origin,axis)
 		c.selected = true
 		append(&children,c)
 	}
@@ -780,7 +777,7 @@ warp_mirror_group :: proc(vs: ^Vector_Space_State,idx: int,origin,axis: Vec2_f64
 	})
 	for c in children {
 		vs.next_item_id += 1
-		ac := art_from_draw(c, vs.next_item_id, new_owner)
+		ac := art_from_draw(vs,c, vs.next_item_id, new_owner)
 		art_set_selected(&ac, true)
 		append(&vs.curves, ac)
 		vs.selected_item = ac.id
@@ -814,7 +811,7 @@ warp_mirror_selected :: proc(vs: ^Vector_Space_State,s: Draw_State,p: Vec2_f64) 
 	ordinary := make([dynamic]Draw_Curve,context.temp_allocator)
 	for &ac in vs.curves {
 		if art_selected(&ac) && ac.group == 0 && !art_warp_output(&ac) {
-			c := draw_mirror(art_to_draw(&ac),origin,axis)
+			c := draw_mirror(art_to_draw(vs,&ac),origin,axis)
 			c.selected = true
 			append(&ordinary,c)
 		}
@@ -831,7 +828,7 @@ warp_mirror_selected :: proc(vs: ^Vector_Space_State,s: Draw_State,p: Vec2_f64) 
 			path_retag_tags(&c.compound,&c.island,&tags,next)
 			next += 1
 			vs.next_item_id += 1
-			append(&vs.curves, art_from_draw(c, vs.next_item_id))
+			append(&vs.curves, art_from_draw(vs,c, vs.next_item_id))
 			vs.selected_item = vs.next_item_id
 		}
 		mirrored = true
@@ -875,7 +872,7 @@ warp_collect :: proc(vs: ^Vector_Space_State,e: ^Warp_Edit,initial: bool,initial
 		if initial ? !art_selected(&ac) : ac.parent_id != e.owner { continue }
 		if ac.group != 0 { return false }
 		p := pack_workspace_item(vs, base + i)
-		c := art_to_draw(&ac)
+		c := art_to_draw(vs,&ac)
 		c.a,c.b = warp_local(e,c.a),warp_local(e,c.b)
 		if c.kind != .Line { c.u = warp_local(e,c.u) }
 		if c.kind == .Cubic { c.v = warp_local(e,c.v) }
@@ -994,11 +991,12 @@ warp_install :: proc(app: ^App_State,e: ^Warp_Edit,curves: []Draw_Curve) -> bool
 		}
 	}
 	if at < 0 { at = nc }
+	vs.contours.valid = false
 	resize(&vs.curves, nc + len(curves))
 	for i := nc-1; i >= at; i -= 1 { vs.curves[i+len(curves)] = vs.curves[i] }
 	for c, i in curves {
 		if i >= len(ids) { vs.next_item_id += 1; append(&ids, vs.next_item_id) }
-		ac := art_from_draw(c, ids[i], e.owner)
+		ac := art_from_draw(vs,c, ids[i], e.owner)
 		art_set_selected(&ac, true)
 		vs.curves[at+i] = ac
 	}
@@ -1260,15 +1258,6 @@ warp_canvas :: proc(app: ^App_State,vr: Rect) {
 	if j := app.warp_job; j != nil && !j.preview { e = j.edit }
 	else if j != nil && j.pending { e = j.next }
 	else if app.draw.preview.action == .Transform { warp_move(&e,app.draw.preview) }
-	moving := app.draw.preview.action == .Transform || app.warp_job != nil && (!app.warp_job.preview || app.warp_job.pending)
-	if !moving {
-		pieces := path_display(vs)
-		draw_fills(app,vr,pieces)
-		for piece in pieces {
-			if piece.origin == piece.target { continue }
-			draw_curve_ui(app,vr,piece.curve,true,true,{},arrange_layer_color(piece.curve.layer))
-		}
-	}
 	preview := warp_bind(app,&e,vr)
 	if !preview || e.other_art {
 		vmin := vector_screen_to_mm(vs,vr,{vr.x0,vr.y0})
@@ -1280,10 +1269,10 @@ warp_canvas :: proc(app: ^App_State,vr: Rect) {
 			}
 			ac := &vs.curves[k]
 			if ac.group != 0 || preview && ac.parent_id == e.owner { continue }
-			c := art_to_draw(ac)
+			c := art_to_draw(vs,ac)
 			b := draw_bounds(c)
 			if b.max.x < vmin.x || b.min.x > vmax.x || b.max.y < vmin.y || b.min.y > vmax.y { continue }
-			draw_curve_ui(app,vr,c,true,false,{},arrange_layer_color(c.layer))
+			draw_curve_ui(app,vr,c,true,{},arrange_layer_color(c.layer))
 		}
 	}
 	if vs.warp_group_count > 1 {
@@ -1472,7 +1461,7 @@ warp_hit_group :: proc(vs: ^Vector_Space_State,p: Vec2_f64) -> u32 {
 	hit_owner := u32(0)
 	for &ac in vs.curves {
 		if !art_warp_output(&ac) { continue }
-		c := art_to_draw(&ac)
+		c := art_to_draw(vs,&ac)
 		b := draw_bounds(c)
 		if p.x < b.min.x-best || p.x > b.max.x+best || p.y < b.min.y-best || p.y > b.max.y+best { continue }
 		if d := draw_len(draw_eval(c,draw_near(c,p))-p); d <= best {
@@ -1520,7 +1509,7 @@ warp_double_click :: proc(app: ^App_State,vr: Rect,mouse_pos: Vec2) -> bool {
 		if !on_child {
 			for &ac in vs.curves {
 				if ac.parent_id != owner { continue }
-				c := art_to_draw(&ac)
+				c := art_to_draw(vs,&ac)
 				if draw_len(draw_eval(c,draw_near(c,p))-p) <= tol { on_child = true; break }
 			}
 		}
@@ -1552,7 +1541,7 @@ warp_draw_lattice :: proc(app: ^App_State,vr: Rect,e: ^Warp_Edit,fold: bool) {
 		pixel := vector_mm_to_screen(vs,vr,warp_control(e,i))
 		for step in ([2]int{1,int(e.mesh.cols)}) {
 			if i+step >= warp_count(&e.mesh) || step == 1 && (i+1)%int(e.mesh.cols) == 0 { continue }
-			draw_curve_ui(app,vr,warp_edge(e,i,step),true,false,{},fold ? amber : pack_rgba8(240,180,80,155))
+			draw_curve_ui(app,vr,warp_edge(e,i,step),true,{},fold ? amber : pack_rgba8(240,180,80,155))
 		}
 		draw_marker(ui,vr,pixel,e.selected[i] ? pack_rgba8(80,230,250,255) : amber)
 	}

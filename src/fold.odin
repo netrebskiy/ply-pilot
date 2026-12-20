@@ -334,7 +334,7 @@ score_build_gpu_part :: proc(lane: ^Score_GPU_Lane, part: Score_Part, curves: []
 	fill_count := u32(0)
 	fill_box := [4]f32{1e30, 1e30, -1e30, -1e30}
 	if len(engrave) > 0 {
-		closed := draw_closed_edges(engrave[:])
+		closed := score_closed_edges(engrave[:])
 		if len(closed) > 0 {
 			for c in closed {
 				box := draw_bounds(c)
@@ -503,7 +503,7 @@ score_worker :: proc(data: rawptr) {
 		for p in ([4]Vec2_f64{part.box.min,part.box.max,{part.box.min.x,part.box.max.y},{part.box.max.x,part.box.min.y}}) {
 			bbox2_expand_point(&extent,flat_map_point_sheet_mm(part.pos,part.angle,part.box,p),&valid)
 		}
-		draw_extent_query(j.ranges,extent,nil,&hits)
+		draw_extent_query(j.ranges,extent,&hits)
 		if len(j.ranges) != len(j.curves) {
 			for c,i in j.curves { if c.group != 0 && c.group == part.group { append(&hits,i) } }
 		}
@@ -572,7 +572,7 @@ score_worker :: proc(data: rawptr) {
 		score_replicate(&out,line_start,surface.occurrences)
 		if len(engrave) == 0 { continue }
 		clear(&edges)
-		for c in draw_closed_edges(engrave[:]) {
+		for c in score_closed_edges(engrave[:]) {
 			score_path(c,&path)
 			for i in 1..<len(path) { append(&edges,Stroke_Edge{path[i-1],path[i]}) }
 		}
@@ -704,7 +704,7 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 			ac := &vs.curves[j.cursor - len(vs.items)]
 			j.cursor += 1
 			if ac.layer == .Score || ac.layer == .Engrave {
-				append(&j.curves, art_to_draw(ac))
+				append(&j.curves, art_to_draw(vs,ac))
 			}
 			continue
 		}
@@ -1710,4 +1710,17 @@ marking_frame :: proc(m: ^BRP0_Model, owner, id: u32) -> (Marking_Frame,bool) {
 		return match,count == 1
 	}
 	return {},false
+}
+
+// Folded surfaces have their own clipped, part-local engraving edges.
+score_closed_edges :: proc(edges: []Draw_Curve) -> []Draw_Curve {
+	links,_ := draw_links(edges,pair_only=true)
+	path_prune_open(edges,links)
+	n := 0
+	for c,i in edges {
+		if links[2*i] == -2 { continue }
+		edges[n] = c
+		n += 1
+	}
+	return edges[:n]
 }

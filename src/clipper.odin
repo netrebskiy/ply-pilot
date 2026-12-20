@@ -365,7 +365,7 @@ clip_exterior :: proc(points: []Vec2_f64,tree: []Draw_Extent,boundary: []Draw_Cu
 		clear(cuts)
 		append(cuts,0,1)
 		clear(hits)
-		draw_extent_query(tree,draw_bounds({a=a,b=b}),nil,hits)
+		draw_extent_query(tree,draw_bounds({a=a,b=b}),hits)
 		for k in hits {
 			c := boundary[k]
 			v := c.b-c.a
@@ -385,7 +385,7 @@ clip_exterior :: proc(points: []Vec2_f64,tree: []Draw_Extent,boundary: []Draw_Cu
 			if hi<=lo { continue }
 			q := a+d*((lo+hi)*0.5)
 			clear(hits)
-			draw_extent_query(tree,{q,{tree[len(tree)/2].subtree.max.x,q.y}},nil,hits)
+			draw_extent_query(tree,{q,{tree[len(tree)/2].subtree.max.x,q.y}},hits)
 			inside := false
 			for k in hits {
 				c := boundary[k]
@@ -1096,7 +1096,7 @@ clip_offset :: proc(clean: []Draw_Curve,p: Vec2_f64,side,r: f64,style: Draw_Join
 		isolated,inside_any := true,false
 		for e in tree {
 			clear(&hits)
-			draw_extent_query(tree,e.box,nil,&hits)
+			draw_extent_query(tree,e.box,&hits)
 			if len(hits)!=1 { isolated = false; break }
 			if draw_overlaps(e.box,{p,p}) && path_inside(regions[e.slot],p) { inside_any = true }
 		}
@@ -1296,7 +1296,7 @@ clip_offset :: proc(clean: []Draw_Curve,p: Vec2_f64,side,r: f64,style: Draw_Join
 				}
 				box.min -= {1/frame.scale,1/frame.scale}
 				box.max += {1/frame.scale,1/frame.scale}
-				draw_extent_query(tree,box,nil,&hits)
+				draw_extent_query(tree,box,&hits)
 				if len(hits)==0 && path_inside(boundary,raw[begin].a) { resize(&raw,begin) }
 			}
 		}

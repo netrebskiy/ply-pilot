@@ -42,6 +42,7 @@ Win32_Platform :: struct {
 	running:         bool,
 	needs_redraw:    bool,
 	recovery_failed: bool,
+	minimized: bool,
 	last_recovery: Timer,
 	recovered: bool,
 	high_surrogate:  rune,
@@ -353,16 +354,11 @@ win32_wndproc :: proc "system" (
 	case windows.WM_SIZE:
 		w := u32(uintptr(lparam) & 0xffff)
 		h := u32((uintptr(lparam) >> 16) & 0xffff)
-		if w > 0 && h > 0 {
+		win.minimized = wparam == windows.SIZE_MINIMIZED || w == 0 || h == 0
+		if !win.minimized {
 			win.width = w
 			win.height = h
-			if win.app != nil {
-				win.app.ui.window_maximized = bool(windows.IsZoomed(hwnd))
-				r := &win.app.renderer
-				if r.initialized && !r.rebuild_pending && !render_resize(r, w, h) {
-					r.rebuild_pending = true
-				}
-			}
+			if win.app != nil { win.app.ui.window_maximized = bool(windows.IsZoomed(hwnd)) }
 			win.needs_redraw = true
 		}
 		return 0
@@ -501,6 +497,9 @@ win32_wndproc :: proc "system" (
 		win.needs_redraw = true
 		return 0
 
+	case windows.WM_SETFOCUS, windows.WM_DISPLAYCHANGE:
+		win.needs_redraw = true
+		return 0
 	case windows.WM_KILLFOCUS:
 		raw_pad_end(win)
 		trackpad_end(win)
@@ -623,6 +622,15 @@ win32_wrap_arrange :: proc(win: ^Win32_Platform) {
 win32_pump_frame :: proc(win: ^Win32_Platform) {
 	// A driver reset invalidates every GPU cache. Keep the project and CPU font atlas.
 	r := &win.app.renderer
+	// Collapse resize bursts into the last client size outside the window procedure.
+	r.suspended = win.minimized
+	if !win.minimized && r.initialized && !r.rebuild_pending {
+		if r.occluded { render_present(r,true) }
+		if !r.occluded && !r.rebuild_pending && !render_resize(r,win.width,win.height) {
+			log_msg(.Error,"Resize failed at %dx%d, device status 0x%x",win.width,win.height,u32(r.device->GetDeviceRemovedReason()))
+			r.rebuild_pending = true
+		}
+	}
 	// Try the adapter again after a reset. A second quick failure gets a
 	// software cooldown. Retry on an active frame without waking an idle app.
 	if r.software && !win.recovered && !r.rebuild_pending {
@@ -630,12 +638,13 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 		win.last_recovery,win.recovered = timer_start(),true
 	}
 	recent := win.recovered && timer_elapsed_ms(win.last_recovery) < 10000
-	recovering := r.rebuild_pending
+	recovering := r.rebuild_pending && !win.minimized
+	recovery_start := timer_start()
 	if recovering {
 		software := recent && !r.software
 		render_destroy(r)
 		_ = render_create_device(r,software=software)
-	} else if win.recovered && r.software && !recent {
+	} else if win.recovered && r.software && !recent && !win.minimized && !r.occluded {
 		win.last_recovery = timer_start()
 		replacement: D3D11_Renderer
 		if render_create_device(&replacement,probe=true) {
@@ -658,7 +667,8 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 			return
 		}
 		win.recovery_failed = false
-		log_msg(.Info, "Restored D3D11 renderer (%s)", r.software ? "WARP" : "hardware")
+		win.last_recovery = timer_start()
+		log_msg(.Info, "Restored D3D11 renderer (%s) in %.1f ms", r.software ? "WARP" : "hardware",timer_elapsed_ms(recovery_start))
 	}
 	now := time.tick_now()
 	dt := f32(time.duration_seconds(time.tick_diff(win.last_tick, now)))
@@ -722,7 +732,7 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 	win.needs_redraw = false
 
 	app_gui_frame(win.app, input)
-	if r.rebuild_pending {
+	if r.rebuild_pending && !win.minimized {
 		// A failing software device must not spin.
 		win.recovery_failed = recovering && r.software
 		win.needs_redraw = !win.recovery_failed
@@ -1123,7 +1133,8 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 			app_has_completed_export(&app) ||
 			(pool_idle && (app.flat_job.snap != nil || app.joint_job.model != nil ||
 			               app.warp_job != nil || app.draw.pending))
-		should_sleep := !app.ui.animating && !app.needs_redraw && !win.needs_redraw && !has_pending_ingest && !has_async_ready && len(app.cmd_queue) == 0
+		hidden := win.minimized || app.renderer.occluded && !app.renderer.rebuild_pending
+		should_sleep := (hidden || !app.ui.animating && !app.needs_redraw) && !win.needs_redraw && !has_pending_ingest && !has_async_ready && len(app.cmd_queue) == 0
 
 		if should_sleep || win.recovery_failed {
 			if windows.WaitMessage() == false {

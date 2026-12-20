@@ -21,7 +21,7 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 	}
 
 	// 2. Vector Space v2 invariants (Flat_Item + Art_Curve: unique IDs, unique sheet_rank, valid acyclic parent_id, no NaNs)
-	for &ac in app.vector_space.curves { if !draw_valid(art_to_draw(&ac), stored = true) { return false } }
+	for &ac in app.vector_space.curves { if !draw_valid(art_to_draw(&app.vector_space,&ac), stored = true) { return false } }
 	sheet_ranks_used: [MAX_SHEET_COUNT]bool
 	for it, i in app.vector_space.items {
 		if it.id == FLAT_ITEM_NONE {
@@ -853,7 +853,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 	case "preview_spacing":
 		if len(toks) < 2 || len(toks) > 3 { return false }
 		scale, valid := strconv.parse_f64(toks[1])
-		center, ok := vector_space_selected_midpoint_mm(&app.vector_space)
+		center, ok := app_selection_midpoint(app)
 		if !valid || scale < 0 || !ok { return false }
 		axis := Vec_Axis_Lock.None
 		if len(toks) == 3 {

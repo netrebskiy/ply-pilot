@@ -23,6 +23,8 @@ Profile_Sample :: struct {
 	items, bytes, draws, mode: int,
 	stroke_bytes, ui_bytes: int,
 	stroke_records, stroke_instances: int,
+	gpu_fill, gpu_stroke: f64,
+	linked_strokes, linked_fills, linked_draws, ref_bytes: int,
 	pan: Vec2_f64,
 	width, height, zoom, dx, dy, wheel: f32,
 	reuse, design, transforming: bool,
@@ -65,7 +67,7 @@ profile_write :: proc(t: ^thread.Thread) {
 	f, ferr := os.create_temp_file(dir, w.headless ? "headless-*.csv" : "profile-*.csv")
 	if ferr != nil { return }
 	defer os.close(f)
-	header := "frame,interval_ms,cpu_ms,gpu_frame,gpu_ms,present_ms,input_ms,ui_ms,vector_ms,outliner_ms,inspector_ms,submit_ms,other_ms,items,upload_bytes,draws,vector_reuse,design_reuse,transform,width,height,zoom,mouse_dx,mouse_dy,wheel,pan_x,pan_y,mode,params_ms,design_submit_ms,vector_submit_ms,projection_ms,fill_ms,contour_ms,replication_ms,vector_geometry_ms,gpu_preview,cache_miss_reason,moving_items,affected_parts,tool,post_ui_ms,late_commands_ms,stroke_bytes,ui_bytes,software_renderer,edit_filter,source_id,desired_dx,desired_dy,event,spatial_ms,candidates,stroke_records,stroke_instances\n"
+	header := "frame,interval_ms,cpu_ms,gpu_frame,gpu_ms,present_ms,input_ms,ui_ms,vector_ms,outliner_ms,inspector_ms,submit_ms,other_ms,items,upload_bytes,draws,vector_reuse,design_reuse,transform,width,height,zoom,mouse_dx,mouse_dy,wheel,pan_x,pan_y,mode,params_ms,design_submit_ms,vector_submit_ms,projection_ms,fill_ms,contour_ms,replication_ms,vector_geometry_ms,gpu_preview,cache_miss_reason,moving_items,affected_parts,tool,post_ui_ms,late_commands_ms,stroke_bytes,ui_bytes,software_renderer,edit_filter,source_id,desired_dx,desired_dy,event,spatial_ms,candidates,stroke_records,stroke_instances,gpu_fill_ms,gpu_stroke_ms,linked_strokes,linked_fills,linked_draws,reference_bytes\n"
 	n, e := os.write(f, transmute([]u8)header)
 	if e != nil || n != len(header) { return }
 	buffer: [65536]u8
@@ -78,12 +80,12 @@ profile_write :: proc(t: ^thread.Thread) {
 			used := 0
 			for read < end && used < len(buffer)-1024 {
 				s := w.rows[read%len(w.rows)]
-				line := fmt.bprintf(buffer[used:], "%d,%.4f,%.4f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%d,%t,%t,%t,%.0f,%.0f,%.6f,%.2f,%.2f,%.2f,%.4f,%.4f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%t,%s,%d,%d,%v,%.4f,%.4f,%d,%d,%t,%d,%d,%.6f,%.6f,%s,%.4f,%d,%d,%d\n",
+				line := fmt.bprintf(buffer[used:], "%d,%.4f,%.4f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%d,%t,%t,%t,%.0f,%.0f,%.6f,%.2f,%.2f,%.2f,%.4f,%.4f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%t,%s,%d,%d,%v,%.4f,%.4f,%d,%d,%t,%d,%d,%.6f,%.6f,%s,%.4f,%d,%d,%d,%.4f,%.4f,%d,%d,%d,%d\n",
 					s.frame,s.interval,s.cpu,s.gpu_frame,s.gpu,s.present,s.input,s.ui,s.vector,s.tree,s.inspector,s.submit,s.other,
 					s.items,s.bytes,s.draws,s.reuse,s.design,s.transforming,s.width,s.height,s.zoom,s.dx,s.dy,s.wheel,s.pan.x,s.pan.y,s.mode,s.params,s.design_submit,s.vector_submit,
 					s.projection,s.fill,s.contour,s.replication,s.geometry,s.gpu_preview,s.cache_miss,s.moving_items,s.affected_parts,s.tool,s.post_ui,s.commands,
 					s.stroke_bytes,s.ui_bytes,s.software_renderer,s.filter,s.source,s.desired.x,s.desired.y,
-					s.event,s.spatial,s.candidates,s.stroke_records,s.stroke_instances)
+					s.event,s.spatial,s.candidates,s.stroke_records,s.stroke_instances,s.gpu_fill,s.gpu_stroke,s.linked_strokes,s.linked_fills,s.linked_draws,s.ref_bytes)
 				used += len(line)
 				read += 1
 			}
@@ -151,6 +153,8 @@ profile_record :: proc(app: ^App_State, input: UI_Input, reuse: bool) {
 	r := app.renderer.profile
 	s := p.sample
 	s.frame, s.gpu_frame = r.frame, r.gpu_frame
+	s.gpu_fill, s.gpu_stroke = r.gpu_fill_ms, r.gpu_stroke_ms
+	s.linked_strokes,s.linked_fills,s.linked_draws,s.ref_bytes = r.linked_strokes,r.linked_fills,r.linked_draws,r.ref_bytes
 	s.software_renderer = app.renderer.software
 	s.cpu, s.gpu, s.present = app.last_frame_ms-r.present_ms, r.gpu_frame == 0 ? -1 : r.gpu_ms, r.present_ms
 	s.ui, s.submit = r.ui_ms, r.submit_ms
@@ -158,7 +162,7 @@ profile_record :: proc(app: ^App_State, input: UI_Input, reuse: bool) {
 	s.other = s.cpu-s.input-s.ui-s.submit-s.params-s.post_ui-s.commands
 	s.items, s.bytes, s.draws = vector_space_total_count(&app.vector_space), r.vector_bytes, r.vector_draws
 	s.stroke_bytes, s.ui_bytes = r.stroke_bytes, r.ui_bytes
-	s.stroke_records, s.stroke_instances = len(app.ui.draw_list.strokes), r.stroke_instances
+	s.stroke_records, s.stroke_instances = len(app.ui.draw_list.strokes)+len(app.k3.slots), r.stroke_instances
 	s.pan = app.vector_space.pan_mm
 	s.mode = int(app.vec_transform_mode)
 	s.gpu_preview,s.tool = app.preview.gpu_active,app.draw.tool
@@ -209,11 +213,15 @@ profile_panel :: proc(app: ^App_State, panel_id: u32) {
 	for &s,i in rows { s = p.history[(p.count-1-i)%len(p.history)] }
 	// GPU queries complete asynchronously. Missing samples remain gaps.
 	gpu := make([]f64,n,context.temp_allocator)
+	fill,stroke := f64(-1),f64(-1)
 	for &v in gpu { v = -1 }
 	for s in rows {
 		if s.gpu_frame == 0 || s.gpu_frame > rows[0].frame { continue }
 		i := int(rows[0].frame-s.gpu_frame)
-		if i < n && rows[i].frame == s.gpu_frame { gpu[i] = s.gpu }
+		if i < n && rows[i].frame == s.gpu_frame {
+			gpu[i] = s.gpu
+			if i == at { fill,stroke = s.gpu_fill,s.gpu_stroke }
+		}
 	}
 	last: Profile_Sample
 	if n > 0 { last = rows[at] }
@@ -223,6 +231,7 @@ profile_panel :: proc(app: ^App_State, panel_id: u32) {
 		app_push_command(app,Cmd_Profiler{action=.Freeze})
 	}
 	ui_label(ui,fmt.tprintf("Strokes %d    instances %d###prof_strokes_%d",last.stroke_records,last.stroke_instances,panel_id))
+	ui_label(ui,fmt.tprintf("Linked %d strokes    %d fills    %d draws###prof_linked_%d",last.linked_strokes,last.linked_fills,last.linked_draws,panel_id))
 	ui_label(ui,fmt.tprintf("Select a column   /   4 and 6.94 ms###budgets_%d",panel_id),true)
 	names := [?]string{"Frame interval","CPU","Input","UI","Canvas","Commands","Submit","GPU","Present","Spatial queries","Projection CPU","Fill","Upload KiB","Events"}
 	tags := [?]UI_Theme_Tag{.Text,.Selection_Outline,.Axis_Y,.Axis_Z,.Text_Accent,.Diff_Modified,.Axis_X,.Diff_Added,.Diff_Modified,.Axis_Z,.Text_Accent,.Diff_Added,.Axis_Z,.Text}
@@ -238,6 +247,7 @@ profile_panel :: proc(app: ^App_State, panel_id: u32) {
 		}
 		value := fmt.tprintf("%.2f    peak %.2f",values[at],peak)
 		if k == 7 && (n == 0 || gpu[at] < 0) { value = "awaiting sample" }
+		if k == 7 && fill >= 0 { value = fmt.tprintf("%.2f    fills %.2f    strokes %.2f",gpu[at],fill,stroke) }
 		if k == 13 { value = last.event }
 		label := ui_label(ui,fmt.tprintf("%s   %s###metric_%d_%d",name,value,panel_id,k),false,1.1)
 		label.text_color = ui_theme_color(ui,tags[k])
@@ -255,7 +265,7 @@ profile_panel :: proc(app: ^App_State, panel_id: u32) {
 		}
 	}
 	ui_label(ui,fmt.tprintf("%v %s    source %d    moving %d###prof_tool_%d",last.tool,EDIT_NAMES[clamp(last.filter,0,5)],last.source,last.moving_items,panel_id))
-	ui_label(ui,fmt.tprintf("Stroke %d B    UI %d B###prof_upload_%d",last.stroke_bytes,last.ui_bytes,panel_id))
+	ui_label(ui,fmt.tprintf("Artwork + strokes %d B    UI %d B###prof_upload_%d",last.stroke_bytes,last.ui_bytes,panel_id))
 	ui_label(ui,fmt.tprintf("Query candidates %d###prof_query_%d",last.candidates,panel_id))
 	ui_label(ui,fmt.tprintf("Outliner %.2f    inspector %.2f ms###prof_panes_%d",last.tree,last.inspector,panel_id))
 	state := p.failed ? "Write failed" : p.recording ? "Recording" : p.writer != nil ? "Saving" : "Ready"

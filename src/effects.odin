@@ -260,15 +260,19 @@ effect_instances :: proc(app: ^App_State) -> (items: map[u32][dynamic]int) {
 
 // Match the nth effect of each type across selected components. Names and
 // property values are editable so neither participates in matching.
-effect_groups :: proc(app: ^App_State,d: ^Effects) -> (groups: [dynamic]Effect_Group, parts: [dynamic]u32) {
+effect_groups :: proc(app: ^App_State,d: ^Effects,selection: ^Inspector_Summary = nil) -> (groups: [dynamic]Effect_Group, parts: [dynamic]u32) {
 	groups = make([dynamic]Effect_Group,context.temp_allocator)
 	parts = make([dynamic]u32,context.temp_allocator)
 	ordinals := make(map[u32][3]int,context.temp_allocator)
-	flat := app_has_selected_flat_part(app)
-	for &it in app.vector_space.items {
-		if it.kind != .Part || it.diff_kind == .Removed || it.stale || flat_item_has_pending_proj(&it) { continue }
-		if flat ? !it.selected : !slot_design_selected(app,&it) { continue }
-		key := component_key(&it)
+	flat := selection != nil ? selection.parts > 0 : app_has_selected_flat_part(app)
+	count := len(app.vector_space.items)
+	if flat && selection != nil { count = len(selection.item_slots) }
+	for k in 0 ..< count {
+		i := flat && selection != nil ? selection.item_slots[k] : k
+		it := &app.vector_space.items[i]
+		if it.kind != .Part || it.diff_kind == .Removed || it.stale || flat_item_has_pending_proj(it) { continue }
+		if flat ? !it.selected : !slot_design_selected(app,it) { continue }
+		key := component_key(it)
 		if key in ordinals { continue }
 		append(&parts,key)
 		ordinals[key] = {}
@@ -1108,9 +1112,10 @@ effect_markers :: proc(app: ^App_State,vr: Rect,dl: ^Vector_2D_Draw_List) {
 
 effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 	ui,fx,vs := &app.ui,&app.fx,&app.vector_space
-	if !app_has_selected_flat_part(app) && app_selected_part_count(app)==0 { fx^ = {}; return false }
+	selection := app_selection(app)
+	if selection.parts == 0 && app_selected_part_count(app)==0 { fx^ = {}; return false }
 	d := effect_read(vs,vs.effect_id)
-	groups,parts := effect_groups(app,&d)
+	groups,parts := effect_groups(app,&d,selection)
 	if len(groups)==0 { fx^ = {}; return false }
 	inside := rect_contains(sc.rect,ui.input.mouse_pos)
 	muted,fg := ui_theme_color(ui,.Text_Muted),ui_theme_color(ui,.Text)

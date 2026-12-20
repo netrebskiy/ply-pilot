@@ -10,7 +10,8 @@ inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect:
 	ui := &app.ui
 	vs := &app.vector_space
 	pp := &vs.proj_pool
-	scope := slot_scope(app)
+	selection := &app.vector_cache.inspector
+	scope := selection.scope
 	if effect == nil && scope == .None { return false }
 	parts := 0
 	has_tips := false
@@ -34,9 +35,9 @@ inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect:
 		sources: map[u32]u32
 		if edges { sources = effect_sources(vs) }
 		seen := make(map[u32]bool,context.temp_allocator)
-		for &it,i in vs.items {
-			if !slot_receiver(app,&it,scope) { continue }
-			key := component_key(&it)
+		for i in selection.receivers {
+			it := &vs.items[i]
+			key := component_key(it)
 			if seen[key] { continue }
 			seen[key] = true
 			base := sources[it.proj_id]
@@ -386,10 +387,37 @@ Vector_Tree_Row :: struct {
 	visible, mixed: bool,
 }
 
-vector_tree_rows :: proc(vs: ^Vector_Space_State, query: string) -> []Vector_Tree_Row {
+// One active query, in document order, for both Arrange and the Outliner.
+vector_search_matches :: proc(vs: ^Vector_Space_State,cache: ^Vector_Cache,query: string) -> []int {
+	if query == "" { return nil }
+	q := &cache.search
+	if q.query == query && q.revision == vs.revision && q.count == len(vs.items) &&
+	   q.items == raw_data(vs.items) { return q.matches[:] }
+	if q.matches.allocator.procedure == nil { q.matches = make([dynamic]int,vs.allocator) }
+	if cache.tree_filtered { cache.tree_items = nil }
+	if q.query != query {
+		if q.query != "" { delete(q.query,q.matches.allocator) }
+		q.query = strings.clone(query,q.matches.allocator)
+	}
+	q.revision,q.items,q.count = vs.revision,raw_data(vs.items),len(vs.items)
+	clear(&q.matches)
+	for &it,i in vs.items {
+		if fuzzy_match_ci(app_flat_item_search_text(vs,&it),query) { append(&q.matches,i) }
+	}
+	return q.matches[:]
+}
+
+vector_tree_rows :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache, query: string) -> []Vector_Tree_Row {
 	root := len(vs.items)
 	loose := root + 1
-	rows := make([]Vector_Tree_Row, root + 2, context.temp_allocator)
+	matches := vector_search_matches(vs,cache,query)
+	if cache.tree_revision == vs.revision && cache.tree_items == raw_data(vs.items) &&
+	   len(cache.tree) == root+2 && cache.tree_filtered == (query != "") { return cache.tree[:] }
+	if cache.tree.allocator.procedure == nil { cache.tree = make([dynamic]Vector_Tree_Row,vs.allocator) }
+	cache.tree_filtered = query != ""
+	cache.tree_revision,cache.tree_items = vs.revision,raw_data(vs.items)
+	resize(&cache.tree,root+2)
+	rows := cache.tree[:]
 	index := make(map[u32]int, root, context.temp_allocator)
 	for &row in rows { row = {parent = root, first = -1, next = -1, rank = MAX_SHEET_COUNT} }
 	for &it, i in vs.items { index[it.id] = i }
@@ -427,8 +455,9 @@ vector_tree_rows :: proc(vs: ^Vector_Space_State, query: string) -> []Vector_Tre
 		}
 	}
 	// Filter once and expose the ancestor path even when a matching leaf is collapsed.
-	for &it, i in vs.items {
-		if query != "" && !fuzzy_match_ci(app_flat_item_search_text(vs, &it), query) { continue }
+	count := query == "" ? root : len(matches)
+	for k in 0 ..< count {
+		i := query == "" ? k : matches[k]
 		for p := i; p != root && !rows[p].visible; p = rows[p].parent { rows[p].visible = true }
 	}
 	// Reverse insertion retains creation order for all non-sheet siblings.
@@ -475,7 +504,7 @@ app_emit_vec_outliner_children :: proc(
 	for cursor := rows[parent].first; cursor >= 0; {
 		idx := cursor
 		cursor = rows[idx].next
-		if window != nil && rows[idx].leaf_count > 1 {
+		if rows[idx].leaf_count > 1 {
 			n := rows[idx].leaf_count
 			end := window.y + f32(n)*window.stride
 			if end < -3*window.stride || window.y > window.height+2*window.stride {
@@ -488,18 +517,16 @@ app_emit_vec_outliner_children :: proc(
 		it := &vs.items[idx]
 		has_children := rows[idx].first >= 0
 		collapsed := has_children && !searching && app_vec_outliner_is_collapsed(app, it.id)
-		if window != nil {
-			y := window.y
-			window.y += window.stride
-			if y < -3*window.stride || y > window.height + 2*window.stride {
-				window.skipped += 1
-				if has_children && !collapsed {
-					app_emit_vec_outliner_children(app, panel_id, rows, idx, depth+1, searching, item_hit, window)
-				}
-				continue
+		y := window.y
+		window.y += window.stride
+		if y < -3*window.stride || y > window.height + 2*window.stride {
+			window.skipped += 1
+			if has_children && !collapsed {
+				app_emit_vec_outliner_children(app,panel_id,rows,idx,depth+1,searching,item_hit,window)
 			}
-			vector_flush_skipped(ui, window)
+			continue
 		}
+		vector_flush_skipped(ui,window)
 		cid := flat_item_computed_id(it)
 		v_icon := UI_Icon.Flat_Part
 		v_ic_col := ui_theme_color(ui, .Text)
@@ -622,7 +649,28 @@ app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: st
 	_ = ui_signal_from_box(ui, sc)
 	ui_push_parent(ui, sc)
 	defer ui_pop_parent(ui)
-	for index in 0 ..< len(rows)+1 {
+	// Filter before indexing the scroll range. Row keys still use component IDs.
+	if query != "" {
+		n := 0
+		for r in rows {
+			if !fuzzy_match_ci(brep_component_name(model,r.component),query) { continue }
+			rows[n] = r
+			n += 1
+		}
+		rows = rows[:n]
+	}
+	stride := ui_em(ui,1.65).value+sc.gap
+	height := rect_height(sc.rect)
+	if height <= 0 { height = ui.input.viewport_h }
+	first := clamp(int(sc.view_off_y/stride)-1,0,len(rows))
+	end := clamp(int((sc.view_off_y+height)/stride)+2,first+1,len(rows)+1)
+	win := Vector_Row_Window{stride=stride,skipped=first}
+	vector_flush_skipped(ui,&win)
+	defer {
+		win.skipped = len(rows)+1-end
+		vector_flush_skipped(ui,&win)
+	}
+	for index in first ..< end {
 		header := index == 0
 		part := Parts_List_Row{component = -1}
 		if !header { part = rows[index-1] }
@@ -631,7 +679,6 @@ app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: st
 		cells := [4]string{"Component", "ID", "Original", "Arranged"}
 		if !header {
 			name := brep_component_name(model, ci)
-			if len(query) > 0 && !fuzzy_match_ci(name, query) { continue }
 			original := int(model.components[ci].visible_qty)
 			cells = {name, len(part.flat_id) > 0 ? part.flat_id : "-", fmt.tprintf("%d", original), fmt.tprintf("%d", original-part.missing)}
 		}
@@ -869,6 +916,17 @@ app_build_view_contents :: proc(
 					app_removed_rows(app, tree, -1, 0, panel_id, search_query)
 				}
 				if len(snap.model.nodes) > 0 {
+					// BRP0 parents precede their children. Bits denote selected and
+					// unselected visible leaves respectively. Hidden leaves contribute neither.
+					leaves := make([]u8,len(snap.model.nodes),context.temp_allocator)
+					for i := len(leaves)-1; i >= 0; i -= 1 {
+						n := snap.model.nodes[i]
+						b := n.display_body_id
+						if n.flags & BRP0_NODE_FLAG_LEAF != 0 && b != max(u32) && !app_is_body_hidden_in_design(app,b) {
+							leaves[i] |= int(b) < len(app.selected_parts) && app.selected_parts[b] ? 1 : 2
+						}
+						if n.parent_node != max(u32) { leaves[n.parent_node] |= leaves[i] }
+					}
 					match_idx := 0
 					for ni in 0 ..< len(snap.model.nodes) {
 						node := snap.model.nodes[ni]
@@ -940,26 +998,7 @@ app_build_view_contents :: proc(
 								}
 							}
 						} else if !is_leaf {
-							any_leaf := false
-							all_leaf_sel := true
-							for ci_n in 0 ..< len(snap.model.nodes) {
-								cnd := snap.model.nodes[ci_n]
-								if (cnd.flags & BRP0_NODE_FLAG_LEAF) == 0 || cnd.display_body_id == max(u32) { continue }
-								in_sub := false
-								p := cnd.parent_node
-								for p != max(u32) && int(p) < len(snap.model.nodes) {
-									if int(p) == ni { in_sub = true; break }
-									p = snap.model.nodes[p].parent_node
-								}
-								if in_sub && !app_is_body_hidden_in_design(app, cnd.display_body_id) {
-									any_leaf = true
-									if int(cnd.display_body_id) >= len(app.selected_parts) || !app.selected_parts[cnd.display_body_id] {
-										all_leaf_sel = false
-										break
-									}
-								}
-							}
-							if any_leaf && all_leaf_sel { is_sel = true }
+							is_sel = is_sel || leaves[ni] == 1
 						}
 
 						if is_marked_warn && !has_diff_accent {
@@ -1143,29 +1182,12 @@ app_build_view_contents :: proc(
 		}
 
 		if !app.outliner_vector_collapsed || len(search_query) > 0 {
-			vs_tree := &app.vector_space
-			cache := &app.vector_cache
-			rows: []Vector_Tree_Row
-			if search_query != "" || len(vs_tree.items) < 128 {
-				rows = vector_tree_rows(vs_tree, search_query)
-			} else {
-				if cache.tree_revision != vs_tree.revision || len(cache.tree) != len(vs_tree.items)+2 || cache.tree_items != raw_data(vs_tree.items) {
-					if cache.tree.allocator.procedure == nil { cache.tree = make([dynamic]Vector_Tree_Row, app.allocator) }
-					resize(&cache.tree, len(vs_tree.items)+2)
-					copy(cache.tree[:], vector_tree_rows(vs_tree, ""))
-					cache.tree_revision, cache.tree_items = vs_tree.revision, raw_data(vs_tree.items)
-				}
-				rows = cache.tree[:]
-			}
+			rows := vector_tree_rows(&app.vector_space,&app.vector_cache,search_query)
 			root := len(app.vector_space.items)
 			searching := search_query != ""
 			window := Vector_Row_Window{stride = ui_em(ui, 1.62).value + sc.gap, height = max(rect_height(sc.rect), ui.input.viewport_h)}
-			win: ^Vector_Row_Window
-			if root > 128 {
-				win = &window
-				window.y = sc.last.rel_pos[1] + sc.last.calc_size[1] + sc.gap - sc.view_off_y
-			}
-			app_emit_vec_outliner_children(app, panel_id, rows, root, 0, searching, &item_hit, win)
+			window.y = sc.last.rel_pos[1] + sc.last.calc_size[1] + sc.gap - sc.view_off_y
+			app_emit_vec_outliner_children(app, panel_id, rows, root, 0, searching, &item_hit, &window)
 			vector_flush_skipped(ui, &window)
 			if rows[root + 1].first >= 0 {
 				collapsed := !searching && app_vec_outliner_is_collapsed(app, 0)
@@ -1174,7 +1196,7 @@ app_build_view_contents :: proc(
 				if sig.clicked { app_push_command(app, Cmd_Toggle_Vector_Branch{item_id = 0}) }
 				if !collapsed {
 					window.y += window.stride
-					app_emit_vec_outliner_children(app, panel_id, rows, root + 1, 1, searching, &item_hit, win)
+					app_emit_vec_outliner_children(app, panel_id, rows, root + 1, 1, searching, &item_hit, &window)
 					vector_flush_skipped(ui, &window)
 				}
 			}
@@ -1217,19 +1239,18 @@ app_build_view_contents :: proc(
 				number := &app.vector_cache.inspector.numbers[field]
 				if !number.ready {
 					first := true
-					frames := path_frames(&app.vector_space)
-					for &it in app.vector_space.items {
-						if !it.selected { continue }
-						v, valid := inspector_number(&it, field)
+					selection := &app.vector_cache.inspector
+					for idx in selection.item_slots {
+						it := &app.vector_space.items[idx]
+						v, valid := inspector_number(it, field)
 						if !valid { return }
 						if first { value = v; first = false }
 						if math.abs(v-value) > 1e-8 { mixed = true; break }
 					}
-					if !mixed {
-						for &ac, ci in app.vector_space.curves {
-							if !art_selected(&ac) { continue }
+					if !mixed && len(selection.curve_slots) != 0 {
+						for frame in selected_path_frames(app) {
 							if field != .Pos_X && field != .Pos_Y && field != .Rot_Deg { return }
-							v := path_number(frames[ci], field)
+							v := path_number(frame, field)
 							if first { value = v; first = false }
 							if math.abs(v-value) > 1e-8 { mixed = true; break }
 						}
@@ -1339,40 +1360,17 @@ app_build_view_contents :: proc(
 			ui_pop_parent(ui)
 		}
 
-		summary := &app.vector_cache.inspector
-		items := app.vector_space.items
-		curves := app.vector_space.curves
-		refresh := !summary.valid || summary.revision != app.vector_space.revision ||
-		           summary.items != raw_data(items) || summary.count != len(items) ||
-		           summary.curves != raw_data(curves) || summary.curve_count != len(curves) || summary.snapshot != snap ||
-		           (app.vec_transform_active && !app.preview.gpu_active)
+		summary := app_selection(app)
+		if app.vec_transform_active && !app.preview.gpu_active || app.vec_align.active {
+			summary.numbers = {}
+			clear(&summary.frames)
+		}
+		refresh := !summary.details_ready
+		summary.details_ready = true
 		sel_it: ^Flat_Item
 		sel_curve: ^Art_Curve
-		if refresh {
-			summary^ = Inspector_Summary{valid = !app.vec_transform_active || app.preview.gpu_active,
-			                            revision = app.vector_space.revision, items = raw_data(items),
-			                            curves = raw_data(curves), count = len(items), curve_count = len(curves),
-			                            first = -1, first_curve = -1, snapshot = snap, same_kind = true, same_group = true}
-			for &it, idx in app.vector_space.items {
-				if !it.selected { continue }
-				if sel_it == nil { sel_it = &it; summary.first = idx }
-				inspector_count_item(summary,&it)
-				summary.same_kind = summary.same_kind && it.kind == sel_it.kind
-				summary.same_group = summary.same_group && it.part_group_id == sel_it.part_group_id
-				summary.has_group = summary.has_group || it.kind == .Group
-				summary.mixed_parent = summary.mixed_parent || it.parent_id != sel_it.parent_id
-				summary.mixed_anchor = summary.mixed_anchor || it.label_anchor != sel_it.label_anchor
-			}
-			for &c, ci in app.vector_space.curves {
-				if !art_selected(&c) { continue }
-				if sel_curve == nil { sel_curve = &c; summary.first_curve = ci }
-				inspector_count_curve(summary, &c)
-				if sel_it != nil { summary.same_kind = false; summary.same_group = false }
-			}
-		} else if summary.sel_cnt > 0 {
-			if summary.first >= 0 && summary.first < len(items) { sel_it = &items[summary.first] }
-			if summary.first_curve >= 0 && summary.first_curve < len(curves) { sel_curve = &curves[summary.first_curve] }
-		}
+		if summary.first >= 0 { sel_it = &app.vector_space.items[summary.first] }
+		if summary.first_curve >= 0 { sel_curve = &app.vector_space.curves[summary.first_curve] }
 		sel_cnt := summary.sel_cnt
 		same_kind := summary.same_kind
 		same_group := summary.same_group
@@ -1619,7 +1617,7 @@ app_build_view_contents :: proc(
 		} else {
 			if app.draw.tool == .Off { slot_scroll = inspector_slot_list(app,panel_id,sc) }
 		}
-		if app.draw.tool == .Off && (app.vector_space.effect_id != 0 || vector_space_count_kind(&app.vector_space,.Part) > 0) {
+		if app.draw.tool == .Off && (app.vector_space.effect_id != 0 || summary.has_parts) {
 			slot_scroll = inspector_slot_list(app,panel_id,sc,tabs=true) || slot_scroll
 			slot_scroll = inspector_slot_list(app,panel_id,sc,notches=true) || slot_scroll
 			slot_scroll = effect_inspector(app,panel_id,sc) || slot_scroll
@@ -2853,7 +2851,8 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 	if app.scaling_text || ed.field == .Label_Text {
 		vs := &app.vector_space
 		if it := selected_text(vs); it != nil {
-			original := it^
+			vs.preview_items = make(map[int]^Flat_Item,1,context.temp_allocator)
+			it = vector_edit_item(vs,vector_space_find_by_id(vs,it.id))
 			scaled: Proj_Face_2D
 			if app.scaling_text {
 				k := app.preview.scale
@@ -2870,7 +2869,7 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 			}
 			defer {
 				vs.preview_label = nil
-				it^ = original
+				vs.preview_items = nil
 			}
 			app_emit_vector_space_geometry(app,vr,dl)
 			draw_canvas(app,vr)
@@ -2893,31 +2892,43 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 		return
 	}
 
-	// Inspector commands preserve item order and IDs. Share the index and label
-	// cache, saving only committed items and the K selected curves (O(K), never copying 200k curves).
 	vs := &app.vector_space
-	items, revision := vs.items, vs.revision
-	vs.items = make([dynamic]Flat_Item, len(items), context.temp_allocator)
-	copy(vs.items[:], items[:])
-	Curve_Backup :: struct { idx: int, curve: Art_Curve }
-	saved_curves := make([dynamic]Curve_Backup, 0, 0, context.temp_allocator)
-	for &c, ci in vs.curves {
-		if art_selected(&c) { append(&saved_curves, Curve_Backup{idx = ci, curve = c}) }
-	}
+	previous,mode := app.preview,app.vec_transform_mode
 	defer {
-		vs.items, vs.revision = items, revision
-		for sb in saved_curves { vs.curves[sb.idx] = sb.curve }
+		vs.preview_items = nil
+		ed.previewing,ed.preview_curves = false,nil
+		app.preview,app.vec_transform_mode = previous,mode
 	}
-	ed.previewing = true
-	_ = app_execute_command_inner(app, cmd)
-	// Successive previews and the eventual commit can have the same revision.
-	app.vector_cache.key = {}
-	app.vector_cache.pick_items = nil
-	app_emit_vector_space_geometry(app, vr, dl)
+	#partial switch c in cmd {
+	case Cmd_Edit_Selected:
+		if edit,ok := evaluate_numeric_edit(app,c); ok && edit.changed {
+			ed.previewing,ed.preview_curves = true,edit.curves
+			preview_numeric_items(app,edit)
+		}
+	case Cmd_Set_Sheet_Rank:
+		i := vector_space_find_by_id(vs,c.item_id)
+		if i >= 0 && !vector_space_sheet_rank_in_use(vs,c.rank,c.item_id) {
+			vs.preview_items = make(map[int]^Flat_Item,1,context.temp_allocator)
+			sheet := vector_edit_item(vs,i)
+			sheet.sheet_rank = c.rank
+			buf: [2]u8
+			flat_item_set_computed_id(sheet,sheet_rank_to_str(c.rank,&buf))
+			vector_update_part_ids(vs)
+		}
+	case Cmd_Set_Flat_Parent:
+		// Reparenting preserves the world pose. Only generated label text changes.
+		parent := vector_space_find_by_id(vs,c.parent_id)
+		if c.parent_id == FLAT_ITEM_NONE || parent >= 0 && vs.items[parent].kind != .Label {
+			vs.preview_items = make(map[int]^Flat_Item,1,context.temp_allocator)
+			for i in app_selection(app).item_slots {
+				if vs.items[i].kind != .Label || flat_item_name(vs,&vs.items[i]) != "" { continue }
+				it := vector_edit_item(vs,i)
+				flat_item_set_geom_text(it,parent >= 0 ? flat_item_computed_id(&vs.items[parent]) : "?")
+			}
+		}
+	}
+	app_emit_vector_space_geometry(app,vr,dl)
 	draw_canvas(app,vr)
-	ed.previewing = false
-	app.vector_cache.key = {}
-	app.vector_cache.pick_items = nil
 }
 
 app_font_popup :: proc(app: ^App_State) {

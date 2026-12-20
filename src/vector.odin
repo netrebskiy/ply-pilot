@@ -846,18 +846,17 @@ ART_WARP_OUTPUT  :: u8(1 << 1)
 ART_IN_TRANSFORM :: u8(1 << 2)
 ART_EPHEMERAL    :: u8(1 << 3)
 ART_PREV_SEL     :: u8(1 << 4)
-ART_HOVERED      :: u8(1 << 5)
 
-// Compact 104-byte artwork curve record (split out of ~500 B Flat_Item).
+// Segment endpoints index the document node array.
 Art_Curve :: struct {
-	a, b, u, v:  Vec2_f64,
+	ends:        [2]u32,
+	u, v:        Vec2_f64,
 	rot_deg:     f64,
 	id:          u32,
 	parent_id:   u32,
 	group:       u32,
 	compound:    u32,
 	island:      u32,
-	contour_idx: u32,
 	kind:        Draw_Kind,
 	layer:       Proj_Layer,
 	nodes:       u8,
@@ -865,44 +864,34 @@ Art_Curve :: struct {
 	flags:       u8,
 	_pad:        [3]u8,
 }
-#assert(size_of(Art_Curve) == 104)
+
 
 // Transient transform origin stored only while an interactive transform is active.
+Art_Node_Tx :: struct {
+	original,base: Vec2_f64,
+}
+
 Art_Curve_Tx :: struct {
+	ends: [2]u32,
 	curve_idx:     int,
-	orig_a:        Vec2_f64,
-	orig_b:        Vec2_f64,
 	orig_u:        Vec2_f64,
 	orig_v:        Vec2_f64,
 	orig_rot_deg:  f64,
-	sub_a:         Vec2_f64,
-	sub_b:         Vec2_f64,
 	sub_u:         Vec2_f64,
 	sub_v:         Vec2_f64,
 	sub_rot_deg:   f64,
-	spacing_shift: Vec2_f64,
-	spacing_rate:  Vec2_f64,
-}
-
-CONTOUR_CLOSED :: u8(1 << 0)
-
-Art_Contour :: struct {
-	bbox:        BBox2_f64,
-	curve_start: u32,
-	curve_count: u32,
-	group:       u32,
-	compound:    u32,
-	island:      u32,
-	layer:       Proj_Layer,
-	flags:       u8,
-	_pad:        [2]u8,
 }
 
 Contour_Table :: struct {
-	revision:      u64,
-	contours:      [dynamic]Art_Contour,
-	curve_indices: [dynamic]u32,
-	path_ids:      [dynamic]int,
+	valid: bool,
+	geometry: u64,
+	generation: u64,
+	path_ids: [dynamic]int,
+	spatial: [dynamic]Draw_Extent,
+	spatial_slot: [dynamic]int,
+	offsets, incident, order, selected: [dynamic]int,
+	paths: [dynamic]Art_Path,
+	markers: [dynamic]u8,
 }
 
 art_selected :: #force_inline proc(c: ^Art_Curve) -> bool { return (c.flags & ART_SELECTED) != 0 }
@@ -916,13 +905,12 @@ art_set_ephemeral :: #force_inline proc(c: ^Art_Curve, on: bool) { if on { c.fla
 art_prev_selected :: #force_inline proc(c: ^Art_Curve) -> bool { return (c.flags & ART_PREV_SEL) != 0 }
 art_set_prev_selected :: #force_inline proc(c: ^Art_Curve, on: bool) { if on { c.flags |= ART_PREV_SEL } else { c.flags &~= ART_PREV_SEL } }
 
-art_from_draw :: proc(c: Draw_Curve, id: u32, parent_id: u32 = FLAT_ITEM_NONE) -> Art_Curve {
+art_from_draw :: proc(vs: ^Vector_Space_State,c: Draw_Curve, id: u32, parent_id: u32 = FLAT_ITEM_NONE, ids := [2]u32{}) -> Art_Curve {
 	fl: u8 = 0
 	if c.selected { fl |= ART_SELECTED }
 	if c.warp_output { fl |= ART_WARP_OUTPUT }
 	return Art_Curve{
-		a           = c.a,
-		b           = c.b,
+		ends        = art_add_nodes(vs,c.a,c.b,ids),
 		u           = c.u,
 		v           = c.v,
 		id          = id,
@@ -930,7 +918,6 @@ art_from_draw :: proc(c: Draw_Curve, id: u32, parent_id: u32 = FLAT_ITEM_NONE) -
 		group       = c.group,
 		compound    = c.compound,
 		island      = c.island,
-		contour_idx = max(u32),
 		kind        = c.kind,
 		layer       = c.layer,
 		nodes       = c.nodes,
@@ -939,10 +926,10 @@ art_from_draw :: proc(c: Draw_Curve, id: u32, parent_id: u32 = FLAT_ITEM_NONE) -
 	}
 }
 
-art_to_draw :: #force_inline proc(c: ^Art_Curve) -> Draw_Curve {
+art_to_draw :: #force_inline proc(vs: ^Vector_Space_State,c: ^Art_Curve) -> Draw_Curve {
 	return Draw_Curve{
-		a           = c.a,
-		b           = c.b,
+		a           = vs.art_nodes[c.ends[0]].position,
+		b           = vs.art_nodes[c.ends[1]].position,
 		u           = c.u,
 		v           = c.v,
 		group       = c.group,
@@ -957,47 +944,106 @@ art_to_draw :: #force_inline proc(c: ^Art_Curve) -> Draw_Curve {
 	}
 }
 
-art_curve_translate :: proc(c: ^Art_Curve, delta: Vec2_f64) {
-	c.a += delta
-	c.b += delta
-	if c.kind != .Line {
-		c.u += delta
-		if c.kind == .Cubic {
-			c.v += delta
+art_curve_translate :: proc(vs: ^Vector_Space_State,edge: ^Art_Curve, delta: Vec2_f64) {
+	c := art_to_draw(vs,edge)
+	apply_curve_delta(&c,{kind=.Move,delta_mm=delta})
+	art_set_geometry(vs,edge,c)
+}
+
+art_curve_rotate_around :: proc(vs: ^Vector_Space_State,edge: ^Art_Curve, pivot: Vec2_f64, delta_deg: f64) {
+	c := art_to_draw(vs,edge)
+	apply_curve_delta(&c,{kind=.Rotate,pivot_mm=pivot,angle_deg=delta_deg})
+	edge.rot_deg = normalize_deg_180(edge.rot_deg + delta_deg)
+	art_set_geometry(vs,edge,c)
+}
+
+art_capture_transform :: proc(vs: ^Vector_Space_State,slots: []int) {
+	if vs.curve_tx.allocator.procedure == nil {
+		vs.curve_tx = make([dynamic]Art_Curve_Tx,vs.allocator)
+		vs.node_tx = make([dynamic]Art_Node_Tx,vs.allocator)
+	}
+	clear(&vs.curve_tx)
+	clear(&vs.node_tx)
+	origins := make(map[u32]u32,context.temp_allocator)
+	for i in slots {
+		c := &vs.curves[i]
+		tx := Art_Curve_Tx{curve_idx=i,orig_u=c.u,orig_v=c.v,orig_rot_deg=c.rot_deg,
+		                   sub_u=c.u,sub_v=c.v,sub_rot_deg=c.rot_deg}
+		for ref,j in c.ends {
+			if ref not_in origins {
+				p := vs.art_nodes[ref].position
+				origins[ref] = u32(len(vs.node_tx))
+				append(&vs.node_tx,Art_Node_Tx{p,p})
+			}
+			tx.ends[j] = origins[ref]
 		}
+		append(&vs.curve_tx,tx)
 	}
 }
 
-art_curve_rotate_around :: proc(c: ^Art_Curve, pivot: Vec2_f64, delta_deg: f64) {
-	c.a = pivot + rotate_vec2_cw_deg(c.a - pivot, delta_deg)
-	c.b = pivot + rotate_vec2_cw_deg(c.b - pivot, delta_deg)
-	if c.kind != .Line {
-		c.u = pivot + rotate_vec2_cw_deg(c.u - pivot, delta_deg)
-		if c.kind == .Cubic {
-			c.v = pivot + rotate_vec2_cw_deg(c.v - pivot, delta_deg)
-		}
-	}
-	c.rot_deg = normalize_deg_180(c.rot_deg + delta_deg)
+art_transform_changed :: proc(vs: ^Vector_Space_State,tx: ^Art_Curve_Tx) -> bool {
+	e := &vs.curves[tx.curve_idx]
+	return vs.art_nodes[e.ends.x].position != vs.node_tx[tx.ends.x].original ||
+	       vs.art_nodes[e.ends.y].position != vs.node_tx[tx.ends.y].original ||
+	       e.u != tx.orig_u || e.v != tx.orig_v || e.rot_deg != tx.orig_rot_deg
 }
 
-art_curve_set_from_origin_translate :: proc(c: ^Art_Curve, tx: ^Art_Curve_Tx, delta: Vec2_f64) {
-	c.a = tx.sub_a + delta
-	c.b = tx.sub_b + delta
+// Interactive transforms preserve adjacency. Keep the picking bounds current
+// even when the gesture is cancelled or rebased before the next command.
+art_refit_curve :: proc(vs: ^Vector_Space_State,i: int) {
+	ct := &vs.contours
+	ct.geometry += 1
+	if !ct.valid || len(ct.spatial) != len(vs.curves) { return }
+	j := ct.spatial_slot[i]
+	ct.spatial[j].box = draw_edit_bounds(art_to_draw(vs,&vs.curves[i]))
+	draw_extent_refit(ct.spatial[:],j)
+}
+
+art_restore_origin :: proc(vs: ^Vector_Space_State,tx: ^Art_Curve_Tx,base := false) {
+	c := &vs.curves[tx.curve_idx]
+	for ref,j in c.ends {
+		n := &vs.node_tx[tx.ends[j]]
+		vs.art_nodes[ref].position = base ? n.base : n.original
+	}
+	if base { c.u,c.v,c.rot_deg = tx.sub_u,tx.sub_v,tx.sub_rot_deg }
+	else { c.u,c.v,c.rot_deg = tx.orig_u,tx.orig_v,tx.orig_rot_deg }
+	art_refit_curve(vs,tx.curve_idx)
+}
+
+art_rebase_transform :: proc(vs: ^Vector_Space_State,tx: ^Art_Curve_Tx) {
+	c := &vs.curves[tx.curve_idx]
+	for ref,j in c.ends { vs.node_tx[tx.ends[j]].base = vs.art_nodes[ref].position }
+	tx.sub_u,tx.sub_v,tx.sub_rot_deg = c.u,c.v,c.rot_deg
+}
+
+art_curve_set_from_origin_translate :: proc(vs: ^Vector_Space_State,edge: ^Art_Curve, tx: ^Art_Curve_Tx, delta: Vec2_f64) {
+	c := art_to_draw(vs,edge)
+	c.a = vs.node_tx[tx.ends.x].base + delta
+	c.b = vs.node_tx[tx.ends.y].base + delta
 	c.u = c.kind != .Line ? tx.sub_u + delta : tx.sub_u
 	c.v = c.kind == .Cubic ? tx.sub_v + delta : tx.sub_v
-	c.rot_deg = tx.sub_rot_deg
+	edge.rot_deg = tx.sub_rot_deg
+	vs.art_nodes[edge.ends[0]].position = c.a
+	vs.art_nodes[edge.ends[1]].position = c.b
+	edge.u,edge.v = c.u,c.v
+	art_refit_curve(vs,tx.curve_idx)
 }
 
-art_curve_set_from_origin_rotate :: proc(c: ^Art_Curve, tx: ^Art_Curve_Tx, pivot: Vec2_f64, delta_deg: f64) {
-	c.a = pivot + rotate_vec2_cw_deg(tx.sub_a - pivot, delta_deg)
-	c.b = pivot + rotate_vec2_cw_deg(tx.sub_b - pivot, delta_deg)
+art_curve_set_from_origin_rotate :: proc(vs: ^Vector_Space_State,edge: ^Art_Curve, tx: ^Art_Curve_Tx, pivot: Vec2_f64, delta_deg: f64) {
+	c := art_to_draw(vs,edge)
+	c.a = pivot + rotate_vec2_cw_deg(vs.node_tx[tx.ends.x].base - pivot, delta_deg)
+	c.b = pivot + rotate_vec2_cw_deg(vs.node_tx[tx.ends.y].base - pivot, delta_deg)
 	c.u = c.kind != .Line ? pivot + rotate_vec2_cw_deg(tx.sub_u - pivot, delta_deg) : tx.sub_u
 	c.v = c.kind == .Cubic ? pivot + rotate_vec2_cw_deg(tx.sub_v - pivot, delta_deg) : tx.sub_v
-	c.rot_deg = normalize_deg_180(tx.sub_rot_deg + delta_deg)
+	edge.rot_deg = normalize_deg_180(tx.sub_rot_deg + delta_deg)
+	vs.art_nodes[edge.ends[0]].position = c.a
+	vs.art_nodes[edge.ends[1]].position = c.b
+	edge.u,edge.v = c.u,c.v
+	art_refit_curve(vs,tx.curve_idx)
 }
 
 art_curve_world_bounds :: proc(vs: ^Vector_Space_State, c: ^Art_Curve) -> (b: BBox2_f64, ok: bool) {
-	dc := art_to_draw(c)
+	dc := art_to_draw(vs,c)
 	if dc.group == 0 { return draw_bounds(dc), true }
 	for &part in vs.items {
 		if !draw_match(&part, dc.group) { continue }
@@ -1009,96 +1055,37 @@ art_curve_world_bounds :: proc(vs: ^Vector_Space_State, c: ^Art_Curve) -> (b: BB
 }
 
 contour_table_destroy :: proc(ct: ^Contour_Table) {
-	delete(ct.contours)
-	delete(ct.curve_indices)
+	delete(ct.spatial)
+	delete(ct.spatial_slot)
+	delete(ct.offsets)
+	delete(ct.incident)
+	delete(ct.order)
+	delete(ct.paths)
+	delete(ct.selected)
+	delete(ct.markers)
 	delete(ct.path_ids)
 	ct^ = {}
 }
 
 contour_table_clear :: proc(ct: ^Contour_Table) {
-	clear(&ct.contours)
-	clear(&ct.curve_indices)
+	clear(&ct.spatial)
+	clear(&ct.spatial_slot)
+	clear(&ct.offsets)
+	clear(&ct.incident)
+	clear(&ct.order)
+	clear(&ct.paths)
+	clear(&ct.selected)
+	clear(&ct.markers)
 	clear(&ct.path_ids)
-	ct.revision = 0
+	ct.valid = false
 }
 
 contour_table_sync :: proc(vs: ^Vector_Space_State) {
 	ct := &vs.contours
-	if ct.revision == vs.revision && len(ct.path_ids) == len(vs.curves) {
-		return
-	}
-	if ct.contours.allocator.procedure == nil {
-		ct.contours = make([dynamic]Art_Contour, 0, 16, vs.allocator)
-		ct.curve_indices = make([dynamic]u32, 0, len(vs.curves), vs.allocator)
-		ct.path_ids = make([dynamic]int, 0, len(vs.curves), vs.allocator)
-	}
-	clear(&ct.contours)
-	clear(&ct.curve_indices)
-	n := len(vs.curves)
-	resize(&ct.path_ids, n)
-	if n == 0 {
-		ct.revision = vs.revision
-		return
-	}
-	art := make([]Draw_Curve, n, context.temp_allocator)
-	for &c, i in vs.curves {
-		art[i] = art_to_draw(&c)
-	}
-	ids := path_ids(art)
-	copy(ct.path_ids[:], ids)
-	links, _ := draw_links(art)
-
-	root_to_contour := make([]i32, n, context.temp_allocator)
-	for &r in root_to_contour { r = -1 }
-	counts := make([dynamic]u32, 0, 16, context.temp_allocator)
-	closed := make([dynamic]bool, 0, 16, context.temp_allocator)
-	for &c, i in vs.curves {
-		root := ids[i]
-		ci := root_to_contour[root]
-		if ci < 0 {
-			ci = i32(len(ct.contours))
-			root_to_contour[root] = ci
-			append(&ct.contours, Art_Contour{
-				group    = c.group,
-				compound = c.compound,
-				island   = c.island,
-				layer    = c.layer,
-			})
-			append(&counts, 0)
-			append(&closed, true)
-		}
-		c.contour_idx = u32(ci)
-		b := draw_bounds(art[i])
-		cnt := counts[ci]
-		if cnt == 0 {
-			ct.contours[ci].bbox = b
-		} else {
-			ct.contours[ci].bbox.min.x = min(ct.contours[ci].bbox.min.x, b.min.x)
-			ct.contours[ci].bbox.min.y = min(ct.contours[ci].bbox.min.y, b.min.y)
-			ct.contours[ci].bbox.max.x = max(ct.contours[ci].bbox.max.x, b.max.x)
-			ct.contours[ci].bbox.max.y = max(ct.contours[ci].bbox.max.y, b.max.y)
-		}
-		counts[ci] = cnt + 1
-		if c.kind != .Circle && (links[2*i] < 0 || links[2*i+1] < 0) {
-			closed[ci] = false
-		}
-	}
-	offset := u32(0)
-	for &contour, ci in ct.contours {
-		contour.curve_start = offset
-		contour.curve_count = counts[ci]
-		if closed[ci] { contour.flags |= CONTOUR_CLOSED }
-		offset += counts[ci]
-		counts[ci] = contour.curve_start
-	}
-	resize(&ct.curve_indices, n)
-	for &c, i in vs.curves {
-		ci := c.contour_idx
-		pos := counts[ci]
-		ct.curve_indices[pos] = u32(i)
-		counts[ci] = pos + 1
-	}
-	ct.revision = vs.revision
+	if ct.valid && len(ct.path_ids) == len(vs.curves) { return }
+	art_index_nodes(vs)
+	contour_table_build(ct,vs.curves[:],len(vs.art_nodes),vs.allocator)
+	ct.valid = true
 }
 
 Label_Anchor :: enum u8 {
@@ -1106,7 +1093,22 @@ Label_Anchor :: enum u8 {
 	Bottom_Right,
 }
 
-// Pure POD Flat_Item (zero heap pointers; component strings and 2D projections live in Vector_Space_State pools)
+// Stored only for participants, with the original pose kept across rebases.
+Item_Tx :: struct {
+	index: int,
+	original, base, spacing_shift, spacing_rate: Vec2_f64,
+	angle, base_angle: f64,
+	anchor: Label_Anchor,
+}
+
+item_capture :: proc(vs: ^Vector_Space_State,i: int) {
+	it := &vs.items[i]
+	it.tx = u32(len(vs.item_tx))
+	append(&vs.item_tx,Item_Tx{index=i,original=it.pos_mm,base=it.pos_mm,
+	                          angle=it.rot_deg,base_angle=it.rot_deg,anchor=it.label_anchor})
+}
+
+// Component strings and 2D projections live in Vector_Space_State pools.
 Flat_Item :: struct {
 	// Identity & explicit hierarchy
 	id:               u32,
@@ -1123,13 +1125,8 @@ Flat_Item :: struct {
 	// For parented children: center offset in parent's unrotated frame (when anchor == .Free)
 	pos_mm:           Vec2_f64,
 	rot_deg:          f64,
-	tx_origin_mm:     Vec2_f64,
-	tx_origin_deg:    f64,
-	tx_origin_anchor: Label_Anchor,
+	tx: u32,
 	warp_first:       u32, // First generated child slot + 1, rebuilt with item_slots.
-	sub_origin_mm:    Vec2_f64,
-	sub_origin_deg:   f64,
-	spacing_shift, spacing_rate: Vec2_f64,
 
 	// Sheets store their rank. Overhanging parts store host rank + 1 for undo and project reload.
 	size_mm:          Vec2_f64,
@@ -1286,6 +1283,7 @@ Vector_Space_State :: struct {
 	warp_group_count: int,
 	warp_suspended_count: int,
 	warp_groups: [dynamic]int,
+	preview_items: map[int]^Flat_Item,
 	preview_label: ^Proj_Face_2D, // Scoped to the selected item's canvas draw.
 	label_heads: [256]u32, // One-based indices survive label_cache reallocations.
 	revision: u64,
@@ -1293,10 +1291,14 @@ Vector_Space_State :: struct {
 	pieces: [dynamic]Path_Piece,
 	artifacts: Artifact_Cache,
 	contours: Contour_Table,
+	item_tx: [dynamic]Item_Tx,
 	curve_tx: [dynamic]Art_Curve_Tx,
+	node_tx: [dynamic]Art_Node_Tx,
 	allocator:           mem.Allocator,
 	items:               [dynamic]Flat_Item,
 	curves:              [dynamic]Art_Curve,
+	art_nodes:           [dynamic]Art_Node,
+	next_node_id:        u32,
 	str_pool:            String_Pool,
 	proj_pool:           Proj_Pool,
 	label_cache:         [dynamic]Label_Cache_Entry,
@@ -1836,6 +1838,23 @@ rotate_vec2_cw_deg :: proc(v: Vec2_f64, deg: f64) -> Vec2_f64 {
 }
 
 // Resolves world top-left of unrotated local box + world CW rotation (deg)
+// Scoped to canvas emission. A label also reads its parent's preview pose.
+vector_edit_item :: proc(vs: ^Vector_Space_State,i: int) -> ^Flat_Item {
+	if vs.preview_items == nil { return &vs.items[i] }
+	if it := vs.preview_items[i]; it != nil { return it }
+	it := new(Flat_Item,context.temp_allocator)
+	it^ = vs.items[i]
+	vs.preview_items[i] = it
+	return it
+}
+
+vector_view_item :: proc(vs: ^Vector_Space_State,i: int) -> ^Flat_Item {
+	if vs.preview_items != nil {
+		if it := vs.preview_items[i]; it != nil { return it }
+	}
+	return &vs.items[i]
+}
+
 flat_item_world_pose :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, depth: int = 0) -> (pos_mm: Vec2_f64, rot_deg: f64) {
 	if it.kind == .Group || depth >= 8 {
 		return it.pos_mm, it.rot_deg
@@ -1844,7 +1863,7 @@ flat_item_world_pose :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, depth: int
 	if pidx < 0 {
 		return it.pos_mm, it.rot_deg
 	}
-	par := &vs.items[pidx]
+	par := vector_view_item(vs,pidx)
 	p_pos, p_rot := flat_item_world_pose(vs, par, depth + 1)
 	p_size := flat_item_local_size_mm(vs, par)
 	p_center := p_pos + p_size * 0.5
@@ -2315,10 +2334,12 @@ vector_space_recompute_ids :: proc(vs: ^Vector_Space_State) {
 }
 
 // Preview only moving parts. Commit reconciles stationary parts and label IDs once.
-vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool) -> (changed: bool) {
-	sheets := make([dynamic]Sheet_Bounds, 0, min(len(vs.items), MAX_SHEET_COUNT), context.temp_allocator)
-	for si := len(vs.items)-1; si >= 0; si -= 1 {
-		sh := &vs.items[si]
+vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool,selection: ^Inspector_Summary = nil) -> (changed: bool) {
+	count := selection != nil ? len(selection.sheets) : len(vs.items)
+	sheets := make([dynamic]Sheet_Bounds, 0, min(count, MAX_SHEET_COUNT), context.temp_allocator)
+	for k := count-1; k >= 0; k -= 1 {
+		si := selection != nil ? selection.sheets[k] : k
+		sh := vector_view_item(vs,si)
 		if sh.kind != .Sheet { continue }
 		pos, rot := flat_item_world_pose(vs, sh)
 		half := flat_item_local_size_mm(vs, sh)*0.5
@@ -2336,20 +2357,21 @@ vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool) -> (changed:
 		bbox2_expand_point(&blocks[i/BLOCK], sheet.center-sheet.extent, &init)
 		bbox2_expand_point(&blocks[i/BLOCK], sheet.center+sheet.extent, &init)
 	}
-	for &it in vs.items {
+	// A resized sheet can affect stationary parts. A local part edit cannot.
+	local := selection != nil && !selection.has_sheet
+	count = local ? len(selection.item_slots) : len(vs.items)
+	for k in 0 ..< count {
+		idx := local ? selection.item_slots[k] : k
+		it := vector_view_item(vs,idx)
 		if it.kind != .Part || (preview && !it.in_transform) { continue }
 		if it.diff_kind == .Removed {
-			it.host_sheet_id = FLAT_ITEM_NONE
-			it.sheet_rank = 0
-			it.overhang_warn = false
+			if selection == nil { it.host_sheet_id,it.sheet_rank,it.overhang_warn = FLAT_ITEM_NONE,0,false }
 			continue
 		}
-		pos, rot := flat_item_world_pose(vs, &it)
-		half := flat_item_local_size_mm(vs, &it) * 0.5
+		pos, rot := flat_item_world_pose(vs,it)
+		half := flat_item_local_size_mm(vs,it) * 0.5
 		host_id := FLAT_ITEM_NONE
-		saved_rank := it.sheet_rank
-		it.sheet_rank = 0
-		it.overhang_warn = false
+		rank,overhang := u16(0),false
 		center := pos + half
 		reach := half.x + half.y + 1e-3
 		for i := 0; i < len(sheets); i += 1 {
@@ -2366,18 +2388,15 @@ vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool) -> (changed:
 			   math.abs(center.y-sheet.center.y) > sheet.extent.y+reach { continue }
 			sh := sheet.item
 			if sh.ephemeral && !it.ephemeral { continue }
-			contained, overlaps := part_sheet_relation(vs, &it, sheet^, pos, rot, half)
+			contained, overlaps := part_sheet_relation(vs, it, sheet^, pos, rot, half)
 			if contained {
-				host_id = sh.id
-				it.sheet_rank = 0
-				it.overhang_warn = false
+				host_id,rank,overhang = sh.id,0,false
 				break
 			}
 			if overlaps {
-				it.overhang_warn = true
-				if it.host_sheet_id == sh.id || (it.host_sheet_id == FLAT_ITEM_NONE && saved_rank == sh.sheet_rank + 1) {
-					host_id = sh.id
-					it.sheet_rank = sh.sheet_rank + 1
+				overhang = true
+				if it.host_sheet_id == sh.id || (it.host_sheet_id == FLAT_ITEM_NONE && it.sheet_rank == sh.sheet_rank + 1) {
+					host_id,rank = sh.id,sh.sheet_rank+1
 				}
 			}
 		}
@@ -2385,7 +2404,10 @@ vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool) -> (changed:
 			changed = true
 			if preview { vs.revision += 1 }
 		}
-		it.host_sheet_id = host_id
+		if it.host_sheet_id != host_id || it.sheet_rank != rank || it.overhang_warn != overhang {
+			it = vector_edit_item(vs,idx)
+			it.host_sheet_id,it.sheet_rank,it.overhang_warn = host_id,rank,overhang
+		}
 	}
 	return changed
 }
@@ -2430,10 +2452,10 @@ vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 			ranks: [MAX_SHEET_COUNT]bool
 			any_sheet := false
 			for i := g.first; i >= 0; i = next[i] {
-				it := &vs.items[i]
+				it := vector_view_item(vs,i)
 				if it.host_sheet_id != FLAT_ITEM_NONE {
 					if sidx := vector_space_find_by_id(vs, it.host_sheet_id); sidx >= 0 {
-						r := vs.items[sidx].sheet_rank
+						r := vector_view_item(vs,sidx).sheet_rank
 						if int(r) < MAX_SHEET_COUNT {
 							ranks[r] = true
 							any_sheet = true
@@ -2472,28 +2494,30 @@ vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 			}
 			full_id := fmt.tprintf("%s%d", g.group_str, seq_num)
 			for i := g.first; i >= 0; i = next[i] {
-				flat_item_set_computed_id(&vs.items[i], full_id)
+				if flat_item_computed_id(&vs.items[i]) != full_id { flat_item_set_computed_id(vector_edit_item(vs,i),full_id) }
 			}
 		}
 	}
 
 	if vs.label_count == 0 { return }
 	// 4. Labels mirror explicit parent_id computed_id and warm derived single-line stroke geometry in label_cache
-	for &it in vs.items {
+	for &it,i in vs.items {
 		if it.kind != .Label { continue }
 		target_id := "?"
 		if pidx := vector_space_find_by_id(vs, it.parent_id); pidx >= 0 {
-			s := flat_item_computed_id(&vs.items[pidx])
+			s := flat_item_computed_id(vector_view_item(vs,pidx))
 			if len(s) > 0 { target_id = s }
 		}
 		if name := flat_item_name(vs,&it); name != "" { target_id = name }
 		// Keep tree rows and Inspector headings single-line.
 		title := target_id
 		if end := strings.index_byte(title,'\n'); end >= 0 { title = title[:end] }
-		flat_item_set_computed_id(&it, title)
+		if vs.preview_items != nil && target_id == flat_item_geom_text(&it) { continue }
+		label := vector_edit_item(vs,i)
+		flat_item_set_computed_id(label, title)
 		th := max(f64(1.0), it.text_height_mm)
-		flat_item_set_geom_text(&it, target_id)
-		it.geom_height_mm = th
+		flat_item_set_geom_text(label, target_id)
+		label.geom_height_mm = th
 		_ = vector_space_ensure_label_proj(vs, target_id, th, it.text_style,it.token_str_id)
 	}
 }
@@ -2592,6 +2616,8 @@ vector_space_init :: proc(vs: ^Vector_Space_State, allocator := context.allocato
 	vs^ = Vector_Space_State{
 		allocator     = allocator,
 		items         = make([dynamic]Flat_Item, 0, 32, allocator),
+		item_tx       = make([dynamic]Item_Tx, allocator),
+		art_nodes     = make([dynamic]Art_Node, allocator),
 		curves        = make([dynamic]Art_Curve, 0, 32, allocator),
 		label_cache   = make([dynamic]Label_Cache_Entry, 0, 16, allocator),
 		selected_item = FLAT_ITEM_NONE,
@@ -2607,7 +2633,10 @@ vector_space_destroy :: proc(vs: ^Vector_Space_State) {
 	// Flat items and Art_Curves own no allocations. Their projections and strings live in the pools.
 	delete(vs.items)
 	delete(vs.curves)
+	delete(vs.art_nodes)
+	delete(vs.item_tx)
 	delete(vs.curve_tx)
+	delete(vs.node_tx)
 	contour_table_destroy(&vs.contours)
 	delete(vs.undo_slots)
 	delete(vs.pieces)
@@ -2635,7 +2664,10 @@ vector_space_clear :: proc(vs: ^Vector_Space_State, keep_history_pools := false)
 	}
 	clear(&vs.items)
 	clear(&vs.curves)
+	clear(&vs.item_tx)
+	clear(&vs.art_nodes)
 	clear(&vs.curve_tx)
+	clear(&vs.node_tx)
 	contour_table_clear(&vs.contours)
 	for &e in vs.label_cache {
 		proj_face_destroy(&e.proj, vs.allocator)
@@ -3088,6 +3120,7 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 		append(&curve_clones, clone)
 	}
 	path_retag_curves(curve_clones[:])
+	art_detach_copy(vs,curve_clones[:])
 
 	vs.selected_item = FLAT_ITEM_NONE
 	for c in clones {
@@ -3348,7 +3381,7 @@ vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode, p
 			}
 			for &c in vs.curves {
 				if c.parent_id == gid || (c.parent_id != FLAT_ITEM_NONE && flat_item_is_descendant_of(vs, c.parent_id, gid)) {
-					art_curve_translate(&c, delta)
+					art_curve_translate(vs,&c, delta)
 				}
 			}
 		} else {
@@ -3374,7 +3407,7 @@ vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode, p
 			if !has_ib { continue }
 			delta := align_delta(mode, ref_bbox, ib)
 			if math.abs(delta.x) <= 1e-9 && math.abs(delta.y) <= 1e-9 { continue }
-			art_curve_translate(&vs.curves[cidx], delta)
+			art_curve_translate(vs,&vs.curves[cidx], delta)
 			if art_only { vector_include_slot(&vs.pose_range, base + cidx) }
 			moved_count += 1
 		}
@@ -3586,14 +3619,15 @@ vector_space_pattern_selected :: proc(
 				clone.flags = art_selected(src) ? ART_SELECTED : 0
 				if curve_parents[idx] != 0 { clone.parent_id = base + u32(curve_parents[idx]) }
 				if flip {
-					art_curve_rotate_around(&clone, pivot, 180)
+					art_curve_rotate_around(vs,&clone, pivot, 180)
 				}
-				art_curve_translate(&clone, cell_off)
+				art_curve_translate(vs,&clone, cell_off)
 				append(&vs.curves, clone)
 				if art_selected(&clone) { vs.selected_item = clone.id }
 				created_count += 1
 			}
 			path_retag_curves(vs.curves[first_c:])
+			art_detach_copy(vs,vs.curves[first_c:])
 		}
 	}
 
@@ -3958,47 +3992,39 @@ flat_apply_rotation_around_pivot :: proc(
 	it.rot_deg = normalize_deg_180(base_rot_deg + delta_deg)
 }
 
-vector_space_selected_midpoint_mm :: proc(vs: ^Vector_Space_State) -> (mid: Vec2_f64, ok: bool) {
-	sel_count := 0
-	last_idx := -1
-	has_groups := false
-	for &it, idx in vs.items {
-		if !it.selected { continue }
-		sel_count += 1
-		last_idx = idx
-		has_groups = has_groups || it.kind == .Group
+app_selection_midpoint :: proc(app: ^App_State) -> (mid: Vec2_f64, ok: bool) {
+	vs,selection := &app.vector_space,app_selection(app)
+	if selection.sel_cnt == 0 { return {},false }
+	if selection.sel_cnt == 1 && selection.first >= 0 {
+		return flat_item_world_center_mm(vs, &vs.items[selection.first]), true
 	}
-	curve_sel := 0
-	for &c in vs.curves {
-		if art_selected(&c) { curve_sel += 1 }
-	}
-	if sel_count + curve_sel == 0 {
-		return {}, false
-	}
-	if sel_count == 1 && curve_sel == 0 {
-		return flat_item_world_center_mm(vs, &vs.items[last_idx]), true
-	}
+	has_groups := selection.has_group
 	// Visit each leaf once, even when both it and several ancestors are selected.
 	rotated := make(map[[2]u64]BBox2_f64, context.temp_allocator)
 	b: BBox2_f64
 	init := false
-	for &it in vs.items {
+	count := has_groups ? len(vs.items) : len(selection.item_slots)
+	for k in 0 ..< count {
+		it := &vs.items[has_groups ? k : selection.item_slots[k]]
 		if it.kind == .Group { continue }
-		if !it.selected && !(has_groups && flat_item_has_selected_group_ancestor(vs, &it, 8)) { continue }
-		if fb, has := flat_item_world_bbox_mm(vs, &it, &rotated); has {
+		if !it.selected && !flat_item_has_selected_group_ancestor(vs,it,8) { continue }
+		if fb, has := flat_item_world_bbox_mm(vs, it, &rotated); has {
 			bbox2_expand_point(&b, fb.min, &init)
 			bbox2_expand_point(&b, fb.max, &init)
 		}
 	}
-	for &c in vs.curves {
-		sel := art_selected(&c)
+	expand := has_groups && selection.parented_art
+	count = expand ? len(vs.curves) : len(selection.curve_slots)
+	for k in 0 ..< count {
+		c := &vs.curves[expand ? k : selection.curve_slots[k]]
+		sel := art_selected(c)
 		if !sel && has_groups && c.parent_id != FLAT_ITEM_NONE {
 			if pi := vector_space_find_by_id(vs, c.parent_id); pi >= 0 {
 				sel = vs.items[pi].selected || flat_item_has_selected_group_ancestor(vs, &vs.items[pi], 8)
 			}
 		}
 		if !sel { continue }
-		if fb, has := art_curve_world_bounds(vs, &c); has {
+		if fb, has := art_curve_world_bounds(vs, c); has {
 			bbox2_expand_point(&b, fb.min, &init)
 			bbox2_expand_point(&b, fb.max, &init)
 		}

@@ -5,6 +5,66 @@ import "core:mem"
 import "core:slice"
 import "core:testing"
 
+// Opt in with a local .plyp file. Keep timing observations out of assertions.
+when #config(ARRANGE_PROFILE_PROJECT,"") != "" {
+	@(test)
+	test_arrange_project_zoom :: proc(t: ^testing.T) {
+		defer free_all(context.temp_allocator)
+		app: App_State
+		if !testing.expect(t,app_init(&app,true,0)) { return }
+		defer app_destroy(&app)
+		if !testing.expect(t,app_execute_command(&app,Cmd_Load_Project{path=#config(ARRANGE_PROFILE_PROJECT,"")})) { return }
+		app.studio,app.headless = .Arrange,false
+		defer { app.headless = true }
+		id,_,ok := panel_find_view(app.panels,.Vector_Space)
+		if !testing.expect(t,ok) { return }
+		app.panels.focused,app.panels.zoom_root = id,id
+		if !testing.expect(t,render_init_headless(&app.renderer,1800,1000,&app.ui.font)) { return }
+		if !testing.expect(t,profile_control(&app,{action=.Start})) { return }
+		vs := &app.vector_space
+		fmt.println("Project",len(vs.items),len(vs.curves),"software",app.renderer.software)
+		ev := UI_Input{viewport_w=1800,viewport_h=1000,dt=1.0/144}
+		for i in 0 ..< 86 {
+			free_all(context.temp_allocator)
+			if i == 2 {
+				testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes}))
+				ev.mouse_pos = {900,500}
+				vs.pan_mm,vs.zoom = {3900,2100},0.15
+			}
+			ev.mouse_wheel = i < 4 || i >= 76 ? 0 : ((i-4)/18%2 == 0 ? 1 : -1)
+			app_gui_frame(&app,ev)
+			app.renderer.ctx->Flush()
+			if i == 2 || i == 75 {
+				r := app.renderer.profile
+				fmt.println("Overview",vs.zoom,"paths",len(app.k3.paths),"refs",len(app.k3.refs),"linked strokes",r.linked_strokes,"fills",r.linked_fills,"linked draws",r.linked_draws,"total draws",r.vector_draws)
+				testing.expect(t,render_save_png(&app.renderer,fmt.tprintf(".build/out/arrange-zoom-%d.png",i),""))
+			}
+		}
+		_ = profile_control(&app,{action=.Stop})
+		for &e,i in vs.curves {
+			if e.group != 0 || e.kind != .Line || art_warp_output(&e) || len(art_incident(&vs.contours,e.ends.x)) != 2 { continue }
+			vs.zoom = 20
+			pt := vs.art_nodes[e.ends.x].position
+			begin := timer_start()
+			testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p=pt}))
+			pick := timer_elapsed_ms(begin)
+			begin = timer_start()
+			app_begin_vector_transform(&app,{})
+			start := timer_elapsed_ms(begin)
+			app.draw.preview = {action=.Transform,scale=1,drag={0.01,0.01}}
+			k3_frame_begin(&app.k3,app.allocator)
+			k3_prepare(&app,{0,0,1800,1000})
+			begin = timer_start()
+			app_cancel_vector_transform(&app)
+			cancel := timer_elapsed_ms(begin)
+			begin = timer_start()
+			testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Connected,index=i}))
+			fmt.printf("Project pick %.4f start %.4f cancel %.4f connected %.4f ms\n",pick,start,cancel,timer_elapsed_ms(begin))
+			break
+		}
+	}
+}
+
 @(test)
 test_arrange_motion_history :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
@@ -57,7 +117,7 @@ test_arrange_motion_history :: proc(t: ^testing.T) {
 	fmt.printf("Interaction motion creation n=%d median %.3f max %.3f ms\n",len(times),times[len(times)/2],times[len(times)-1])
 	if !testing.expect_value(t,len(vs.items),target+1) { return }
 	if !testing.expect_value(t,len(vs.curves),2) { return }
-	line,ring := art_to_draw(&vs.curves[0]),art_to_draw(&vs.curves[1])
+	line,ring := art_to_draw(vs,&vs.curves[0]),art_to_draw(vs,&vs.curves[1])
 	testing.expect_value(t,line.layer,.Score)
 	testing.expect_value(t,ring.layer,.Engrave)
 	commands := [?]Command{
@@ -79,7 +139,7 @@ test_arrange_motion_history :: proc(t: ^testing.T) {
 		testing.expect_value(t,vs.items[idx].pos_mm,pos+delta)
 		testing.expect_value(t,vs.items[target].pos_mm,pos+{0,110})
 		// History restores selection independently of the fixed geometry.
-		c0, c1 := art_to_draw(&vs.curves[0]), art_to_draw(&vs.curves[1])
+		c0, c1 := art_to_draw(vs,&vs.curves[0]), art_to_draw(vs,&vs.curves[1])
 		line.selected, ring.selected = c0.selected, c1.selected
 		testing.expect_value(t, c0, line)
 		testing.expect_value(t, c1, ring)
@@ -105,4 +165,53 @@ test_arrange_motion_history :: proc(t: ^testing.T) {
 	}
 	slice.sort(samples[:])
 	fmt.printf("Interaction motion part n=%d median %.3f max %.3f ms\n",len(samples),samples[2],samples[4])
+}
+
+when #config(ARRANGE_PROFILE_PROJECT,"") != "" {
+	@(test)
+	test_art_node_profile :: proc(t: ^testing.T) {
+		defer free_all(context.temp_allocator)
+		app: App_State
+		if !testing.expect(t,app_init(&app,true,0)) { return }
+		defer app_destroy(&app)
+		vs := &app.vector_space
+		vs.zoom = 10
+		art := make([]Draw_Curve,200000,context.temp_allocator)
+		for &e,i in art {
+			e.a = {f64(i%1000)*10,f64(i/1000)*10}
+			e.b = e.a+{10,0}
+		}
+		path_insert(vs,art,false)
+		vector_space_clear_selection(vs)
+		app_push_undo_snapshot(&app,set_as_clean_baseline=true)
+		_ = app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes})
+		_,_ = draw_edit_hit(vs,{10,10},1)
+		k3_frame_begin(&app.k3,app.allocator)
+		k3_sync_art(&app)
+		app.k3.full_upload = false
+		gen := vs.contours.generation
+		begin := timer_start()
+		_ = app_execute_command(&app,Cmd_Draw{action=.Point,p={10,10}})
+		pick := timer_elapsed_ms(begin)
+		begin = timer_start()
+		app_begin_vector_transform(&app,{})
+		start := timer_elapsed_ms(begin)
+		begin = timer_start()
+		for i in 0 ..< 24 {
+			app.draw.preview = {action=.Transform,scale=1,drag={0,f64(i+1)}}
+			clear(&app.k3.dirty)
+			k3_sync_art(&app)
+		}
+		preview := timer_elapsed_ms(begin)/24
+		fmt.printf("200k pick %.4f start %.4f preview sync %.4f ms participants %d changed records %d\n",pick,start,preview,len(app.vec_edit_slots),len(app.k3.dirty))
+		begin = timer_start()
+		app_confirm_vector_transform(&app)
+		commit := timer_elapsed_ms(begin)
+		begin = timer_start()
+		testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
+		undo := timer_elapsed_ms(begin)
+		begin = timer_start()
+		testing.expect(t,app_execute_command(&app,Cmd_Redo{}))
+		fmt.printf("200k commit %.4f undo %.4f redo %.4f ms topology rebuilds %d\n",commit,undo,timer_elapsed_ms(begin),vs.contours.generation-gen)
+	}
 }

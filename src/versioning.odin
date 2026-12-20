@@ -317,6 +317,8 @@ version_store_append :: proc(
 version_store_extract_items :: proc(vstore: ^Version_Store, slot: int, vs: ^Vector_Space_State) {
 	clear(&vs.items)
 	clear(&vs.curves)
+	clear(&vs.art_nodes)
+	contour_table_clear(&vs.contours)
 	if slot < 0 || slot >= len(vstore.ids) {
 		return
 	}
@@ -434,7 +436,7 @@ PLYS_MAGIC      :: u32(0x53594C50) // "PLYS"
 PLYS_VERSION    :: u32(3)
 PLYP_MAGIC      :: u32(0x50594C50) // "PLYP"
 PLYP_VERSION_V1 :: u32(1)
-PLYP_VERSION    :: u32(2)
+PLYP_VERSION    :: u32(3)
 
 PLYP_FLAG_HAS_CURR_BRP0 :: u32(1 << 0)
 PLYP_FLAG_HAS_PREV_BRP0 :: u32(1 << 1)
@@ -493,7 +495,7 @@ PLYP2_Proj_Pool_Hdr :: struct #align(8) {
 PLYP2_Scene_Hdr :: struct #align(8) {
 	meta:       Version_Meta,
 	item_count: u32,
-	_pad:       u32,
+	art_count:  u32,
 }
 #assert(size_of(PLYP2_Scene_Hdr) % 8 == 0)
 
@@ -893,6 +895,8 @@ scene_deserialize_v1_v3 :: proc(
 	delete(vs.items)
 	vs.items = new_items
 	clear(&vs.curves)
+	clear(&vs.art_nodes)
+	contour_table_clear(&vs.contours)
 	vs.next_item_id = next_item_id
 	vs.next_part_group_id = next_part_group_id
 	vs.selected_item = selected_item
@@ -1030,6 +1034,7 @@ PLYP2_Serialize_Input :: struct {
 	versions:     ^Version_Store,
 	meta:         Version_Meta,
 	items:        []Packed_Flat_Item,
+	artwork:      Packed_Artwork,
 	curr_blob_id: u32,
 	prev_blob_id: u32,
 	blobs:        []PLYP2_Blob_Input,
@@ -1111,10 +1116,18 @@ plyp2_build_copy_plan :: proc(
 	sc_hdr^ = PLYP2_Scene_Hdr{
 		meta       = inp.meta,
 		item_count = u32(len(inp.items)),
+		art_count = u32(len(inp.artwork.edges)),
 	}
 	append(&task_list, PLYP2_Copy_Task{dst_offset = cursor, src = sc_hdr, size = size_of(PLYP2_Scene_Hdr)})
 	cursor += align_up_int(size_of(PLYP2_Scene_Hdr), 8)
 	plyp2_plan_slice(&task_list, &cursor, inp.items)
+	if len(inp.artwork.edges) != 0 {
+		info := new([2]u32,allocator)
+		info^ = {u32(len(inp.artwork.nodes)),inp.artwork.next_node_id}
+		plyp2_plan_slice(&task_list,&cursor,info[:])
+		plyp2_plan_slice(&task_list,&cursor,inp.artwork.nodes)
+		plyp2_plan_slice(&task_list,&cursor,inp.artwork.edges)
+	}
 	sc_size := cursor - sc_off
 
 	// 4. Version_Store SoA section
@@ -1331,7 +1344,7 @@ plyp_parse_and_unpack :: proc(
 		return res, true
 	}
 
-	if ver != PLYP_VERSION || len(raw) < size_of(PLYP2_Header) {
+	if (ver != 2 && ver != PLYP_VERSION) || len(raw) < size_of(PLYP2_Header) {
 		delete(res.blobs)
 		return {}, false
 	}
@@ -1441,16 +1454,24 @@ plyp_parse_and_unpack :: proc(
 		}
 		clear(&vs.items)
 		clear(&vs.curves)
+		clear(&vs.art_nodes)
+		contour_table_clear(&vs.contours)
 		for _ in 0 ..< count {
 			p,ok_item := bin_read_val(&scr,Packed_Flat_Item)
 			alignment := p.label_anchor & TEXT_ALIGN_MASK
-			if !ok_item || !draw_record_valid(p) || p.diff_kind > u8(Diff_Kind.Moved) ||
+			if !ok_item || (ver == 3 && p.kind == PACKED_ART) || !draw_record_valid(p) || p.diff_kind > u8(Diff_Kind.Moved) ||
 			   (p.label_anchor &~ TEXT_ALIGN_MASK) > u8(Label_Anchor.Bottom_Right) ||
 			   alignment > TEXT_RIGHT || (alignment != 0 && p.kind != u8(Flat_Item_Kind.Label)) {
 				delete(res.blobs)
 				return {}, false
 			}
 			restore_workspace_item(vs, p)
+		}
+		if ver == 3 && shdr.art_count != 0 {
+			if shdr.art_count > 4_000_000-shdr.item_count || !art_read_snapshot(vs,&scr,int(shdr.art_count)) {
+				delete(res.blobs)
+				return {}, false
+			}
 		}
 		vs.next_item_id = shdr.meta.next_item_id
 		vs.next_part_group_id = shdr.meta.next_part_group_id
@@ -1552,4 +1573,72 @@ plyp_parse_and_unpack :: proc(
 	res.prev_blob_id = hdr.prev_blob_id
 	vector_space_recompute_ids(vs)
 	return res, true
+}
+
+// v3 keeps the existing flat-item and history sections. Current artwork
+// has one position per node and one analytic record per segment, in path
+// order. The original slot preserves picking order and branch pairing.
+Packed_Artwork :: struct {
+	nodes: []Art_Node,
+	edges: []Packed_Art_Edge,
+	next_node_id: u32,
+}
+
+Packed_Art_Edge :: struct {
+	u,v: Vec2_f64,
+	ends: [2]u32,
+	slot,id,parent,group,compound,island: u32,
+	kind,layer,flags,pad: u8,
+	path_id: u32,
+}
+
+art_snapshot :: proc(vs: ^Vector_Space_State,allocator: mem.Allocator) -> Packed_Artwork {
+	if len(vs.curves) == 0 { return {} }
+	contour_table_sync(vs)
+	ct := &vs.contours
+	out := Packed_Artwork{nodes=make([]Art_Node,len(vs.art_nodes),allocator),
+	                       edges=make([]Packed_Art_Edge,len(vs.curves),allocator),next_node_id=vs.next_node_id}
+	copy(out.nodes,vs.art_nodes[:])
+	for p in ct.paths {
+		for end,j in ct.order[p.first:p.first+p.count] {
+			e := &vs.curves[end/2]
+			flags := u8(art_selected(e)) | u8(end%2)<<1 | u8(j == 0)<<2 | u8(p.closed)<<3
+			out.edges[p.first+j] = {e.u,e.v,e.ends,u32(end/2),e.id,e.parent_id,e.group,e.compound,e.island,
+			                        u8(e.kind),u8(e.layer),flags,0,p.id}
+		}
+	}
+	return out
+}
+
+art_read_snapshot :: proc(vs: ^Vector_Space_State,r: ^Bin_Reader,n: int) -> bool {
+	info,ok := bin_read_val(r,[2]u32)
+	if !ok || info.x > 2*u32(n) || info.y == max(u32) || !bin_read_dyn_slice(r,&vs.art_nodes,int(info.x)) { return false }
+	if n > (len(r.data)-r.pos)/size_of(Packed_Art_Edge) { return false }
+	vs.next_node_id = info.y
+	ids := make(map[u32]bool,len(vs.art_nodes),context.temp_allocator)
+	for node in vs.art_nodes {
+		if node.id == 0 || node.id > info.y || ids[node.id] { return false }
+		ids[node.id] = true
+	}
+	resize(&vs.curves,n)
+	seen := make([]bool,n,context.temp_allocator)
+	start,prev,path_id := u32(0),u32(0),u32(0)
+	closed := false
+	for i in 0 ..< n {
+		e,valid := bin_read_val(r,Packed_Art_Edge)
+		if !valid || int(e.slot) >= n || seen[e.slot] || e.ends.x >= info.x || e.ends.y >= info.x ||
+		   e.kind > u8(max(Draw_Kind)) || e.layer > u8(max(Proj_Layer)) || e.flags > 15 { return false }
+		seen[e.slot] = true
+		side := (e.flags>>1)&1
+		if e.flags&4 != 0 {
+			if i > 0 && closed && prev != start { return false }
+			start,path_id,closed = e.ends[side],e.path_id,e.flags&8 != 0
+		} else if i == 0 || path_id != e.path_id || prev != e.ends[side] || closed != (e.flags&8 != 0) { return false }
+		prev = e.ends[side~1]
+		edge := &vs.curves[e.slot]
+		edge^ = {ends=e.ends,u=e.u,v=e.v,id=e.id,parent_id=e.parent,group=e.group,compound=e.compound,
+		         island=e.island,kind=Draw_Kind(e.kind),layer=Proj_Layer(e.layer),flags=e.flags&1}
+		if !draw_valid(art_to_draw(vs,edge),stored=true) { return false }
+	}
+	return !closed || prev == start
 }

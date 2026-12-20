@@ -336,7 +336,7 @@ app_create_version_entry :: proc(app: ^App_State, trigger: Version_Trigger, labe
 }
 
 app_pack_live_items :: proc(vs: ^Vector_Space_State, allocator := context.allocator) -> []Packed_Flat_Item {
-	n := vector_space_total_count(vs)
+	n := len(vs.items)
 	if n == 0 {
 		return nil
 	}
@@ -356,7 +356,10 @@ undo_apply_patch :: proc(dst: []Packed_Flat_Item, change: ^Undo_Entry) {
 		return
 	}
 	if len(change.slots) != 0 {
-		for slot,i in change.slots { dst[slot] = change.items[i] }
+		for slot,i in change.slots {
+			if len(change.art.edges) != 0 { art_patch_item(&dst[slot],&change.art,i) }
+			else { dst[slot] = change.items[i] }
+		}
 		return
 	}
 	copy(dst[change.first:], change.items[:change.split])
@@ -371,7 +374,7 @@ apply_packed_item_in_place :: proc(vs: ^Vector_Space_State, slot: int, p: Packed
 		item.flags &= 1
 		if !draw_record_valid(item) { return false }
 		parent := item.parent_id != 0 ? item.parent_id : FLAT_ITEM_NONE
-		vs.curves[ci] = art_from_draw(draw_unpack(item), item.id, parent)
+		vs.curves[ci] = art_from_draw(vs,draw_unpack(item), item.id, parent,{item.source_comp_idx,item.token_str_id})
 		return true
 	}
 	if p.kind == PACKED_OVERLAY || slot < 0 || slot >= len(vs.items) { return false }
@@ -446,9 +449,9 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 		first, end = 0, 0
 	} else if local && node_edit && len(app.vector_space.undo_slots) != 0 {
 		vs := &app.vector_space
-		// draw_commit records every changed curve alongside pending selection changes.
+		// Node edits record each changed curve alongside pending selection changes.
 		changed := draw_unique_slots(vs.undo_slots[:])
-		if len(changed) < n && changed[len(changed)-1] < n {
+		if changed[len(changed)-1] < n {
 			slots = make([]int,len(changed),app.allocator)
 			copy(slots,changed)
 			first,end = slots[0],slots[len(slots)-1]+1
@@ -481,10 +484,12 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 	}
 	gap := gap_end-gap_start
 	split := gap > 0 ? gap_start-first : end-first
+	art: Art_History
+	if len(slots) > 0 && app.draw.position_edit { art = art_history_capture(app,slots) }
 	packed_items := baseline
 	if baseline != nil {
 		assert(set_as_clean_baseline && app.undo_cursor == -1 && len(baseline) == n)
-	} else if len(deltas) != 0 {
+	} else if len(deltas) != 0 || len(art.edges) != 0 {
 		packed_items = nil
 	} else if len(slots) != 0 {
 		packed_items = make([]Packed_Flat_Item,len(slots),app.allocator)
@@ -502,8 +507,9 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 		active_version_id = app.versions.active_id,
 		items             = packed_items,
 		slots             = slots,
+		art               = art,
 		deltas            = deltas,
-		patch             = len(deltas) > 0 || len(packed_items) < n,
+		patch             = len(slots) > 0 || len(deltas) > 0 || len(packed_items) < n,
 		split             = split,
 		gap               = gap,
 		item_count        = n,
@@ -652,6 +658,16 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	} else if is_step_redo {
 		delta_entry = &app.undo_stack[target_idx]
 	}
+	if delta_entry != nil && len(delta_entry.art.edges) > 0 && !blobs_changed && !was_diff_active && app.undo_synced &&
+	   app.draw.tool == .Nodes && !app.vec_transform_active && len(app.vector_space.undo_slots) == 0 &&
+	   vector_space_total_count(&app.vector_space) == delta_entry.item_count && art_history_restore(app,delta_entry,is_step_redo) {
+		layer := app.draw.layer
+		app_apply_version_meta(app,entry.meta,app.prev_snapshot != nil,false,&layer)
+		app.undo_cursor,app.undo_revision = target_idx,app.vector_space.revision
+		app.versions.active_id = entry.active_version_id
+		app_preview_clear(app)
+		return true
+	}
 	if delta_entry != nil && len(delta_entry.deltas) > 0 &&
 	   !blobs_changed && !was_diff_active && !app.diff.active && app.undo_synced &&
 	   app.vector_space.undo_selection.y == 0 && len(app.vector_space.undo_slots) == 0 &&
@@ -721,6 +737,8 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	// Fast POD item restore (zero serialization / deserialization)
 	clear(&app.vector_space.items)
 	clear(&app.vector_space.curves)
+	clear(&app.vector_space.art_nodes)
+	contour_table_clear(&app.vector_space.contours)
 	restored := app_undo_items(app, target_idx)
 	// Plain artwork round-trips directly through draw_unpack. A subsequent
 	// pose edit can branch from this checkpoint without scanning it again.
@@ -746,7 +764,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 
 	if app.draw.tool != .Off {
 		art := draw_collect(&app.vector_space)
-		draw_resolve_edit(art[:])
+		draw_resolve_edit(&app.vector_space,art[:])
 		draw_commit(&app.vector_space,art[:])
 	}
 
@@ -1100,6 +1118,7 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 		if lane_idx() == 0 {
 			vs.pan_mm,vs.zoom = st.result_meta.pan_mm,st.result_meta.zoom
 			vector_space_recompute_ids(vs)
+			contour_table_sync(vs)
 			st.art_layer = .Score
 			for &it in vs.items {
 				st.result_meta.next_item_id = max(st.result_meta.next_item_id,it.id)
@@ -1115,11 +1134,12 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 		lane_sync()
 		lo,hi := lane_range(total)
 		for i in lo ..< hi { st.result_baseline[i] = pack_undo_item(vs,i) }
-		if lane_idx() == 1 || lane_count() == 1 { vector_prepare_pick_blocks(vs,cache) }
+		if lane_idx() == 1 || lane_count() == 1 {
+			vector_prepare_pick_blocks(vs,cache)
+			draw_prepare_spatial(vs)
+		}
 		if lane_idx() == 2 || lane_count() < 3 && lane_idx() == 0 {
-			cache.tree = make([dynamic]Vector_Tree_Row,total+2,st.allocator)
-			copy(cache.tree[:],vector_tree_rows(vs,""))
-			cache.tree_revision,cache.tree_items = vs.revision,raw_data(vs.items)
+			_ = vector_tree_rows(vs,cache,"")
 		}
 	}
 	lane_sync()
@@ -1151,9 +1171,16 @@ export_job_run :: proc(data: rawptr) {
 				append(&selected,item)
 			}
 			selected_curves := make([dynamic]Art_Curve,0,len(all_curves),context.temp_allocator)
-			for piece in path_project(&job.vs,selection_export=job.selection_only) {
+			contour_table_sync(&job.vs)
+			for end in job.vs.contours.order {
+				e := &all_curves[end/2]
+				if e.group != 0 || job.selection_only && !art_selected(e) { continue }
+				// Export in path order, preserving each analytic stroke's direction.
+				append(&selected_curves,e^)
+			}
+			for piece in path_project(&job.vs,selection_export=job.selection_only,include_originals=false) {
 				if job.selection_only && !art_selected(&all_curves[piece.source]) && (piece.target < 0 || !all[piece.target].selected) { continue }
-				append(&selected_curves, art_from_draw(piece.curve, all_curves[piece.source].id))
+				append(&selected_curves, art_from_draw(&job.vs,piece.curve, all_curves[piece.source].id))
 			}
 			job.vs.items = selected
 			job.vs.curves = selected_curves
@@ -1203,9 +1230,11 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 	}
 	if job.print.page_count > 0 { instr_print_destroy(&job.print,app.allocator) }
 	if job.vs.items != nil { delete(job.vs.items) }
+	delete(job.vs.art_nodes)
 	if job.vs.curves != nil { delete(job.vs.curves) }
 	delete(job.vs.item_slots)
 	delete(job.vs.curve_slots)
+	delete(job.vs.warp_groups)
 	contour_table_destroy(&job.vs.contours)
 	for &e in job.vs.label_cache { proj_face_destroy(&e.proj, app.allocator) }
 	if job.vs.label_cache != nil { delete(job.vs.label_cache) }
@@ -1242,12 +1271,17 @@ app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, s
 		job.vs = app.vector_space
 		job.vs.item_slots = nil
 		job.vs.curve_slots = nil
+		job.vs.warp_groups = nil
 		job.vs.label_heads = {}
 		job.vs.artifacts = {}
 		job.vs.contours = {}
+		job.vs.item_tx = nil
 		job.vs.curve_tx = nil
+		job.vs.node_tx = nil
 		job.vs.items = make([dynamic]Flat_Item, len(app.vector_space.items), app.allocator)
 		copy(job.vs.items[:], app.vector_space.items[:])
+		job.vs.art_nodes = make([dynamic]Art_Node,len(app.vector_space.art_nodes),app.allocator)
+		copy(job.vs.art_nodes[:],app.vector_space.art_nodes[:])
 		job.vs.curves = make([dynamic]Art_Curve, len(app.vector_space.curves), app.allocator)
 		copy(job.vs.curves[:], app.vector_space.curves[:])
 		vector_index_items(&job.vs)
@@ -1584,6 +1618,7 @@ app_commit_loaded_project :: proc(
 	app.prev_blob_id = prev_blob_id
 
 	app.vector_space,vs^ = vs^,app.vector_space
+	app.k3.temporary = true
 	app.versions,vstore^ = vstore^,app.versions
 	if use_prepared {
 		prepared.has_result_vs,prepared.has_result_versions = true,true
@@ -1601,7 +1636,6 @@ app_commit_loaded_project :: proc(
 		vector_space_recompute_ids(&app.vector_space)
 		app.vector_cache.inspector.valid = false
 		app.vector_cache.links_valid = false
-		clear(&app.vector_cache.edit_paths)
 	}
 	app.renderer.vectors_valid = false
 	app_collapse_all_outliner_nodes(app)
@@ -1780,6 +1814,8 @@ app_consume_async_load :: proc(app: ^App_State) {
 			for it in st.result_vs.items {
 				append(&app.vector_space.items, it)
 			}
+			clear(&app.vector_space.art_nodes)
+			append(&app.vector_space.art_nodes,..st.result_vs.art_nodes[:])
 			for c in st.result_vs.curves {
 				append(&app.vector_space.curves, c)
 			}
@@ -1875,6 +1911,7 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 		app_set_status(app, "Project path too long")
 		return false
 	}
+	contour_table_sync(&app.vector_space)
 	// Create a new .Manual_Save version entry before packing
 	parent := app.versions.active_id
 	ver_id := app_create_version_entry(app, .Manual_Save, "Saved project")
@@ -1919,6 +1956,7 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 			versions     = &st.versions,
 			meta         = meta,
 			items        = st.items,
+			artwork      = art_snapshot(&app.vector_space,app.allocator),
 			curr_blob_id = app.curr_blob_id,
 			prev_blob_id = app.prev_blob_id,
 			blobs        = st.blobs[:],
@@ -1945,6 +1983,7 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 		versions     = &app.versions,
 		meta         = meta,
 		items        = packed_items,
+		artwork      = art_snapshot(&app.vector_space,context.temp_allocator),
 		curr_blob_id = app.curr_blob_id,
 		prev_blob_id = app.prev_blob_id,
 		blobs        = blob_list[:],

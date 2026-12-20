@@ -307,7 +307,11 @@ test_arrange_offsets :: proc(t: ^testing.T) {
 	bow := [2]Draw_Curve{{a={0,0},b={10,10}},{a={0,10},b={10,0}}}
 	testing.expect(t,draw_offset_crosses(bow[:]))
 	branch := [3]Draw_Curve{{a={0,0},b={1,0}},{a={1,0},b={2,0}},{a={1,0},b={1,1}}}
-	path_select(branch[:],0,true)
+	branch_vs: Vector_Space_State
+	vector_space_init(&branch_vs)
+	defer vector_space_destroy(&branch_vs)
+	path_insert(&branch_vs,branch[:],false)
+	path_select(branch[:],0,true,art_membership(&branch_vs))
 	for c in branch { testing.expect(t,c.selected) }
 	testing.expect_value(t,len(draw_parallel(branch[:],0,1)),0)
 	rim := [1]Draw_Curve{{kind=.Circle,a={10,0},b={10,0},v={2*math.PI,0}}}
@@ -360,7 +364,7 @@ test_arrange_offsets :: proc(t: ^testing.T) {
 	for i in 0 ..< 64 {
 		x := f64(i)*25
 		c := Draw_Curve{kind=.Cubic,a={x,0},b={x+25,0},u={x+8,8},v={x+17,-8},selected=true}
-		append(&vs.curves,art_from_draw(c,u32(i+1)))
+		append(&vs.curves,art_from_draw(&vs,c,u32(i+1)))
 	}
 	for cached in ([2]bool{false,true}) {
 		start := timer_start()
@@ -421,15 +425,19 @@ test_path_operations_and_import :: proc(t: ^testing.T) {
 	for _,area in areas { total += area }
 	testing.expect(t,valid && len(areas) == 7)
 	testing.expect_value(t,total,195)
-	joined,ok_join := path_result(src[:],.Combine,100)
-	testing.expect(t,ok_join && path_ids(joined)[7] == 0)
-	apart,ok_break := path_result(joined,.Break_Apart,200)
-	testing.expect(t,ok_break && path_ids(apart)[7] == 7)
+	workspace: App_State
+	vector_space_init(&workspace.vector_space)
+	defer vector_space_destroy(&workspace.vector_space)
+	fixture := &workspace.vector_space
+	path_insert(fixture,src[:],false)
+	testing.expect(t,path_combine(&workspace,.Combine) && art_membership(fixture)[7] == 0)
+	testing.expect(t,path_combine(&workspace,.Break_Apart) && art_membership(fixture)[7] == 4)
 	open := [2]Draw_Curve{{a={0,0},b={5,0}},{a={8,0},b={8,10}}}
-	bridged,ok_bridge := path_result(open[:],.Join,300)
-	testing.expect(t,ok_bridge && len(bridged) == 3 && draw_len(bridged[2].a-bridged[2].b) == 3)
-	closed,ok_close := path_result(bridged,.Close,301)
-	testing.expect(t,ok_close && len(closed) == 4)
+	path_insert(fixture,open[:],true)
+	testing.expect(t,path_combine(&workspace,.Join) && len(fixture.curves) == 3)
+	bridge := art_to_draw(fixture,&fixture.curves[2])
+	testing.expect_value(t,draw_len(bridge.a-bridge.b),f64(3))
+	testing.expect(t,path_combine(&workspace,.Close) && len(fixture.curves) == 4 && fixture.contours.paths[0].closed)
 	cross := [2]Draw_Curve{{a={0,0},b={10,0}},{a={5,-10},b={5,10}}}
 	cut,ok_cut := path_result(cross[:],.Cut,400)
 	testing.expect(t,ok_cut && len(cut) == 2 && cut[0].b.x == 5 && path_ids(cut)[1] == 1)
@@ -537,7 +545,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	frame(&app,p+{20,60},{},'F')
 	testing.expect(t,math.abs(app.draw.preview.angle-270)<1e-4)
 	frame(&app,p,{},VK_ESCAPE)
-	testing.expect_value(t,draw_collect(vs)[0],orig[0])
+	testing.expect_value(t,art_to_draw(vs,&vs.curves[0]),orig[0])
 	frame(&app,p,{},'G')
 	frame(&app,p-{30,0},{a_held=true},'A')
 	testing.expect(t,app.vec_rot_align.active && app.vec_rot_align.has_edge)
@@ -548,7 +556,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	testing.expect(t,app.vec_snap.stage == .Target)
 	frame(&app,p+{0,60},{mouse_left_dn=true})
 	testing.expect(t,!app.vec_transform_active && app.vec_snap.stage == .Off)
-	translated := draw_collect(vs)[0]
+	translated := art_to_draw(vs,&vs.curves[0])
 	testing.expect(t,draw_len((translated.a+translated.b)*0.5-orig[1].b)<1e-6)
 	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
 	frame(&app,p,{mouse_left_dbl=true})
@@ -564,11 +572,11 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	frame(&app,p+{0,60})
 	testing.expect(t,math.abs(app.draw.preview.angle+90)<1e-5)
 	frame(&app,p,{},VK_ESCAPE)
-	testing.expect_value(t,draw_collect(vs)[0].a,orig[0].a)
+	testing.expect_value(t,vs.art_nodes[vs.curves[0].ends[0]].position,orig[0].a)
 	frame(&app,p,{},'2')
 	testing.expect_value(t,vector_space_selected_count(vs),0)
 	frame(&app,p,{},'3')
-	for c in draw_collect(vs) { testing.expect_value(t,c.nodes,u8(0)) }
+	for &c in vs.curves { testing.expect_value(t,c.nodes,u8(0)) }
 	frame(&app,p,{},'V')
 	testing.expect_value(t,app.draw.mode,1)
 	frame(&app,p,{},VK_TAB)
@@ -585,7 +593,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 		frame(a,start+delta,{mouse_left_up=true})
 	}
 	drag(&app,p-Vec2{30,0},{20,0})
-	testing.expect_value(t,draw_collect(vs)[1].a,before[1].a)
+	testing.expect_value(t,vs.art_nodes[vs.curves[1].ends[0]].position,before[1].a)
 	frame(&app,p-Vec2{30,0},{mouse_left_dn=true})
 	frame(&app,p-Vec2{30,0},{mouse_left_up=true})
 	frame(&app,p,{},'G')
@@ -615,7 +623,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 		frame(&app,p+Vec2{0,100})
 		testing.expect_value(t,app.draw.preview.action,Draw_Action.Transform)
 		frame(&app,p,{},VK_ESCAPE)
-		testing.expect_value(t,draw_collect(vs)[0].a,edit[0].a)
+		testing.expect_value(t,vs.art_nodes[vs.curves[0].ends[0]].position,edit[0].a)
 	}
 	// Edit rotates freely. Shift snaps to 15 degrees.
 	_,node_box,_ := draw_node_bounds(vs)
@@ -648,7 +656,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	frame(&app,to+{2,1},{mouse_left=true,ctrl=true})
 	testing.expect(t,!app.draw.snapped)
 	frame(&app,to+{2,1},{mouse_left_up=true})
-	testing.expect(t,draw_len(draw_collect(vs)[1].b-snap) < 1e-6)
+	testing.expect(t,draw_len(vs.art_nodes[vs.curves[1].ends[1]].position-snap) < 1e-6)
 	frame(&app,p,{},VK_TAB)
 
 	// Exercise the same prefix and Shift events as the native keyboard.
@@ -703,7 +711,9 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	testing.expect(t,draw_selected(vs))
 	testing.expect(t,draw_len(vector_screen_to_mm(vs,vr,p)-(pos+{70,45}))<0.01)
 	// Live transform must update the clipped geometry before committing it.
-	pieces := path_project(vs,{action=.Transform,whole=true,scale=1,drag={0,5}})
+	app_begin_vector_transform(&app,p)
+	app_update_vector_transform(&app,p,false,false,app.vec_transform_start_mm+{0,5},true)
+	pieces := path_project(vs)
 	hits := 0
 	for piece in pieces {
 		if piece.source == len(vs.curves)-1 && piece.target != piece.origin {
@@ -712,6 +722,8 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t,hits,2)
+	app_cancel_vector_transform(&app)
+	testing.expect_value(t,art_to_draw(vs,&vs.curves[len(vs.curves)-1]).a,line[0].a)
 	for it,i in vs.items {
 		if it.kind != .Part || i == part { continue }
 		testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=it.id}))
@@ -740,8 +752,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	frame(&app,p,{})
 	testing.expect_value(t,vs.hovered_item,FLAT_ITEM_NONE)
 
-	// Three independent circles on the same layer must share a parity pass.
-	// Exercise the free layer, the original placement and its projected copy.
+	// Nested engravings alternate between filled and empty on the canvas and both parts.
 	vs.pan_mm,vs.zoom = -pos+{50,0},2
 	rings := make([dynamic]Draw_Curve,context.temp_allocator)
 	for origin in ([2]Vec2_f64{pos+{-25,20},pos+{25,20}}) {
@@ -749,26 +760,67 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 			circle,_ := draw_construct({count=1,tool=.Circle,mode=1,p=origin,layer=.Engrave},origin+{radius,0},{})
 			append(&rings,circle[0])
 		}
-		append(&rings,Draw_Curve{a=origin,b=origin+{8,0},layer=.Engrave})
+		append(&rings,
+			Draw_Curve{a=origin+{15,0},b=origin+{15,12},layer=.Engrave},
+			Draw_Curve{a=origin+{15,12},b=origin+{23,12},layer=.Engrave},
+		)
 	}
 	path_insert(vs,rings[:],false)
-	ui_begin_frame(&app.ui,UI_Input{viewport_w=1400,viewport_h=800})
-	k3_frame_begin(&app.k3,app.allocator)
-	draw_fills(&app,vr,path_project(vs))
-	free,masked := 0,0
-	for b in app.k3.fill_batches {
-		if b.color != pack_rgba8(176,101,246,98) { continue }
-		total := int(b.line_count + b.curve_count)
-		if b.mask_idx >= 0 {
-			testing.expect_value(t,total,3)
-			masked += 1
-		} else {
-			testing.expect_value(t,total,6)
-			free += 1
-		}
+	vector_space_clear_selection(vs)
+	canvas := Rect{0,0,512,512}
+	ui_begin_frame(&app.ui,UI_Input{viewport_w=512,viewport_h=512})
+	if !testing.expect(t,render_init_headless(&app.renderer,512,512,&app.ui.font)) { return }
+	draw_canvas(&app,canvas)
+	rp := Render_Scene_Params{vector_rect=canvas,has_vector_rect=true,k3=&app.k3,ui_draw_list=&app.ui.draw_list}
+	render_draw_frame(&app.renderer,&rp)
+	pixels := make([]u32,512*512,context.temp_allocator)
+	if !testing.expect(t,render_read_image(&app.renderer,"","",mem.slice_to_bytes(pixels))) { return }
+	_ = render_save_png(&app.renderer,".build/out/linked_engravings.png","")
+	for origin in ([3]Vec2_f64{pos+{-25,20},pos+{25,20},pos+{25,130}}) {
+		center := vector_mm_to_screen(vs,canvas,origin)
+		i := int(center.y)*512+int(center.x)
+		// Sample left of the center to avoid the center and endpoint handles.
+		inside,outside := pixels[i-4],pixels[i-28]
+		testing.expect(t,inside != outside)
+		testing.expect_value(t,pixels[i-20],inside)
+		testing.expect_value(t,pixels[i-10],outside)
+		// The open L has a visible stroke but no triangular fill.
+		testing.expect(t,pixels[i+12*512+30] != outside)
+		testing.expect_value(t,pixels[i+18*512+36],outside)
 	}
-	testing.expect_value(t,free,1)
-	testing.expect_value(t,masked,1)
+
+	// Every edge of this engraving misses the source material. Coverage
+	// still transfers to the linked part, leaving its drilled hole clear.
+	material := vector_mm_to_screen(vs,canvas,pos+{110,145})
+	hole := vector_mm_to_screen(vs,canvas,pos+{70,151})
+	m := int(material.y)*512+int(material.x)
+	h := int(hole.y)*512+int(hole.x)
+	bare,empty := pixels[m],pixels[h]
+	rect := [4]Vec2_f64{{-5,-5},{145,-5},{145,95},{-5,95}}
+	outer: [4]Draw_Curve
+	for p,i in rect { outer[i] = {a=pos+p,b=pos+rect[(i+1)%4],layer=.Engrave} }
+	path_insert(vs,outer[:],false)
+	vector_space_clear_selection(vs)
+	ui_begin_frame(&app.ui,UI_Input{viewport_w=512,viewport_h=512})
+	draw_canvas(&app,canvas)
+	render_draw_frame(&app.renderer,&rp)
+	if !testing.expect(t,render_read_image(&app.renderer,"","",mem.slice_to_bytes(pixels))) { return }
+	testing.expect(t,pixels[m] != bare)
+	testing.expect_value(t,pixels[h],empty)
+
+	// A component-local circle toggles the same spot in the receiver,
+	// independently of the first world-space curve's origin.
+	local := draw_pose(vs,&vs.items[part],{a=pos+{110,35}},true).a
+	circle,_ := draw_construct({count=1,tool=.Circle,mode=1,p=local,layer=.Engrave},local+{5,0},{})
+	circle[0].group = vs.items[part].part_group_id
+	path_insert(vs,circle[:],false)
+	vector_space_clear_selection(vs)
+	ui_begin_frame(&app.ui,UI_Input{viewport_w=512,viewport_h=512})
+	draw_canvas(&app,canvas)
+	render_draw_frame(&app.renderer,&rp)
+	if !testing.expect(t,render_read_image(&app.renderer,"","",mem.slice_to_bytes(pixels))) { return }
+	testing.expect_value(t,pixels[m],bare)
+	testing.expect(t,pixels[m+15] != bare)
 }
 
 @(test)
@@ -780,37 +832,43 @@ test_edit_selection :: proc(t: ^testing.T) {
 		{a={100,0},b={200,0},island=1},
 		{a={0,0},b={100,0},group=1},
 	}
-	i,j := draw_edit_hit(art[:],{50,0},1,1)
+	vs: Vector_Space_State
+	vector_space_init(&vs)
+	defer vector_space_destroy(&vs)
+	vs.zoom = 1
+	path_insert(&vs,art[:],false)
+	vector_space_clear_selection(&vs)
+	i,j := draw_edit_hit(&vs,{50,0},1)
 	testing.expect(t,i == 0 && j == -1)
-	draw_edit_select(art[:],1,{action=.Point},i,j)
+	draw_edit_select(&vs,art[:],1,{action=.Point},i,j)
 	testing.expect(t,art[0].selected && art[1].nodes == 1 && !art[1].selected)
 	testing.expect(t,art[2].nodes == 0 && art[3].nodes == 0)
-	draw_edit_select(art[:],1,{action=.Connected},0)
+	draw_edit_select(&vs,art[:],1,{action=.Connected},0)
 	path := art
-	draw_edit_select(art[:],1,{action=.Box,p={-1,-1},drag={101,101}})
+	draw_edit_select(&vs,art[:],1,{action=.Box,p={-1,-1},drag={101,101}})
 	// The window contains an unrelated island's endpoint at the same pixel.
 	testing.expect_value(t,art[2].targets,u8(1))
-	draw_edit_select(art[:],5,{action=.Box,p={-1,-1},drag={101,101}})
+	draw_edit_select(&vs,art[:],5,{action=.Box,p={-1,-1},drag={101,101}})
 	testing.expect_value(t,art,path)
 	window := Cmd_Draw{action=.Box,p={40,-5},drag={60,5}}
-	draw_edit_select(art[:],4,window)
+	draw_edit_select(&vs,art[:],4,window)
 	testing.expect(t,!art[0].selected && !art[1].selected)
 	window.crossing = true
-	draw_edit_select(art[:],5,window)
+	draw_edit_select(&vs,art[:],5,window)
 	testing.expect_value(t,art,path)
 	window.subtract = true
-	draw_edit_select(art[:],4,window)
+	draw_edit_select(&vs,art[:],4,window)
 	testing.expect(t,!art[0].selected && art[1].selected && art[0].nodes == 2)
 	window.additive = true
-	draw_edit_select(art[:],4,window)
+	draw_edit_select(&vs,art[:],4,window)
 	testing.expect_value(t,art,path)
-	draw_edit_select(art[:],4,window)
+	draw_edit_select(&vs,art[:],4,window)
 	window.subtract = false
-	draw_edit_select(art[:],4,window)
+	draw_edit_select(&vs,art[:],4,window)
 	testing.expect_value(t,art,path)
-	draw_edit_select(art[:],1,{action=.Point},0,1)
+	draw_edit_select(&vs,art[:],1,{action=.Point},0,1)
 	testing.expect(t,art[0].nodes == 2 && art[1].nodes == 1 && art[2].nodes == 0)
-	draw_edit_select(art[:],1,{action=.Point})
+	draw_edit_select(&vs,art[:],1,{action=.Point})
 	for c in art { testing.expect(t,c.nodes == 0 && c.targets == 0 && !c.selected) }
 
 	// Exercise a dense grid of separate paths without timing the test runner or disk.
@@ -819,22 +877,27 @@ test_edit_selection :: proc(t: ^testing.T) {
 		c.a = {f64(k%80)*20,f64(k/80)*20}
 		c.b = c.a+{16,0}
 	}
+	grid_vs: Vector_Space_State
+	vector_space_init(&grid_vs)
+	defer vector_space_destroy(&grid_vs)
+	grid_vs.zoom = 2
+	path_insert(&grid_vs,grid,false)
+	vector_space_clear_selection(&grid_vs)
 	start := timer_start()
 	for k in 0 ..< 20 {
-		hit,_ := draw_edit_hit(grid,grid[k].a+{8,0},2,1)
+		hit,_ := draw_edit_hit(&grid_vs,grid[k].a+{8,0},1)
 		testing.expect_value(t,hit,k)
 	}
 	hover := timer_elapsed_ms(start)/20
 	start = timer_start()
-	draw_edit_select(grid,1,{action=.Box,p={-1,-1},drag={799,399}})
+	draw_edit_select(&grid_vs,grid,1,{action=.Box,p={-1,-1},drag={799,399}})
 	elapsed := timer_elapsed_ms(start)
 	count := 0
 	for c in grid { if c.selected { count += 1 } }
 	testing.expect_value(t,count,800)
-	ids := path_ids(grid)
 	start = timer_start()
 	for k in 0 ..< 10 {
-		draw_edit_select(grid,1,{action=.Box,p={-1,-1},drag={799+f64(k),399}},roots=ids)
+		draw_edit_select(&grid_vs,grid,1,{action=.Box,p={-1,-1},drag={799+f64(k),399}})
 	}
 	fmt.printf("Edit 3200 strokes, hover %.3f ms, first window %.3f ms, cached %.3f ms\n",hover,elapsed,timer_elapsed_ms(start)/10)
 }
@@ -864,10 +927,10 @@ test_delete_edit_points :: proc(t: ^testing.T) {
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes}))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Mode,mode=3}))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p={3,4}}))
-	testing.expect_value(t,draw_collect(vs)[1].nodes,u8(4))
+	testing.expect_value(t,vs.curves[1].nodes,u8(4))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Line}))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes}))
-	testing.expect_value(t,draw_collect(vs)[1].nodes,u8(4))
+	testing.expect_value(t,vs.curves[1].nodes,u8(4))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Box,p={9,-1},drag={21,6}}))
 	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Delete_Nodes}))
 	result := draw_collect(vs)
@@ -1517,6 +1580,20 @@ test_vector_space_sheet_ids_and_part_groups :: proc(t: ^testing.T) {
 	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = p0_id, additive = false}), "select p0")
 	testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{ephemeral = false}), "dup p0")
 	p0_clone_id := app.vector_space.selected_item
+	{
+		vs := &app.vector_space
+		rev := vs.revision
+		edit,ok := evaluate_numeric_edit(&app,Cmd_Edit_Selected{.Pos_X,"$+400"})
+		if !testing.expect(t,ok) { return }
+		preview_numeric_items(&app,edit)
+		clone := vector_space_find_by_id(vs,p0_clone_id)
+		testing.expect_value(t,vector_view_item(vs,clone).host_sheet_id,vs.items[b2_idx].id)
+		testing.expect_value(t,flat_item_computed_id(vector_view_item(vs,p0_idx)),"AB1")
+		vs.preview_items = nil
+		testing.expect_value(t,vs.items[clone].host_sheet_id,sh_a_id)
+		testing.expect_value(t,flat_item_computed_id(&vs.items[p0_idx]),"A1")
+		testing.expect_value(t,vs.revision,rev)
+	}
 	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {400, 0}}), "move p0 clone to Sheet B")
 	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_id)]), "AB1")
 	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, p0_clone_id)]), "AB1")
@@ -3725,15 +3802,27 @@ test_proj_pool_dedup_and_simd_helpers :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(app.vector_space.proj_pool.ids), 1)
 		ref_proj_id := app.vector_space.items[vector_space_find_by_id(&app.vector_space, pid)].proj_id
 		testing.expect(t, ref_proj_id != PROJ_ID_NONE, "valid proj_id")
+		vs := &app.vector_space
+		pos,_ := flat_item_world_pose(vs,&vs.items[pidx])
+		vs.zoom,vs.pan_mm = 1,-pos
+		canvas := Rect{0,0,1500,240}
+		ui_begin_frame(&app.ui,UI_Input{viewport_w=1500,viewport_h=240})
+		if !testing.expect(t,render_init_headless(&app.renderer,1500,240,&app.ui.font)) { return }
 		dl := Vector_2D_Draw_List{verts = make([]Vector_2D_Vertex, 16384, context.temp_allocator)}
-		app_emit_vector_space_geometry(&app, {0, 0, 1920, 1080}, &dl)
-		largest_run: u32
-		for run in dl.runs {
-			largest_run = max(largest_run, run.copies)
-			testing.expect(t, int(run.first + run.count) <= dl.count, "valid vertex range")
-			testing.expect(t, int(run.instance + run.copies) <= len(dl.instances), "valid instance range")
+		app_emit_vector_space_geometry(&app,canvas,&dl)
+		draw_canvas(&app,canvas)
+		params := Render_Scene_Params{has_vector_rect=true,vector_rect=canvas,k3=&app.k3}
+		render_draw_frame(&app.renderer,&params)
+		pixels := make([]u32,1500*240,context.temp_allocator)
+		if !testing.expect(t,render_read_image(&app.renderer,"","",mem.slice_to_bytes(pixels))) { return }
+		for &part in vs.items {
+			if part.kind != .Part { continue }
+			edges := make([dynamic]Draw_Curve,context.temp_allocator)
+			draw_contours(vs,&part,&edges,true)
+			if !testing.expect(t,len(edges) != 0) { return }
+			p := vector_mm_to_screen(vs,canvas,draw_eval(edges[0],0.5))
+			testing.expect(t,pixels[int(p.y)*1500+int(p.x)] != pixels[0],"visible patterned outline")
 		}
-		testing.expect_value(t, largest_run, u32(10))
 		// Simulate a legacy manual tag shared by all ten copies.
 		pp := &app.vector_space.proj_pool
 		ls := pp.loop_start[proj_pool_slot(pp,ref_proj_id)]
@@ -4164,14 +4253,17 @@ test_vector_grouping_w_select_and_outliner :: proc(t: ^testing.T) {
 	array_id := app.vector_space.items[b_idx].parent_id
 	array_box := ui_box_lookup_or_create(&app.ui, fnv64a_str(fmt.tprintf("out_v_%d_%d", out_pid, array_id)))
 	testing.expect(t, array_box.rect.y0 < grp_box.rect.y0 && sb_box.padding.x > array_box.padding.x, "sheet arrays precede ordinary groups")
-	filtered := vector_tree_rows(&app.vector_space, "plate")
+	filtered := vector_tree_rows(&app.vector_space, &app.vector_cache, "plate")
 	testing.expect(t, filtered[b_idx].visible && filtered[vector_space_find_by_id(&app.vector_space, array_id)].visible, "search preserves sheet and array path")
+	testing.expect_value(t,app_pane_search_match_count(&app,.Vector_Space,"missingpartxyz"),0)
+	filtered = vector_tree_rows(&app.vector_space,&app.vector_cache,"plate")
+	testing.expect(t,filtered[b_idx].visible,"returning to the filtered Outliner restores its matching path")
 	testing.expect(t, app_execute_command(&app, Cmd_Toggle_Vector_Branch{item_id = array_id}))
 	app_build_ui(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016}, nil)
 	testing.expect(t, id0_box.last_frame_index < app.ui.frame_index, "collapsing sheet array hides nested parts")
 	testing.expect(t, app_execute_command(&app, Cmd_Toggle_Vector_Branch{item_id = array_id}))
 	testing.expect(t, app_execute_command(&app, Cmd_Set_Flat_Transform{item_id = id0, pos_mm = {-500, -500}}))
-	rows := vector_tree_rows(&app.vector_space, "")
+	rows := vector_tree_rows(&app.vector_space, &app.vector_cache, "")
 	testing.expect_value(t, rows[vector_space_find_by_id(&app.vector_space, id0)].parent, len(app.vector_space.items) + 1)
 	testing.expect(t, verify_invariants(&app), "invariants valid")
 }
@@ -4291,7 +4383,7 @@ test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) 
 	app_cancel_vector_transform(&app)
 
 	// 4. Standalone 'R' mode + Shift free angle (stays active without holding R)
-	mid_r_mm, ok_rmid := vector_space_selected_midpoint_mm(&app.vector_space)
+	mid_r_mm, ok_rmid := app_selection_midpoint(&app)
 	testing.expect(t, ok_rmid, "rot midpoint valid")
 	piv_px := vector_mm_to_screen(&app.vector_space, vr, mid_r_mm)
 	start_r_px := Vec2{piv_px.x + 100, piv_px.y}
@@ -4313,7 +4405,7 @@ test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) 
 	vector_space_recompute_ids(&app.vector_space)
 	c0_before := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i0])
 	c1_before := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i1])
-	mid_mm, ok_mid := vector_space_selected_midpoint_mm(&app.vector_space)
+	mid_mm, ok_mid := app_selection_midpoint(&app)
 	testing.expect(t, ok_mid, "midpoint valid")
 	start_sp_px := vector_mm_to_screen(&app.vector_space, vr, mid_mm + Vec2_f64{50, 0})
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = start_sp_px, key_count = 1, keys = {0 = UI_Key_Event{vk = 'S'}}})
@@ -4560,7 +4652,7 @@ test_rotate_edge_align_submode :: proc(t: ^testing.T) {
 	app_update_vector_transform(&app,vr_center+Vec2{5,50},true,false)
 	testing.expect(t,draw_len(it.pos_mm-base_pos-Vec2_f64{5,0}/f64(app.vector_space.zoom)) < 1e-4)
 	app_process_keyboard(&app,UI_Input{mouse_pos = vr_center,key_count = 1,keys = {0 = UI_Key_Event{vk = 'Q'}}})
-	mid, ok_mid := vector_space_selected_midpoint_mm(&app.vector_space)
+	mid, ok_mid := app_selection_midpoint(&app)
 	testing.expect(t,ok_mid && app.vec_transform_active)
 	center_px := vector_mm_to_screen(&app.vector_space,vr,mid)
 	testing.expect(t,math.abs(center_px.x-vr_center.x)<0.01 && math.abs(center_px.y-vr_center.y)<0.01)
@@ -5113,9 +5205,16 @@ test_string_pool_hash_and_rebuild :: proc(t: ^testing.T) {
 	}
 }
 
+test_engraving_closed :: proc(ct: ^Contour_Table,idx: int) -> bool {
+	for p in ct.paths {
+		if !p.closed { continue }
+		for end in ct.order[p.first:p.first+p.count] { if end/2 == idx { return true } }
+	}
+	return false
+}
+
 @(test)
-test_art_curve_storage_and_contour_table :: proc(t: ^testing.T) {
-	testing.expect_value(t, size_of(Art_Curve), 104)
+test_contour_closure :: proc(t: ^testing.T) {
 	vs: Vector_Space_State
 	vector_space_init(&vs)
 	defer vector_space_destroy(&vs)
@@ -5129,31 +5228,131 @@ test_art_curve_storage_and_contour_table :: proc(t: ^testing.T) {
 	}
 	for c in rect {
 		vs.next_item_id += 1
-		append(&vs.curves, art_from_draw(c, vs.next_item_id))
+		append(&vs.curves, art_from_draw(&vs,c, vs.next_item_id))
 	}
 	vs.next_item_id += 1
-	append(&vs.curves, art_from_draw(Draw_Curve{a = {50, 0}, b = {80, 0}, layer = .Score}, vs.next_item_id))
+	append(&vs.curves, art_from_draw(&vs,Draw_Curve{a = {50, 0}, b = {80, 0}, layer = .Score}, vs.next_item_id))
 	vs.next_item_id += 1
-	append(&vs.curves, art_from_draw(Draw_Curve{kind = .Circle, a = {110, 0}, b = {110, 0}, u = {100, 0}, v = {2 * math.PI, 0}, layer = .Engrave}, vs.next_item_id))
+	append(&vs.curves, art_from_draw(&vs,Draw_Curve{kind = .Circle, a = {110, 0}, b = {110, 0}, u = {100, 0}, v = {2 * math.PI, 0}, layer = .Engrave}, vs.next_item_id))
 	vector_space_recompute_ids(&vs)
 
-	// vs.items holds only the seeded sheet + label (no .Artwork bloat)
-	testing.expect_value(t, len(vs.items), 2)
-	testing.expect_value(t, len(vs.curves), 6)
+	contour_table_sync(&vs)
+	ct := &vs.contours
+	testing.expect_value(t,test_engraving_closed(ct,0),true)
+	testing.expect_value(t,test_engraving_closed(ct,4),false)
+	testing.expect_value(t,test_engraving_closed(ct,5),true)
+	// Breaking one corner opens the rectangle while the circle stays closed.
+	art_break_end(&vs,0,0)
+	vs.art_nodes[vs.curves[0].ends[0]].position.x += 1
+	vector_space_recompute_ids(&vs)
+	contour_table_sync(&vs)
+	testing.expect_value(t,test_engraving_closed(ct,0),false)
+	testing.expect_value(t,test_engraving_closed(ct,5),true)
+}
 
-	contour_table_sync(&vs)
-	testing.expect_value(t, len(vs.contours.contours), 3)
-	testing.expect_value(t, len(vs.contours.curve_indices), 6)
-	closed_cnt, open_cnt := 0, 0
-	for ct in vs.contours.contours {
-		if (ct.flags & CONTOUR_CLOSED) != 0 { closed_cnt += 1 } else { open_cnt += 1 }
+@(test)
+test_engrave_retraced_outline :: proc(t: ^testing.T) {
+	vs: Vector_Space_State
+	vector_space_init(&vs)
+	defer vector_space_destroy(&vs)
+	edges := [?]Draw_Curve{
+		{a={0,0},b={5,0}}, {a={5,0},b={5,5}}, {a={5,5},b={0,0}},
+		{a={5,5},b={5,0}}, {a={5,0},b={0,0}},
+		{a={1,1},b={2,1}}, {kind=.Circle,a={3,2},u={3,1}},
 	}
-	testing.expect_value(t, closed_cnt, 2)
-	testing.expect_value(t, open_cnt, 1)
-	// Syncing again with unchanged revision is an O(1) no-op
-	rev := vs.contours.revision
+	for c,i in edges {
+		ac := art_from_draw(&vs,c,u32(i+1))
+		ac.layer,ac.compound,ac.group = .Engrave,1,2
+		append(&vs.curves,ac)
+	}
 	contour_table_sync(&vs)
-	testing.expect_value(t, vs.contours.revision, rev)
+	ct := &vs.contours
+	for i in 0 ..< len(edges) {
+		testing.expect_value(t,test_engraving_closed(ct,i),i < 3 || i == 6)
+	}
+	// Neither a score nor an edge in another island closes the triangle.
+	resize(&vs.curves,3)
+	vs.curves[1].layer = .Score
+	contour_table_sync(&vs)
+	testing.expect_value(t,test_engraving_closed(ct,0),false)
+	vs.curves[1].layer,vs.curves[1].island = .Engrave,1
+	vs.contours.valid = false
+	vector_space_recompute_ids(&vs)
+	contour_table_sync(&vs)
+	testing.expect_value(t,test_engraving_closed(ct,0),false)
+}
+
+@(test)
+test_node_edit_engraving :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,0)) { return }
+	defer app_destroy(&app)
+	vs := &app.vector_space
+	vs.zoom = 10
+	edges := [?]Draw_Curve{
+		{a={0,0},b={10,0},layer=.Engrave},
+		{a={10,0},b={10,10},layer=.Engrave},
+		{a={10,10},b={0,3},layer=.Engrave},
+		{kind=.Cubic,a={30,0},u={32,2},v={35,2},b={37,0},layer=.Engrave},
+	}
+	path_insert(vs,edges[:],false)
+	vector_space_clear_selection(vs)
+	app_push_undo_snapshot(&app,set_as_clean_baseline=true)
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes}))
+	contour_table_sync(vs)
+	ct := &vs.contours
+	testing.expect_value(t,test_engraving_closed(ct,0),false)
+	// Joining two loose ends closes the path, even though the edge count is unchanged.
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p={0,3}}))
+	app_begin_vector_transform(&app,{})
+	app.draw.preview = {action=.Transform,scale=1,drag={0,-3},join_endpoint=true,snap_point={0,0}}
+	edited := [1]Draw_Curve{path_preview(art_to_draw(vs,&vs.curves[2]),app.draw.preview)}
+	snap := path_preview_contours(&app,app.vec_edit_slots[:],edited[:])
+	testing.expect_value(t,test_engraving_closed(snap,0),true)
+	app_cancel_vector_transform(&app)
+	testing.expect_value(t,test_engraving_closed(ct,0),false)
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Transform,scale=1,drag={0,-3},join_endpoint=true,snap_point={0,0}}))
+	testing.expect_value(t,test_engraving_closed(ct,0),true)
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
+	testing.expect_value(t,test_engraving_closed(ct,0),false)
+	testing.expect(t,app_execute_command(&app,Cmd_Redo{}))
+	testing.expect_value(t,test_engraving_closed(ct,0),true)
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Tool,tool=.Nodes}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p={0,0}}))
+	before := app.undo_cursor
+	app_begin_vector_transform(&app,{})
+	app.draw.preview = {action=.Transform,scale=1,drag={1,2}}
+	app_cancel_vector_transform(&app)
+	testing.expect_value(t,vs.art_nodes[vs.curves[0].ends[0]].position,Vec2_f64{})
+	testing.expect_value(t,app.undo_cursor,before)
+	app_begin_vector_transform(&app,{})
+	app.draw.preview = {action=.Transform,scale=1,drag={1,2}}
+	app_confirm_vector_transform(&app)
+	testing.expect_value(t,vs.art_nodes[vs.curves[0].ends[0]].position,Vec2_f64{1,2})
+	testing.expect_value(t,vs.art_nodes[vs.curves[2].ends[1]].position,vs.art_nodes[vs.curves[0].ends[0]].position)
+	testing.expect_value(t,app.undo_cursor,before+1)
+	testing.expect_value(t,test_engraving_closed(ct,0),true)
+	// Collapsing the last edge must also reject the valid first edge.
+	testing.expect(t,!app_execute_command(&app,Cmd_Draw{action=.Transform,scale=1,drag={9,8}}))
+	testing.expect_value(t,vs.art_nodes[vs.curves[0].ends[0]].position,Vec2_f64{1,2})
+	testing.expect_value(t,vs.art_nodes[vs.curves[2].ends[1]].position,vs.art_nodes[vs.curves[0].ends[0]].position)
+	testing.expect_value(t,app.undo_cursor,before+1)
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p={32,2}}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Transform,scale=1,drag={0,5}}))
+	testing.expect_value(t,vs.curves[3].u,Vec2_f64{32,7})
+	testing.expect_value(t,vs.art_nodes[vs.curves[3].ends[0]].position,edges[3].a)
+	testing.expect_value(t,test_engraving_closed(ct,0),true)
+	// The headless pick-and-drag command uses the same shared point.
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p={1,2},drag={1,0},free=true}))
+	testing.expect_value(t,vs.art_nodes[vs.curves[0].ends[0]].position,Vec2_f64{2,2})
+	testing.expect_value(t,vs.art_nodes[vs.curves[2].ends[1]].position,vs.art_nodes[vs.curves[0].ends[0]].position)
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Mode,mode=4}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Point,p={10,5}}))
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Layer,layer=.Score}))
+	testing.expect_value(t,test_engraving_closed(ct,0),false)
+	testing.expect(t,app_execute_command(&app,Cmd_Draw{action=.Layer,layer=.Engrave}))
+	testing.expect_value(t,test_engraving_closed(ct,0),true)
 }
 
 @(test)
@@ -5168,7 +5367,7 @@ test_i1_four_stage_input_routing_and_modals :: proc(t: ^testing.T) {
 	vs := &app.vector_space
 	vs.next_item_id += 1
 	cid := vs.next_item_id
-	c := art_from_draw(Draw_Curve{a = {10, 10}, b = {60, 10}, selected = true, layer = .Engrave}, cid)
+	c := art_from_draw(vs,Draw_Curve{a = {10, 10}, b = {60, 10}, selected = true, layer = .Engrave}, cid)
 	append(&vs.curves, c)
 	vs.selected_item = cid
 	vector_space_recompute_ids(vs)
@@ -5231,14 +5430,14 @@ test_c3_preview_delta_and_ok_delta_undo :: proc(t: ^testing.T) {
 	for i in 0 ..< 2000 {
 		vs.next_item_id += 1
 		x := f64(i * 10)
-		append(&vs.curves, art_from_draw(Draw_Curve{a = {x, 0}, b = {x + 5, 0}, selected = (i == 0), layer = .Engrave}, vs.next_item_id))
+		append(&vs.curves, art_from_draw(vs,Draw_Curve{a = {x, 0}, b = {x + 5, 0}, selected = (i == 0), layer = .Engrave}, vs.next_item_id))
 	}
 	vs.selected_item = vs.curves[0].id
 	vector_space_recompute_ids(vs)
 	app_push_undo_snapshot(&app, set_as_clean_baseline = true)
 	base_cursor := app.undo_cursor
-	orig_a := vs.curves[0].a
-	orig_b := vs.curves[0].b
+	orig_a := vs.art_nodes[vs.curves[0].ends[0]].position
+	orig_b := vs.art_nodes[vs.curves[0].ends[1]].position
 
 	// 1. Preview_Delta + clean cancel leaves committed document and undo stack untouched
 	app_begin_vector_transform(&app, {100, 100})
@@ -5246,8 +5445,8 @@ test_c3_preview_delta_and_ok_delta_undo :: proc(t: ^testing.T) {
 	app_update_vector_transform(&app, {150, 120}, false, false)
 	app_cancel_vector_transform(&app)
 	testing.expect_value(t, app.preview.kind, Preview_Kind.None)
-	testing.expect_value(t, vs.curves[0].a, orig_a)
-	testing.expect_value(t, vs.curves[0].b, orig_b)
+	testing.expect_value(t, vs.art_nodes[vs.curves[0].ends[0]].position, orig_a)
+	testing.expect_value(t, vs.art_nodes[vs.curves[0].ends[1]].position, orig_b)
 	testing.expect_value(t, app.undo_cursor, base_cursor)
 
 	// 2. O(K) Delta Undo for Translate and Rotate on 1 of 2,000 curves
@@ -5255,28 +5454,28 @@ test_c3_preview_delta_and_ok_delta_undo :: proc(t: ^testing.T) {
 	e1 := &app.undo_stack[app.undo_cursor]
 	testing.expect_value(t, len(e1.deltas), 1)
 	testing.expect_value(t, len(e1.items), 0)
-	after_move_a := vs.curves[0].a
+	after_move_a := vs.art_nodes[vs.curves[0].ends[0]].position
 	testing.expect(t, math.abs(after_move_a.x - (orig_a.x + 25)) < 1e-9 && math.abs(after_move_a.y - (orig_a.y - 10)) < 1e-9)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Rotate_Selected_Flats{delta_deg = 90}))
 	e2 := &app.undo_stack[app.undo_cursor]
 	testing.expect_value(t, len(e2.deltas), 1)
 	testing.expect_value(t, len(e2.items), 0)
-	after_rot_a := vs.curves[0].a
-	after_rot_b := vs.curves[0].b
+	after_rot_a := vs.art_nodes[vs.curves[0].ends[0]].position
+	after_rot_b := vs.art_nodes[vs.curves[0].ends[1]].position
 
 	// 3. O(K) single-step Undo x2 and Redo x2 roundtrip exact coordinates
 	testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
-	testing.expect(t, math.abs(vs.curves[0].a.x - after_move_a.x) < 1e-9 && math.abs(vs.curves[0].a.y - after_move_a.y) < 1e-9)
+	testing.expect(t, math.abs(vs.art_nodes[vs.curves[0].ends[0]].position.x - after_move_a.x) < 1e-9 && math.abs(vs.art_nodes[vs.curves[0].ends[0]].position.y - after_move_a.y) < 1e-9)
 	testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
-	testing.expect(t, math.abs(vs.curves[0].a.x - orig_a.x) < 1e-9 && math.abs(vs.curves[0].a.y - orig_a.y) < 1e-9)
-	testing.expect(t, math.abs(vs.curves[0].b.x - orig_b.x) < 1e-9 && math.abs(vs.curves[0].b.y - orig_b.y) < 1e-9)
+	testing.expect(t, math.abs(vs.art_nodes[vs.curves[0].ends[0]].position.x - orig_a.x) < 1e-9 && math.abs(vs.art_nodes[vs.curves[0].ends[0]].position.y - orig_a.y) < 1e-9)
+	testing.expect(t, math.abs(vs.art_nodes[vs.curves[0].ends[1]].position.x - orig_b.x) < 1e-9 && math.abs(vs.art_nodes[vs.curves[0].ends[1]].position.y - orig_b.y) < 1e-9)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Redo{}))
-	testing.expect(t, math.abs(vs.curves[0].a.x - after_move_a.x) < 1e-9 && math.abs(vs.curves[0].a.y - after_move_a.y) < 1e-9)
+	testing.expect(t, math.abs(vs.art_nodes[vs.curves[0].ends[0]].position.x - after_move_a.x) < 1e-9 && math.abs(vs.art_nodes[vs.curves[0].ends[0]].position.y - after_move_a.y) < 1e-9)
 	testing.expect(t, app_execute_command(&app, Cmd_Redo{}))
-	testing.expect(t, math.abs(vs.curves[0].a.x - after_rot_a.x) < 1e-9 && math.abs(vs.curves[0].a.y - after_rot_a.y) < 1e-9)
-	testing.expect(t, math.abs(vs.curves[0].b.x - after_rot_b.x) < 1e-9 && math.abs(vs.curves[0].b.y - after_rot_b.y) < 1e-9)
+	testing.expect(t, math.abs(vs.art_nodes[vs.curves[0].ends[0]].position.x - after_rot_a.x) < 1e-9 && math.abs(vs.art_nodes[vs.curves[0].ends[0]].position.y - after_rot_a.y) < 1e-9)
+	testing.expect(t, math.abs(vs.art_nodes[vs.curves[0].ends[1]].position.x - after_rot_b.x) < 1e-9 && math.abs(vs.art_nodes[vs.curves[0].ends[1]].position.y - after_rot_b.y) < 1e-9)
 
 	// 4. Interactive confirm routes through Cmd_Commit_Transform and produces an O(K) delta entry
 	cmd_before := app.command_count
@@ -5287,17 +5486,17 @@ test_c3_preview_delta_and_ok_delta_undo :: proc(t: ^testing.T) {
 	e3 := &app.undo_stack[app.undo_cursor]
 	testing.expect_value(t, len(e3.deltas), 1)
 	testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
-	testing.expect(t, math.abs(vs.curves[0].a.x - after_rot_a.x) < 1e-9 && math.abs(vs.curves[0].a.y - after_rot_a.y) < 1e-9)
+	testing.expect(t, math.abs(vs.art_nodes[vs.curves[0].ends[0]].position.x - after_rot_a.x) < 1e-9 && math.abs(vs.art_nodes[vs.curves[0].ends[0]].position.y - after_rot_a.y) < 1e-9)
 
 	// 5. Inspector scrub live preview keeps committed artwork curves immutable
-	saved_a := vs.curves[0].a
+	saved_a := vs.art_nodes[vs.curves[0].ends[0]].position
 	app.inspector_edit.scrub_field = .Pos_X
 	app.inspector_edit.scrub_delta = 33.0
 	ui_begin_frame(&app.ui, UI_Input{viewport_w = 800, viewport_h = 600})
 	dl := Vector_2D_Draw_List{verts = app_vector_vertices(&app)}
 	app_emit_inspector_preview(&app, app.ui.vector_rect, &dl)
 	app.inspector_edit.scrub_field = .None
-	testing.expect_value(t, vs.curves[0].a, saved_a)
+	testing.expect_value(t, vs.art_nodes[vs.curves[0].ends[0]].position, saved_a)
 }
 
 @(test)
@@ -5313,7 +5512,7 @@ test_k3_gpu_stencil_even_odd_and_masked_fills :: proc(t: ^testing.T) {
 	app.ui.has_vector_rect, app.ui.vector_rect = true, vr
 	app.ui.has_design_rect = false
 	ui_begin_frame(&app.ui, UI_Input{viewport_w = f32(W), viewport_h = f32(H)})
-	testing.expect(t, render_init_headless(&app.renderer, W, H, &app.ui.font))
+	if !testing.expect(t, render_init_headless(&app.renderer, W, H, &app.ui.font)) { return }
 
 	vs := &app.vector_space
 	vs.zoom = 1.0
@@ -5332,6 +5531,16 @@ test_k3_gpu_stencil_even_odd_and_masked_fills :: proc(t: ^testing.T) {
 
 	// 1. Overlapping rectangles (even-odd stencil-invert parity) + Annulus (Circle inside Circle) + Masked Engrave
 	k3_frame_begin(&app.k3, app.allocator)
+	app.k3.cb.zoom = vs.zoom
+	k3_encode_fill_batch :: proc(k: ^K3_Frame_List,v: ^Vector_Space_State,rect: Rect,edges: []Draw_Curve,color: u32,mask := K3_Range{}) -> K3_Range {
+		span := k3_pack_edges(k,edges)
+		pose := k3_placement(v,rect,{},0)
+		k3_emit(k,.Material,mask,pose)
+		k3_emit(k,mask == {} ? .Fill : .Fill_Material,span,pose)
+		k3_emit(k,.Material,mask,pose)
+		k3_cover(k,rect,color)
+		return span
+	}
 	rect_edges := proc(x0, y0, x1, y1: f64, dst: ^[dynamic]Draw_Curve) {
 		append(dst,
 			Draw_Curve{kind = .Line, a = {x0, y0}, b = {x1, y0}},
@@ -5346,8 +5555,7 @@ test_k3_gpu_stencil_even_odd_and_masked_fills :: proc(t: ^testing.T) {
 	rect_edges(20, 60, 120, 140, &overlap)  // Rect A
 	rect_edges(70, 20, 170, 100, &overlap)  // Rect B (overlaps A on [70..120, 60..100])
 	col_green := pack_rgba8(40, 220, 90, 255)
-	b_overlap := k3_encode_fill_batch(&app.k3, vs, vr, overlap[:], col_green)
-	testing.expect(t, b_overlap == 0)
+	_ = k3_encode_fill_batch(&app.k3, vs, vr, overlap[:], col_green)
 
 	// Batch 1: Concentric circles (annulus: outer R=45, inner R=20 centered at (250, 90))
 	annulus := [2]Draw_Curve{
@@ -5355,22 +5563,19 @@ test_k3_gpu_stencil_even_odd_and_masked_fills :: proc(t: ^testing.T) {
 		{kind = .Circle, a = {270, 90}, b = {270, 90}, u = {250, 90}, v = {2 * math.PI, 0}},
 	}
 	col_cyan := pack_rgba8(50, 190, 240, 255)
-	b_annulus := k3_encode_fill_batch(&app.k3, vs, vr, annulus[:], col_cyan)
-	testing.expect(t, b_annulus == 1)
+	_ = k3_encode_fill_batch(&app.k3, vs, vr, annulus[:], col_cyan)
 
 	// Batch 2 (Part silhouette mask) + Batch 3 (Masked Engrave circle half-inside, half-outside Part)
 	part_rect := make([dynamic]Draw_Curve, context.temp_allocator)
 	rect_edges(330, 30, 430, 150, &part_rect)
 	col_part := pack_rgba8(60, 90, 140, 255)
 	b_part := k3_encode_fill_batch(&app.k3, vs, vr, part_rect[:], col_part)
-	testing.expect(t, b_part == 2)
 
 	engrave_circ := [1]Draw_Curve{
 		{kind = .Circle, a = {470, 90}, b = {470, 90}, u = {430, 90}, v = {2 * math.PI, 0}},
 	}
 	col_engrave := pack_rgba8(220, 60, 240, 255)
-	b_engrave := k3_encode_fill_batch(&app.k3, vs, vr, engrave_circ[:], col_engrave, b_part)
-	testing.expect(t, b_engrave == 3)
+	_ = k3_encode_fill_batch(&app.k3, vs, vr, engrave_circ[:], col_engrave, b_part)
 
 	// Batch 4: Closed Cubic loop at bottom-left (verifies Cubic VS-Fan evaluation)
 	cubic_loop := [2]Draw_Curve{
@@ -5378,8 +5583,7 @@ test_k3_gpu_stencil_even_odd_and_masked_fills :: proc(t: ^testing.T) {
 		{kind = .Cubic, a = {130, 230}, u = {130, 280}, v = {30, 280}, b = {30, 230}},
 	}
 	col_amber := pack_rgba8(240, 170, 40, 255)
-	b_cubic := k3_encode_fill_batch(&app.k3, vs, vr, cubic_loop[:], col_amber)
-	testing.expect(t, b_cubic == 4)
+	_ = k3_encode_fill_batch(&app.k3, vs, vr, cubic_loop[:], col_amber)
 
 	k3_finalize_frame_hash(&app.k3, vr)
 	rp := Render_Scene_Params{
@@ -5413,61 +5617,53 @@ test_k3_gpu_stencil_even_odd_and_masked_fills :: proc(t: ^testing.T) {
 	testing.expect(t, px_close(sample_px(rgba, W, 80, 230), {240, 170, 40, 255}))  // inside cubic loop -> FILLED
 	testing.expect(t, px_close(sample_px(rgba, W, 80, 175), bg))                   // outside cubic loop -> UNFILLED
 
-	// 2. Retained GPU Analytic Curve Strokes + zero re-upload on pan & GPU Move preview
+	// 2. Strokes follow the camera and the selected line follows the move preview.
 	vs.next_item_id += 1
-	append(&vs.curves, art_from_draw(Draw_Curve{kind = .Line, a = {200, 220}, b = {320, 220}, layer = .Score, selected = true}, vs.next_item_id))
+	append(&vs.curves, art_from_draw(vs,Draw_Curve{kind = .Line, a = {200, 220}, b = {320, 220}, layer = .Score, selected = true}, vs.next_item_id))
 	vs.next_item_id += 1
-	append(&vs.curves, art_from_draw(Draw_Curve{kind = .Arc, a = {360, 220}, b = {400, 260}, u = {360, 260}, v = {math.PI * 0.5, 0}, layer = .Cut}, vs.next_item_id))
+	append(&vs.curves, art_from_draw(vs,Draw_Curve{kind = .Arc, a = {360, 220}, b = {400, 260}, u = {360, 260}, v = {math.PI * 0.5, 0}, layer = .Cut}, vs.next_item_id))
 	vs.next_item_id += 1
-	append(&vs.curves, art_from_draw(Draw_Curve{kind = .Circle, a = {470, 250}, b = {470, 250}, u = {450, 250}, v = {2 * math.PI, 0}, layer = .Engrave}, vs.next_item_id))
+	append(&vs.curves, art_from_draw(vs,Draw_Curve{kind = .Circle, a = {470, 250}, b = {470, 250}, u = {450, 250}, v = {2 * math.PI, 0}, layer = .Engrave}, vs.next_item_id))
 	vs.next_item_id += 1
-	append(&vs.curves, art_from_draw(Draw_Curve{kind = .Cubic, a = {200, 270}, u = {240, 240}, v = {280, 300}, b = {320, 270}, layer = .Score}, vs.next_item_id))
+	append(&vs.curves, art_from_draw(vs,Draw_Curve{kind = .Cubic, a = {200, 270}, u = {240, 240}, v = {280, 300}, b = {320, 270}, layer = .Score}, vs.next_item_id))
 	vector_space_recompute_ids(vs)
 	vs.selected_item = vs.curves[0].id
 
 	app.ui.draw_list.count = 0
 	draw_canvas(&app, vr)
-	testing.expect(t, app.k3.active && app.k3.has_strokes)
-	testing.expect_value(t, len(app.k3.stroke_lines), 1)
-	testing.expect_value(t, len(app.k3.stroke_curves), 3)
-	testing.expect_value(t, app.ui.draw_list.count, 0) // Zero CPU curve quads!
-	gen_initial := app.k3.stroke_gen
-
 	render_draw_frame(&app.renderer, &rp)
-	testing.expect_value(t, app.renderer.k3_stroke_gen, gen_initial)
 	testing.expect(t, render_read_image(&app.renderer, "", "", rgba))
 	// Line stroke at (260, 220) must be painted, and empty space (260, 200) must stay bg
 	testing.expect(t, !px_close(sample_px(rgba, W, 260, 220), bg))
 	testing.expect(t, px_close(sample_px(rgba, W, 260, 200), bg))
-	// Circle top at (450, 230) must be painted
+	// Sample the arc, circle and cubic away from their endpoints.
+	testing.expect(t, !px_close(sample_px(rgba, W, 388, 232), bg))
 	testing.expect(t, !px_close(sample_px(rgba, W, 450, 230), bg))
+	testing.expect(t, !px_close(sample_px(rgba, W, 260, 270), bg))
 
-	// Pan camera: zero stroke buffer rebuild / zero GPU re-upload!
 	vs.pan_mm.x += 10.0
 	draw_canvas(&app, vr)
-	testing.expect_value(t, app.k3.stroke_gen, gen_initial)
 	render_draw_frame(&app.renderer, &rp)
-	testing.expect_value(t, app.renderer.k3_stroke_gen, gen_initial)
 	testing.expect(t, render_read_image(&app.renderer, "", "", rgba))
 	// Shifted line covers x = 210..330; x = 205 is now bg, x = 325 is now stroked
 	testing.expect(t, px_close(sample_px(rgba, W, 205, 220), bg))
 	testing.expect(t, !px_close(sample_px(rgba, W, 325, 220), bg))
 
-	// GPU Move preview shifts selected line on GPU without re-uploading across delta updates!
 	vs.pan_mm.x -= 10.0
-	art_set_in_transform(&vs.curves[0], true)
-	app.vec_transform_active = true
-	app.vec_transform_mode = .Move
-	app.preview = Preview_Delta{kind = .Move, delta_mm = {0, -25}, gpu_active = true}
-	draw_canvas(&app, vr)
-	gen_tx := app.k3.stroke_gen
-	testing.expect_value(t, app.k3.cb.preview_mode, u32(1))
-	app.preview.delta_mm = {0, -30}
-	draw_canvas(&app, vr)
-	testing.expect_value(t, app.k3.stroke_gen, gen_tx) // 0 re-upload during drag!
-	render_draw_frame(&app.renderer, &rp)
-	testing.expect(t, render_read_image(&app.renderer, "", "", rgba))
-	// Line moved from y=220 to y=190 on GPU!
-	testing.expect(t, px_close(sample_px(rgba, W, 260, 220), bg))
-	testing.expect(t, !px_close(sample_px(rgba, W, 260, 190), bg))
+	// Drive interactive input against the offscreen renderer.
+	app.headless = false
+	defer { app.headless = true }
+	app_begin_vector_transform(&app, {260, 220})
+	previous_y := 220
+	for y in ([2]int{195, 190}) {
+		app_update_vector_transform(&app, {260, f32(y)}, false, false)
+		draw_canvas(&app, vr)
+		render_draw_frame(&app.renderer, &rp)
+		testing.expect(t, render_read_image(&app.renderer, "", "", rgba))
+		testing.expect(t, px_close(sample_px(rgba, W, 260, previous_y), bg))
+		testing.expect(t, !px_close(sample_px(rgba, W, 260, y), bg))
+		testing.expect_value(t, vs.art_nodes[vs.curves[0].ends[0]].position, Vec2_f64{200, 220})
+		previous_y = y
+	}
+	app_cancel_vector_transform(&app)
 }

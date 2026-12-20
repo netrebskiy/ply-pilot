@@ -311,10 +311,15 @@ Vector_Cache_Key :: struct {
 	bom_hover: u32,
 	pattern: Vec_Pattern_State,
 	aligning: bool,
+	nodes, slot_mode, tab_mode: bool,
 }
 
 Inspector_Summary :: struct {
-	valid: bool,
+	valid, details_ready, has_parts, has_sheet, parented_art: bool,
+	item_slots, curve_slots, receivers, sheets: [dynamic]int,
+	frames: [dynamic]Path_Frame,
+	partial_paths: bool,
+	scope: Slot_Scope,
 	revision: u64,
 	items, curves, snapshot: rawptr,
 	count, curve_count, first, first_curve, sel_cnt, members, instances: int,
@@ -327,7 +332,6 @@ Inspector_Summary :: struct {
 
 Vector_Cache :: struct {
 	solve: Draw_Solve,
-	edit_paths: [dynamic]int,
 	inspector: Inspector_Summary,
 	links_revision: u64,
 	links_items: rawptr,
@@ -337,6 +341,14 @@ Vector_Cache :: struct {
 	links_generation: u64,
 	culled: bool,
 	tree: [dynamic]Vector_Tree_Row,
+	tree_filtered: bool,
+	search: struct {
+		query: string,
+		revision: u64,
+		items: rawptr,
+		count: int,
+		matches: [dynamic]int,
+	},
 	tree_revision: u64,
 	tree_items: rawptr,
 	pick: [dynamic]Pick_Block,
@@ -351,12 +363,18 @@ Vector_Cache :: struct {
 }
 
 vector_cache_destroy :: proc(cache: ^Vector_Cache) {
+	delete(cache.inspector.item_slots)
+	delete(cache.inspector.curve_slots)
+	delete(cache.inspector.frames)
+	delete(cache.inspector.receivers)
+	delete(cache.inspector.sheets)
 	delete(cache.links)
 	delete(cache.runs)
+	if len(cache.search.query) > 0 { delete(cache.search.query,cache.search.matches.allocator) }
+	delete(cache.search.matches)
 	delete(cache.tree)
 	delete(cache.pick)
 	delete(cache.align_items)
-	delete(cache.edit_paths)
 	draw_solve_destroy(&cache.solve)
 	cache^ = {}
 }
@@ -399,8 +417,8 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	nodes := app.draw.tool == .Nodes
 	aligning := app.vec_rot_align.active && app.vec_transform_active && !nodes
 	ghost := aligning && app.vec_rot_align.has_edge
-	dl.retained = vs.preview_label == nil && (app.draw.tool == .Off || nodes) && app.renderer.initialized &&
-	              (!app.headless || vector_space_total_count(vs) >= 128 || aligning || app.vec_align.active) && !app.diff.active && len(vs_search) == 0 &&
+	dl.retained = vs.preview_items == nil && vs.preview_label == nil && (app.draw.tool == .Off || nodes) && app.renderer.initialized &&
+	              !app.diff.active && len(vs_search) == 0 &&
 	              (!app.vec_transform_active || app.preview.gpu_active || nodes || aligning)
 	miss := &app.profiler.sample.cache_miss
 	miss^ = "disabled"
@@ -412,7 +430,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	if dl.retained {
 		dl.constants.hover = vs.hovered_item
 		key := Vector_Cache_Key{vs.revision, vector_space_total_count(vs), vs.zoom, vr, col_selected, app.preview.gpu_active,
-			hash_bytes_simd(transmute([]u8)app.selected_parts), app.bom_hover, app.vec_pattern, aligning}
+			hash_bytes_simd(transmute([]u8)app.selected_parts), app.bom_hover, app.vec_pattern, aligning,nodes,app.slot_mode,app.tab_mode}
 		if pat := &app.vec_pattern; pat.active && vector_pattern_dynamic(app) {
 			// Only cell counts and overlap color affect retained geometry.
 			key.pattern = Vec_Pattern_State{active = true, count_1 = pat.count_1, count_2 = pat.count_2,
@@ -472,6 +490,9 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		}
 	}
 	if !dl.reuse {
+		if app.k3.allocator.procedure == nil { k3_frame_begin(&app.k3,app.allocator) }
+		resize(&app.k3.styles,len(vs.items))
+		for &style in app.k3.styles { style = {} }
 		design := app_get_snapshot(app)
 		selected_comp := []bool{}
 		if design != nil {
@@ -498,21 +519,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 			dl.instances[0].flags = 1
 			append(&dl.instances, Vector_Instance{pose = {0,0,1,0}})
 		}
-		// Build search match state per item index in deterministic array order
-		vs_match_idx := 0
-		is_search_hit, is_search_dim: []bool
-		if len(vs_search) > 0 {
-			is_search_hit = make([]bool, len(vs.items), context.temp_allocator)
-			is_search_dim = make([]bool, len(vs.items), context.temp_allocator)
-			for &it, idx in vs.items {
-				if fuzzy_match_ci(app_flat_item_search_text(vs, &it), vs_search) {
-					is_search_hit[idx] = (vs_match_idx == vs_search_sel)
-					vs_match_idx += 1
-				} else {
-					is_search_dim[idx] = true
-				}
-			}
-		}
+		matches := vector_search_matches(vs,cache,vs_search)
 
 		// Draw in semantic Z-order: Sheet -> Part -> Label
 		active_diff_pg := u32(0)
@@ -530,8 +537,10 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		draw_order := [3]Flat_Item_Kind{.Sheet, .Part, .Label}
 		scope := app.slot_mode ? slot_scope(app) : Slot_Scope.None
 		for kind in draw_order {
-			for &it, idx in vs.items {
-				if it.kind != kind { continue }
+			match := 0
+			for &source, idx in vs.items {
+				if source.kind != kind { continue }
+				it := vector_view_item(vs,idx)
 				if it.kind == .Part && app.diff.active && app.diff.mode == .Changes_Only && it.diff_kind == .Unchanged { continue }
 
 				if it.arrival_t > 0.005 {
@@ -541,7 +550,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 					if anim { ui.animating = true }
 				}
 
-				is_sel := it.selected || flat_item_has_selected_group_ancestor(vs, &it)
+				is_sel := it.selected || flat_item_has_selected_group_ancestor(vs, it)
 				if it.kind == .Part && !it.detached && it.diff_kind != .Removed {
 					is_sel = is_sel || (int(it.source_body_id) < len(app.selected_parts) && app.selected_parts[it.source_body_id]) ||
 					         (int(it.source_comp_idx) < len(selected_comp) && selected_comp[it.source_comp_idx])
@@ -549,25 +558,27 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 				is_hov := vs.hovered_item == it.id
 				if dl.retained {
 					dl.instance_flags = 1
-					if app.preview.gpu_active && it.in_transform { dl.instance_flags |= 2 }
+					if app.preview.gpu_active && preview_moves(app,it) { dl.instance_flags |= 2 }
 					dl.hover_id = is_sel ? 0 : it.id
 					is_hov = false
 				}
 				if len(bom) > 0 {
-					id := bom_component_id(vs, &it, &snap.model)
+					id := bom_component_id(vs, it, &snap.model)
 					is_hov = is_hov || (int(id) < len(bom) && bom[id])
 				}
-				search_dim := len(vs_search) > 0 && is_search_dim[idx]
-				search_hit := len(vs_search) > 0 && is_search_hit[idx]
+				for match < len(matches) && matches[match] < idx { match += 1 }
+				matched := match < len(matches) && matches[match] == idx
+				search_dim := len(vs_search) > 0 && !matched
+				search_hit := matched && match == vs_search_sel
 				if app.draw.tool != .Off { is_sel,is_hov,search_hit = false,false,false }
-				w_pos, w_rot := flat_item_world_pose(vs, &it)
+				w_pos, w_rot := flat_item_world_pose(vs, it)
 
 				// Sheets and labels are emitted in screen coordinates. Give moving
 				// strokes their own instance, relative to the spacing participant.
 				owner := -1
 				if app.preview.gpu_active && it.kind != .Part {
-					owner = it.in_transform ? idx : flat_item_geometric_parent_idx(vs, &it)
-					if owner >= 0 && vs.items[owner].in_transform {
+					owner = preview_moves(app,it) ? idx : flat_item_geometric_parent_idx(vs, it)
+					if owner >= 0 && preview_moves(app,&vs.items[owner]) {
 						vec2d_flush_raw(dl)
 						dl.instance_flags = 3
 					} else {
@@ -598,7 +609,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 						col = col_sheet_hov
 					}
 					if app.slot_mode { col = ui_apply_alpha(col_sheet,0.75) }
-					corners := flat_item_world_corners_mm(vs, &it)
+					corners := flat_item_world_corners_mm(vs, it)
 					dist: f32 = 0
 					for k in 0 ..< 4 {
 						p0 := vector_mm_to_screen(vs, vr, corners[k])
@@ -618,23 +629,23 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 						col = col_white
 					}
 					if app.slot_mode { col = ui_apply_alpha(col_label,0.85) }
-					if lp_proj := vector_space_get_label_proj(vs, &it); lp_proj != nil {
+					if lp_proj := vector_space_get_label_proj(vs, it); lp_proj != nil {
 						vector_emit_proj_face(dl, vs, vr, w_pos, w_rot, lp_proj, col, col, 0)
 					}
 					continue
 				}
 
 				// .Part (with non-destructive old/new git-diff overlay, focus halo, and live re-link preview)
-				old, current := flat_visible_projections(&it, app.diff.active, app.diff.mode)
+				old, current := flat_visible_projections(it, app.diff.active, app.diff.mode)
 				if app.slot_mode {
 					faint := ui_apply_alpha(col_part,0.85)
 					if old != PROJ_ID_NONE { vector_emit_proj_pool_entry(dl,vs,vr,w_pos,w_rot,old,faint,faint,1) }
 					if current != PROJ_ID_NONE {
 						outer,inner := faint,faint
-						if !app.tab_mode && slot_receiver(app,&it,scope) {
+						if !app.tab_mode && slot_receiver(app,it,scope) {
 							outer,inner = ui_apply_alpha(col_part,0.65),pack_rgba8(255,128,0,255)
 						}
-						vector_emit_proj_pool_entry(dl,vs,vr,w_pos,w_rot,current,outer,inner,0,ui_apply_alpha(col_score,0.85),ui_apply_alpha(col_engrave,0.85))
+						app.k3.styles[idx] = {outer,inner,ui_apply_alpha(col_score,0.85),ui_apply_alpha(col_engrave,0.85)}
 					}
 					continue
 				}
@@ -642,9 +653,9 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 					vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, old, col_removed, col_removed, 1)
 				}
 				if current != PROJ_ID_NONE {
-					if flat_item_has_pending_proj(&it) {
+					if flat_item_has_pending_proj(it) {
 						nc := is_sel ? col_selected : (is_hov ? col_white : col_added)
-						vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, current, nc, nc, 0, nc, nc)
+						app.k3.styles[idx] = {nc,nc,nc,nc}
 					} else {
 						oc := col_part
 						ic := pack_rgba8(255,128,0,255)
@@ -687,7 +698,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 							oc = col_white
 							ic = col_white
 						}
-						vector_emit_proj_pool_entry(dl, vs, vr, w_pos, w_rot, current, oc, ic, 0, sc_col, eg_col)
+						app.k3.styles[idx] = {oc,ic,sc_col,eg_col}
 					}
 				}
 
@@ -712,7 +723,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 
 				// Crisp corner-bracket focus halo around active conflict in Vector Space
 				if app.diff.active && active_diff_pg != 0 && it.part_group_id == active_diff_pg {
-					corners := flat_item_world_corners_mm(vs, &it)
+					corners := flat_item_world_corners_mm(vs, it)
 					sc_c: [4]Vec2
 					for k in 0 ..< 4 { sc_c[k] = vector_mm_to_screen(vs, vr, corners[k]) }
 					halo_col := pack_rgba8(255, 224, 96, 235)
@@ -852,8 +863,8 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 			if !it.in_transform { continue }
 			if guides == 128 { break }
 			origin := it
-			origin.pos_mm = it.tx_origin_mm
-			origin.label_anchor = it.tx_origin_anchor
+			origin.pos_mm = vs.item_tx[it.tx].original
+			origin.label_anchor = vs.item_tx[it.tx].anchor
 			a := vector_mm_to_screen(vs, vr, flat_item_world_center_mm(vs, &origin))
 			b := vector_mm_to_screen(vs, vr, flat_item_world_center_mm(vs, &it))
 			if app.preview.gpu_active { b = a+(a-pivot)*dl.constants.spacing }
