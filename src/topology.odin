@@ -108,6 +108,9 @@ contour_table_build :: proc(ct: ^Contour_Table,art: []Art_Curve,node_count: int,
 	n := len(art)
 	if ct.path_ids.allocator.procedure == nil {
 		ct.path_ids = make(type_of(ct.path_ids),allocator)
+		ct.next_member = make(type_of(ct.next_member),allocator)
+		ct.queued = make(type_of(ct.queued),allocator)
+		ct.changed = make(type_of(ct.changed),allocator)
 		ct.offsets = make(type_of(ct.offsets),allocator)
 		ct.incident = make(type_of(ct.incident),allocator)
 		ct.paths = make(type_of(ct.paths),allocator)
@@ -133,7 +136,10 @@ contour_table_build :: proc(ct: ^Contour_Table,art: []Art_Curve,node_count: int,
 	// each node and each compound once, independently of path orientation.
 	resize(&ct.path_ids,n)
 	for &id in ct.path_ids { id = -1 }
-	next := make([]int,n,context.temp_allocator)
+	resize(&ct.next_member,n)
+	resize(&ct.queued,n)
+	for &flag in ct.queued { flag = false }
+	next := ct.next_member[:]
 	heads := make(map[[2]u32]int,context.temp_allocator)
 	for &e,i in art {
 		if e.compound == 0 { continue }
@@ -168,6 +174,13 @@ contour_table_build :: proc(ct: ^Contour_Table,art: []Art_Curve,node_count: int,
 			}
 			heads[key] = 0
 		}
+	}
+	for &v in next { v = 0 }
+	// Reuse the compound work list for ordered traversal of a connected object.
+	for i := n-1; i >= 0; i -= 1 {
+		root := ct.path_ids[i]
+		if i == root { continue }
+		next[i],next[root] = next[root],i+1
 	}
 	// Pair within a layer in source order. Walk loose ends first, then
 	// cycles. One junction can occur in several distinct ordered trails.
@@ -232,7 +245,6 @@ art_selection :: proc(vs: ^Vector_Space_State) {
 art_pick_node :: proc(app: ^App_State,cmd: Cmd_Draw,i,j: int) -> bool {
 	vs := &app.vector_space
 	ct := &vs.contours
-	app.draw.local_pick = true
 	if cmd.mode == 1 && vs.curves[i].nodes & (u8(1)<<uint(j)) != 0 { return true }
 	for &it,k in vs.items {
 		if !it.selected { continue }
@@ -240,9 +252,6 @@ art_pick_node :: proc(app: ^App_State,cmd: Cmd_Draw,i,j: int) -> bool {
 		it.selected = false
 	}
 	vs.selected_item = FLAT_ITEM_NONE
-	if app.k3.allocator.procedure != nil {
-		append(&app.k3.preview_slots,..ct.selected[:])
-	}
 	for k in ct.selected {
 		e := &vs.curves[k]
 		vector_note_curve_selection(vs,k)
@@ -268,7 +277,6 @@ art_pick_node :: proc(app: ^App_State,cmd: Cmd_Draw,i,j: int) -> bool {
 			e.nodes |= u8(1)<<uint(end%2)
 		}
 	}
-	if app.k3.allocator.procedure != nil { append(&app.k3.preview_slots,..ct.selected[:]) }
 	return true
 }
 

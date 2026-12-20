@@ -44,8 +44,6 @@ Lane_Ctx :: struct {
 	io:             ^IO_Worker,
 	scratch:        [2]virtual.Arena,
 	scratch1_init:  bool,
-	cancel_epoch:   ^u64,
-	expected_epoch: u64,
 }
 
 Compute_Pool :: Worker_Pool
@@ -182,24 +180,8 @@ lane_scratch :: proc() -> mem.Allocator {
 	return arena_allocator(&ctx.scratch[1])
 }
 
-lane_scratch_reset :: proc() {
-	ctx := lane_ctx()
-	if ctx == nil || !ctx.scratch1_init {
-		return
-	}
-	arena_reset(&ctx.scratch[1])
-}
-
 cancel_epoch_bump :: proc(epoch: ^u64) -> u64 {
 	return intrinsics.atomic_add_explicit(epoch, 1, .Release) + 1
-}
-
-lane_is_cancelled :: proc() -> bool {
-	ctx := lane_ctx()
-	if ctx == nil || ctx.cancel_epoch == nil {
-		return false
-	}
-	return intrinsics.atomic_load_explicit(ctx.cancel_epoch, .Relaxed) != ctx.expected_epoch
 }
 
 // Batched progress update (callers should batch every 64+ items to avoid atomic contention).
@@ -259,8 +241,7 @@ worker_thread_entry :: proc(t: ^thread.Thread) {
 		slot := intrinsics.atomic_load_explicit(&pool.tail, .Acquire) & JOB_RING_MASK
 		job := pool.jobs[slot]
 
-		ctx.cancel_epoch = job.cancel_epoch
-		ctx.expected_epoch = job.expected_epoch
+
 		if ctx.idx == 0 {
 			intrinsics.atomic_store_explicit(&pool.progress_done, 0, .Relaxed)
 			intrinsics.atomic_store_explicit(&pool.progress_total, 0, .Relaxed)
@@ -280,8 +261,7 @@ worker_thread_entry :: proc(t: ^thread.Thread) {
 			job.proc_fn(job.user_data)
 		}
 
-		ctx.cancel_epoch = nil
-		ctx.expected_epoch = 0
+
 
 		// Reset scratch arenas after job completion
 		arena_reset(&ctx.scratch[0])
@@ -388,15 +368,6 @@ worker_pool_destroy :: proc(pool: ^Worker_Pool) {
 	pool.lane_count = 0
 }
 
-worker_pool_queue_depth :: proc(pool: ^Worker_Pool) -> int {
-	done := intrinsics.atomic_load_explicit(&pool.completed_gen, .Acquire)
-	disp := intrinsics.atomic_load_explicit(&pool.dispatched_gen, .Acquire)
-	if disp <= done {
-		return 0
-	}
-	return int(disp - done)
-}
-
 worker_pool_active_job :: proc(pool: ^Worker_Pool) -> Job_Kind {
 	done := intrinsics.atomic_load_explicit(&pool.completed_gen, .Acquire)
 	disp := intrinsics.atomic_load_explicit(&pool.dispatched_gen, .Acquire)
@@ -485,8 +456,7 @@ io_worker_thread_entry :: proc(t: ^thread.Thread) {
 		slot := io.tail & IO_RING_MASK
 		job := io.jobs[slot]
 
-		ctx.cancel_epoch = job.cancel_epoch
-		ctx.expected_epoch = job.expected_epoch
+
 		intrinsics.atomic_store_explicit(&io.progress_done, 0, .Relaxed)
 		intrinsics.atomic_store_explicit(&io.progress_total, 0, .Relaxed)
 		intrinsics.atomic_store_explicit(&io.active_job, u32(job.kind), .Release)
@@ -496,8 +466,7 @@ io_worker_thread_entry :: proc(t: ^thread.Thread) {
 			job.proc_fn(job.user_data)
 		}
 
-		ctx.cancel_epoch = nil
-		ctx.expected_epoch = 0
+
 		arena_reset(&ctx.scratch[0])
 		if ctx.scratch1_init { arena_reset(&ctx.scratch[1]) }
 

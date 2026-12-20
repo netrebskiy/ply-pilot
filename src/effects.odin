@@ -260,11 +260,11 @@ effect_instances :: proc(app: ^App_State) -> (items: map[u32][dynamic]int) {
 
 // Match the nth effect of each type across selected components. Names and
 // property values are editable so neither participates in matching.
-effect_groups :: proc(app: ^App_State,d: ^Effects,selection: ^Inspector_Summary = nil) -> (groups: [dynamic]Effect_Group, parts: [dynamic]u32) {
+effect_groups :: proc(app: ^App_State,d: ^Effects,selection: ^Arrange_Selection = nil) -> (groups: [dynamic]Effect_Group, parts: [dynamic]u32) {
 	groups = make([dynamic]Effect_Group,context.temp_allocator)
 	parts = make([dynamic]u32,context.temp_allocator)
 	ordinals := make(map[u32][3]int,context.temp_allocator)
-	flat := selection != nil ? selection.parts > 0 : app_has_selected_flat_part(app)
+	flat := selection != nil ? selection.parts > 0 : app_selection(app).parts > 0
 	count := len(app.vector_space.items)
 	if flat && selection != nil { count = len(selection.item_slots) }
 	for k in 0 ..< count {

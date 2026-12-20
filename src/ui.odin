@@ -10,7 +10,6 @@ import "core:unicode/utf8"
 import stbtt "vendor:stb/truetype"
 
 UI_BOX_TABLE_SIZE :: 4096
-UI_INITIAL_QUADS :: 32768
 UI_FONT_ATLAS_W :: 512
 UI_FONT_ATLAS_H :: 1536
 UI_FONT_FIRST_CHAR :: 32
@@ -267,15 +266,6 @@ input_queue_push :: proc(q: ^Input_Queue, ev: Input_Event) {
 
 input_event_consume :: proc(ev: ^Input_Event) {
 	ev.consumed = true
-}
-
-input_queue_unconsumed_count :: proc(q: ^Input_Queue, kind: Input_Event_Kind = .None) -> int {
-	n := 0
-	for i in 0 ..< q.count {
-		if q.events[i].consumed { continue }
-		if kind == .None || q.events[i].kind == kind { n += 1 }
-	}
-	return n
 }
 
 input_queue_from_keys :: proc(input: UI_Input) -> Input_Queue {

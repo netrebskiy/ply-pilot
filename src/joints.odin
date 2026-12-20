@@ -1112,7 +1112,7 @@ joint_consume :: proc(app: ^App_State) {
 	if changed {
 		app.vector_space.revision += 1
 		app.renderer.vectors_valid = false
-		app.vector_cache.inspector.valid = false
+		app.selection.valid = false
 		app.undo_synced = false
 		app_push_undo_snapshot(app)
 	}
@@ -1349,7 +1349,7 @@ slot_eligible :: proc(lp: Packed_Proj_Loop) -> bool {
 Slot_Scope :: enum { None, Arrange, Design, All }
 
 slot_scope :: proc(app: ^App_State) -> Slot_Scope {
-	if app_has_selected_flat_part(app) { return .Arrange }
+	if app_selection(app).parts > 0 { return .Arrange }
 	if app_selected_part_count(app) > 0 { return .Design }
 	// Publish the assembly list only after an unscoped scan finishes.
 	if app.joint_job.model == nil && app.tab_slots.valid && !app.tab_slots.scoped { return .All }
@@ -1556,7 +1556,7 @@ joint_detect :: proc(app: ^App_State, clearance: f64, instructions := false) -> 
 	if instructions { job.snap = nil } // Detection only. Leave Arrange slot layers untouched.
 	job.model = &job.view
 	// Freeze the selected components on dispatch, including all their copies.
-	flat := app_has_selected_flat_part(app)
+	flat := app_selection(app).parts > 0
 	if !instructions && (flat || app_selected_part_count(app) > 0) {
 		r.scoped = true
 		job.has_flat_scope = true

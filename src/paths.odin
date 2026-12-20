@@ -20,34 +20,16 @@ Path_Frame :: struct {
 	valid: bool,
 }
 
-path_frames :: proc(vs: ^Vector_Space_State,origin := false) -> []Path_Frame {
-	if !draw_selected(vs) { return nil }
-	art := draw_collect(vs)
-	if origin && len(vs.curve_tx) > 0 {
-		for &tx in vs.curve_tx {
-			if tx.curve_idx >= 0 && tx.curve_idx < len(art) {
-				art[tx.curve_idx].a = vs.node_tx[tx.ends.x].base
-				art[tx.curve_idx].b = vs.node_tx[tx.ends.y].base
-				art[tx.curve_idx].u = tx.sub_u
-				art[tx.curve_idx].v = tx.sub_v
-			}
-		}
-	}
-	contour_table_sync(vs)
-	ids := vs.contours.path_ids[:]
-	frames := make([]Path_Frame,len(art),context.temp_allocator)
-	out := make([]Path_Frame,len(art),context.temp_allocator)
-	for &c,i in vs.curves {
-		frame := &frames[ids[i]]
-		if !frame.valid { frame.angle = c.rot_deg }
-		b := draw_bounds(art[i])
+path_frame :: proc(vs: ^Vector_Space_State,root: int) -> (frame: Path_Frame,partial: bool) {
+	frame.angle = vs.curves[root].rot_deg
+	for j := root; j >= 0; j = vs.contours.next_member[j]-1 {
+		e := &vs.curves[j]
+		if !art_selected(e) { partial = true }
+		b := draw_bounds(art_to_draw(vs,e))
 		bbox2_expand_point(&frame.box,b.min,&frame.valid)
 		bbox2_expand_point(&frame.box,b.max,&frame.valid)
 	}
-	for i in 0 ..< len(art) {
-		out[i] = frames[ids[i]]
-	}
-	return out
+	return
 }
 
 path_number :: proc(frame: Path_Frame,field: Inspector_Field) -> f64 {
@@ -113,23 +95,14 @@ path_select :: proc(art: []Draw_Curve,index: int,selected: bool,ids: []int) {
 	for &c,i in art { if ids[i] == ids[index] { c.selected = selected } }
 }
 
-path_expand :: proc(art: []Draw_Curve,selected := true,roots: []int = nil) {
-	ids := roots != nil ? roots : path_ids(art)
-	for c,i in art { if c.selected == selected { art[ids[i]].selected = selected } }
+path_expand :: proc(art: []$T,ids: []int) {
+	for c,i in art { if c.selected { art[ids[i]].selected = true } }
 	for &c,i in art { c.selected = art[ids[i]].selected }
 }
 
-path_scale_active :: proc(vs: ^Vector_Space_State) -> bool {
-	for it in vs.items {
-		if it.selected { return false }
-	}
-	found := false
-	for &c in vs.curves {
-		if !art_selected(&c) { continue }
-		if c.group != 0 { return false }
-		found = true
-	}
-	return found
+path_scale_active :: proc(app: ^App_State) -> bool {
+	sel := app_selection(app)
+	return len(sel.item_slots) == 0 && len(sel.curve_slots) > 0 && sel.bound_art == 0
 }
 
 path_preview :: proc(c: Draw_Curve,cmd: Cmd_Draw,invalid: ^bool = nil) -> Draw_Curve {

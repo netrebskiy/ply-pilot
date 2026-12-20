@@ -1330,14 +1330,14 @@ test_multiline_edit_and_text_scale :: proc(t: ^testing.T) {
 	dl := Vector_2D_Draw_List{verts=app_vector_vertices(&app)}
 	app_build_ui(&app,{viewport_w=1440,viewport_h=820,dt=0.016},&dl)
 	testing.expect_value(t,app.inspector_edit.field,Inspector_Field.Label_Text)
-	testing.expect_value(t,flat_item_name(vs,selected_text(vs)),"Text")
+	testing.expect_value(t,flat_item_name(vs,selected_text(&app)),"Text")
 	key(&app,{char_rune='本'})
 	key(&app,{vk=VK_UP})
 	key(&app,{vk=VK_END})
 	key(&app,{char_rune='B'})
 	key(&app,{vk=VK_RETURN,ctrl=true})
-	testing.expect_value(t,flat_item_name(vs,selected_text(vs)),"AB\n日本")
-	center := flat_item_world_center_mm(vs,selected_text(vs))
+	testing.expect_value(t,flat_item_name(vs,selected_text(&app)),"AB\n日本")
+	center := flat_item_world_center_mm(vs,selected_text(&app))
 	key(&app,{vk='S'})
 	testing.expect(t,app.scaling_text && app.vec_transform_active)
 	key(&app,{vk=VK_ESCAPE})
@@ -1348,8 +1348,8 @@ test_multiline_edit_and_text_scale :: proc(t: ^testing.T) {
 		end_px=vector_mm_to_screen(vs,vr,center+Vec2_f64{200,0}),
 	}))
 	key(&app,{vk=VK_RETURN})
-	testing.expect(t,math.abs(selected_text(vs).text_height_mm-16) < 1e-4)
-	testing.expect(t,draw_len(flat_item_world_center_mm(vs,selected_text(vs))-center) < 1e-5)
+	testing.expect(t,math.abs(selected_text(&app).text_height_mm-16) < 1e-4)
+	testing.expect(t,draw_len(flat_item_world_center_mm(vs,selected_text(&app))-center) < 1e-5)
 }
 
 @(test)
@@ -3472,7 +3472,7 @@ test_vector_align_mode_and_center_submode :: proc(t: ^testing.T) {
 	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id0, additive = false}), "select flat 0")
 	testing.expect(t, app_execute_command(&app, Cmd_Select_Flat{flat_id = id1, additive = true}), "select flat 1")
 
-	_, ref_before, ok_ref := vector_space_align_target_info(&app.vector_space)
+	ref_before, ok_ref := alignment_reference(&app)
 	testing.expect(t, ok_ref, "has multi-item align target")
 
 	// Verify all 6 Align_Mode variants via Cmd_Align_Selected_Flats
@@ -4795,10 +4795,8 @@ test_align_large_selection :: proc(t: ^testing.T) {
 		append(&vs.items, part)
 	}
 	vector_space_recompute_ids(vs)
-	gen := app.pool.dispatched_gen
 	start := timer_start()
-	moved, _, ok := vector_space_align_selected(vs, .Left, &app.pool)
-	testing.expect(t, app.pool.dispatched_gen == gen + 1)
+	moved, ok := align_selected(&app,.Left)
 	fmt.printf("10k align %.3f ms\n", timer_elapsed_ms(start))
 	testing.expect(t, ok && moved == 9999)
 	for &it, i in vs.items {
@@ -4808,7 +4806,7 @@ test_align_large_selection :: proc(t: ^testing.T) {
 		}
 	}
 	start = timer_start()
-	moved, _, ok = vector_space_align_selected(vs, .Bottom, &app.pool)
+	moved, ok = align_selected(&app,.Bottom)
 	fmt.printf("10k cached align %.3f ms\n", timer_elapsed_ms(start))
 	testing.expect(t, ok && moved == 9999)
 	for &it in vs.items {
@@ -5666,4 +5664,57 @@ test_k3_gpu_stencil_even_odd_and_masked_fills :: proc(t: ^testing.T) {
 		previous_y = y
 	}
 	app_cancel_vector_transform(&app)
+}
+
+@(test)
+test_sheet_alignment_preview_and_cancel :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,0)) { return }
+	defer app_destroy(&app)
+	vs := &app.vector_space
+	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
+	first := vs.items[0].id
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
+	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
+	i := vector_space_find_by_body(vs,0)
+	testing.expect(t,app_execute_command(&app,Cmd_Set_Flat_Transform{item_id=vs.items[i].id,pos_mm={12,12}}))
+	testing.expect(t,app_execute_command(&app,Cmd_Add_Sheet{size_mm={304.8,304.8},pos_mm={400,0},has_pos=true}))
+	second := vs.selected_item
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=first}))
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=second,additive=true}))
+	cursor := app.undo_cursor
+	app_begin_vector_align(&app,{100,100},false)
+	app_update_vector_align(&app,{200,100},false)
+	apply_alignment(vs,true)
+	testing.expect(t,math.abs(vector_view_item(vs,i).pos_mm.x-412)<1e-6)
+	vs.preview_items,vs.preview_slots,vs.preview_curves = nil,nil,nil
+	testing.expect_value(t,vs.items[i].pos_mm,Vec2_f64{12,12})
+	app_cancel_vector_align(&app,false)
+	testing.expect_value(t,vs.items[i].pos_mm,Vec2_f64{12,12})
+	testing.expect_value(t,app.undo_cursor,cursor)
+	testing.expect(t,app_execute_command(&app,Cmd_Align_Selected_Flats{mode=.Right}))
+	testing.expect(t,math.abs(vs.items[i].pos_mm.x-412)<1e-6)
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
+	testing.expect_value(t,vs.items[i].pos_mm,Vec2_f64{12,12})
+}
+
+@(test)
+test_arrange_search :: proc(t: ^testing.T) {
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,0)) { return }
+	defer app_destroy(&app)
+	vs,cache := &app.vector_space,&app.vector_cache
+	i := len(vs.items)
+	vs.next_item_id += 1
+	part := Flat_Item{kind=.Part,id=vs.next_item_id,name_str_id=str_pool_intern(&vs.str_pool,"Pl\u00e0te AAAB")}
+	flat_item_set_computed_id(&part,"A1")
+	append(&vs.items,part)
+	vector_index_items(vs)
+	for query in ([]string{"a1 PL\u00c0","aab","TE aa"}) {
+		rows := vector_tree_rows(vs,cache,query)
+		testing.expect(t,rows[i].visible)
+	}
+	testing.expect(t,!vector_tree_rows(vs,cache,"a1pl")[i].visible)
+	testing.expect(t,vector_tree_rows(vs,cache,"")[i].visible)
 }

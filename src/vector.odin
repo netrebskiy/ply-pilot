@@ -880,13 +880,15 @@ Art_Curve_Tx :: struct {
 	sub_u:         Vec2_f64,
 	sub_v:         Vec2_f64,
 	sub_rot_deg:   f64,
+	offset: Vec2_f64,
 }
 
 Contour_Table :: struct {
 	valid: bool,
-	geometry: u64,
+	changed: [dynamic]int,
+	queued: [dynamic]bool,
 	generation: u64,
-	path_ids: [dynamic]int,
+	path_ids, next_member: [dynamic]int,
 	spatial: [dynamic]Draw_Extent,
 	spatial_slot: [dynamic]int,
 	offsets, incident, order, selected: [dynamic]int,
@@ -992,7 +994,7 @@ art_transform_changed :: proc(vs: ^Vector_Space_State,tx: ^Art_Curve_Tx) -> bool
 // even when the gesture is cancelled or rebased before the next command.
 art_refit_curve :: proc(vs: ^Vector_Space_State,i: int) {
 	ct := &vs.contours
-	ct.geometry += 1
+	art_note_change(vs,i)
 	if !ct.valid || len(ct.spatial) != len(vs.curves) { return }
 	j := ct.spatial_slot[i]
 	ct.spatial[j].box = draw_edit_bounds(art_to_draw(vs,&vs.curves[i]))
@@ -1064,6 +1066,9 @@ contour_table_destroy :: proc(ct: ^Contour_Table) {
 	delete(ct.selected)
 	delete(ct.markers)
 	delete(ct.path_ids)
+	delete(ct.next_member)
+	delete(ct.changed)
+	delete(ct.queued)
 	ct^ = {}
 }
 
@@ -1077,6 +1082,9 @@ contour_table_clear :: proc(ct: ^Contour_Table) {
 	clear(&ct.selected)
 	clear(&ct.markers)
 	clear(&ct.path_ids)
+	clear(&ct.next_member)
+	clear(&ct.changed)
+	clear(&ct.queued)
 	ct.valid = false
 }
 
@@ -1097,6 +1105,7 @@ Label_Anchor :: enum u8 {
 Item_Tx :: struct {
 	index: int,
 	original, base, spacing_shift, spacing_rate: Vec2_f64,
+	host: u32,
 	angle, base_angle: f64,
 	anchor: Label_Anchor,
 }
@@ -1104,7 +1113,7 @@ Item_Tx :: struct {
 item_capture :: proc(vs: ^Vector_Space_State,i: int) {
 	it := &vs.items[i]
 	it.tx = u32(len(vs.item_tx))
-	append(&vs.item_tx,Item_Tx{index=i,original=it.pos_mm,base=it.pos_mm,
+	append(&vs.item_tx,Item_Tx{index=i,host=it.host_sheet_id,original=it.pos_mm,base=it.pos_mm,
 	                          angle=it.rot_deg,base_angle=it.rot_deg,anchor=it.label_anchor})
 }
 
@@ -1277,6 +1286,7 @@ Vector_Space_State :: struct {
 	undo_selection,pose_range: [2]int, // half-open item ranges
 	undo_slots: [dynamic]int, // Selection changes since the last history entry.
 	item_slots: map[u32]int,
+	sheet_slots: [dynamic]int,
 	curve_slots: map[u32]int,
 	curves_sorted_by_id: bool,
 	label_count: int,
@@ -1284,6 +1294,8 @@ Vector_Space_State :: struct {
 	warp_suspended_count: int,
 	warp_groups: [dynamic]int,
 	preview_items: map[int]^Flat_Item,
+	preview_slots: []int,
+	preview_curves: []Draw_Curve,
 	preview_label: ^Proj_Face_2D, // Scoped to the selected item's canvas draw.
 	label_heads: [256]u32, // One-based indices survive label_cache reallocations.
 	revision: u64,
@@ -1696,11 +1708,7 @@ vector_space_find_by_id :: proc(vs: ^Vector_Space_State, item_id: u32) -> int {
 	if item_id == FLAT_ITEM_NONE { return -1 }
 	// Append-only projects keep IDs in slot order. Check before falling back after deletions.
 	if item_id > 0 && int(item_id) <= len(vs.items) && vs.items[item_id-1].id == item_id { return int(item_id)-1 }
-	// Edits can move slots between rebuilds. Validate before using the index.
-	if i, ok := vs.item_slots[item_id]; ok && i < len(vs.items) && vs.items[i].id == item_id { return i }
-	for &it, idx in vs.items {
-		if it.id == item_id { return idx }
-	}
+	if i,ok := vs.item_slots[item_id]; ok && i < len(vs.items) && vs.items[i].id == item_id { return i }
 	return -1
 }
 
@@ -1716,9 +1724,6 @@ vector_space_find_curve_by_id :: proc(vs: ^Vector_Space_State, item_id: u32) -> 
 		}
 	}
 	if i, ok := vs.curve_slots[item_id]; ok && i < len(vs.curves) && vs.curves[i].id == item_id { return i }
-	for &c, idx in vs.curves {
-		if c.id == item_id { return idx }
-	}
 	return -1
 }
 
@@ -2265,14 +2270,19 @@ flat_item_is_descendant_of :: proc(vs: ^Vector_Space_State, item_id, ancestor_id
 	return false
 }
 
-// Recomputes all Sheet IDs, Part host_sheet_id + overhang + group IDs (e.g. AB1), and Label vector strokes
+// Rebuild slot indexes and warp ownership after structural changes only.
 vector_index_items :: proc(vs: ^Vector_Space_State) {
 	clear(&vs.item_slots)
+	clear(&vs.sheet_slots)
 	clear(&vs.curve_slots)
 	clear(&vs.warp_groups)
 	vs.label_count,vs.warp_group_count,vs.warp_suspended_count = 0,0,0
 	for &it, i in vs.items {
 		if it.kind == .Label { vs.label_count += 1 }
+		if it.kind == .Sheet {
+			if vs.sheet_slots.allocator.procedure == nil { vs.sheet_slots = make([dynamic]int,vs.allocator) }
+			append(&vs.sheet_slots,i)
+		}
 		if it.kind == .Group {
 			it.warp_first = 0
 			if it.token_str_id != 0 {
@@ -2314,6 +2324,10 @@ vector_index_items :: proc(vs: ^Vector_Space_State) {
 vector_space_recompute_ids :: proc(vs: ^Vector_Space_State) {
 	vs.revision += 1
 	vector_index_items(vs)
+	vector_refresh_ids(vs)
+}
+
+vector_refresh_ids :: proc(vs: ^Vector_Space_State) {
 	// 1. Sheet & Group IDs & reset sheet-derived fields
 	for &it in vs.items {
 		if it.kind == .Sheet {
@@ -2334,11 +2348,11 @@ vector_space_recompute_ids :: proc(vs: ^Vector_Space_State) {
 }
 
 // Preview only moving parts. Commit reconciles stationary parts and label IDs once.
-vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool,selection: ^Inspector_Summary = nil) -> (changed: bool) {
-	count := selection != nil ? len(selection.sheets) : len(vs.items)
+vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool,slots: []int = nil,probe: ^Preview_Delta = nil) -> (changed: bool) {
+	count := len(vs.sheet_slots)
 	sheets := make([dynamic]Sheet_Bounds, 0, min(count, MAX_SHEET_COUNT), context.temp_allocator)
 	for k := count-1; k >= 0; k -= 1 {
-		si := selection != nil ? selection.sheets[k] : k
+		si := vs.sheet_slots[k]
 		sh := vector_view_item(vs,si)
 		if sh.kind != .Sheet { continue }
 		pos, rot := flat_item_world_pose(vs, sh)
@@ -2358,17 +2372,22 @@ vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool,selection: ^I
 		bbox2_expand_point(&blocks[i/BLOCK], sheet.center+sheet.extent, &init)
 	}
 	// A resized sheet can affect stationary parts. A local part edit cannot.
-	local := selection != nil && !selection.has_sheet
-	count = local ? len(selection.item_slots) : len(vs.items)
+	count = len(vs.items)
+	if slots != nil { count = len(slots) }
+	if preview { count = len(vs.item_tx) }
 	for k in 0 ..< count {
-		idx := local ? selection.item_slots[k] : k
+		idx := preview ? vs.item_tx[k].index : slots != nil ? slots[k] : k
 		it := vector_view_item(vs,idx)
-		if it.kind != .Part || (preview && !it.in_transform) { continue }
+		if it.kind != .Part { continue }
 		if it.diff_kind == .Removed {
-			if selection == nil { it.host_sheet_id,it.sheet_rank,it.overhang_warn = FLAT_ITEM_NONE,0,false }
+			if vs.preview_items == nil { it.host_sheet_id,it.sheet_rank,it.overhang_warn = FLAT_ITEM_NONE,0,false }
 			continue
 		}
 		pos, rot := flat_item_world_pose(vs,it)
+		if probe != nil {
+			pos += probe.delta_mm
+			rot = normalize_deg_180(rot+probe.angle_deg)
+		}
 		half := flat_item_local_size_mm(vs,it) * 0.5
 		host_id := FLAT_ITEM_NONE
 		rank,overhang := u16(0),false
@@ -2400,6 +2419,10 @@ vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool,selection: ^I
 				}
 			}
 		}
+		if probe != nil {
+			if it.host_sheet_id != host_id || it.overhang_warn != overhang { return true }
+			continue
+		}
 		if it.host_sheet_id != host_id {
 			changed = true
 			if preview { vs.revision += 1 }
@@ -2412,25 +2435,15 @@ vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool,selection: ^I
 	return changed
 }
 
-// Alignment preserves group membership and sheet ranks. Only host changes affect numbering.
-vector_commit_alignment :: proc(vs: ^Vector_Space_State) {
-	vs.revision += 1
-	if vector_update_hosts(vs, false) { vector_update_part_ids(vs) }
-}
-
 vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 	// 3. Part sheet_group_id + stable creation-order numbering per group
-	part_count := 0
-	for &it in vs.items {
-		if it.kind == .Part && it.diff_kind != .Removed { part_count += 1 }
-	}
-	if part_count > 0 {
+	if len(vs.items) > 0 {
 		Group_Entry :: struct {
 			min_item_id:   u32,
 			group_str:     string,
 			first:         int,
 		}
-		cap_hint := min(part_count, 256)
+		cap_hint := min(len(vs.items),256)
 		groups := make([dynamic]Group_Entry, 0, cap_hint, context.temp_allocator)
 		by_id := make(map[u32]int, cap_hint, context.temp_allocator)
 		next := make([]int, len(vs.items), context.temp_allocator)
@@ -2646,6 +2659,7 @@ vector_space_destroy :: proc(vs: ^Vector_Space_State) {
 	}
 	delete(vs.label_cache)
 	delete(vs.item_slots)
+	delete(vs.sheet_slots)
 	delete(vs.curve_slots)
 	delete(vs.warp_groups)
 	proj_pool_destroy(&vs.proj_pool)
@@ -3152,99 +3166,6 @@ Align_Mode :: enum u8 {
 PATTERN_MAX_AXIS_COUNT  :: 64
 PATTERN_MAX_TOTAL_CELLS :: 256
 
-vector_space_collect_align_top_indices :: proc(vs: ^Vector_Space_State, allocator := context.temp_allocator) -> []int {
-	indices := make([dynamic]int, 0, len(vs.items), allocator)
-	for &it, i in vs.items {
-		if !it.selected { continue }
-		skip := false
-		parent := it.parent_id
-		for _ in 0 ..< 8 {
-			if parent == FLAT_ITEM_NONE { break }
-			pidx := vector_space_find_by_id(vs, parent)
-			if pidx < 0 { break }
-			if vs.items[pidx].selected {
-				skip = true
-				break
-			}
-			parent = vs.items[pidx].parent_id
-		}
-		if !skip && it.kind == .Part && it.host_sheet_id != FLAT_ITEM_NONE {
-			if sidx := vector_space_find_by_id(vs, it.host_sheet_id); sidx >= 0 && vs.items[sidx].selected {
-				skip = true
-			}
-		}
-		if !skip {
-			append(&indices, i)
-		}
-	}
-	return indices[:]
-}
-
-vector_space_collect_align_top_curves :: proc(vs: ^Vector_Space_State, allocator := context.temp_allocator) -> []int {
-	indices := make([dynamic]int, 0, len(vs.curves), allocator)
-	for &c, i in vs.curves {
-		if !art_selected(&c) { continue }
-		skip := false
-		parent := c.parent_id
-		for _ in 0 ..< 8 {
-			if parent == FLAT_ITEM_NONE { break }
-			pidx := vector_space_find_by_id(vs, parent)
-			if pidx < 0 { break }
-			if vs.items[pidx].selected {
-				skip = true
-				break
-			}
-			parent = vs.items[pidx].parent_id
-		}
-		if !skip {
-			append(&indices, i)
-		}
-	}
-	return indices[:]
-}
-
-vector_space_align_target_info :: proc(vs: ^Vector_Space_State, indices: []int = nil, curve_indices: []int = nil) -> (top_count: int, ref_bbox: BBox2_f64, ok: bool) {
-	top := indices
-	if top == nil { top = vector_space_collect_align_top_indices(vs) }
-	ctop := curve_indices
-	if ctop == nil { ctop = vector_space_collect_align_top_curves(vs) }
-	top_count = len(top) + len(ctop)
-	if top_count >= 2 {
-		init := false
-		for idx in top {
-			if fb, has := flat_item_world_bbox_mm(vs, &vs.items[idx]); has {
-				bbox2_expand_point(&ref_bbox, fb.min, &init)
-				bbox2_expand_point(&ref_bbox, fb.max, &init)
-			}
-		}
-		for cidx in ctop {
-			if fb, has := art_curve_world_bounds(vs, &vs.curves[cidx]); has {
-				bbox2_expand_point(&ref_bbox, fb.min, &init)
-				bbox2_expand_point(&ref_bbox, fb.max, &init)
-			}
-		}
-		return top_count, ref_bbox, init
-	}
-	if len(top) == 1 && len(ctop) == 0 {
-		it := &vs.items[top[0]]
-		if it.kind == .Part && it.host_sheet_id != FLAT_ITEM_NONE {
-			if sidx := vector_space_find_by_id(vs, it.host_sheet_id); sidx >= 0 {
-				if sb, has := flat_item_world_bbox_mm(vs, &vs.items[sidx]); has {
-					return 1, sb, true
-				}
-			}
-		}
-		if it.parent_id != FLAT_ITEM_NONE {
-			if pidx := flat_item_geometric_parent_idx(vs, it); pidx >= 0 {
-				if pb, has := flat_item_world_bbox_mm(vs, &vs.items[pidx]); has {
-					return 1, pb, true
-				}
-			}
-		}
-	}
-	return top_count, {}, false
-}
-
 align_delta :: proc(mode: Align_Mode, ref_bbox, ib: BBox2_f64) -> Vec2_f64 {
 	ref_cx := (ref_bbox.min.x + ref_bbox.max.x) * 0.5
 	ref_cy := (ref_bbox.min.y + ref_bbox.max.y) * 0.5
@@ -3260,168 +3181,6 @@ align_delta :: proc(mode: Align_Mode, ref_bbox, ib: BBox2_f64) -> Vec2_f64 {
 	case .Center_V: delta.x = ref_cx - (ib.min.x + ib.max.x) * 0.5
 	}
 	return delta
-}
-
-Align_Parts_Job :: struct {
-	vs: ^Vector_Space_State,
-	top: []int,
-	mode: Align_Mode,
-	ref_bbox: BBox2_f64,
-	moved: [MAX_LANES]int,
-	bounds: [MAX_LANES]BBox2_f64,
-	use_preview_ref: bool,
-}
-
-align_parts_job :: proc(data: rawptr) {
-	job := cast(^Align_Parts_Job)data
-	lo, hi := lane_range(len(job.top))
-	if !job.use_preview_ref {
-		// Each lane owns at least one part and warms only its own bounds.
-		local: BBox2_f64
-		init := false
-		for idx in job.top[lo:hi] {
-			b, _ := flat_item_world_bbox_mm(job.vs, &job.vs.items[idx])
-			bbox2_expand_point(&local, b.min, &init)
-			bbox2_expand_point(&local, b.max, &init)
-		}
-		job.bounds[lane_idx()] = local
-		lane_sync()
-		if lane_idx() == 0 {
-			init = false
-			for b in job.bounds[:lane_count()] {
-				bbox2_expand_point(&job.ref_bbox, b.min, &init)
-				bbox2_expand_point(&job.ref_bbox, b.max, &init)
-			}
-		}
-		lane_sync()
-	}
-	if job.mode == .None { return }
-	count := 0
-	for idx in job.top[lo:hi] {
-		it := &job.vs.items[idx]
-		ib, _ := flat_item_world_bbox_mm(job.vs, it)
-		delta := align_delta(job.mode, job.ref_bbox, ib)
-		if math.abs(delta.x) <= 1e-9 && math.abs(delta.y) <= 1e-9 { continue }
-		it.pos_mm += delta
-		count += 1
-	}
-	job.moved[lane_idx()] = count
-}
-
-vector_space_align_selected :: proc(vs: ^Vector_Space_State, mode: Align_Mode, pool: ^Worker_Pool, preview_ref: ^BBox2_f64 = nil) -> (moved_count: int, ref_bbox: BBox2_f64, ok: bool) {
-	top := vector_space_collect_align_top_indices(vs, context.temp_allocator)
-	ctop := vector_space_collect_align_top_curves(vs, context.temp_allocator)
-	if len(top) >= 1024 && len(ctop) == 0 {
-		independent := true
-		for idx in top {
-			it := &vs.items[idx]
-			if it.kind != .Part || it.parent_id != FLAT_ITEM_NONE {
-				independent = false
-				break
-			}
-		}
-		if independent {
-			job := Align_Parts_Job{vs = vs, top = top, mode = mode}
-			if preview_ref != nil {
-				job.use_preview_ref = true
-				job.ref_bbox = preview_ref^
-			}
-			if !worker_pool_dispatch_and_wait(pool, {kind = .Custom, proc_fn = align_parts_job, user_data = &job}) {
-				lane_run_inline(align_parts_job, &job)
-			}
-			for n in job.moved { moved_count += n }
-			if preview_ref == nil && moved_count > 0 { vector_commit_alignment(vs) }
-			return moved_count, job.ref_bbox, true
-		}
-	}
-
-	if preview_ref != nil {
-		ref_bbox, ok = preview_ref^, true
-	} else {
-		_, ref_bbox, ok = vector_space_align_target_info(vs, top, ctop)
-	}
-	if !ok { return 0, {}, false }
-	if mode == .None { return 0, ref_bbox, true }
-
-	apply_world_delta :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, delta: Vec2_f64) {
-		flat_item_bake_bottom_right_anchor(vs, it)
-		if pidx := flat_item_geometric_parent_idx(vs, it); pidx >= 0 {
-			_, p_rot := flat_item_world_pose(vs, &vs.items[pidx])
-			it.pos_mm += rotate_vec2_cw_deg(delta, -p_rot)
-		} else {
-			it.pos_mm += delta
-		}
-	}
-
-	art_only := len(top) == 0 && len(ctop) > 0
-	for idx in top {
-		ib, has_ib := flat_item_world_bbox_mm(vs, &vs.items[idx])
-		if !has_ib { continue }
-		delta := align_delta(mode, ref_bbox, ib)
-		if math.abs(delta.x) <= 1e-9 && math.abs(delta.y) <= 1e-9 { continue }
-
-		it := &vs.items[idx]
-		if it.kind == .Group {
-			gid := it.id
-			for &ch in vs.items {
-				if ch.kind == .Group { continue }
-				if flat_item_is_descendant_of(vs, ch.id, gid) {
-					gp := flat_item_geometric_parent_idx(vs, &ch)
-					if gp >= 0 && flat_item_is_descendant_of(vs, vs.items[gp].id, gid) { continue }
-					apply_world_delta(vs, &ch, delta)
-					if ch.kind == .Sheet {
-						sheet_id := ch.id
-						for &pt in vs.items {
-							if pt.kind == .Part && pt.host_sheet_id == sheet_id {
-								apply_world_delta(vs, &pt, delta)
-							}
-						}
-					}
-				}
-			}
-			for &c in vs.curves {
-				if c.parent_id == gid || (c.parent_id != FLAT_ITEM_NONE && flat_item_is_descendant_of(vs, c.parent_id, gid)) {
-					art_curve_translate(vs,&c, delta)
-				}
-			}
-		} else {
-			apply_world_delta(vs, it, delta)
-			if it.kind == .Sheet {
-				sheet_id := it.id
-				for &pt in vs.items {
-					if pt.kind == .Part && pt.host_sheet_id == sheet_id {
-						apply_world_delta(vs, &pt, delta)
-					}
-				}
-			}
-		}
-		moved_count += 1
-	}
-
-	if len(ctop) > 0 {
-		frames := path_frames(vs)
-		base := len(vs.items)
-		for cidx in ctop {
-			ib, has_ib := art_curve_world_bounds(vs, &vs.curves[cidx])
-			if len(frames) > cidx && frames[cidx].valid { ib = frames[cidx].box }
-			if !has_ib { continue }
-			delta := align_delta(mode, ref_bbox, ib)
-			if math.abs(delta.x) <= 1e-9 && math.abs(delta.y) <= 1e-9 { continue }
-			art_curve_translate(vs,&vs.curves[cidx], delta)
-			if art_only { vector_include_slot(&vs.pose_range, base + cidx) }
-			moved_count += 1
-		}
-	}
-
-	if preview_ref == nil {
-		if art_only && vs.pose_range.y > vs.pose_range.x {
-			vs.revision += 1
-		} else {
-			vs.pose_range = {}
-			vector_commit_alignment(vs)
-		}
-	}
-	return moved_count, ref_bbox, true
 }
 
 vector_pattern_bounds :: proc(vs: ^Vector_Space_State, include: []bool, include_curves: []bool = nil) -> (BBox2_f64, bool) {
@@ -3884,11 +3643,11 @@ vector_space_sync_updated :: proc(vs: ^Vector_Space_State) {
 	vector_space_recompute_ids(vs)
 }
 
-selected_text :: proc(vs: ^Vector_Space_State) -> ^Flat_Item {
-	idx := vector_space_find_by_id(vs,vs.selected_item)
-	if idx < 0 { return nil }
-	it := &vs.items[idx]
-	if it.kind != .Label || !it.selected || it.name_str_id == 0 || vector_space_selected_count(vs) != 1 { return nil }
+selected_text :: proc(app: ^App_State) -> ^Flat_Item {
+	sel := app_selection(app)
+	if sel.sel_cnt != 1 || sel.first < 0 { return nil }
+	it := &app.vector_space.items[sel.first]
+	if it.kind != .Label || it.name_str_id == 0 || it.id != app.vector_space.selected_item { return nil }
 	return it
 }
 
@@ -3929,7 +3688,17 @@ vector_include_slot :: proc(span: ^[2]int,i: int) {
 	span.y = max(span.y,i+1)
 }
 
+// One record per touched curve until the next draw. A topology change
+// invalidates all slots and the subsequent build starts from the document.
+art_note_change :: proc(vs: ^Vector_Space_State,i: int) {
+	ct := &vs.contours
+	if !ct.valid || i >= len(ct.queued) || ct.queued[i] { return }
+	ct.queued[i] = true
+	append(&ct.changed,i)
+}
+
 vector_note_selection :: proc(vs: ^Vector_Space_State,i: int) {
+	if i >= len(vs.items) { art_note_change(vs,i-len(vs.items)) }
 	if vs.undo_slots.allocator.procedure == nil { vs.undo_slots = make([dynamic]int,vs.allocator) }
 	vector_include_slot(&vs.undo_selection,i)
 	// Repeated selection changes without a commit must stay bounded by

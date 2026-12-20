@@ -265,7 +265,14 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 				}
 			}
 			app.renderer.vectors_valid = false
-			app.vector_cache.inspector.valid = false
+			#partial switch _ in cmd {
+			case Cmd_Select_Flat:
+				// The pick updated membership directly unless a slot edit restored it.
+				if frozen != nil { app.selection.valid = false }
+			case Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats, Cmd_Align_Selected_Flats, Cmd_Commit_Transform, Cmd_Snap_Transform:
+				if app.selection.valid { selection_summarize(app) }
+			case: app.selection.valid = false
+			}
 			app.vector_cache.links_valid = false
 		}
 	}
@@ -273,17 +280,13 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		if len(vs.curves) > 0 { draw_prepare_spatial(vs) }
 		else if len(vs.contours.path_ids) > 0 { contour_table_clear(&vs.contours) }
 	}
-	if ok && (tracked_selection || app.vector_space.selected_item != selected) {
-		c,draw := cmd.(Cmd_Draw)
-		if !draw || c.action != .Point || !app.draw.local_pick { app.k3.selection_dirty = true }
-	}
 	if ok && !app.restoring_undo && app_command_should_record_undo(app, cmd) {
 		is_initial := len(app.undo_stack) == 0 && (app_is_model_load_command(cmd) || len(app.vector_space.items) == 0)
 		draw,is_draw := cmd.(Cmd_Draw)
 		node_edit := is_draw && app.draw.tool == .Nodes && (draw.action == .Transform || draw.action == .Point)
 		app_push_undo_snapshot(app,is_initial,pose=pose,node_edit=node_edit)
 	}
-	if app.flat_face_select_active && (app.flat_face_from_design ? app_selected_part_count(app) == 0 : !app_has_selected_flat_part(app)) {
+	if app.flat_face_select_active && (app.flat_face_from_design ? app_selected_part_count(app) == 0 : app_selection(app).parts == 0) {
 		_, is_del := cmd.(Cmd_Delete_Selected_Flats)
 		_, is_rem := cmd.(Cmd_Remove_Flat)
 		if is_del || is_rem {
@@ -464,7 +467,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_clear_part_selection(app)
 		if app.vector_space.warp.owner != 0 { return draw_execute(app,{action=.Select,index=-1}) }
 		if app.draw.tool == .Nodes { _ = draw_execute(app,{action=.Select,index=-1}) }
-		vector_space_clear_selection(&app.vector_space)
+		app_clear_vector_selection(app)
 		app.inspector_edit.field = .None
 		app_set_status(app, "Selection cleared")
 		return true
@@ -533,7 +536,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Toggle_Spacing:
-		if !app.vec_transform_active || app.vec_transform_mode != .Spacing || app.scaling_text || app.draw.tool == .Nodes || path_scale_active(&app.vector_space) { return false }
+		if !app.vec_transform_active || app.vec_transform_mode != .Spacing || app.scaling_text || app.draw.tool == .Nodes || path_scale_active(app) { return false }
 		if c.group { app.spacing_group = !app.spacing_group } else { app.spacing_equal = !app.spacing_equal }
 		app_prepare_spacing(app)
 		return true
@@ -666,7 +669,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			if !app.w_select.active || !app.w_select.in_vector {
 				app_w_select_begin_vector(app)
 			}
-			if vector_space_selected_count(&app.vector_space) == 0 {
+			if app_selection(app).sel_cnt == 0 {
 				app_set_status(app, "Select flat item(s) first for radius selection")
 				return false
 			}
@@ -761,7 +764,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 
 	case Cmd_Begin_Flat_Face_Select:
 		snap := app_get_snapshot(app)
-		has_flat := app_has_selected_flat_part(app)
+		has_flat := app_selection(app).parts > 0
 		from_design := app_selected_part_count(app) > 0 && (app.last_part_in_design || !has_flat)
 		if snap == nil || (!has_flat && !from_design) {
 			app_set_status(app, "Select a part in 3D or Arrange first")
@@ -883,20 +886,24 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Select_Flat:
-		if cidx := vector_space_find_curve_by_id(&app.vector_space, c.flat_id); cidx >= 0 {
+		vs := &app.vector_space
+		idx := vector_space_find_by_id(vs,c.flat_id)
+		if idx < 0 {
 			if app.draw.parts_only { return false }
-			return draw_execute(app, {action = .Select, index = cidx, additive = c.additive})
+			ci := vector_space_find_curve_by_id(vs,c.flat_id)
+			if ci < 0 { return false }
+			ok := draw_execute(app,{action=.Select,index=ci,additive=c.additive})
+			app.selection.valid = false
+			return ok
 		}
-		idx := vector_space_find_by_id(&app.vector_space, c.flat_id)
-		if idx < 0 { return false }
-		vector_note_selection(&app.vector_space,idx)
-		it := &app.vector_space.items[idx]
+		it := &vs.items[idx]
 		if app.draw.parts_only && (it.kind == .Group && it.token_str_id != 0) { return false }
 		if it.kind == .Group && it.token_str_id != 0 && app.draw.tool == .Off {
 			m: Warp_Mesh
 			if warp_read(&app.vector_space,it,&m) && m.suspended == 0 {
 				if !c.additive { app_clear_vector_selection(app) }
-				warp_select_children(&app.vector_space,it.id,true)
+				warp_select_children(vs,it.id,true)
+				app.selection.valid = false
 				return true
 			}
 		}
@@ -904,11 +911,15 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app_set_status(app,"Press Tab to select arranged items")
 			return false
 		}
+		vector_note_selection(vs,idx)
 		if !c.additive {
 			app_clear_vector_selection(app)
 			it.selected = true
+			append(&app.selection.item_slots,idx)
+			selection_summarize(app)
 		} else {
 			it.selected = !it.selected
+			app.selection.valid = false
 		}
 		if it.selected {
 			app.vector_space.selected_item = it.id
@@ -968,7 +979,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		idx := vector_space_find_by_id(&app.vector_space, c.item_id)
 		if idx < 0 || app.vector_space.items[idx].kind != .Sheet { return false }
 		app.vector_space.items[idx].size_mm = {max(f64(10.0), c.size_mm.x), max(f64(10.0), c.size_mm.y)}
-		vector_space_recompute_ids(&app.vector_space)
+		finish_transform(app,{})
 		app_set_status(app, "Resized Sheet %s to %.1f x %.1f mm", flat_item_computed_id(&app.vector_space.items[idx]), app.vector_space.items[idx].size_mm.x, app.vector_space.items[idx].size_mm.y)
 		return true
 
@@ -1152,13 +1163,8 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if it.kind == .Label && it.label_anchor == .Bottom_Right {
 			it.label_anchor = .Free
 		}
-		vector_space_recompute_ids(vs)
-		if !is_sheet {
-			after := pack_undo_item(vs, idx)
-			if after.parent_id == before.parent_id {
-				append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = idx, before = before, after = after})
-			}
-		}
+		if !is_sheet { append(&app.pending_undo_deltas,Undo_Delta_Slot{slot=idx,before=before}) }
+		finish_transform(app,{moved_items=is_sheet ? nil : []int{idx}})
 		return true
 
 	case Cmd_Duplicate_Selected_Flats:
@@ -1185,7 +1191,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			_,b,ok := draw_node_bounds(&app.vector_space)
 			return ok && draw_execute(app,{action=.Transform,p=b.min,drag=b.max,align=c.mode})
 		}
-		moved, _, ok := vector_space_align_selected(&app.vector_space, c.mode, &app.pool)
+		moved, ok := align_selected(app,c.mode)
 		if !ok {
 			app_set_status(app, "Align: select 2+ items or a Part/Label inside a parent/Sheet")
 			return false
@@ -2129,7 +2135,7 @@ app_hierarchy_select_step :: proc(app: ^App_State, c: Cmd_Hierarchy_Select_Step)
 			app_w_select_begin_vector(app)
 		}
 		if c.expand {
-			if vector_space_selected_count(vs) == 0 { return false }
+			if app_selection(app).sel_cnt == 0 { return false }
 			cur_step := Vec_Hier_Sel_Step{cur_parent_id = app.w_select.vec_cur_parent_id}
 			for &it in vs.items {
 				if it.selected && cur_step.count < MAX_VEC_W_SEL_IDS {
@@ -2426,7 +2432,7 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 	if c.in_vector {
 		if !app.ui.has_vector_rect { return true }
 		if app.draw.tool != .Nodes && !c.additive && !c.deselect {
-			vector_space_clear_selection(&app.vector_space)
+			app_clear_vector_selection(app)
 			app.inspector_edit.field = .None
 		}
 		vr := app.ui.vector_rect
@@ -2438,17 +2444,21 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 			return draw_execute(app,{action=.Box,p=box.min,drag=box.max,additive=c.additive,subtract=c.deselect,crossing=crossing})
 		}
 		rotated := make(map[[2]u64]BBox2_f64, context.temp_allocator)
-		hits := make([]bool, len(app.vector_space.items), context.temp_allocator)
-		curve_hits := make([]bool, len(app.vector_space.curves), context.temp_allocator)
-		// Only editable originals participate in box selection.
+		vs := &app.vector_space
+		curve_hits := make([dynamic]int,context.temp_allocator)
 		if !app.draw.parts_only {
-			for &ac, ci in app.vector_space.curves {
-				if ac.group == 0 {
-					curve_hits[ci] = draw_box_hit(art_to_draw(&app.vector_space,&ac), box, crossing)
+			draw_query_slots(vs,box,&curve_hits)
+			n := 0
+			for i in curve_hits {
+				e := &vs.curves[i]
+				if e.group == 0 && draw_box_hit(art_to_draw(vs,e),box,crossing) {
+					curve_hits[n] = i
+					n += 1
 				}
 			}
+			resize(&curve_hits,n)
+			warp_expand_hits(vs,&curve_hits)
 		}
-		warp_expand_hits(&app.vector_space, hits, curve_hits)
 		for &it in app.vector_space.items {
 			if it.kind == .Group { continue }
 			matched := false
@@ -2492,19 +2502,10 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 				}
 			}
 		}
-		for &ac, ci in app.vector_space.curves {
-			if !curve_hits[ci] { continue }
-			if c.deselect {
-				art_set_selected(&ac, false)
-			} else {
-				art_set_selected(&ac, true)
-				app.vector_space.selected_item = ac.id
-			}
-		}
-		if draw_selected(&app.vector_space) {
-			art := draw_collect(&app.vector_space)
-			path_expand(art[:],!c.deselect,art_membership(&app.vector_space))
-			draw_commit(&app.vector_space,art[:])
+		if len(curve_hits) > 0 {
+			roots := art_membership(vs)
+			for &i in curve_hits { i = roots[i] }
+			for root in draw_unique_slots(curve_hits[:]) { art_select_path(vs,root,!c.deselect) }
 		}
 		if c.deselect {
 			sel_still_valid := false

@@ -393,14 +393,15 @@ warp_select_children :: proc(vs: ^Vector_Space_State,id: u32,value: bool) {
 	}
 }
 
-warp_expand_hits :: proc(vs: ^Vector_Space_State, hits: []bool, curve_hits: []bool) {
-	for &c, i in vs.curves {
-		if !curve_hits[i] { continue }
-		if parent := warp_parent_curve(vs, &c); parent >= 0 { hits[parent] = true }
+warp_expand_hits :: proc(vs: ^Vector_Space_State,curve_hits: ^[dynamic]int) {
+	if vs.warp_group_count == 0 || len(curve_hits) == 0 { return }
+	parents := make(map[u32]bool,context.temp_allocator)
+	for i in curve_hits^ {
+		if p := warp_parent_curve(vs,&vs.curves[i]); p >= 0 { parents[vs.items[p].id] = true }
 	}
-	for &c, i in vs.curves {
-		if c.parent_id == FLAT_ITEM_NONE { continue }
-		if p := vector_space_find_by_id(vs, c.parent_id); p >= 0 && hits[p] { curve_hits[i] = true }
+	if len(parents) == 0 { return }
+	for &c,i in vs.curves {
+		if c.parent_id in parents { append(curve_hits,i) }
 	}
 }
 
@@ -576,7 +577,8 @@ warp_enter :: proc(app: ^App_State,idx: int) -> bool {
 	if e.end-e.first != int(n) { e.first,e.end = 0,0 }
 	if n != e.mesh.count || n == 0 || !(e.scale > 1e-10) { app_set_status(app,"Warp children changed. Undo the child edit to restore the lattice."); return false }
 	vector_space_clear_selection(vs)
-	for &c in vs.curves {
+	for &c,i in vs.curves {
+		if c.nodes != 0 || c.parent_id == e.owner { art_note_change(vs,i) }
 		c.nodes, c.targets = 0, 0
 		if c.parent_id == e.owner { art_set_selected(&c, true); vs.selected_item = c.id }
 	}

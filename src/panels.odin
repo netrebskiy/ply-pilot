@@ -10,7 +10,7 @@ inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect:
 	ui := &app.ui
 	vs := &app.vector_space
 	pp := &vs.proj_pool
-	selection := &app.vector_cache.inspector
+	selection := selection_receivers(app)
 	scope := selection.scope
 	if effect == nil && scope == .None { return false }
 	parts := 0
@@ -195,12 +195,12 @@ inspector_slot_list :: proc(app: ^App_State, panel_id: u32, sc: ^UI_Box, effect:
 }
 // --- Diff Conflict UI Helpers ---
 
-app_removed_rows :: proc(app: ^App_State, t: Diff_Tree, parent, depth: int, panel_id: u32, query: string) {
+app_removed_rows :: proc(app: ^App_State, t: Diff_Tree, parent, depth: int, panel_id: u32, pattern: []Search_Letter) {
 	ui := &app.ui
 	for p, ci in t.removed_parent {
 		if p != parent { continue }
 		ch := app.diff.changes[ci]
-		if ch.kind != .Removed || ch.resolution != .Pending || !fuzzy_match_ci(ch.name, query) { continue }
+		if ch.kind != .Removed || ch.resolution != .Pending || !search_contains(pattern,ch.name) { continue }
 		btn := ui_icon_button(ui, fmt.tprintf("%s  (removed)###gone_%d_%d", ch.name, panel_id, ci), .Minus, false, true, false)
 		btn.box.padding[0] += f32(depth)*ui.font_size
 		if btn.clicked { app_push_command(app, Cmd_Select_Diff_Change{index = ci}) }
@@ -394,65 +394,41 @@ vector_search_matches :: proc(vs: ^Vector_Space_State,cache: ^Vector_Cache,query
 	if q.query == query && q.revision == vs.revision && q.count == len(vs.items) &&
 	   q.items == raw_data(vs.items) { return q.matches[:] }
 	if q.matches.allocator.procedure == nil { q.matches = make([dynamic]int,vs.allocator) }
-	if cache.tree_filtered { cache.tree_items = nil }
+	if cache.tree_filtered { cache.filter_changed = true }
 	if q.query != query {
 		if q.query != "" { delete(q.query,q.matches.allocator) }
 		q.query = strings.clone(query,q.matches.allocator)
 	}
 	q.revision,q.items,q.count = vs.revision,raw_data(vs.items),len(vs.items)
 	clear(&q.matches)
+	pattern := search_pattern(query)
 	for &it,i in vs.items {
-		if fuzzy_match_ci(app_flat_item_search_text(vs,&it),query) { append(&q.matches,i) }
+		id := flat_item_computed_id(&it)
+		match: bool
+		switch it.kind {
+		case .Sheet: match = search_contains(pattern,"Sheet ",id)
+		case .Part:  match = search_contains(pattern,id," ",flat_item_name(vs,&it))
+		case .Label: match = search_contains(pattern,"Label ",id)
+		case .Group: match = search_contains(pattern,flat_item_name(vs,&it))
+		}
+		if match { append(&q.matches,i) }
 	}
 	return q.matches[:]
 }
 
 vector_tree_rows :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache, query: string) -> []Vector_Tree_Row {
 	root := len(vs.items)
-	loose := root + 1
 	matches := vector_search_matches(vs,cache,query)
-	if cache.tree_revision == vs.revision && cache.tree_items == raw_data(vs.items) &&
-	   len(cache.tree) == root+2 && cache.tree_filtered == (query != "") { return cache.tree[:] }
+	rebuild := cache.tree_revision != vs.revision || cache.tree_items != raw_data(vs.items) || len(cache.tree) != root+2
+	if !rebuild && !cache.filter_changed && cache.tree_filtered == (query != "") { return cache.tree[:] }
 	if cache.tree.allocator.procedure == nil { cache.tree = make([dynamic]Vector_Tree_Row,vs.allocator) }
-	cache.tree_filtered = query != ""
+	cache.tree_filtered,cache.filter_changed = query != "",false
 	cache.tree_revision,cache.tree_items = vs.revision,raw_data(vs.items)
 	resize(&cache.tree,root+2)
 	rows := cache.tree[:]
-	index := make(map[u32]int, root, context.temp_allocator)
-	for &row in rows { row = {parent = root, first = -1, next = -1, rank = MAX_SHEET_COUNT} }
-	for &it, i in vs.items { index[it.id] = i }
-	for &it, i in vs.items {
-		if p, found := index[it.parent_id]; found && (it.kind == .Label || vs.items[p].kind == .Group) {
-			rows[i].parent = p
-		}
-		if it.kind == .Part { rows[i].host = it.host_sheet_id }
-		if it.kind == .Sheet { rows[i].rank = int(it.sheet_rank) }
-	}
-
-	// A sheet array takes its earliest sheet rank. A part array nests under its common host.
-	for &it, i in vs.items {
-		if it.kind != .Part && it.kind != .Sheet { continue }
-		p := rows[i].parent
-		for depth := 0; p != root && depth < 16; depth += 1 {
-			if vs.items[p].kind != .Group { break }
-			rows[p].rank = min(rows[p].rank, rows[i].rank)
-			if it.kind == .Part {
-				if rows[p].host == 0 { rows[p].host = it.host_sheet_id }
-				if rows[p].host != it.host_sheet_id { rows[p].mixed = true }
-			}
-			p = rows[p].parent
-		}
-	}
-	for &it, i in vs.items {
-		row := &rows[i]
-		if row.rank < MAX_SHEET_COUNT || (it.kind != .Part && it.kind != .Group) { continue }
-		if row.mixed { continue }
-		if row.parent != root && !rows[row.parent].mixed && rows[row.parent].host == row.host { continue }
-		if host, found := index[row.host]; found && vs.items[host].kind == .Sheet {
-			row.parent = host
-		} else {
-			row.parent = loose
-		}
+	if rebuild { vector_tree_parents(vs,rows) }
+	else {
+		for &row in rows { row.visible,row.first,row.next,row.leaf_count = false,-1,-1,0 }
 	}
 	// Filter once and expose the ancestor path even when a matching leaf is collapsed.
 	count := query == "" ? root : len(matches)
@@ -480,6 +456,44 @@ vector_tree_rows :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache, query: s
 		}
 	}
 	return rows
+}
+
+vector_tree_parents :: proc(vs: ^Vector_Space_State,rows: []Vector_Tree_Row) {
+	root,loose := len(vs.items),len(vs.items)+1
+	for &row in rows { row = {parent = root, first = -1, next = -1, rank = MAX_SHEET_COUNT} }
+	for &it, i in vs.items {
+		if p := vector_space_find_by_id(vs,it.parent_id); p >= 0 && (it.kind == .Label || vs.items[p].kind == .Group) {
+			rows[i].parent = p
+		}
+		if it.kind == .Part { rows[i].host = it.host_sheet_id }
+		if it.kind == .Sheet { rows[i].rank = int(it.sheet_rank) }
+	}
+
+	// A sheet array takes its earliest sheet rank. A part array nests under its common host.
+	for &it, i in vs.items {
+		if it.kind != .Part && it.kind != .Sheet { continue }
+		p := rows[i].parent
+		for depth := 0; p != root && depth < 16; depth += 1 {
+			if vs.items[p].kind != .Group { break }
+			rows[p].rank = min(rows[p].rank, rows[i].rank)
+			if it.kind == .Part {
+				if rows[p].host == 0 { rows[p].host = it.host_sheet_id }
+				if rows[p].host != it.host_sheet_id { rows[p].mixed = true }
+			}
+			p = rows[p].parent
+		}
+	}
+	for &it, i in vs.items {
+		row := &rows[i]
+		if row.rank < MAX_SHEET_COUNT || (it.kind != .Part && it.kind != .Group) { continue }
+		if row.mixed { continue }
+		if row.parent != root && !rows[row.parent].mixed && rows[row.parent].host == row.host { continue }
+		if host := vector_space_find_by_id(vs,row.host); host >= 0 && vs.items[host].kind == .Sheet {
+			row.parent = host
+		} else {
+			row.parent = loose
+		}
+	}
 }
 
 // Keep scroll extent exact while creating widgets only for visible rows.
@@ -642,6 +656,7 @@ parts_list_rows :: proc(app: ^App_State, model: ^BRP0_Model) -> []Parts_List_Row
 app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: string) {
 	ui := &app.ui
 	rows := parts_list_rows(app, model)
+	pattern := search_pattern(query)
 
 	sc := ui_make_box(ui, fmt.tprintf("###bom_%d", panel), {.Clip, .Scroll_Y, .Allow_Overflow_Y})
 	sc.pref_size = {ui_fill(), ui_fill()}
@@ -653,7 +668,7 @@ app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: st
 	if query != "" {
 		n := 0
 		for r in rows {
-			if !fuzzy_match_ci(brep_component_name(model,r.component),query) { continue }
+			if !search_contains(pattern,brep_component_name(model,r.component)) { continue }
 			rows[n] = r
 			n += 1
 		}
@@ -710,6 +725,7 @@ app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: st
 instr_outliner :: proc(app: ^App_State, panel: u32, snap: ^Render_Snapshot, query: string) {
 	if snap == nil { return }
 	instr_prepare(app,snap)
+	pattern := search_pattern(query)
 	ui,s,m := &app.ui,&app.instr,&snap.model
 	tree := len(m.nodes) > 0
 	count := tree ? len(m.nodes) : len(m.bodies)
@@ -755,7 +771,7 @@ instr_outliner :: proc(app: ^App_State, panel: u32, snap: ^Render_Snapshot, quer
 			if hidden { continue }
 			name = brep_node_name(m,i)
 		} else { name = brep_body_name(m,i) }
-		if query != "" && !fuzzy_match_ci(name,query) { continue }
+		if query != "" && !search_contains(pattern,name) { continue }
 		win.y += win.stride
 		if win.y < -win.stride || win.y > win.height+2*win.stride { win.skipped += 1; continue }
 		vector_flush_skipped(ui,&win)
@@ -824,6 +840,7 @@ app_build_view_contents :: proc(
 ) {
 	ui := &app.ui
 	snap := app_get_snapshot(app)
+	pattern := search_pattern(search_query)
 	section := timer_start()
 	defer {
 		#partial switch kind {
@@ -913,7 +930,7 @@ app_build_view_contents :: proc(
 					if ui_icon_button(ui, filter ? "Show full tree###tree_filter" : "Changes only###tree_filter", .Warning, filter, false, false).clicked {
 						app_push_command(app, Cmd_Set_Diff_Mode{mode = filter ? .Overlay : .Changes_Only})
 					}
-					app_removed_rows(app, tree, -1, 0, panel_id, search_query)
+					app_removed_rows(app, tree, -1, 0, panel_id, pattern)
 				}
 				if len(snap.model.nodes) > 0 {
 					// BRP0 parents precede their children. Bits denote selected and
@@ -934,7 +951,7 @@ app_build_view_contents :: proc(
 						pending := ni < len(tree.pending) ? tree.pending[ni] : 0
 						if filter && pending == 0 { continue }
 						if len(search_query) > 0 {
-							if !fuzzy_match_ci(nname, search_query) { continue }
+							if !search_contains(pattern,nname) { continue }
 						} else {
 							ancestor_collapsed := false
 							p := node.parent_node
@@ -1070,7 +1087,7 @@ app_build_view_contents :: proc(
 								}
 							}
 							ui_pop_parent(ui)
-							app_removed_rows(app, tree, ni, int(node.depth)+1, panel_id, search_query)
+							app_removed_rows(app, tree, ni, int(node.depth)+1, panel_id, pattern)
 						}
 
 						if sig.hovering {
@@ -1096,7 +1113,7 @@ app_build_view_contents :: proc(
 					match_idx := 0
 					for bi in 0 ..< len(snap.model.bodies) {
 						name := brep_body_name(&snap.model, bi)
-						if !fuzzy_match_ci(name, search_query) { continue }
+						if !search_contains(pattern,name) { continue }
 						is_find_cur := len(search_query) > 0 && match_idx == search_sel_idx
 						match_idx += 1
 						is_sel := (bi < len(app.selected_parts) && app.selected_parts[bi]) || is_find_cur
@@ -1236,10 +1253,10 @@ app_build_view_contents :: proc(
 			value: f64
 			mixed := false
 			if numeric {
-				number := &app.vector_cache.inspector.numbers[field]
+				number := &app.selection.numbers[field]
 				if !number.ready {
 					first := true
-					selection := &app.vector_cache.inspector
+					selection := &app.selection
 					for idx in selection.item_slots {
 						it := &app.vector_space.items[idx]
 						v, valid := inspector_number(it, field)
@@ -1311,7 +1328,6 @@ app_build_view_contents :: proc(
 				val_str = mixed ? fmt.tprintf("%+.2f", delta) : fmt.tprintf("%.2f", value+delta)
 				app.inspector_edit.scrub_field = field
 				app.inspector_edit.scrub_delta = delta
-				app.preview = Preview_Delta{kind = .Scrub_Field, field = field, scrub_delta = delta}
 				if sig.released {
 					app_preview_clear(app)
 					app_push_command(app, inspector_scrub_command(&app.inspector_edit))
@@ -1679,7 +1695,7 @@ app_build_view_contents :: proc(
 					if diff_accept_safe(ch) { safe += 1 }
 					if ch.conflict == .Missing_Part || ch.conflict == .Became_Non_Flat || .Quantity in ch.reasons { needs_review = true }
 				}
-				if !fuzzy_match_ci(ch.name, search_query) { continue }
+				if !search_contains(pattern,ch.name) { continue }
 				matches += 1
 				selected := ci == active
 				status, color, icon := app_diff_conflict_visuals(ui, ch)
@@ -1790,7 +1806,7 @@ app_build_view_contents :: proc(
 		for i := app.log_count - 1; i >= 0; i -= 1 {
 			e := &app.log_entries[i]
 			s := string(e.text[:e.len])
-			if fuzzy_match_ci(s, search_query) {
+			if search_contains(pattern,s) {
 				is_cur := len(search_query) > 0 && match_idx == search_sel_idx
 				match_idx += 1
 				lbl := ui_label(ui, fmt.tprintf("%s###lg_%d_%d", s, panel_id, i), !is_cur && i != app.log_count - 1, 1.25)
@@ -1860,7 +1876,7 @@ app_build_view_contents :: proc(
 			for i := len(app.versions.ids) - 1; i >= 0; i -= 1 {
 				vid := app.versions.ids[i]
 				lbl := str_pool_get(&app.vector_space.str_pool, app.versions.label_str_ids[i])
-				if !fuzzy_match_ci(fmt.tprintf("v%d %s", vid, lbl), search_query) { continue }
+				if !search_contains(pattern,fmt.tprintf("v%d %s", vid, lbl)) { continue }
 				row_idx := match_idx
 				is_find := len(search_query) > 0 && match_idx == search_sel_idx
 				match_idx += 1
@@ -2776,13 +2792,14 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 	ui_push_parent(ui, pal)
 	{
 		q := ui_text_input_str(&app.palette.input)
+		pattern := search_pattern(q)
 		placeholder := (app.palette.kind == .Add_Tab) ? "Add tab view..." : "Search commands..."
 		_ = ui_text_input_box(ui, "pal_in", &app.palette.input, "> ", placeholder, "", true, ui_em(ui, 1.9, 1.0), 2.0)
 
 		items := app_build_palette_items(app)
 		n := 0
 		for item in items {
-			if fuzzy_match_ci(item.title,q) { items[n] = item; n += 1 }
+			if search_contains(pattern,item.title) { items[n] = item; n += 1 }
 		}
 		rows := clamp(int((ui.input.viewport_h-pal_y-4*ui.font_size-20)/(1.65*ui.font_size+3)),1,16)
 		if rect_contains(pal.rect,ui.input.mouse_pos) { app.palette.sel_idx -= int(ui.input.mouse_wheel) }
@@ -2850,7 +2867,7 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 	ed := &app.inspector_edit
 	if app.scaling_text || ed.field == .Label_Text {
 		vs := &app.vector_space
-		if it := selected_text(vs); it != nil {
+		if it := selected_text(app); it != nil {
 			vs.preview_items = make(map[int]^Flat_Item,1,context.temp_allocator)
 			it = vector_edit_item(vs,vector_space_find_by_id(vs,it.id))
 			scaled: Proj_Face_2D
@@ -2876,6 +2893,14 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 			return
 		}
 	}
+	if app.vec_align.active && app.vec_align.moved_any && app.draw.tool != .Nodes {
+		vs := &app.vector_space
+		apply_alignment(vs,true)
+		defer { vs.preview_items,vs.preview_slots,vs.preview_curves = nil,nil,nil }
+		app_emit_vector_space_geometry(app,vr,dl)
+		draw_canvas(app,vr)
+		return
+	}
 	cmd := app_inspector_command(app)
 	if app.vector_space.warp.owner != 0 {
 		previous := app.draw.preview
@@ -2896,13 +2921,13 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 	previous,mode := app.preview,app.vec_transform_mode
 	defer {
 		vs.preview_items = nil
-		ed.previewing,ed.preview_curves = false,nil
+		ed.previewing,vs.preview_slots,vs.preview_curves = false,nil,nil
 		app.preview,app.vec_transform_mode = previous,mode
 	}
 	#partial switch c in cmd {
 	case Cmd_Edit_Selected:
 		if edit,ok := evaluate_numeric_edit(app,c); ok && edit.changed {
-			ed.previewing,ed.preview_curves = true,edit.curves
+			ed.previewing,vs.preview_slots,vs.preview_curves = true,app_selection(app).curve_slots[:],edit.curves
 			preview_numeric_items(app,edit)
 		}
 	case Cmd_Set_Sheet_Rank:
@@ -3034,7 +3059,6 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 		ui.input.mouse_wheel = 0
 	}
 	app.inspector_edit.scrub_field = .None
-	if app.preview.kind == .Scrub_Field { app_preview_clear(app) }
 
 	// 1. Custom Borderless Top Bar (NO native OS titlebar, NO action buttons, uniform window buttons)
 	ui.titlebar_h = math.round(ui.font_size * 2.05)

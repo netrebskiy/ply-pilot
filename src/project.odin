@@ -701,7 +701,8 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 				cur_layer := app.draw.layer
 				app_apply_version_meta(app, entry.meta, app.prev_snapshot != nil, false, &cur_layer)
 				if touched_items {
-					vector_space_recompute_ids(vs)
+					vs.revision += 1
+					vector_refresh_ids(vs)
 				} else {
 					vs.revision += 1
 				}
@@ -1111,7 +1112,7 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 		}
 	}
 	lane_sync()
-	if st.result_ok && st.kind == .Project && st.has_result_vs && vector_space_total_count(&st.result_vs) >= 128 &&
+	if st.result_ok && st.kind == .Project && st.has_result_vs &&
 	   (st.result_prev_snap == nil || st.result_meta.diff_active == 0) {
 		vs,cache := &st.result_vs,&st.result_cache
 		total := vector_space_total_count(vs)
@@ -1233,6 +1234,7 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 	delete(job.vs.art_nodes)
 	if job.vs.curves != nil { delete(job.vs.curves) }
 	delete(job.vs.item_slots)
+	delete(job.vs.sheet_slots)
 	delete(job.vs.curve_slots)
 	delete(job.vs.warp_groups)
 	contour_table_destroy(&job.vs.contours)
@@ -1246,7 +1248,7 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 
 app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, selection_only: bool, clipboard := false) -> bool {
 	if app_is_loading(app) { return false }
-	if selection_only && vector_space_selected_count(&app.vector_space) == 0 && !draw_selected(&app.vector_space) {
+	if selection_only && app_selection(app).sel_cnt == 0 {
 		app_set_status(app, "Select vector items first")
 		return false
 	}
@@ -1270,6 +1272,7 @@ app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, s
 	if face_id == max(u32) {
 		job.vs = app.vector_space
 		job.vs.item_slots = nil
+		job.vs.sheet_slots = nil
 		job.vs.curve_slots = nil
 		job.vs.warp_groups = nil
 		job.vs.label_heads = {}
@@ -1634,7 +1637,7 @@ app_commit_loaded_project :: proc(
 		baseline,prepared.result_baseline = prepared.result_baseline,nil
 	} else {
 		vector_space_recompute_ids(&app.vector_space)
-		app.vector_cache.inspector.valid = false
+		app.selection.valid = false
 		app.vector_cache.links_valid = false
 	}
 	app.renderer.vectors_valid = false
@@ -1776,7 +1779,7 @@ app_consume_async_load :: proc(app: ^App_State) {
 	if kind == .Restore_Version && st.undo_target > 0 {
 		if ok && app.next_undo_gen == st.undo_generation && app_restore_undo_entry(app, st.undo_target-1, st) {
 			app.renderer.vectors_valid = false
-			app.vector_cache.inspector.valid = false
+			app.selection.valid = false
 			app.vector_cache.links_valid = false
 			app_set_status(app, "History (%d/%d)", app.undo_cursor+1, len(app.undo_stack))
 		} else {

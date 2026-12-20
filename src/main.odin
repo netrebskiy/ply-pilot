@@ -359,6 +359,8 @@ Command :: union {
 
 Cmd_Commit_Transform :: struct {
 	whole_move: bool,
+	moved_items: []int,
+	renumber: bool,
 	art_only:   bool,
 	pose:       [2]int,
 }
@@ -396,7 +398,6 @@ Preview_Kind :: enum u8 {
 	Move,
 	Rotate,
 	Spacing,
-	Scrub_Field,
 }
 
 Preview_Delta :: struct {
@@ -406,8 +407,6 @@ Preview_Delta :: struct {
 	pivot_mm:    Vec2_f64,
 	scale:       f64,
 	axis:        Vec_Axis_Lock,
-	field:       Inspector_Field,
-	scrub_delta: f64,
 	gpu_active:  bool,
 }
 
@@ -495,7 +494,6 @@ Inspector_Edit_State :: struct {
 	scrub_field: Inspector_Field,
 	scrub_delta: f64,
 	previewing: bool,
-	preview_curves: []Draw_Curve,
 	field:   Inspector_Field,
 	item_id: u32,
 	input:   UI_Text_Input,
@@ -794,6 +792,7 @@ App_State :: struct {
 	vector_vertices:      [dynamic]Vector_2D_Vertex,
 	release_workspace:    bool,
 	vector_cache:         Vector_Cache,
+	selection:            Arrange_Selection,
 	last_status:          [256]u8,
 	last_status_len:      int,
 	headless_clipboard:   string,
@@ -1296,7 +1295,7 @@ app_w_select_begin_vector :: proc(app: ^App_State) {
 
 app_apply_vector_radius_selection :: proc(app: ^App_State, origin_mm: Vec2_f64, radius_mm: f64) -> int {
 	app.undo_synced = false
-	app.vector_cache.inspector.valid = false
+	app.selection.valid = false
 	app.vector_cache.links_valid = false
 	vs := &app.vector_space
 	any_kind := false
@@ -1351,15 +1350,6 @@ app_apply_radius_selection :: proc(app: ^App_State, origin_mm: Vec3_f64, radius_
 	}
 	app_update_selected_face_from_parts(app)
 	return app_selected_part_count(app)
-}
-
-app_has_selected_flat_part :: proc(app: ^App_State) -> bool {
-	for &it in app.vector_space.items {
-		if it.kind == .Part && it.selected {
-			return true
-		}
-	}
-	return false
 }
 
 app_fill_selected_flat_targets :: proc(app: ^App_State, model: ^BRP0_Model, sel_bodies: []bool) {
@@ -1755,9 +1745,15 @@ async_save_cleanup_unconsumed :: proc(st: ^Async_Save_State, alloc: mem.Allocato
 }
 
 app_release_workspace :: proc(app: ^App_State) {
+	delete(app.selection.item_slots)
+	delete(app.selection.curve_slots)
+	delete(app.selection.frames)
+	delete(app.selection.receivers)
+	app.selection = {}
 	vector_cache_destroy(&app.vector_cache)
 	delete(app.vector_vertices)
 	delete(app.vec_edit_slots)
+	app.vec_edit_slots = nil
 	app.vector_vertices = nil
 	render_destroy(&app.renderer)
 	app.release_workspace = false
@@ -2006,18 +2002,6 @@ app_flat_item_screen_rect :: proc(vs: ^Vector_Space_State, vr: Rect, it: ^Flat_I
 	return rect_round(Rect{p0.x, p0.y, p1.x, p1.y})
 }
 
-app_flat_item_search_text :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, allocator := context.temp_allocator) -> string {
-	_ = allocator
-	cid := flat_item_computed_id(it)
-	switch it.kind {
-	case .Sheet: return fmt.tprintf("Sheet %s", cid)
-	case .Part:  return fmt.tprintf("%s %s", cid, flat_item_name(vs, it))
-	case .Label: return fmt.tprintf("Label %s", cid)
-	case .Group: return flat_item_name(vs, it)
-	}
-	return ""
-}
-
 flat_item_has_selected_group_ancestor :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, max_depth := 16) -> bool {
 	cur := it.parent_id
 	for depth := 0; cur != FLAT_ITEM_NONE && depth < max_depth; depth += 1 {
@@ -2089,7 +2073,7 @@ app_pick_vector_item :: proc(vs: ^Vector_Space_State, vr: Rect, mouse_pos: Vec2,
 	pad_mm := 4.0 / max(f64(vs.zoom), 0.01)
 
 	kinds := [3]Flat_Item_Kind{.Label, .Part, .Sheet}
-	indexed := cache != nil && !diff_active && len(vs.items) >= 128
+	indexed := cache != nil && !diff_active
 	if indexed { vector_prepare_pick_blocks(vs, cache) }
 	for k,j in kinds {
 		best := FLAT_ITEM_NONE
@@ -2127,7 +2111,7 @@ app_pick_vector_item :: proc(vs: ^Vector_Space_State, vr: Rect, mouse_pos: Vec2,
 
 // Only groups and selected sheets require expanding an item selection.
 // A geometric child inherits its parent's pose and must not move twice.
-transform_includes_item :: proc(vs: ^Vector_Space_State,it: ^Flat_Item,sel: ^Inspector_Summary) -> bool {
+transform_includes_item :: proc(vs: ^Vector_Space_State,it: ^Flat_Item,sel: ^Arrange_Selection) -> bool {
 	if it.selected || sel.has_group && flat_item_has_selected_group_ancestor(vs,it) { return true }
 	if it.kind == .Part && (sel.has_sheet || sel.has_group) && it.host_sheet_id != FLAT_ITEM_NONE {
 		if j := vector_space_find_by_id(vs,it.host_sheet_id); j >= 0 {
@@ -2137,7 +2121,7 @@ transform_includes_item :: proc(vs: ^Vector_Space_State,it: ^Flat_Item,sel: ^Ins
 	return false
 }
 
-app_compute_transform_participants :: proc(app: ^App_State) -> int {
+app_compute_transform_participants :: proc(app: ^App_State, aligning := false) -> int {
 	vs,sel := &app.vector_space,app_selection(app)
 	clear(&vs.item_tx)
 	if vs.item_tx.allocator.procedure == nil { vs.item_tx = make([dynamic]Item_Tx,vs.allocator) }
@@ -2157,6 +2141,7 @@ app_compute_transform_participants :: proc(app: ^App_State) -> int {
 		}
 		if !move { continue }
 		item_capture(vs,i)
+		if aligning { continue }
 		it.in_transform = true
 		flat_item_bake_bottom_right_anchor(vs,it)
 		vs.item_tx[it.tx].base = it.pos_mm
@@ -2175,7 +2160,7 @@ app_compute_transform_participants :: proc(app: ^App_State) -> int {
 		}
 		slots = expanded[:]
 	}
-	for i in slots { art_set_in_transform(&vs.curves[i],true) }
+	if !aligning { for i in slots { art_set_in_transform(&vs.curves[i],true) } }
 	art_capture_transform(vs,slots)
 	return len(vs.item_tx)+len(slots)
 }
@@ -2215,13 +2200,14 @@ app_active_pane_search :: proc(app: ^App_State, kind: View_Kind) -> (query: stri
 // Unified match counter + highlighter across all pane types for Ctrl+F Up/Down navigation
 app_pane_search_match_count :: proc(app: ^App_State, kind: View_Kind, q: string) -> int {
 	if len(q) == 0 { return 0 }
+	pattern := search_pattern(q)
 	snap := app_get_snapshot(app)
 	cnt := 0
 	switch kind {
 	case .Design_Space:
 		if snap != nil {
 			for bi in 0 ..< len(snap.model.bodies) {
-				if !app_is_body_hidden_in_design(app, u32(bi)) && fuzzy_match_ci(brep_body_name(&snap.model, bi), q) { cnt += 1 }
+				if !app_is_body_hidden_in_design(app, u32(bi)) && search_contains(pattern,brep_body_name(&snap.model, bi)) { cnt += 1 }
 			}
 		}
 	case .Vector_Space:
@@ -2230,11 +2216,11 @@ app_pane_search_match_count :: proc(app: ^App_State, kind: View_Kind, q: string)
 		if snap != nil {
 			if len(snap.model.nodes) > 0 {
 				for ni in 0 ..< len(snap.model.nodes) {
-					if fuzzy_match_ci(brep_node_name(&snap.model, ni), q) { cnt += 1 }
+					if search_contains(pattern,brep_node_name(&snap.model, ni)) { cnt += 1 }
 				}
 			} else {
 				for bi in 0 ..< len(snap.model.bodies) {
-					if !brep_body_is_flat_only(&snap.model, u32(bi)) && fuzzy_match_ci(brep_body_name(&snap.model, bi), q) { cnt += 1 }
+					if !brep_body_is_flat_only(&snap.model, u32(bi)) && search_contains(pattern,brep_body_name(&snap.model, bi)) { cnt += 1 }
 				}
 			}
 		}
@@ -2242,18 +2228,18 @@ app_pane_search_match_count :: proc(app: ^App_State, kind: View_Kind, q: string)
 	case .Diff_Inspector:
 		if app.diff.active {
 			for ch in app.diff.changes {
-				if fuzzy_match_ci(ch.name, q) { cnt += 1 }
+				if search_contains(pattern,ch.name) { cnt += 1 }
 			}
 		}
 	case .Export_Log:
 		for i := app.log_count - 1; i >= 0; i -= 1 {
-			if fuzzy_match_ci(string(app.log_entries[i].text[:app.log_entries[i].len]), q) { cnt += 1 }
+			if search_contains(pattern,string(app.log_entries[i].text[:app.log_entries[i].len])) { cnt += 1 }
 		}
 	case .Versions:
 		for id, i in app.versions.ids {
 			lbl := str_pool_get(&app.vector_space.str_pool, app.versions.label_str_ids[i])
 			s := fmt.tprintf("v%d %s", id, lbl)
-			if fuzzy_match_ci(s, q) { cnt += 1 }
+			if search_contains(pattern,s) { cnt += 1 }
 		}
 	case .Profiler, .BOM, .Step_3D, .Instructions_Canvas:
 		return 0
@@ -2273,6 +2259,7 @@ app_activate_vector_match :: proc(app: ^App_State,q: string,index: int,commit,ad
 
 app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, sel_idx: int, commit: bool, additive: bool = false) {
 	if len(q) == 0 { return }
+	pattern := search_pattern(q)
 	snap := app_get_snapshot(app)
 	mi := 0
 	switch kind {
@@ -2280,7 +2267,7 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 		if snap != nil {
 			if kind == .Outliner && len(snap.model.nodes) > 0 {
 				for ni in 0 ..< len(snap.model.nodes) {
-					if !fuzzy_match_ci(brep_node_name(&snap.model, ni), q) { continue }
+					if !search_contains(pattern,brep_node_name(&snap.model, ni)) { continue }
 					if mi == sel_idx {
 						bid := snap.model.nodes[ni].display_body_id
 						if bid != max(u32) && int(bid) < len(snap.model.bodies) {
@@ -2297,7 +2284,7 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 			} else {
 				for bi in 0 ..< len(snap.model.bodies) {
 					if kind == .Design_Space && app_is_body_hidden_in_design(app, u32(bi)) { continue }
-					if !fuzzy_match_ci(brep_body_name(&snap.model, bi), q) { continue }
+					if !search_contains(pattern,brep_body_name(&snap.model, bi)) { continue }
 					if mi == sel_idx {
 						app.hovered_body = u32(bi)
 						camera_fit_bbox(&app.camera, snap.body_fit[bi].fit, app.ui.design_rect)
@@ -2316,7 +2303,7 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 	case .Diff_Inspector:
 		if !app.diff.active { return }
 		for ch, ci in app.diff.changes {
-			if !fuzzy_match_ci(ch.name, q) { continue }
+			if !search_contains(pattern,ch.name) { continue }
 			if mi == sel_idx {
 				app.diff.active_change = ci
 				camera_fit_bbox(&app.camera, app_diff_fit_bounds(app, ch), app.ui.design_rect)
@@ -2328,7 +2315,7 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 		for i := len(app.versions.ids) - 1; i >= 0; i -= 1 {
 			id := app.versions.ids[i]
 			lbl := str_pool_get(&app.vector_space.str_pool, app.versions.label_str_ids[i])
-			if !fuzzy_match_ci(fmt.tprintf("v%d %s", id, lbl), q) { continue }
+			if !search_contains(pattern,fmt.tprintf("v%d %s", id, lbl)) { continue }
 			if mi == sel_idx {
 				if commit {
 					app_push_command(app, Cmd_Restore_Version{version_id = id})
@@ -2591,6 +2578,7 @@ app_build_render_params :: proc(
 	}
 
 	ds_search, ds_search_sel := app_active_pane_search(app, .Design_Space)
+	design_query := search_pattern(ds_search)
 	has_manual_sel := app.selected_face != max(u32) || app_selected_part_count(app) > 0
 	has_active_diff_outline := false
 
@@ -2698,7 +2686,7 @@ app_build_render_params :: proc(
 				flags |= BODY_FLAG_HOVERED
 			}
 			if len(ds_search) > 0 {
-				if fuzzy_match_ci(brep_body_name(&snap.model, bi), ds_search) {
+				if search_contains(design_query,brep_body_name(&snap.model,bi)) {
 					if ds_match_idx == ds_search_sel {
 						flags |= BODY_FLAG_HOVERED
 					}
@@ -2843,7 +2831,7 @@ app_vector_pointer :: proc(app: ^App_State,input: UI_Input) {
 			if !app.draw.parts_only && warp_double_click(app,vr,input.mouse_pos) {
 			} else if nodes {
 				_ = app_execute_command(app,Cmd_Draw{action=.Connected,index=-1,p=p,additive=input.shift,subtract=input.ctrl})
-			} else if it := selected_text(&app.vector_space); it != nil && it.id == app.vector_space.hovered_item {
+			} else if it := selected_text(app); it != nil && it.id == app.vector_space.hovered_item {
 				app_inspector_begin_edit(app,.Label_Text,it.id,flat_item_name(&app.vector_space,it))
 			} else if idx,part := arrange_pick_artwork(app,p); idx >= 0 {
 				_ = app_execute_command(app,Cmd_Draw{action=part >= 0 ? .Frame_Source : .Connected,index=idx,additive=input.shift})
@@ -3123,7 +3111,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		in_vec := rect_contains(vr, input.mouse_pos) && !app.ui.mouse_over_ui
 
 		if app.draw.tool == .Off && input.w_held && in_vec && !text_editing && !vec_modal_active {
-			if (!app.w_select.active || !app.w_select.in_vector) && vector_space_selected_count(&app.vector_space) > 0 {
+			if (!app.w_select.active || !app.w_select.in_vector) && app_selection(app).sel_cnt > 0 {
 				app_w_select_begin_vector(app)
 			}
 			if input.mouse_wheel != 0 && app.w_select.active && app.w_select.in_vector {

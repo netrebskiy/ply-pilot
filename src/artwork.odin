@@ -75,8 +75,9 @@ k3_set_box :: proc(k: ^K3_Frame_List,i: int,box: BBox2_f64,building: bool) {
 	e := &k.tree[p.tree_slot]
 	if b == e.box { return }
 	if p.group == 0 && !k.reindex {
-		for &origin in k.origins {
-			if origin.group != 0 && draw_overlaps(origin.box,b) != draw_overlaps(origin.box,e.box) {
+		for idx in k.linked {
+			origin := &k.origins[idx]
+			if draw_overlaps(origin.box,b) != draw_overlaps(origin.box,e.box) {
 				k.reindex = true
 				break
 			}
@@ -101,18 +102,18 @@ k3_update_record :: proc(k: ^K3_Frame_List,vs: ^Vector_Space_State,i: int,c: Dra
 		if !k.full_upload { append(&k.dirty,slot.record) }
 		k.generation += 1
 	}
-	if flags & 4 != 0 { append(&k.moving,i) }
 	k3_set_box(k,i,draw_bounds(c),building)
 }
 
-k3_select :: proc(k: ^K3_Frame_List,i: int,selected: bool,nodes: u8) {
+k3_select :: proc(k: ^K3_Frame_List,i: int,selected: bool,nodes: u8) -> bool {
 	idx := k.slots[i].record
 	g := &k.records[idx]
 	flags := g.kind_flags &~ u32(8|3840) | u32(selected)<<3 | u32(nodes)<<8
-	if flags == g.kind_flags { return }
+	if flags == g.kind_flags { return false }
 	g.kind_flags = flags
 	if !k.full_upload { append(&k.dirty,idx) }
 	k.generation += 1
+	return true
 }
 
 k3_sync_art :: proc(app: ^App_State) {
@@ -122,14 +123,15 @@ k3_sync_art :: proc(app: ^App_State) {
 	cmd := app.draw.preview
 	slots := app.vec_edit_slots[:]
 	if app.vec_edit_revision != vs.revision || cmd.action != .Transform || cmd.whole { slots = nil }
+	if cmd.action == .Transform && cmd.whole { slots = app_selection(app).curve_slots[:] }
 	edited := make([]Draw_Curve,len(slots),context.temp_allocator)
 	if len(slots) > 0 {
 		for idx,i in slots { edited[i] = path_preview(art_to_draw(vs,&vs.curves[idx]),cmd) }
-		ct = path_preview_contours(app,slots,edited)
+		if !cmd.whole { ct = path_preview_contours(app,slots,edited) }
 	}
-	if len(app.inspector_edit.preview_curves) > 0 {
-		slots = app.vector_cache.inspector.curve_slots[:]
-		edited = app.inspector_edit.preview_curves
+	if len(vs.preview_curves) > 0 {
+		slots = vs.preview_slots[:]
+		edited = vs.preview_curves
 	}
 	temporary := ct != &vs.contours
 	rebuild := temporary || k.temporary || k.source_ptr != raw_data(vs.curves) ||
@@ -147,15 +149,8 @@ k3_sync_art :: proc(app: ^App_State) {
 		k.cb.preview_rot_cs = {f32(cs.x),f32(cs.y)}
 		k.cb.preview_delta = {f32(app.preview.delta_mm.x),f32(app.preview.delta_mm.y)}
 	}
-	bulk := len(vs.curve_tx) > 0 && app.draw.tool != .Nodes && (app.vec_align.active || app.vec_transform_active && !rigid) ||
-	        cmd.action == .Transform && len(slots) == 0
-	refresh := rebuild || k.revision != ct.geometry || rigid != k.rigid || bulk || k.bulk
-	if refresh {
-		clear(&k.moving)
-		for &ac,i in vs.curves {
-			c := bulk ? path_preview(draw_view_curve(&ac,app),cmd) : art_to_draw(vs,&ac)
-			k3_update_record(k,vs,i,c,rigid,true)
-		}
+	if rebuild {
+		for &ac,i in vs.curves { k3_update_record(k,vs,i,art_to_draw(vs,&ac),false,true) }
 		resize(&k.tree,len(k.paths))
 		for path,i in k.paths {
 			k.tree[i] = {slot=i,box=draw_extent_build(k3_path_edges(k,path))}
@@ -164,17 +159,35 @@ k3_sync_art :: proc(app: ^App_State) {
 		if len(k.tree) != 0 { draw_extent_build(k.tree[:]) }
 		for e,i in k.tree { k.paths[e.slot].tree_slot = i }
 		k.reindex = true
-	} else if !slice.equal(k.preview_slots[:],slots) {
-		for i in k.preview_slots { k3_update_record(k,vs,i,art_to_draw(vs,&vs.curves[i]),false) }
+	} else {
+		if !slice.equal(k.preview_slots[:],slots) {
+			for i in k.preview_slots { art_note_change(vs,i) }
+		}
+		for i in ct.changed { k3_update_record(k,vs,i,art_to_draw(vs,&vs.curves[i]),rigid) }
 	}
-	if !refresh && k.selection_dirty {
-		for &c,i in vs.curves { k3_select(k,i,art_selected(&c),c.nodes) }
+	for i in ct.changed { ct.queued[i] = false }
+	clear(&ct.changed)
+
+	// Only entering or leaving a gesture changes which records use the
+	// shader delta. Motion itself refits the affected bounds.
+	same := rigid && len(k.moving) == len(vs.curve_tx)
+	if same {
+		for i,j in k.moving { if i != vs.curve_tx[j].curve_idx { same = false; break } }
+	}
+	if !same {
+		for i in k.moving { k3_update_record(k,vs,i,art_to_draw(vs,&vs.curves[i]),false) }
+		clear(&k.moving)
+		if rigid {
+			for tx in vs.curve_tx {
+				i := tx.curve_idx
+				append(&k.moving,i)
+				k3_update_record(k,vs,i,art_to_draw(vs,&vs.curves[i]),true)
+			}
+		}
 	}
 	for i in k.moving {
 		k3_set_box(k,i,draw_bounds(draw_view_curve(&vs.curves[i],app)),false)
 	}
-	k.rigid,k.bulk,k.selection_dirty = rigid,bulk,false
-	k.revision = ct.geometry
 	clear(&k.preview_slots)
 	for idx,i in slots { k3_update_record(k,vs,idx,edited[i],false) }
 	append(&k.preview_slots,..slots)
@@ -260,6 +273,19 @@ k3_inverse_pose :: proc(base: Vec2_f64,origin: K3_Origin) -> K3_Placement {
 	return {{f32(t.x),f32(t.y)},{f32(cs.x),f32(cs.y)}}
 }
 
+// Bound paths are already in part coordinates and never enter the replica stream.
+k3_free_paths :: proc(k: ^K3_Frame_List,box: BBox2_f64,hits: ^[dynamic]int) {
+	clear(hits)
+	draw_extent_query(k.tree[:],box,hits)
+	n := 0
+	for id in hits^ {
+		if k.paths[id].group != 0 { continue }
+		hits^[n] = id
+		n += 1
+	}
+	resize(hits,n)
+}
+
 // References depend on the set of overlapping paths. Moving a source
 // within the same set changes its inverse pose only.
 k3_associate :: proc(k: ^K3_Frame_List,parts: []K3_Receiver,first: map[u32]int) {
@@ -271,10 +297,8 @@ k3_associate :: proc(k: ^K3_Frame_List,parts: []K3_Receiver,first: map[u32]int) 
 			if p.origin == old { continue }
 			if p.group != old.group || p.proj != old.proj || p.face != old.face { k.reindex = true; break }
 			if p.group != 0 && len(k.paths) != 0 && parts[first[p.group]-1].next != 0 {
-				clear(&before)
-				clear(&after)
-				draw_extent_query(k.tree[:],old.box,&before)
-				draw_extent_query(k.tree[:],p.box,&after)
+				k3_free_paths(k,old.box,&before)
+				k3_free_paths(k,p.box,&after)
 				if !slice.equal(before[:],after[:]) { k.reindex = true; break }
 				k.inverse[i] = k3_inverse_pose(k.base,p.origin)
 				k.pose_generation += 1
@@ -287,6 +311,7 @@ k3_associate :: proc(k: ^K3_Frame_List,parts: []K3_Receiver,first: map[u32]int) 
 	k.ref_generation += 1
 	k.pose_generation += 1
 	clear(&k.refs)
+	clear(&k.linked)
 	resize(&k.origins,len(parts))
 	resize(&k.inverse,len(parts))
 	resize(&k.ranges,len(parts))
@@ -295,12 +320,13 @@ k3_associate :: proc(k: ^K3_Frame_List,parts: []K3_Receiver,first: map[u32]int) 
 	for &p,i in parts {
 		k.origins[i], k.ranges[i] = p.origin, {}
 		if p.group == 0 || len(k.paths) == 0 || parts[first[p.group]-1].next == 0 { continue }
+		append(&k.linked,i)
 		key := [2]u32{p.group,p.proj}
 		if key not_in groups { groups[key] = make([dynamic]int,context.temp_allocator) }
 		append(&groups[key],i)
 		k.inverse[i] = k3_inverse_pose(k.base,p.origin)
 		hits[i] = make([dynamic]int,context.temp_allocator)
-		draw_extent_query(k.tree[:],p.box,&hits[i])
+		k3_free_paths(k,p.box,&hits[i])
 		slice.sort(hits[i][:])
 	}
 	for _,members in groups {
@@ -310,7 +336,6 @@ k3_associate :: proc(k: ^K3_Frame_List,parts: []K3_Receiver,first: map[u32]int) 
 				own := K3_Range{first=u32(len(k.refs))}
 				for id in hits[src] {
 					path := &k.paths[id]
-					if path.group != 0 { continue }
 					s := path.span
 					start := s.first + (lane == 0 ? u32(0) : s.lines)
 					n := lane == 0 ? s.lines : s.curves

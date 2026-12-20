@@ -249,7 +249,7 @@ K3_Frame_List :: struct {
 	bound_paths: [dynamic]int,
 	handles: [dynamic]K3_Range,
 	tree, edges: [dynamic]Draw_Extent,
-	moving: [dynamic]int,
+	moving, linked: [dynamic]int,
 	origins: [dynamic]K3_Origin,
 	refs: [dynamic]K3_Ref,
 	inverse: [dynamic]K3_Placement,
@@ -263,9 +263,9 @@ K3_Frame_List :: struct {
 	dirty: [dynamic]int,
 	full_upload: bool,
 	base: Vec2_f64,
-	revision, topology, generation: u64,
+	topology, generation: u64,
 	source_ptr: rawptr,
-	selection_dirty, temporary, rigid, bulk: bool,
+	temporary: bool,
 
 	preview_slots: [dynamic]int,
 	cb: K3_Globals_CB,
@@ -282,6 +282,7 @@ k3_frame_destroy :: proc(k3: ^K3_Frame_List) {
 	delete(k3.tree)
 	delete(k3.edges)
 	delete(k3.moving)
+	delete(k3.linked)
 	delete(k3.origins)
 	delete(k3.refs)
 	delete(k3.inverse)
@@ -306,6 +307,7 @@ k3_frame_begin :: proc(k3: ^K3_Frame_List, allocator: mem.Allocator) {
 		k3.tree = make([dynamic]Draw_Extent,allocator)
 		k3.edges = make([dynamic]Draw_Extent,allocator)
 		k3.moving = make([dynamic]int,allocator)
+		k3.linked = make([dynamic]int,allocator)
 		k3.origins = make([dynamic]K3_Origin,allocator)
 		k3.refs = make([dynamic]K3_Ref,allocator)
 		k3.inverse = make([dynamic]K3_Placement,allocator)

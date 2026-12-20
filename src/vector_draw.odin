@@ -314,25 +314,8 @@ Vector_Cache_Key :: struct {
 	nodes, slot_mode, tab_mode: bool,
 }
 
-Inspector_Summary :: struct {
-	valid, details_ready, has_parts, has_sheet, parented_art: bool,
-	item_slots, curve_slots, receivers, sheets: [dynamic]int,
-	frames: [dynamic]Path_Frame,
-	partial_paths: bool,
-	scope: Slot_Scope,
-	revision: u64,
-	items, curves, snapshot: rawptr,
-	count, curve_count, first, first_curve, sel_cnt, members, instances: int,
-	free_art, bound_art, parts: int,
-	paths_checked, multiple_paths: bool,
-	same_kind, same_group, has_group, mixed_parent, mixed_anchor: bool,
-	mixed_host, mixed_side, mixed_size: bool,
-	numbers: [Inspector_Field]struct { ready, mixed: bool, value: f64 },
-}
-
 Vector_Cache :: struct {
 	solve: Draw_Solve,
-	inspector: Inspector_Summary,
 	links_revision: u64,
 	links_items: rawptr,
 	links_count: int,
@@ -341,7 +324,7 @@ Vector_Cache :: struct {
 	links_generation: u64,
 	culled: bool,
 	tree: [dynamic]Vector_Tree_Row,
-	tree_filtered: bool,
+	tree_filtered, filter_changed: bool,
 	search: struct {
 		query: string,
 		revision: u64,
@@ -363,11 +346,6 @@ Vector_Cache :: struct {
 }
 
 vector_cache_destroy :: proc(cache: ^Vector_Cache) {
-	delete(cache.inspector.item_slots)
-	delete(cache.inspector.curve_slots)
-	delete(cache.inspector.frames)
-	delete(cache.inspector.receivers)
-	delete(cache.inspector.sheets)
 	delete(cache.links)
 	delete(cache.runs)
 	if len(cache.search.query) > 0 { delete(cache.search.query,cache.search.matches.allocator) }

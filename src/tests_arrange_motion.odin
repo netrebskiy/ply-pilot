@@ -215,3 +215,38 @@ when #config(ARRANGE_PROFILE_PROJECT,"") != "" {
 		fmt.printf("200k commit %.4f undo %.4f redo %.4f ms topology rebuilds %d\n",commit,undo,timer_elapsed_ms(begin),vs.contours.generation-gen)
 	}
 }
+
+@(test)
+test_arrange_path_selection_and_move :: proc(t: ^testing.T) {
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,0)) { return }
+	defer app_destroy(&app)
+	vs,k := &app.vector_space,&app.k3
+	path_insert(vs,[]Draw_Curve{
+		{kind=.Line,a={0,0},b={10,0}},
+		{kind=.Line,a={10,0},b={10,10}},
+		{kind=.Line,a={25,0},b={35,0}},
+	},false)
+	vector_space_clear_selection(vs)
+	app_push_undo_snapshot(&app,set_as_clean_baseline=true)
+	k3_frame_begin(k,app.allocator)
+	k3_sync_art(&app)
+	if !testing.expect(t,len(k.slots) == 3) { return }
+	other := k.records[k.slots[2].record]
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.curves[1].id}))
+	k3_sync_art(&app)
+	for i in 0 ..< 2 { testing.expect(t,k.records[k.slots[i].record].kind_flags & 8 != 0) }
+	testing.expect(t,app_execute_command(&app,Cmd_Translate_Selected_Flats{delta_mm={3,4}}))
+	k3_sync_art(&app)
+	for i in 0 ..< 2 {
+		c := art_to_draw(vs,&vs.curves[i])
+		ab := k.records[k.slots[i].record].ab
+		testing.expect_value(t,Vec2_f64{f64(ab.x),f64(ab.y)}+k.base,c.a)
+		testing.expect_value(t,Vec2_f64{f64(ab.z),f64(ab.w)}+k.base,c.b)
+	}
+	testing.expect_value(t,art_to_draw(vs,&vs.curves[0]).a,Vec2_f64{3,4})
+	testing.expect_value(t,k.records[k.slots[2].record],other)
+	testing.expect(t,app_execute_command(&app,Cmd_Clear_Selection{}))
+	k3_sync_art(&app)
+	for slot in k.slots { testing.expect(t,k.records[slot.record].kind_flags & 8 == 0) }
+}

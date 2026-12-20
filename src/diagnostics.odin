@@ -602,14 +602,6 @@ diag_get_log_path :: proc() -> string {
 	return string(g_diag.log_path[:g_diag.log_path_len])
 }
 
-diag_get_log_dir :: proc() -> string {
-	return string(g_diag.log_dir[:g_diag.log_dir_len])
-}
-
-diag_get_crash_dir :: proc() -> string {
-	return string(g_diag.crash_dir[:g_diag.crash_dir_len])
-}
-
 diag_copy_recent_logs :: proc(dst: []u8) -> int {
 	sync.atomic_mutex_lock(&g_diag.lock)
 	defer sync.atomic_mutex_unlock(&g_diag.lock)
@@ -678,10 +670,6 @@ log_warn :: proc(format: string, args: ..any) {
 
 log_error :: proc(format: string, args: ..any) {
 	log_write_internal(.Error, true, format, ..args)
-}
-
-log_fatal :: proc(format: string, args: ..any) {
-	log_write_internal(.Fatal, true, format, ..args)
 }
 
 // Records UI status messages into the session log & crash ring without spamming stderr.

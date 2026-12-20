@@ -142,9 +142,7 @@ art_history_restore :: proc(app: ^App_State,change: ^Undo_Entry,redo: bool) -> b
 		if vs.curves[i].nodes != 0 { ct.selected[n] = i; n += 1 }
 	}
 	resize(&ct.selected,n)
-	if k := &app.k3; k.allocator.procedure != nil {
-		for slot in change.slots { append(&k.preview_slots,slot-base) }
-	}
+	for slot in change.slots { art_note_change(vs,slot-base) }
 	vs.revision += 1
 	return true
 }
