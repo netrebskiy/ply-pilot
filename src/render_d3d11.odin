@@ -162,6 +162,148 @@ Vector_2D_Draw_List :: struct {
 #assert(size_of(Outline_Globals_CB) == 32)
 #assert(size_of(Vector_2D_Vertex) == 20)
 
+K3_CURVE_STEPS :: u32(48)
+
+K3_Curve_GPU :: struct #align(16) {
+	ab:         [4]f32, // (a.x, a.y, b.x, b.y) mm relative to base_mm
+	uv:         [4]f32, // Arc/Circle: (cx, cy, sweep_rad, 0); Cubic: (u.x, u.y, v.x, v.y)
+	anchor_pad: [2]f32, // Fill: (anchor.x, anchor.y) mm; Stroke: (half_width_px, 0)
+	color:      u32,    // RGBA8
+	kind_flags: u32,    // bits 0..1: kind, bit 2: in_transform, bit 3: selected, bits 8..11: edit nodes
+}
+
+K3_Globals_CB :: struct #align(16) {
+	viewport_size:  [2]f32,
+	screen_origin:  [2]f32,
+	clip_rect:      [4]f32,
+	cover_rect:     [4]f32,
+	fill_color:     [4]f32,
+	preview_delta:  [2]f32,
+	preview_pivot:  [2]f32,
+	preview_rot_cs: [2]f32,
+	preview_scale:  [2]f32,
+	zoom:           f32,
+	dim_alpha:      f32,
+	step_count:     u32,
+	preview_mode:   u32,
+	first_curve:    u32,
+	_pad:           [3]u32,
+}
+
+#assert(size_of(K3_Curve_GPU) == 48)
+#assert(size_of(K3_Globals_CB) == 128)
+
+K3_Fill_Batch :: struct {
+	line_first, line_count:   u32,
+	curve_first, curve_count: u32,
+	mask_idx:                 i32, // -1 if unmasked; >= 0 index in fill_batches
+	color:                    u32,
+	cover_rect:               Rect,
+}
+
+K3_Stroke_Key :: struct {
+	revision:      u64,
+	curves_ptr:    rawptr,
+	curve_count:   int,
+	tool:          Draw_Tool,
+	mode:          int,
+	tx_active:     bool,
+	tx_mode:       Vec_Transform_Mode,
+	edit_tx:       bool,
+	selected_item: u32,
+	sel_color:     u32,
+}
+
+K3_Frame_List :: struct {
+	allocator:          mem.Allocator,
+	// Per-frame fill stream (Part fills + free & masked Engrave fills)
+	fill_curves:        [dynamic]K3_Curve_GPU,
+	fill_batches:       [dynamic]K3_Fill_Batch,
+	fill_base_mm:       Vec2_f64,
+	fill_screen_origin: [2]f32,
+	edit_tint_color:    u32,
+
+	// Retained GPU stroke stream (zero re-upload on pan/zoom/GPU preview/edit drag)
+	stroke_key:       K3_Stroke_Key,
+	stroke_valid:     bool,
+	stroke_lines:     [dynamic]K3_Curve_GPU,
+	stroke_curves:    [dynamic]K3_Curve_GPU,
+	stroke_base_mm:   Vec2_f64,
+	stroke_gen:       u64,
+	edit_node_curves: [dynamic]int, // K curves with active edit nodes (for O(K) node marker/ghost overlay)
+	edit_cpu_curves:  [dynamic]int, // K curves needing CPU fallback (e.g. partial Arc/Circle node drag)
+
+	// Per-frame uniforms & cache hash
+	cb:               K3_Globals_CB,
+	active:           bool,
+	has_strokes:      bool,
+	frame_hash:       u64,
+}
+
+k3_frame_destroy :: proc(k3: ^K3_Frame_List) {
+	delete(k3.fill_curves)
+	delete(k3.fill_batches)
+	delete(k3.stroke_lines)
+	delete(k3.stroke_curves)
+	delete(k3.edit_node_curves)
+	delete(k3.edit_cpu_curves)
+	k3^ = {}
+}
+
+k3_frame_begin :: proc(k3: ^K3_Frame_List, allocator: mem.Allocator) {
+	if k3.allocator.procedure == nil {
+		k3.allocator = allocator
+		k3.fill_curves = make([dynamic]K3_Curve_GPU, 0, 0, allocator)
+		k3.fill_batches = make([dynamic]K3_Fill_Batch, 0, 0, allocator)
+		k3.stroke_lines = make([dynamic]K3_Curve_GPU, 0, 0, allocator)
+		k3.stroke_curves = make([dynamic]K3_Curve_GPU, 0, 0, allocator)
+		k3.edit_node_curves = make([dynamic]int, 0, 0, allocator)
+		k3.edit_cpu_curves = make([dynamic]int, 0, 0, allocator)
+	}
+	clear(&k3.fill_curves)
+	clear(&k3.fill_batches)
+	k3.edit_tint_color = 0
+	k3.cb.dim_alpha = 1.0
+	k3.active = false
+	k3.has_strokes = false
+	k3.frame_hash = 0
+}
+
+k3_finalize_frame_hash :: proc(k3: ^K3_Frame_List, vr: Rect) {
+	if !k3.active {
+		k3.frame_hash = 0
+		return
+	}
+	Header :: struct {
+		stroke_gen:         u64,
+		fill_batches:       int,
+		fill_curves:        int,
+		edit_tint:          u32,
+		has_strokes:        bool,
+		fill_screen_origin: [2]f32,
+		vr:                 Rect,
+		cb:                 K3_Globals_CB,
+	}
+	hdr := Header{
+		stroke_gen         = k3.stroke_gen,
+		fill_batches       = len(k3.fill_batches),
+		fill_curves        = len(k3.fill_curves),
+		edit_tint          = k3.edit_tint_color,
+		has_strokes        = k3.has_strokes,
+		fill_screen_origin = k3.fill_screen_origin,
+		vr                 = vr,
+		cb                 = k3.cb,
+	}
+	h := hash_bytes_simd(mem.ptr_to_bytes(&hdr))
+	if len(k3.fill_batches) > 0 {
+		h = hash_bytes_simd(mem.slice_to_bytes(k3.fill_batches[:]), h)
+	}
+	if len(k3.fill_curves) > 0 {
+		h = hash_bytes_simd(mem.slice_to_bytes(k3.fill_curves[:]), h)
+	}
+	k3.frame_hash = h == 0 ? 1 : h
+}
+
 Render_Scene_Params :: struct {
 	print_background: enum { Studio, Paper, Transparent },
 	tiles: []Instr_Tile,
@@ -191,6 +333,7 @@ Render_Scene_Params :: struct {
 	prev_solid_mode:   bool,
 	outline_color:     [4]f32,
 	vec2d_list:        ^Vector_2D_Draw_List,
+	k3:                ^K3_Frame_List,
 	ui_draw_list:      ^UI_Draw_List,
 }
 
@@ -391,6 +534,31 @@ D3D11_Renderer :: struct {
 	prev_mesh_index_count: u32,
 	prev_edge_vb:          ^d3d11.IBuffer,
 	prev_edge_vert_count:  u32,
+
+	// Phase 4 (K3 Flavor 2): Lazy GPU VS-Fan + Stencil-Invert + Analytic Curves
+	k3_initialized:        bool,
+	k3_fill_vs:            ^d3d11.IVertexShader,
+	k3_cover_vs:           ^d3d11.IVertexShader,
+	k3_cover_ps:           ^d3d11.IPixelShader,
+	k3_stroke_vs:          ^d3d11.IVertexShader,
+	k3_stroke_ps:          ^d3d11.IPixelShader,
+	k3_cb:                 ^d3d11.IBuffer,
+	k3_bs_no_color:        ^d3d11.IBlendState,
+	k3_ds_invert_bit0:     ^d3d11.IDepthStencilState,
+	k3_ds_invert_bit1:     ^d3d11.IDepthStencilState,
+	k3_ds_cover_bit0:      ^d3d11.IDepthStencilState,
+	k3_ds_cover_masked:    ^d3d11.IDepthStencilState,
+	k3_ds_clear_bit1:      ^d3d11.IDepthStencilState,
+	k3_stencil_tex:        ^d3d11.ITexture2D,
+	k3_dsv:                ^d3d11.IDepthStencilView,
+	k3_fill_buf:           ^d3d11.IBuffer,
+	k3_fill_srv:           ^d3d11.IShaderResourceView,
+	k3_fill_cap:           int,
+	k3_stroke_buf:         ^d3d11.IBuffer,
+	k3_stroke_srv:         ^d3d11.IShaderResourceView,
+	k3_stroke_cap:         int,
+	k3_stroke_gen:         u64,
+	k3_last_hash:          u64,
 }
 
 safe_release :: proc(com: ^^$T) {
@@ -442,6 +610,9 @@ render_release_size_targets :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.msaa_depth_srv)
 	safe_release(&r.msaa_dsv)
 	safe_release(&r.msaa_depth_tex)
+	safe_release(&r.k3_dsv)
+	safe_release(&r.k3_stencil_tex)
+	r.k3_last_hash = 0
 	r.pick_pending, r.pick_valid = false, false
 }
 
@@ -1023,6 +1194,22 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.pick_depth_tex)
 	safe_release(&r.pick_rtv)
 	safe_release(&r.pick_tex)
+	safe_release(&r.k3_stroke_srv)
+	safe_release(&r.k3_stroke_buf)
+	safe_release(&r.k3_fill_srv)
+	safe_release(&r.k3_fill_buf)
+	safe_release(&r.k3_ds_clear_bit1)
+	safe_release(&r.k3_ds_cover_masked)
+	safe_release(&r.k3_ds_cover_bit0)
+	safe_release(&r.k3_ds_invert_bit1)
+	safe_release(&r.k3_ds_invert_bit0)
+	safe_release(&r.k3_bs_no_color)
+	safe_release(&r.k3_cb)
+	safe_release(&r.k3_stroke_ps)
+	safe_release(&r.k3_stroke_vs)
+	safe_release(&r.k3_cover_ps)
+	safe_release(&r.k3_cover_vs)
+	safe_release(&r.k3_fill_vs)
 	render_release_size_targets(r)
 	safe_release(&r.swapchain)
 	safe_release(&r.ctx)
@@ -1580,9 +1767,15 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		guides = hash_bytes_simd(transmute([]u8)list.verts[list.base_count:list.count])
 	}
 	keep_vectors := reuse && stable && list.reuse && r.vector_pixels_valid &&
-	                list.constants == r.vector_constants && guides == r.vector_guides_hash
+	                list.constants == r.vector_constants && guides == r.vector_guides_hash &&
+	                ((p.k3 == nil || !p.k3.active) ? r.k3_last_hash == 0 : (p.k3.frame_hash != 0 && p.k3.frame_hash == r.k3_last_hash))
 	r.vector_pixels_valid = stable
-	if stable { r.vector_constants, r.vector_guides_hash = list.constants, guides }
+	if stable {
+		r.vector_constants, r.vector_guides_hash = list.constants, guides
+		r.k3_last_hash = (p.k3 != nil && p.k3.active) ? p.k3.frame_hash : 0
+	} else {
+		r.k3_last_hash = 0
+	}
 	if reuse && p.has_vector_rect && !keep_vectors {
 		sc := d3d11.RECT{left = i32(p.vector_rect.x0), top = i32(p.vector_rect.y0), right = i32(p.vector_rect.x1), bottom = i32(p.vector_rect.y1)}
 		r.ctx->RSSetState(r.rs_vec2d_scissor)
@@ -1748,6 +1941,11 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			r.profile.vector_bytes += bytes
 			r.profile.vector_draws += 1
 		}
+	}
+
+	// --- Pass 1C (K3 Flavor 2): 4x MSAA GPU VS-Fan Stencil-Invert Fills + GPU Analytic Curve Strokes ---
+	if !keep_vectors && p.has_vector_rect && p.k3 != nil && p.k3.active {
+		render_k3_pass(r, p.vector_rect, p.k3)
 	}
 
 	r.profile.vector_submit_ms = timer_elapsed_ms(submit)-r.profile.design_submit_ms
@@ -2048,4 +2246,326 @@ render_read_image :: proc(r: ^D3D11_Renderer, path, golden: string, rgb: []u8) -
 		return false
 	}
 	return true
+}
+
+// --- Phase 4 (K3 Flavor 2): GPU VS-Fan + Hardware Stencil-Invert + GPU Analytic Strokes ---
+
+render_init_k3 :: proc(r: ^D3D11_Renderer) -> bool {
+	if r.k3_initialized { return true }
+	if r.device == nil { return false }
+
+	k3_fill_vs_blob :: #load("../.build/shaders/k3_fill_vs.cso")
+	if r.device->CreateVertexShader(raw_data(k3_fill_vs_blob), len(k3_fill_vs_blob), nil, &r.k3_fill_vs) < 0 { return false }
+	k3_cover_vs_blob :: #load("../.build/shaders/k3_cover_vs.cso")
+	if r.device->CreateVertexShader(raw_data(k3_cover_vs_blob), len(k3_cover_vs_blob), nil, &r.k3_cover_vs) < 0 { return false }
+	k3_cover_ps_blob :: #load("../.build/shaders/k3_cover_ps.cso")
+	if r.device->CreatePixelShader(raw_data(k3_cover_ps_blob), len(k3_cover_ps_blob), nil, &r.k3_cover_ps) < 0 { return false }
+	k3_stroke_vs_blob :: #load("../.build/shaders/k3_stroke_vs.cso")
+	if r.device->CreateVertexShader(raw_data(k3_stroke_vs_blob), len(k3_stroke_vs_blob), nil, &r.k3_stroke_vs) < 0 { return false }
+	k3_stroke_ps_blob :: #load("../.build/shaders/k3_stroke_ps.cso")
+	if r.device->CreatePixelShader(raw_data(k3_stroke_ps_blob), len(k3_stroke_ps_blob), nil, &r.k3_stroke_ps) < 0 { return false }
+
+	cb_desc := d3d11.BUFFER_DESC{
+		ByteWidth      = size_of(K3_Globals_CB),
+		Usage          = .DYNAMIC,
+		BindFlags      = {.CONSTANT_BUFFER},
+		CPUAccessFlags = {.WRITE},
+	}
+	if r.device->CreateBuffer(&cb_desc, nil, &r.k3_cb) < 0 { return false }
+
+	bs_none := d3d11.BLEND_DESC{}
+	bs_none.RenderTarget[0].RenderTargetWriteMask = 0
+	if r.device->CreateBlendState(&bs_none, &r.k3_bs_no_color) < 0 { return false }
+
+	make_stencil_ds :: proc(
+		dev: ^d3d11.IDevice,
+		read_mask, write_mask: u8,
+		func: d3d11.COMPARISON_FUNC,
+		pass_op, fail_op: d3d11.STENCIL_OP,
+		out: ^^d3d11.IDepthStencilState,
+	) -> bool {
+		op := d3d11.DEPTH_STENCILOP_DESC{
+			StencilFailOp      = fail_op,
+			StencilDepthFailOp = .KEEP,
+			StencilPassOp      = pass_op,
+			StencilFunc        = func,
+		}
+		desc := d3d11.DEPTH_STENCIL_DESC{
+			DepthEnable      = false,
+			DepthWriteMask   = .ZERO,
+			DepthFunc        = .ALWAYS,
+			StencilEnable    = true,
+			StencilReadMask  = read_mask,
+			StencilWriteMask = write_mask,
+			FrontFace        = op,
+			BackFace         = op,
+		}
+		return dev->CreateDepthStencilState(&desc, out) >= 0
+	}
+
+	if !make_stencil_ds(r.device, 0xFF, 0x01, .ALWAYS, .INVERT, .KEEP, &r.k3_ds_invert_bit0) { return false }
+	if !make_stencil_ds(r.device, 0xFF, 0x02, .ALWAYS, .INVERT, .KEEP, &r.k3_ds_invert_bit1) { return false }
+	if !make_stencil_ds(r.device, 0x01, 0x01, .EQUAL, .ZERO, .KEEP, &r.k3_ds_cover_bit0) { return false }
+	if !make_stencil_ds(r.device, 0x03, 0x01, .EQUAL, .ZERO, .ZERO, &r.k3_ds_cover_masked) { return false }
+	if !make_stencil_ds(r.device, 0x02, 0x02, .EQUAL, .ZERO, .KEEP, &r.k3_ds_clear_bit1) { return false }
+
+	r.k3_initialized = true
+	return true
+}
+
+render_ensure_k3_stencil :: proc(r: ^D3D11_Renderer) -> bool {
+	if r.k3_dsv != nil { return true }
+	if r.device == nil || r.width == 0 || r.height == 0 { return false }
+	desc := d3d11.TEXTURE2D_DESC{
+		Width      = r.width,
+		Height     = r.height,
+		MipLevels  = 1,
+		ArraySize  = 1,
+		Format     = .D24_UNORM_S8_UINT,
+		SampleDesc = {Count = MSAA_SAMPLE_COUNT, Quality = 0},
+		Usage      = .DEFAULT,
+		BindFlags  = {.DEPTH_STENCIL},
+	}
+	if r.device->CreateTexture2D(&desc, nil, &r.k3_stencil_tex) < 0 { return false }
+	dsv_desc := d3d11.DEPTH_STENCIL_VIEW_DESC{
+		Format        = .D24_UNORM_S8_UINT,
+		ViewDimension = .TEXTURE2DMS,
+	}
+	if r.device->CreateDepthStencilView(r.k3_stencil_tex, &dsv_desc, &r.k3_dsv) < 0 {
+		safe_release(&r.k3_stencil_tex)
+		return false
+	}
+	return true
+}
+
+render_reserve_k3_buf :: proc(
+	r: ^D3D11_Renderer,
+	needed: int,
+	buf: ^^d3d11.IBuffer,
+	srv: ^^d3d11.IShaderResourceView,
+	cap: ^int,
+) -> bool {
+	if needed <= cap^ && buf^ != nil && srv^ != nil { return true }
+	if needed <= 0 || needed > (1 << 23) { return false }
+	count := min(1 << 23, max(needed, max(256, cap^ * 2)))
+	bdesc := d3d11.BUFFER_DESC{
+		ByteWidth           = u32(count * size_of(K3_Curve_GPU)),
+		Usage               = .DYNAMIC,
+		BindFlags           = {.SHADER_RESOURCE},
+		CPUAccessFlags      = {.WRITE},
+		MiscFlags           = {.BUFFER_STRUCTURED},
+		StructureByteStride = size_of(K3_Curve_GPU),
+	}
+	nbuf: ^d3d11.IBuffer
+	if r.device->CreateBuffer(&bdesc, nil, &nbuf) < 0 { return false }
+	sdesc := d3d11.SHADER_RESOURCE_VIEW_DESC{Format = .UNKNOWN, ViewDimension = .BUFFER}
+	sdesc.Buffer.NumElements = u32(count)
+	nsrv: ^d3d11.IShaderResourceView
+	if r.device->CreateShaderResourceView(nbuf, &sdesc, &nsrv) < 0 {
+		nbuf->Release()
+		return false
+	}
+	safe_release(srv)
+	safe_release(buf)
+	buf^ = nbuf
+	srv^ = nsrv
+	cap^ = count
+	return true
+}
+
+render_k3_write_cb :: proc(r: ^D3D11_Renderer, cb: ^K3_Globals_CB) {
+	mapped: d3d11.MAPPED_SUBRESOURCE
+	if r.ctx->Map(r.k3_cb, 0, .WRITE_DISCARD, {}, &mapped) >= 0 {
+		(cast(^K3_Globals_CB)mapped.pData)^ = cb^
+		r.ctx->Unmap(r.k3_cb, 0)
+	}
+}
+
+k3_unpack_color_f4 :: proc(c: u32) -> [4]f32 {
+	return {
+		f32(c & 0xFF) / 255.0,
+		f32((c >> 8) & 0xFF) / 255.0,
+		f32((c >> 16) & 0xFF) / 255.0,
+		f32((c >> 24) & 0xFF) / 255.0,
+	}
+}
+
+render_k3_pass :: proc(r: ^D3D11_Renderer, vr: Rect, k3: ^K3_Frame_List) {
+	has_fills := len(k3.fill_batches) > 0 && len(k3.fill_curves) > 0
+	total_strokes := len(k3.stroke_lines) + len(k3.stroke_curves)
+	has_strokes := k3.has_strokes && total_strokes > 0
+	has_tint := k3.edit_tint_color != 0
+	if !has_fills && !has_strokes && !has_tint { return }
+	if !render_init_k3(r) { return }
+
+	sc := d3d11.RECT{
+		left   = i32(clamp_f32(vr.x0, 0, f32(r.width))),
+		top    = i32(clamp_f32(vr.y0, 0, f32(r.height))),
+		right  = i32(clamp_f32(vr.x1, 0, f32(r.width))),
+		bottom = i32(clamp_f32(vr.y1, 0, f32(r.height))),
+	}
+	r.ctx->RSSetState(r.rs_vec2d_scissor)
+	r.ctx->RSSetScissorRects(1, &sc)
+	r.ctx->IASetInputLayout(nil)
+	r.ctx->VSSetConstantBuffers(0, 1, &r.k3_cb)
+	r.ctx->PSSetConstantBuffers(0, 1, &r.k3_cb)
+
+	// Pass 1C-Fill: 4x MSAA VS-Fan + Hardware Stencil-Invert
+	if has_fills && render_ensure_k3_stencil(r) && render_reserve_k3_buf(r, len(k3.fill_curves), &r.k3_fill_buf, &r.k3_fill_srv, &r.k3_fill_cap) {
+		mapped: d3d11.MAPPED_SUBRESOURCE
+		if r.ctx->Map(r.k3_fill_buf, 0, .WRITE_DISCARD, {}, &mapped) >= 0 {
+			bytes := len(k3.fill_curves) * size_of(K3_Curve_GPU)
+			mem.copy(mapped.pData, raw_data(k3.fill_curves), bytes)
+			r.ctx->Unmap(r.k3_fill_buf, 0)
+			r.profile.vector_bytes += bytes
+		}
+		r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, r.k3_dsv)
+		r.ctx->ClearDepthStencilView(r.k3_dsv, {.STENCIL}, 1.0, 0)
+		r.ctx->VSSetShaderResources(0, 1, &r.k3_fill_srv)
+
+		fcb := k3.cb
+		fcb.viewport_size = {f32(r.width), f32(r.height)}
+		fcb.screen_origin = k3.fill_screen_origin
+		fcb.clip_rect = {vr.x0, vr.y0, vr.x1, vr.y1}
+		fcb.preview_mode = 0
+		if fcb.dim_alpha <= 0 { fcb.dim_alpha = 1.0 }
+
+		draw_fan :: proc(r: ^D3D11_Renderer, fcb: ^K3_Globals_CB, b: K3_Fill_Batch) {
+			if b.line_count > 0 {
+				fcb.first_curve = b.line_first
+				fcb.step_count = 1
+				render_k3_write_cb(r, fcb)
+				r.ctx->DrawInstanced(3, b.line_count, 0, 0)
+				r.profile.vector_draws += 1
+			}
+			if b.curve_count > 0 {
+				fcb.first_curve = b.curve_first
+				fcb.step_count = K3_CURVE_STEPS
+				render_k3_write_cb(r, fcb)
+				r.ctx->DrawInstanced(3 * K3_CURVE_STEPS, b.curve_count, 0, 0)
+				r.profile.vector_draws += 1
+			}
+		}
+
+		draw_cover :: proc(r: ^D3D11_Renderer, fcb: ^K3_Globals_CB, cover: Rect, color: u32) {
+			fcb.cover_rect = {cover.x0, cover.y0, cover.x1, cover.y1}
+			col := k3_unpack_color_f4(color)
+			col.w *= fcb.dim_alpha
+			fcb.fill_color = col
+			render_k3_write_cb(r, fcb)
+			r.ctx->IASetPrimitiveTopology(.TRIANGLESTRIP)
+			r.ctx->VSSetShader(r.k3_cover_vs, nil, 0)
+			r.ctx->PSSetShader(r.k3_cover_ps, nil, 0)
+			r.ctx->Draw(4, 0)
+			r.profile.vector_draws += 1
+		}
+
+		for b in k3.fill_batches {
+			if b.line_count == 0 && b.curve_count == 0 { continue }
+			if b.mask_idx < 0 || int(b.mask_idx) >= len(k3.fill_batches) {
+				// Unmasked even-odd fill using stencil bit 0
+				r.ctx->OMSetBlendState(r.k3_bs_no_color, nil, 0xffffffff)
+				r.ctx->OMSetDepthStencilState(r.k3_ds_invert_bit0, 0)
+				r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
+				r.ctx->VSSetShader(r.k3_fill_vs, nil, 0)
+				r.ctx->PSSetShader(nil, nil, 0)
+				draw_fan(r, &fcb, b)
+
+				r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
+				r.ctx->OMSetDepthStencilState(r.k3_ds_cover_bit0, 1)
+				draw_cover(r, &fcb, b.cover_rect, b.color)
+			} else {
+				// Masked even-odd fill: mask silhouette -> bit 1, fill -> bit 0, shade (bit0 & bit1) + clear bit 0, clear bit 1
+				mask := k3.fill_batches[b.mask_idx]
+				r.ctx->OMSetBlendState(r.k3_bs_no_color, nil, 0xffffffff)
+				r.ctx->OMSetDepthStencilState(r.k3_ds_invert_bit1, 0)
+				r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
+				r.ctx->VSSetShader(r.k3_fill_vs, nil, 0)
+				r.ctx->PSSetShader(nil, nil, 0)
+				draw_fan(r, &fcb, mask)
+
+				r.ctx->OMSetDepthStencilState(r.k3_ds_invert_bit0, 0)
+				draw_fan(r, &fcb, b)
+
+				r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
+				r.ctx->OMSetDepthStencilState(r.k3_ds_cover_masked, 3)
+				draw_cover(r, &fcb, b.cover_rect, b.color)
+
+				r.ctx->OMSetBlendState(r.k3_bs_no_color, nil, 0xffffffff)
+				r.ctx->OMSetDepthStencilState(r.k3_ds_clear_bit1, 2)
+				draw_cover(r, &fcb, mask.cover_rect, 0)
+			}
+		}
+		r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, nil)
+	}
+
+	// Pass 1C-Edit-Tint: Dim background parts & fills behind active Edit-mode artwork strokes
+	if has_tint {
+		r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, nil)
+		r.ctx->OMSetDepthStencilState(r.ds_ui, 0)
+		r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
+		tcb := K3_Globals_CB{
+			viewport_size = {f32(r.width), f32(r.height)},
+			clip_rect     = {vr.x0, vr.y0, vr.x1, vr.y1},
+			cover_rect    = {vr.x0, vr.y0, vr.x1, vr.y1},
+			fill_color    = k3_unpack_color_f4(k3.edit_tint_color),
+		}
+		render_k3_write_cb(r, &tcb)
+		r.ctx->IASetPrimitiveTopology(.TRIANGLESTRIP)
+		r.ctx->VSSetShader(r.k3_cover_vs, nil, 0)
+		r.ctx->PSSetShader(r.k3_cover_ps, nil, 0)
+		r.ctx->Draw(4, 0)
+		r.profile.vector_draws += 1
+	}
+
+	// Pass 1C-Strokes: Retained 4x MSAA GPU Analytic Curve Strokes
+	if has_strokes && render_reserve_k3_buf(r, total_strokes, &r.k3_stroke_buf, &r.k3_stroke_srv, &r.k3_stroke_cap) {
+		if r.k3_stroke_gen != k3.stroke_gen {
+			mapped: d3d11.MAPPED_SUBRESOURCE
+			if r.ctx->Map(r.k3_stroke_buf, 0, .WRITE_DISCARD, {}, &mapped) >= 0 {
+				dst := cast([^]K3_Curve_GPU)mapped.pData
+				n_lines := len(k3.stroke_lines)
+				if n_lines > 0 {
+					mem.copy(dst, raw_data(k3.stroke_lines), n_lines * size_of(K3_Curve_GPU))
+				}
+				if len(k3.stroke_curves) > 0 {
+					mem.copy(&dst[n_lines], raw_data(k3.stroke_curves), len(k3.stroke_curves) * size_of(K3_Curve_GPU))
+				}
+				r.ctx->Unmap(r.k3_stroke_buf, 0)
+				r.k3_stroke_gen = k3.stroke_gen
+				r.profile.stroke_bytes += total_strokes * size_of(K3_Curve_GPU)
+			}
+		}
+
+		r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, nil)
+		r.ctx->OMSetDepthStencilState(r.ds_ui, 0)
+		r.ctx->OMSetBlendState(r.bs_ui_alpha, nil, 0xffffffff)
+		r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
+		r.ctx->VSSetShader(r.k3_stroke_vs, nil, 0)
+		r.ctx->PSSetShader(r.k3_stroke_ps, nil, 0)
+		r.ctx->VSSetShaderResources(0, 1, &r.k3_stroke_srv)
+
+		scb := k3.cb
+		scb.viewport_size = {f32(r.width), f32(r.height)}
+		scb.clip_rect = {vr.x0, vr.y0, vr.x1, vr.y1}
+		if len(k3.stroke_lines) > 0 {
+			scb.first_curve = 0
+			scb.step_count = 1
+			render_k3_write_cb(r, &scb)
+			r.ctx->DrawInstanced(6, u32(len(k3.stroke_lines)), 0, 0)
+			r.profile.vector_draws += 1
+			r.profile.stroke_instances += len(k3.stroke_lines)
+		}
+		if len(k3.stroke_curves) > 0 {
+			scb.first_curve = u32(len(k3.stroke_lines))
+			scb.step_count = K3_CURVE_STEPS
+			render_k3_write_cb(r, &scb)
+			r.ctx->DrawInstanced(6 * K3_CURVE_STEPS, u32(len(k3.stroke_curves)), 0, 0)
+			r.profile.vector_draws += 1
+			r.profile.stroke_instances += len(k3.stroke_curves)
+		}
+	}
+
+	null_srv: ^d3d11.IShaderResourceView = nil
+	r.ctx->VSSetShaderResources(0, 1, &null_srv)
 }

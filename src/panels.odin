@@ -1237,7 +1237,7 @@ app_build_view_contents :: proc(
 					number.ready, number.value, number.mixed = true, value, mixed
 				}
 				value, mixed = number.value, number.mixed
-				if field == .Label_Height && app.scaling_text { value *= app.vec_spacing_scale }
+				if field == .Label_Height && app.scaling_text { value *= app.preview.scale }
 				val_str = mixed ? "Mixed" : fmt.tprintf("%.2f", value)
 			}
 			editing := (app.inspector_edit.field == field && app.inspector_edit.item_id == item_id)
@@ -1345,11 +1345,11 @@ app_build_view_contents :: proc(
 		refresh := !summary.valid || summary.revision != app.vector_space.revision ||
 		           summary.items != raw_data(items) || summary.count != len(items) ||
 		           summary.curves != raw_data(curves) || summary.curve_count != len(curves) || summary.snapshot != snap ||
-		           (app.vec_transform_active && !app.gpu_preview)
+		           (app.vec_transform_active && !app.preview.gpu_active)
 		sel_it: ^Flat_Item
 		sel_curve: ^Art_Curve
 		if refresh {
-			summary^ = Inspector_Summary{valid = !app.vec_transform_active || app.gpu_preview,
+			summary^ = Inspector_Summary{valid = !app.vec_transform_active || app.preview.gpu_active,
 			                            revision = app.vector_space.revision, items = raw_data(items),
 			                            curves = raw_data(curves), count = len(items), curve_count = len(curves),
 			                            first = -1, first_curve = -1, snapshot = snap, same_kind = true, same_group = true}
@@ -2856,7 +2856,7 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 			original := it^
 			scaled: Proj_Face_2D
 			if app.scaling_text {
-				k := app.vec_spacing_scale
+				k := app.preview.scale
 				scaled = text_scale_preview(vector_space_get_label_proj(vs,it),k)
 				if flat_item_geometric_parent_idx(vs,it) < 0 {
 					it.pos_mm += flat_item_local_size_mm(vs,it)*(0.5*(1-k))
@@ -2894,14 +2894,20 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 	}
 
 	// Inspector commands preserve item order and IDs. Share the index and label
-	// cache, but always evaluate relative expressions against committed items/curves.
+	// cache, saving only committed items and the K selected curves (O(K), never copying 200k curves).
 	vs := &app.vector_space
-	items, curves, revision := vs.items, vs.curves, vs.revision
+	items, revision := vs.items, vs.revision
 	vs.items = make([dynamic]Flat_Item, len(items), context.temp_allocator)
 	copy(vs.items[:], items[:])
-	vs.curves = make([dynamic]Art_Curve, len(curves), context.temp_allocator)
-	copy(vs.curves[:], curves[:])
-	defer { vs.items, vs.curves, vs.revision = items, curves, revision }
+	Curve_Backup :: struct { idx: int, curve: Art_Curve }
+	saved_curves := make([dynamic]Curve_Backup, 0, 0, context.temp_allocator)
+	for &c, ci in vs.curves {
+		if art_selected(&c) { append(&saved_curves, Curve_Backup{idx = ci, curve = c}) }
+	}
+	defer {
+		vs.items, vs.revision = items, revision
+		for sb in saved_curves { vs.curves[sb.idx] = sb.curve }
+	}
 	ed.previewing = true
 	_ = app_execute_command_inner(app, cmd)
 	// Successive previews and the eventual commit can have the same revision.
@@ -3186,14 +3192,14 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 			switch app.vec_transform_mode {
 			case .Rotate:
 				snap_lbl := (input.shift != (app.draw.tool == .Nodes)) ? "free" : "15 deg step"
-				st_txt = fmt.tprintf("Rotate   %+.1f deg   %s###st_msg",app.vec_rot_snapped_deg,snap_lbl)
+				st_txt = fmt.tprintf("Rotate   %+.1f deg   %s###st_msg",app.preview.angle_deg,snap_lbl)
 			case .Spacing:
 				if app.scaling_text {
-					st_txt = fmt.tprintf("Scale text   %.2fx###st_msg",app.vec_spacing_scale)
+					st_txt = fmt.tprintf("Scale text   %.2fx###st_msg",app.preview.scale)
 				} else {
 					if app.spacing_equal { axis_tag = app.spacing_axis == .X ? "   Equal gaps X" : "   Equal gaps Y" }
 					groups := app.spacing_group ? fmt.tprintf("   %d groups",app.spacing_groups) : ""
-					st_txt = fmt.tprintf("Spacing   %.2fx%s%s###st_msg",app.vec_spacing_scale,axis_tag,groups)
+					st_txt = fmt.tprintf("Spacing   %.2fx%s%s###st_msg",app.preview.scale,axis_tag,groups)
 				}
 			case .Move:
 				st_txt = fmt.tprintf("Move%s   X horizontal   V vertical   R rotate###st_msg",axis_tag)

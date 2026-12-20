@@ -392,6 +392,14 @@ app_undo_items :: proc(app: ^App_State, index: int) -> []Packed_Flat_Item {
 	return out
 }
 
+UNDO_DELTA_MAX_SLOTS :: 4096
+
+app_undo_delta_limit :: proc(total: int) -> int {
+	if total <= 1 { return 0 }
+	if total <= 64 { return total - 1 }
+	return min(UNDO_DELTA_MAX_SLOTS, total / 2)
+}
+
 // Keep transient edit targets in undo records only. Project files use bit 0.
 pack_undo_item :: proc(vs: ^Vector_Space_State,i: int) -> Packed_Flat_Item {
 	p := pack_workspace_item(vs,i)

@@ -272,7 +272,6 @@ Render_Snapshot :: struct {
 	fill_count:    u32,
 	comp_analysis: []Component_Analysis,
 	score_surfaces: []Score_Surface,
-	tab_tips:      []u32, // Confirmed cap faces in assembly space.
 	body_fit:      []struct { fit, full: BBox_f64, valid: bool },
 	fit_bounds:    BBox_f64,
 	full_bounds:   BBox_f64,
@@ -1582,7 +1581,6 @@ spmd_analyze_components_job :: proc(snap: ^Render_Snapshot) {
 	lane_sync()
 	n := len(snap.model.components)
 	if n == 0 {
-		joint_classify_snapshot(snap)
 		if lane_idx() == 0 {
 			snap.comp_analysis = nil
 		}
@@ -1602,7 +1600,6 @@ spmd_analyze_components_job :: proc(snap: ^Render_Snapshot) {
 		}
 	}
 	lane_sync()
-	joint_classify_snapshot(snap)
 }
 
 spmd_prepare_snapshot_job :: proc(user_data: rawptr) {

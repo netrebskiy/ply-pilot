@@ -71,53 +71,7 @@ str_pool_rebuild_index :: proc(sp: ^String_Pool) {
 	}
 }
 
-// Compacts unreferenced string payloads out of sp.bytes while keeping all live 1-based IDs stable.
-str_pool_compact_bytes :: proc(sp: ^String_Pool, live_marks: []u8) -> (freed_bytes: int) {
-	n := min(len(sp.hashes), len(live_marks))
-	if n == 0 { return 0 }
-	old_bytes := len(sp.bytes)
-	w := 0
-	for i in 0 ..< n {
-		if live_marks[i] == 0 || sp.lengths[i] == 0 {
-			sp.hashes[i] = 0
-			sp.offsets[i] = 0
-			sp.lengths[i] = 0
-			continue
-		}
-		off := int(sp.offsets[i])
-		ln := int(sp.lengths[i])
-		if off != w && off + ln <= len(sp.bytes) {
-			mem.copy(&sp.bytes[w], &sp.bytes[off], ln)
-		}
-		sp.offsets[i] = u32(w)
-		w += ln
-	}
-	// Preserve any slots beyond len(live_marks)
-	for i in n ..< len(sp.hashes) {
-		ln := int(sp.lengths[i])
-		if ln == 0 { continue }
-		off := int(sp.offsets[i])
-		if off != w && off + ln <= len(sp.bytes) {
-			mem.copy(&sp.bytes[w], &sp.bytes[off], ln)
-		}
-		sp.offsets[i] = u32(w)
-		w += ln
-	}
-	resize(&sp.bytes, w)
-	// Trim trailing dead slots
-	end := len(sp.hashes)
-	for end > 0 && sp.lengths[end - 1] == 0 {
-		end -= 1
-	}
-	if end < len(sp.hashes) {
-		resize(&sp.hashes, end)
-		resize(&sp.offsets, end)
-		resize(&sp.lengths, end)
-	}
-	str_pool_rebuild_index(sp)
-	return max(0, old_bytes - w)
-}
-
+// Compacts unused buckets via rebuild when loading serialized string pools.
 str_pool_clone :: proc(src: ^String_Pool, allocator := context.allocator) -> String_Pool {
 	dst: String_Pool
 	str_pool_init(&dst, allocator)
@@ -439,7 +393,7 @@ component_set_projection :: proc(vs: ^Vector_Space_State,it: ^Flat_Item,id: u32)
 
 // Saved projections may carry legacy manual flags. Only replace the layer
 // bytes for a linked face. The original pool entry can still belong to history.
-vector_refresh_holes :: proc(vs: ^Vector_Space_State, snap: ^Render_Snapshot, scoped := false, target_ids: []u32 = nil, model: ^BRP0_Model = nil, changed: ^bool = nil) {
+vector_refresh_holes :: proc(vs: ^Vector_Space_State, snap: ^Render_Snapshot, scoped := false, target_ids: []u32 = nil, model: ^BRP0_Model = nil, changed: ^bool = nil, tab_tips: []u32 = nil) {
 	if snap == nil { return }
 	m := model != nil ? model : &snap.model
 	pp := &vs.proj_pool
@@ -506,7 +460,7 @@ vector_refresh_holes :: proc(vs: ^Vector_Space_State, snap: ^Render_Snapshot, sc
 		for lp in src {
 			if !tab_outer(lp) { continue }
 			segs := pp.segs[lp.seg_start:][:lp.seg_count]
-			for idx,flag in tab_classify(snap,fid,pp.bases[slot],segs,model!=nil,m.notch_edges) {
+			for idx,flag in tab_classify(snap,fid,pp.bases[slot],segs,model!=nil,m.notch_edges,tab_tips) {
 				tabs[lp.seg_start+idx] = flag
 			}
 		}
@@ -1327,6 +1281,7 @@ Vector_Space_State :: struct {
 	undo_slots: [dynamic]int, // Selection changes since the last history entry.
 	item_slots: map[u32]int,
 	curve_slots: map[u32]int,
+	curves_sorted_by_id: bool,
 	label_count: int,
 	warp_group_count: int,
 	warp_suspended_count: int,
@@ -1749,6 +1704,15 @@ vector_space_find_by_id :: proc(vs: ^Vector_Space_State, item_id: u32) -> int {
 
 vector_space_find_curve_by_id :: proc(vs: ^Vector_Space_State, item_id: u32) -> int {
 	if item_id == FLAT_ITEM_NONE || len(vs.curves) == 0 { return -1 }
+	if vs.curves_sorted_by_id {
+		lo, hi := 0, len(vs.curves)
+		for lo < hi {
+			mid := lo + (hi - lo) / 2
+			cid := vs.curves[mid].id
+			if cid == item_id { return mid }
+			if cid < item_id { lo = mid + 1 } else { hi = mid }
+		}
+	}
 	if i, ok := vs.curve_slots[item_id]; ok && i < len(vs.curves) && vs.curves[i].id == item_id { return i }
 	for &c, idx in vs.curves {
 		if c.id == item_id { return idx }
@@ -2303,12 +2267,20 @@ vector_index_items :: proc(vs: ^Vector_Space_State) {
 		if vs.item_slots == nil { vs.item_slots = make(map[u32]int, len(vs.items), vs.allocator) }
 		vs.item_slots[it.id] = i
 	}
-	if len(vs.curves) > 0 && vs.curve_slots == nil {
-		vs.curve_slots = make(map[u32]int, len(vs.curves), vs.allocator)
-	}
-	for &c, i in vs.curves {
+	vs.curves_sorted_by_id = true
+	prev_id: u32 = 0
+	for &c in vs.curves {
 		art_set_warp_output(&c, false)
-		vs.curve_slots[c.id] = i
+		if c.id <= prev_id { vs.curves_sorted_by_id = false }
+		prev_id = c.id
+	}
+	if !vs.curves_sorted_by_id && len(vs.curves) > 0 {
+		if vs.curve_slots == nil {
+			vs.curve_slots = make(map[u32]int, len(vs.curves), vs.allocator)
+		}
+		for &c, i in vs.curves {
+			vs.curve_slots[c.id] = i
+		}
 	}
 	if vs.warp_group_count == 0 { return }
 	for &c, i in vs.curves {

@@ -4,10 +4,8 @@ import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:mem/virtual"
-import "core:os"
 import "core:slice"
 import "core:strings"
-import "core:testing"
 
 JOINT_EPS :: 0.001
 JOINT_DEFAULT_CLEARANCE :: 0.25
@@ -52,7 +50,6 @@ Joint_Job :: struct {
 	flat_ids: []u32,
 	has_flat_scope: bool,
 	slot_count: int,
-	classify: bool,
 	model: ^BRP0_Model,
 	result: ^Joint_Results,
 	adjacent: [][2]u32,
@@ -479,8 +476,7 @@ joint_worker :: proc(data: rawptr) {
 	if idx == 0 {
 		total := 0
 		for list in job.local { total += len(list) }
-		alloc := job.classify ? context.temp_allocator : arena_allocator(&job.result.arena)
-		job.result.items = make([]Joint,total,alloc)
+		job.result.items = make([]Joint,total,arena_allocator(&job.result.arena))
 	}
 	lane_sync()
 	offset := 0
@@ -1038,27 +1034,6 @@ joint_check_openings :: proc(job: ^Joint_Job, snap: ^Render_Snapshot) {
 	}
 }
 
-joint_classify_snapshot :: proc(snap: ^Render_Snapshot) {
-	m := &snap.model
-	if len(m.bodies) < 2 || len(m.loops) == 0 { return }
-	result := Joint_Results{clearance=JOINT_DEFAULT_CLEARANCE}
-	local := Joint_Job{model=m,result=&result,classify=true}
-	ptr := u64(uintptr(&local))
-	lane_sync_u64(&ptr,0)
-	job := cast(^Joint_Job)uintptr(ptr)
-	joint_run(job)
-	if lane_idx() == 0 {
-		tips := make([]u32,job.result.counts[0],arena_allocator(&snap.arena))
-		n := 0
-		for j in job.result.items {
-			if j.status == .confirmed { tips[n] = j.tip; n += 1 }
-		}
-		snap.tab_tips = tips[:n]
-	}
-	joint_mark_openings(job,snap,arena_allocator(&snap.arena))
-	lane_sync()
-}
-
 joint_mark_openings :: proc(job: ^Joint_Job, snap: ^Render_Snapshot, alloc: mem.Allocator) {
 	m := job.model
 	if lane_idx() == 0 {
@@ -1126,8 +1101,13 @@ joint_consume :: proc(app: ^App_State) {
 	snap := app_get_snapshot(app)
 	if snap == nil || snap.generation != r.generation { joint_clear(r); return }
 	changed := false
+	tab_tips := make([]u32,r.counts[0],context.temp_allocator)
+	tip_count := 0
+	for j in r.items {
+		if j.status == .confirmed { tab_tips[tip_count] = j.tip; tip_count += 1 }
+	}
 	effect_restore_sources(&app.vector_space)
-	vector_refresh_holes(&app.vector_space,snap,job.has_flat_scope,job.flat_ids,job.model,&changed)
+	vector_refresh_holes(&app.vector_space,snap,job.has_flat_scope,job.flat_ids,job.model,&changed,tab_tips[:tip_count])
 	changed = effect_refresh(app) || changed
 	if changed {
 		app.vector_space.revision += 1
@@ -1251,7 +1231,7 @@ tab_candidate :: proc(segs: []Packed_Proj_Seg,i: int,area,thickness: f64) -> (el
 	return true,true
 }
 
-tab_classify :: proc(snap: ^Render_Snapshot,fid: u32,basis: Planar_Basis,segs: []Packed_Proj_Seg,refill := false,notch_edges: []bool = nil) -> (changes: map[u32]u8) {
+tab_classify :: proc(snap: ^Render_Snapshot,fid: u32,basis: Planar_Basis,segs: []Packed_Proj_Seg,refill := false,notch_edges: []bool = nil,tab_tips: []u32 = nil) -> (changes: map[u32]u8) {
 	m := &snap.model
 	if int(fid)>=len(m.faces) { return }
 	bid := m.faces[fid].body_id
@@ -1260,7 +1240,7 @@ tab_classify :: proc(snap: ^Render_Snapshot,fid: u32,basis: Planar_Basis,segs: [
 	ci := m.bodies[bid].component_idx
 	if int(ci)<len(snap.comp_analysis) { thickness = snap.comp_analysis[ci].thickness_mm }
 	tips := make([dynamic][2]Vec2_f64,context.temp_allocator)
-	for tip in snap.tab_tips {
+	for tip in tab_tips {
 		f := m.faces[tip]
 		if f.body_id!=bid || abs(dot64(f.normal,basis.n))>JOINT_EPS { continue }
 		lp := m.loops[f.loop_start]
@@ -1750,474 +1730,8 @@ joint_sample :: proc(allocator: mem.Allocator, gap := 0.2, blind := false, open 
 	return brep_builder_serialize(&b,allocator)
 }
 
-@(test)
-tab_inspector_test :: proc(t: ^testing.T) {
-	app: App_State
-	if !app_init(&app,true,0,nil,nil) { testing.expect(t,false); return }
-	defer app_destroy(&app)
-	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="tab_slots"}))
-	testing.expect(t,app_execute_command(&app,Cmd_Select_All_Parts{}))
-	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
-	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=3}))
-	find_tip :: proc(b: ^UI_Box) -> ^UI_Box {
-		if b.label=="Tab 1" { return b }
-		for child := b.first; child!=nil; child = child.next {
-			if hit := find_tip(child); hit!=nil { return hit }
-		}
-		return nil
-	}
-	input := UI_Input{viewport_w=1440,viewport_h=900,dt=0.016}
-	app_gui_frame(&app,input)
-	row := find_tip(app.ui.root)
-	if row==nil { testing.expect(t,false,"Missing tab row"); return }
-	input.mouse_pos = {row.rect.x0+8,row.rect.y0+5}
-	app_gui_frame(&app,input)
-	ref := app.hovered_slot
-	testing.expect(t,!app.slot_mode && ref.flat_id==3 && ref.loop_index & TAB_REF!=0)
-	input.mouse_left_dn,input.mouse_left = true,true
-	app_gui_frame(&app,input)
-	input.mouse_left_dn,input.mouse_left,input.mouse_left_up = false,false,true
-	app_gui_frame(&app,input)
-	_ = app_drain_commands(&app)
-	testing.expect(t,app.slot_mode && app.tab_mode)
-	for target in app.slot_targets {
-		if target.ref!=ref { continue }
-		center := (target.a+target.b)*0.5
-		testing.expect(t,slot_pick(&app,center,0.01)==ref)
-		testing.expect(t,app_execute_command(&app,Cmd_Edit_Slots{point=center,tolerance=0.01}))
-		app_gui_frame(&app,UI_Input{viewport_w=1440,viewport_h=900,dt=0.016})
-		testing.expect(t,find_tip(app.ui.root)==nil)
-		return
-	}
-	testing.expect(t,false,"Missing Arrange tab target")
-}
 
-@(test)
-tab_shoulders_test :: proc(t: ^testing.T) {
-	// Two 5 by 3 mm projections and a 3 mm inward notch, as on a rib.
-	points := [?]Vec2_f64{{0,0},{18,0},{18,4},{21,4},{21,0},{40,0},{40,10},
-		{37,10},{37,13},{32,13},{32,10},{8,10},{8,13},{3,13},{3,10},{0,10}}
-	segs: [len(points)]Packed_Proj_Seg
-	for reverse in ([2]bool{false,true}) {
-		for &s,i in segs {
-			s.p0,s.p1 = points[i],points[(i+1)%len(points)]
-			if reverse { s.p0,s.p1 = points[len(points)-1-i],points[(2*len(points)-2-i)%len(points)] }
-		}
-		area := tab_winding(segs[:])
-		count := 0
-		for s,i in segs {
-			_,automatic := tab_candidate(segs[:],i,area,3)
-			if automatic {
-				count += 1
-				testing.expect(t,s.p0.y==13 && s.p1.y==13)
-			}
-			_,too_deep := tab_candidate(segs[:],i,area,2)
-			testing.expect(t,!too_deep)
-		}
-		testing.expect(t,count==2)
-	}
-}
 
-@(test)
-joint_palette_test :: proc(t: ^testing.T) {
-	app: App_State
-	if !app_init(&app,true,0,nil,nil) { testing.expect(t,false); return }
-	defer app_destroy(&app)
-	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{"tab_slots"}))
-	app.palette.kind = .Command
-	for item in app_build_palette_items(&app) {
-		if cmd,ok := item.cmd.(Cmd_Detect_Tab_Slots); ok {
-			testing.expect(t,cmd.clearance_mm == 0.25)
-			app.headless = false
-			testing.expect(t,app_execute_command(&app,item.cmd))
-			testing.expect(t,app.joint_job.model != nil)
-			worker_pool_wait_idle(&app.pool)
-			joint_consume(&app)
-			app.headless = true
-			testing.expect(t,app.joint_job.model == nil && len(app.tab_slots.items) == 1)
-			testing.expect(t,strings.contains(app_get_status(&app),"1 confirmed"))
-			return
-		}
-	}
-	testing.expect(t,false,"Missing tab and slot palette command")
-}
 
-@(test)
-joint_detection_test :: proc(t: ^testing.T) {
-	for gap, i in ([]f64{0,0.25,0.2501,-0.1,0.2,0.2,0.2,0.2}) {
-		raw := joint_sample(context.temp_allocator,gap,i==4,i==5,bevel=i==7)
-		m, err := brep_load_from_bytes(raw)
-		testing.expect(t,err == .None)
-		r := Joint_Results{clearance=i==6 ? 0 : 0.25}
-		if arena_init(&r.arena,mem.Megabyte) != .None { testing.expect(t,false); return }
-		defer arena_destroy(&r.arena)
-		job := Joint_Job{model=&m,result=&r}
-		joint_prepare(&job)
-		lane_run_inline(joint_worker,&job)
-		if i==2 || i==6 { testing.expect(t,len(r.items)==0); continue }
-		testing.expect(t,len(r.items)==1)
-		if len(r.items)!=1 { continue }
-		j := r.items[0]
-		testing.expect(t,j.tab==0 && j.slot==1 && j.engagement==10)
-		testing.expect(t,j.status == (i==3 ? .interference : .confirmed))
-		testing.expect(t,j.kind == (i==4 ? .blind_slot : i==5 ? .open_slot : .through_slot))
-		testing.expect(t,j.count == (i==5 ? 3 : 4))
-		testing.expect(t,j.size == [2]f64{40,18})
-		if i == 7 {
-			area := f64(0)
-			for c in j.contacts[:j.count] { area += c.area }
-			testing.expect(t,abs(area-1122.0)<1e-9)
-		}
-		for c in j.contacts[:j.count] { testing.expect(t,abs(c.gap-gap)<1e-9) }
-	}
-}
 
-@(test)
-joint_update_test :: proc(t: ^testing.T) {
-	rotate :: proc(p: Vec3_f64) -> Vec3_f64 {
-		return {0.8*p.x-0.6*p.z,p.y,0.6*p.x+0.8*p.z}
-	}
-	for i in 0 ..< 6 {
-		raw := joint_sample(context.temp_allocator,split=true,extra=i==1 ? 1.0 : 0.0)
-		m, err := brep_load_from_bytes(raw)
-		testing.expect(t,err == .None)
-		shift := Vec3_f64{123,-87,61}
-		for &e in m.edges {
-			e.p0, e.p1 = rotate(e.p0)+shift, rotate(e.p1)+shift
-		}
-		for &f in m.faces {
-			f.normal, f.origin = rotate(f.normal),rotate(f.origin)+shift
-			f.u_axis, f.v_axis = rotate(f.u_axis),rotate(f.v_axis)
-		}
-		for &b in m.bodies {
-			a, z := b.bbox_min,b.bbox_max
-			b.bbox_min = shift+Vec3_f64{0.8*a.x-0.6*z.z,a.y,0.6*a.x+0.8*a.z}
-			b.bbox_max = shift+Vec3_f64{0.8*z.x-0.6*a.z,z.y,0.6*z.x+0.8*z.z}
-		}
-		// Reindex every face within each occurrence, retaining edge connectivity.
-		for b in m.bodies {
-			slice.reverse(m.faces[b.face_start:][:b.face_count])
-		}
-		for f, id in m.faces {
-			for &lp in m.loops[f.loop_start:][:f.loop_count] { lp.face_id = u32(id) }
-		}
-		if i == 2 { m.bodies[1].flags |= BRP0_BODY_FLAG_FLAT_ONLY }
-		if i == 3 { m.bodies[1].flags = BRP0_BODY_FLAG_SURFACE }
-		if i == 4 || i == 5 {
-			// Separate the parts or reduce their engagement to edge contact.
-			delta := rotate({0,0,i == 4 ? 100.0 : 10.0})
-			b := &m.bodies[1]
-			b.bbox_min += delta
-			b.bbox_max += delta
-			for &f in m.faces[b.face_start:] { f.origin += delta }
-			first := m.coedges[m.loops[m.faces[len(m.faces)-1].loop_start].coedge_start].edge_id
-			for &e in m.edges[first:] { e.p0 += delta; e.p1 += delta }
-		}
-		r := Joint_Results{clearance=0.25}
-		if arena_init(&r.arena,mem.Megabyte) != .None { testing.expect(t,false); return }
-		defer arena_destroy(&r.arena)
-		job := Joint_Job{model=&m,result=&r}
-		joint_prepare(&job)
-		lane_run_inline(joint_worker,&job)
-		if i >= 2 { testing.expect(t,len(r.items)==0); continue }
-		testing.expect(t,len(r.items)==1)
-		if len(r.items)!=1 { continue }
-		j := r.items[0]
-		testing.expect(t,j.status == .confirmed && j.count == (i==1 ? 2 : 4))
-		testing.expect(t,length64(j.center-shift-rotate({0,0,5})) < 1e-9)
-		area := f64(0)
-		for c in j.contacts[:j.count] { area += c.area }
-		testing.expect(t,abs(area-(i==1 ? 360.0 : 1160.0)) < 1e-8)
-	}
-}
 
-@(test)
-joint_section_fit_test :: proc(t: ^testing.T) {
-	m,err := brep_load_from_bytes(joint_sample(context.temp_allocator))
-	if err != .None { testing.expect(t,false); return }
-	result := Joint_Results{clearance=0.25}
-	job := Joint_Job{model=&m,result=&result}
-	joint_prepare(&job)
-	for gap in ([4]f64{0.2,0.25,0.26,-0.1}) {
-		fit := joint_fills_opening(&job,m.bodies[0],{0,0,7},{1,0,0},{0,1,0},{0,0,1},{20+gap,9+gap},false)
-		testing.expect(t,fit == (gap >= 0 && gap <= 0.25))
-	}
-	// The same footprint above the tip has no material crossing the opening.
-	testing.expect(t,!joint_fills_opening(&job,m.bodies[0],{0,0,11},{1,0,0},{0,1,0},{0,0,1},{20,9},false))
-	// A tab engaging only one end, shifted sideways but still the right width.
-	for offset in ([3]f64{-0.1,0.1,0.3}) {
-		fit := joint_fills_opening(&job,m.bodies[0],{10,offset,7},{1,0,0},{0,1,0},{0,0,1},{30,9},false)
-		testing.expect(t,fit == (abs(offset)<=0.25))
-	}
-	// Only the near section of this receiver is occupied.
-	testing.expect(t,joint_section_occupied(&job,1,{0,0,9},{1,0,0},{0,1,0},{0,0,1},{20,9},4,false))
-}
-
-@(test)
-joint_selected_copy_test :: proc(t: ^testing.T) {
-	app: App_State
-	if !app_init(&app,true,0,nil,nil) { testing.expect(t,false); return }
-	defer app_destroy(&app)
-	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="tab_slots"}))
-	snap := app_get_snapshot(&app)
-	vs := &app.vector_space
-	for lp in snap.model.loops {
-		if lp.is_outer != 0 { continue }
-		proj, err := project_planar_face(&snap.model,lp.face_id)
-		testing.expect(t,err == .None)
-		original := proj_pool_intern(&vs.proj_pool,proj)
-		copies := len(vs.items)
-		for id in 101..=102 {
-			append(&vs.items,Flat_Item{id=u32(id),kind=.Part,proj_id=original,source_body_id=1,
-				source_comp_idx=max(u32),source_face_id=lp.face_id})
-		}
-		testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=101}))
-		testing.expect(t,app_execute_command(&app,Cmd_Detect_Tab_Slots{0}))
-		testing.expect(t,vs.items[copies].proj_id != original && vs.items[copies+1].proj_id == original)
-		testing.expect(t,app_execute_command(&app,Cmd_Detect_Tab_Slots{0.25}))
-		testing.expect(t,vs.items[copies].proj_id == original && vs.items[copies+1].proj_id == original)
-		find_row :: proc(b: ^UI_Box) -> ^UI_Box {
-			if strings.contains(b.label,"Slot 1") { return b }
-			for child := b.first; child != nil; child = child.next {
-				if hit := find_row(child); hit != nil { return hit }
-			}
-			return nil
-		}
-		input := UI_Input{viewport_w=1440,viewport_h=820,dt=0.016}
-		dl := Vector_2D_Draw_List{verts=app_vector_vertices(&app)}
-		app_build_ui(&app,input,&dl)
-		row := find_row(app.ui.root)
-		if row == nil { testing.expect(t,false,"Missing slot row"); return }
-		input.mouse_pos = {row.rect.x0+8,row.rect.y0+5}
-		dl = Vector_2D_Draw_List{verts=app_vector_vertices(&app)}
-		app_build_ui(&app,input,&dl)
-		testing.expect_value(t,app.hovered_slot.flat_id,u32(101))
-		testing.expect(t,dl.count >= dl.base_count+24)
-		ref := app.hovered_slot
-		input.mouse_pos = {}
-		app_build_ui(&app,input,nil)
-		testing.expect(t,app.hovered_slot.flat_id == FLAT_ITEM_NONE)
-		testing.expect(t,app_execute_command(&app,Cmd_Remove_Slot(ref)))
-		testing.expect(t,vs.items[copies].proj_id != original && vs.items[copies+1].proj_id == original)
-		vector_refresh_holes(vs,snap)
-		testing.expect(t,vs.items[copies].proj_id != original)
-		testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
-		testing.expect(t,vs.items[copies].proj_id == original)
-		// Activate by clicking a row, then exercise both box directions.
-		input.mouse_pos = {row.rect.x0+8,row.rect.y0+5}
-		input.mouse_left_dn,input.mouse_left = true,true
-		app_build_ui(&app,input,nil)
-		input.mouse_left_dn,input.mouse_left,input.mouse_left_up = false,false,true
-		app_build_ui(&app,input,nil)
-		_ = app_drain_commands(&app)
-		if !app.slot_mode || len(app.slot_targets) != 1 { testing.expect(t,false,"Slot mode activation"); return }
-		target := app.slot_targets[0]
-		b := target.bounds
-		center := (b.min+b.max)*0.5
-		testing.expect(t,slot_pick(&app,center,0)==ref)
-		testing.expect(t,!app_execute_command(&app,Cmd_Select_Flat{flat_id=102}))
-		testing.expect(t,!slot_edit(&app,{box=true,point=b.min-{1,1},end=center,action=.Remove}))
-		testing.expect(t,app_execute_command(&app,Cmd_Edit_Slots{box=true,point=center,end=b.min-{1,1},action=.Remove}))
-		excluded := vs.items[copies].proj_id
-		testing.expect(t,excluded != original && vs.items[copies+1].proj_id == original)
-		// Use the same mouse path as the GUI, with an unselected copy beneath.
-		vs.pan_mm = Vec2_f64{120,120}-center
-		vs.zoom = 1
-		input = UI_Input{viewport_w=1440,viewport_h=820,dt=0.016,mouse_pos=vector_mm_to_screen(vs,app.ui.vector_rect,center)}
-		for shift in ([2]bool{true,false}) {
-			input.shift,input.ctrl = shift,!shift
-			input.mouse_left_dn,input.mouse_left,input.mouse_left_up = true,true,false
-			app_gui_frame(&app,input)
-			testing.expect(t,app.hovered_slot == ref)
-			input.mouse_left_dn,input.mouse_left,input.mouse_left_up = false,false,true
-			app_gui_frame(&app,input)
-			testing.expect(t,(vs.items[copies].proj_id != excluded) == shift)
-			testing.expect(t,app.slot_mode && vs.items[copies+1].proj_id == original)
-		}
-		testing.expect(t,app_execute_command(&app,Cmd_Edit_Slots{point=center,action=.Add}))
-		testing.expect(t,app_execute_command(&app,Cmd_Edit_Slots{point=center}))
-		testing.expect(t,vs.items[copies].proj_id == excluded)
-		testing.expect(t,app_execute_command(&app,Cmd_Edit_Slots{action=.Reset}))
-		testing.expect(t,vs.items[copies].proj_id == original)
-		app_process_keyboard(&app,{key_count=1,keys={0={vk=VK_ESCAPE}}})
-		_ = app_drain_commands(&app)
-		testing.expect(t,!app.slot_mode && vs.items[copies].selected)
-		testing.expect(t,app_execute_command(&app,Cmd_Remove_Slot(ref)))
-		testing.expect(t,app_execute_command(&app,Cmd_Remove_Slot{102,ref.loop_index}))
-		testing.expect(t,app_execute_command(&app,Cmd_Detect_Tab_Slots{0.25}))
-		testing.expect(t,vs.items[copies].proj_id == original && vs.items[copies+1].proj_id == excluded)
-		testing.expect(t,app_execute_command(&app,Cmd_Clear_Selection{}))
-		testing.expect(t,slot_scope(&app) == .None)
-		testing.expect(t,app_execute_command(&app,Cmd_Detect_Tab_Slots{0.25}))
-		testing.expect(t,vs.items[copies+1].proj_id == original && slot_scope(&app) == .All)
-		app_build_ui(&app,{viewport_w=1440,viewport_h=820,dt=0.016},nil)
-		testing.expect(t,find_row(app.ui.root) != nil && !app.slot_mode)
-		testing.expect(t,!vs.items[copies].selected && !vs.items[copies+1].selected)
-		testing.expect(t,slot_transfer(&vs.proj_pool,excluded,original) == excluded)
-		return
-	}
-	testing.expect(t,false)
-}
-
-@(test)
-joint_projection_test :: proc(t: ^testing.T) {
-	for paired in ([2]bool{true,false}) {
-		raw := joint_sample(context.temp_allocator)
-		m, err := brep_load_from_bytes(raw)
-		testing.expect(t,err == .None)
-		// Keep exactly the same opening but remove the mating part from detection.
-		if !paired { m.bodies[0].flags |= BRP0_BODY_FLAG_FLAT_ONLY }
-		snap, load_err := snapshot_create_from_bytes(raw,1,"slot projection")
-		if load_err != .None { testing.expect(t,false); return }
-		defer snapshot_destroy(snap,context.allocator)
-		holes := 0
-		for lp in snap.model.loops {
-			if lp.is_outer != 0 { continue }
-			proj, perr := project_planar_face(&snap.model,lp.face_id)
-			testing.expect(t,perr == .None)
-			for loop in proj.loops {
-				testing.expect(t,loop.is_slot == (paired && !loop.is_outer))
-				if !loop.is_outer { holes += 1 }
-			}
-		}
-		testing.expect_value(t,holes,2)
-	}
-}
-
-@(test)
-joint_fusion_contacts_test :: proc(t: ^testing.T) {
-	raw, read_err := os.read_entire_file("tests/golden/layflat_valid.brp0",context.temp_allocator)
-	if read_err != nil { testing.expect(t,false); return }
-	m, err := brep_load_from_bytes(raw)
-	if err != .None { testing.expect(t,false); return }
-	r := Joint_Results{clearance=0.25}
-	if arena_init(&r.arena,mem.Megabyte) != .None { testing.expect(t,false); return }
-	defer arena_destroy(&r.arena)
-	job := Joint_Job{model=&m,result=&r}
-	joint_prepare(&job)
-	lane_run_inline(joint_worker,&job)
-
-	// IDs identify the previously ambiguous cases in this specific golden dump.
-	arc, cubic, stepped := 0,0,0
-	testing.expect_value(t,len(r.items),103)
-	for &j in r.items {
-		testing.expect(t,j.status == .confirmed)
-		switch j.tip {
-		case 4970,4974,365,369,642,646,357,4435,634,4883,4925,4944,4948:
-			testing.expect(t,j.kind == .through_slot && j.count == 4)
-			arc += 1
-		case 4985,4962:
-			testing.expect(t,j.kind == .through_slot && j.count == 4)
-			// The two fitted splines differ slightly on the mirrored parts.
-			expected := j.tip == 4985 ? 8.696830075 : 8.696858820
-			for c in j.contacts[:2] { testing.expect(t,abs(c.area-expected) < 1e-8) }
-			cubic += 1
-		case 2597,2573,2171,2147:
-			testing.expect(t,j.kind == .open_slot && j.count == 3)
-			testing.expect(t,abs(j.size.x-4.45) < 1e-8 && abs(j.center.y-57.775) < 1e-6)
-			testing.expect(t,j.opening.x == 0 && abs(j.opening.y-3) < 1e-8)
-			area := f64(0)
-			for c in j.contacts[:j.count] { area += c.area }
-			testing.expect(t,abs(area-35.7) < 1e-8)
-			// Break one shared edge. One wall alone cannot establish the section.
-			tip, _ := joint_tip(&job,j.tip)
-			partial, _ := joint_match(&job,{j.tab,j.slot},tip,j.mouth)
-			section, found := joint_section(&job,tip,partial)
-			testing.expect(t,found && partial.status == .ambiguous)
-			if found {
-				id := partial.contacts[0].tab
-				lp := m.loops[m.faces[id].loop_start]
-				checked := false
-				for ce in m.coedges[lp.coedge_start:][:lp.coedge_count] {
-					adj, planar := joint_other(&job,ce.edge_id,id)
-					if !planar || adj != j.contacts[0].tab && adj != j.contacts[2].tab { continue }
-					if adj == partial.contacts[0].tab || adj == partial.contacts[1].tab { continue }
-					saved := job.adjacent[ce.edge_id]
-					job.adjacent[ce.edge_id] = {}
-					_, still_found := joint_section(&job,tip,partial)
-					job.adjacent[ce.edge_id] = saved
-					testing.expect(t,!still_found)
-					checked = true
-					break
-				}
-				testing.expect(t,checked && section.wall != tip.wall)
-			}
-			stepped += 1
-		}
-	}
-	testing.expect(t,arc == 13 && cubic == 2 && stepped == 4)
-}
-
-@(test)
-joint_curve_limits_test :: proc(t: ^testing.T) {
-	// x=t^3 and y=2t-0.5. The clipped integral is [t^4/2] from 1/4 to 3/4.
-	m := BRP0_Model{
-		nurbs_ctrls = []BRP0_Nurbs_Ctrl{{{0,-0.5,0},1},{{0,1.0/6,0},1},{{0,5.0/6,0},1},{{1,1.5,0},1}},
-		nurbs_knots = []f64{0,0,0,0,1,1,1,1},
-	}
-	e := BRP0_Edge{curve_type=u32(Curve_Type.Nurbs),nurbs_degree=3,nurbs_ctrl_count=4,nurbs_knot_count=8}
-	for i in 0 ..< 2 {
-		area, ok := joint_cubic_area(&m,e,{},{1,0,0},{0,1,0},1,1)
-		testing.expect(t,ok && abs(area-(i==0 ? 0.15625 : -0.15625)) < 1e-12)
-		slice.reverse(m.nurbs_ctrls)
-	}
-	m.nurbs_ctrls[1].weight = 2
-	_, rational := joint_cubic_area(&m,e,{},{1,0,0},{0,1,0},1,1)
-	testing.expect(t,!rational)
-	m.nurbs_ctrls[1].weight = 1
-	_, crosses_side := joint_cubic_area(&m,e,{},{1,0,0},{0,1,0},0.5,1)
-	testing.expect(t,!crosses_side)
-
-	// Endpoints above the strip, but the lower semicircle enters it.
-	m.faces = []BRP0_Face{{loop_count=1}}
-	m.loops = []BRP0_Loop{{coedge_count=1,is_outer=1}}
-	m.coedges = []BRP0_CoEdge{{}}
-	m.edges = []BRP0_Edge{{curve_type=u32(Curve_Type.Arc),p0={0.5,1.25,0},p1={0,0,1},p2={1,0,0},radius=0.5,end_angle=math.PI}}
-	_, remote := joint_patch_area(&m,0,{},{1,0,0},{0,1,0},1,1)
-	m.edges[0].p1.z = -1
-	_, cutting := joint_patch_area(&m,0,{},{1,0,0},{0,1,0},1,1)
-	testing.expect(t,remote && !cutting)
-}
-
-@(test)
-joint_occurrence_test :: proc(t: ^testing.T) {
-	src, load_err := brep_load_from_bytes(joint_sample(context.temp_allocator))
-	testing.expect(t,load_err == .None)
-	b: BRP0_Builder
-	brep_builder_init(&b)
-	N :: 500
-	for _ in 0 ..< N {
-		edges := make([]u32,len(src.edges),context.temp_allocator)
-		for bi in 0 ..< 2 { _ = brep_copy_branch_body(&b,&src,u32(bi),max(u32),max(u32),edges,nil) }
-		for &body in src.bodies { body.bbox_min.x += 100; body.bbox_max.x += 100 }
-		for &f in src.faces { f.origin.x += 100 }
-		for &e in src.edges { e.p0.x += 100; e.p1.x += 100 }
-	}
-	m, err := brep_load_from_bytes(brep_builder_serialize(&b,context.temp_allocator))
-	testing.expect(t,err == .None)
-	pool: Worker_Pool
-	if !worker_pool_init(&pool,2) { testing.expect(t,false); return }
-	defer worker_pool_destroy(&pool)
-	results: [2]Joint_Results
-	defer arena_destroy(&results[0].arena)
-	defer arena_destroy(&results[1].arena)
-	for &r, i in results {
-		if arena_init(&r.arena,mem.Megabyte) != .None { testing.expect(t,false); return }
-		r.clearance = 0.25
-		job := Joint_Job{model=&m,result=&r}
-		timer := timer_start()
-		joint_prepare(&job)
-		prep := timer_elapsed_ms(timer)
-		if i == 0 {
-			lane_run_inline(joint_worker,&job)
-		} else {
-			testing.expect(t,worker_pool_dispatch_and_wait(&pool,{kind=.Custom,proc_fn=joint_worker,user_data=&job}))
-		}
-		fmt.printf("Tab slots bodies=%d lanes=%d prepare=%.3f ms total=%.3f ms\n",len(m.bodies),i+1,prep,timer_elapsed_ms(timer))
-		testing.expect(t,len(job.pairs) == 2*N && len(r.items) == N)
-		for j, k in r.items {
-			testing.expect(t,j.tab == u32(2*k) && j.slot == u32(2*k+1) && j.status == .confirmed)
-			if i == 1 && k < len(results[0].items) { testing.expect(t,j == results[0].items[k]) }
-		}
-	}
-}

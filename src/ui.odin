@@ -278,11 +278,8 @@ input_queue_unconsumed_count :: proc(q: ^Input_Queue, kind: Input_Event_Kind = .
 	return n
 }
 
-input_queue_from_ui_input :: proc(input: UI_Input) -> Input_Queue {
+input_queue_from_keys :: proc(input: UI_Input) -> Input_Queue {
 	q: Input_Queue
-	if input.focus_lost {
-		input_queue_push(&q, Input_Event{kind = .Focus_Lost, mouse_pos = input.mouse_pos})
-	}
 	for i in 0 ..< min(input.key_count, UI_MAX_KEY_EVENTS) {
 		ke := input.keys[i]
 		input_queue_push(&q, Input_Event{
@@ -293,33 +290,6 @@ input_queue_from_ui_input :: proc(input: UI_Input) -> Input_Queue {
 			shift     = ke.shift,
 			alt       = ke.alt,
 		})
-	}
-	if input.mouse_left_dn {
-		input_queue_push(&q, Input_Event{kind = .Mouse_Down, button = .Left, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
-	}
-	if input.mouse_left_dbl {
-		input_queue_push(&q, Input_Event{kind = .Mouse_Double, button = .Left, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
-	}
-	if input.mouse_left_up {
-		input_queue_push(&q, Input_Event{kind = .Mouse_Up, button = .Left, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
-	}
-	if input.mouse_right_dn {
-		input_queue_push(&q, Input_Event{kind = .Mouse_Down, button = .Right, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
-	}
-	if input.mouse_right_up {
-		input_queue_push(&q, Input_Event{kind = .Mouse_Up, button = .Right, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
-	}
-	if input.mouse_middle_dn {
-		input_queue_push(&q, Input_Event{kind = .Mouse_Down, button = .Middle, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
-	}
-	if input.mouse_middle_up {
-		input_queue_push(&q, Input_Event{kind = .Mouse_Up, button = .Middle, mouse_pos = input.mouse_pos, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
-	}
-	if input.mouse_wheel != 0 {
-		input_queue_push(&q, Input_Event{kind = .Mouse_Wheel, mouse_pos = input.mouse_pos, wheel = input.mouse_wheel, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
-	}
-	if input.mouse_delta != {} {
-		input_queue_push(&q, Input_Event{kind = .Mouse_Move, mouse_pos = input.mouse_pos, delta = input.mouse_delta, ctrl = input.ctrl, shift = input.shift, alt = input.alt})
 	}
 	return q
 }

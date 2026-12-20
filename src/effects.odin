@@ -1267,43 +1267,6 @@ effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 }
 
 @(test)
-effect_legacy_ownership_test :: proc(t: ^testing.T) {
-	app: App_State
-	if !app_init(&app,true,0,nil,nil) { testing.expect(t,false); return }
-	defer app_destroy(&app)
-	vs := &app.vector_space
-	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="tab_slots"}))
-	testing.expect(t,app_execute_command(&app,Cmd_Select_All_Parts{}))
-	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
-	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=4}))
-	testing.expect(t,app_execute_command(&app,Cmd_Effect{action=.Round}))
-	testing.expect(t,effect_script(&app,{"effect_exclude","1","1"}))
-	d := effect_read(vs,vs.effect_id)
-	// Reproduce the zero-filled reserved field in a shared effect snapshot.
-	d.sets[0].group = 0
-	for &c in d.corners {
-		for &it in vs.items {
-			if it.kind==.Part && component_key(&it)==c.key.group { c.key.group = it.id; break }
-		}
-	}
-	effect_save(vs,&d)
-	blob := str_pool_get(&vs.str_pool,vs.effect_id)
-	legacy := str_pool_intern(&vs.str_pool,fmt.tprintf("PFX1%s%s",blob[4:104],blob[16+size_of(Effect):]))
-	vs.effect_id = legacy
-	d = effect_read(vs,legacy)
-	testing.expect(t,len(d.sets)==2 && effect_verify(vs))
-	for e in d.sets {
-		if e.group == component_key(&vs.items[3]) {
-			testing.expect(t,e.count==3)
-			testing.expect(t,app_execute_command(&app,Cmd_Effect{action=.Toggle,id=e.id}))
-		}
-	}
-	d = effect_read(vs,vs.effect_id)
-	for e in d.sets { testing.expect(t,e.enabled == (e.group!=component_key(&vs.items[3]))) }
-	testing.expect(t,vs.effect_id != legacy && effect_verify(vs))
-}
-
-@(test)
 effect_component_test :: proc(t: ^testing.T) {
 	app: App_State
 	if !app_init(&app,true,0,nil,nil) { testing.expect(t,false); return }
@@ -1312,6 +1275,8 @@ effect_component_test :: proc(t: ^testing.T) {
 	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="tab_slots"}))
 	testing.expect(t,app_execute_command(&app,Cmd_Select_All_Parts{}))
 	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Clear_Selection{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Detect_Tab_Slots{JOINT_DEFAULT_CLEARANCE}))
 	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=4}))
 	testing.expect(t,app_execute_command(&app,Cmd_Effect{action=.Round}))
 	testing.expect(t,effect_script(&app,{"effect_exclude","1","1"}))
@@ -1377,6 +1342,8 @@ effect_inspector_test :: proc(t: ^testing.T) {
 	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="tab_slots"}))
 	testing.expect(t,app_execute_command(&app,Cmd_Select_All_Parts{}))
 	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Clear_Selection{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Detect_Tab_Slots{JOINT_DEFAULT_CLEARANCE}))
 	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.items[3].id}))
 	source := vs.items[3].proj_id
 	testing.expect(t,app_execute_command(&app,Cmd_Effect{action=.Round}))

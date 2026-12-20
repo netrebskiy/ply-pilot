@@ -550,7 +550,7 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 		return
 	}
 	// GPU previews keep the original poses intact between picks.
-	if !app.gpu_preview || s.reset_poses {
+	if !app.preview.gpu_active || s.reset_poses {
 		for &it in vs.items {
 			if !it.in_transform { continue }
 			if it.pos_mm != it.tx_origin_mm || it.rot_deg != it.tx_origin_deg {
@@ -577,7 +577,7 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 			if e.selected[i] == (s.stage == .Origin) { snap_candidate(s,mouse,warp_control(e,i),&best) }
 		}
 	}
-	indexed := app.gpu_preview && len(vs.items) >= 128
+	indexed := app.preview.gpu_active && len(vs.items) >= 128
 	if indexed { vector_prepare_pick_blocks(vs, &app.vector_cache) }
 	for idx := 0; idx < len(vs.items); idx += 1 {
 		if indexed && idx%PICK_BLOCK_SIZE == 0 {
@@ -690,7 +690,7 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 		}
 		if math.hypot(d.x,d.y) < 1e-7 { return }
 		angle := normalize_deg_180((math.atan2(d.y,d.x)-math.atan2(ref.y,ref.x))*180/math.PI)
-		if app.gpu_preview { app.vec_rot_snapped_deg = angle } else { app_apply_vector_rotation_delta(app, angle) }
+		if app.preview.gpu_active { app.preview.angle_deg = angle } else { app_apply_vector_rotation_delta(app, angle) }
 		if input.mouse_left_dn { app_confirm_vector_transform(app) }
 		return
 	}
@@ -787,27 +787,26 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 	}
 	app.vec_snap = {}
 	app.vec_mode_key = 0
-	app.gpu_preview = !nodes && (!app.headless || vector_space_total_count(&app.vector_space) >= 128) && app.renderer.initialized && !app.diff.active
-	if app.gpu_preview {
+	gpu_active := !nodes && (!app.headless || vector_space_total_count(&app.vector_space) >= 128) && app.renderer.initialized && !app.diff.active
+	if gpu_active {
 		if len(app.vector_space.curve_tx) > 0 && mode == .Spacing {
-			app.gpu_preview = false
+			gpu_active = false
 		}
 		for &it in app.vector_space.items {
 			if it.in_transform && (it.kind == .Group || (it.kind != .Label && flat_item_geometric_parent_idx(&app.vector_space, &it) >= 0)) {
-				app.gpu_preview = false
+				gpu_active = false
 				break
 			}
 		}
 	}
-	app.preview_delta = {}
 	app.preview = Preview_Delta{
 		kind       = mode == .Rotate ? .Rotate : (mode == .Spacing ? .Spacing : .Move),
 		pivot_mm   = pivot,
 		scale      = 1.0,
-		gpu_active = app.gpu_preview,
+		gpu_active = gpu_active,
 	}
 	app.scaling_text = scale_text
-	if scale_text { app.gpu_preview = false; app.preview.gpu_active = false }
+	if scale_text { app.preview.gpu_active = false }
 	app.renderer.vectors_valid = false
 	app.vec_transform_active = true
 	app.vec_transform_mode = mode
@@ -817,10 +816,8 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 	app.vec_transform_ephemeral = ephemeral
 	app.vec_transform_start_mm = cur_mm
 	app.vec_rot_accum_rad = 0
-	app.vec_rot_snapped_deg = 0
 	app.vec_rot_angle_init = false
 	app.vec_rot_align = Vec_Rot_Align_State{}
-	app.vec_spacing_scale = 1.0
 	app.spacing_equal,app.spacing_group = false,false
 	app.spacing_groups = 0
 	app.vec_spacing_start_dist = 0
@@ -863,7 +860,7 @@ app_rebase_transform :: proc(app: ^App_State) {
 
 app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos: Vec2) {
 	if !app.vec_transform_active || app.vec_transform_rotating == want_rotating { return }
-	resume_gpu := app.gpu_preview || app.vec_rot_align.resume_gpu
+	resume_gpu := app.preview.gpu_active || app.vec_rot_align.resume_gpu
 	app_materialize_preview(app, true)
 	if !want_rotating && app.vec_rot_align.active {
 		app_end_rot_edge_align(app)
@@ -888,24 +885,20 @@ app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos:
 			app.vec_rot_angle_init = false
 		}
 		app.vec_rot_accum_rad = 0
-		app.vec_rot_snapped_deg = 0
 	} else {
 		app.vec_transform_mode = .Move
 		app.vec_transform_rotating = false
 		app.vec_transform_start_mm = cur_mm
 	}
-	app.preview_delta = {}
-	app.gpu_preview = resume_gpu
 	app.preview = Preview_Delta{
 		kind       = want_rotating ? .Rotate : .Move,
 		pivot_mm   = app.vec_rot_pivot_mm,
 		scale      = 1.0,
-		gpu_active = app.gpu_preview,
+		gpu_active = resume_gpu,
 	}
 }
 
 app_apply_vector_rotation_delta :: proc(app: ^App_State, applied_deg: f64, update_hosts := true) {
-	app.vec_rot_snapped_deg = applied_deg
 	app.preview.kind = .Rotate
 	app.preview.angle_deg = applied_deg
 	app.preview.pivot_mm = app.vec_rot_pivot_mm
@@ -938,12 +931,12 @@ app_apply_vector_rotation_delta :: proc(app: ^App_State, applied_deg: f64, updat
 
 app_begin_rot_edge_align :: proc(app: ^App_State) {
 	if !app.vec_transform_active || app.vec_transform_mode != .Rotate { return }
-	resume := app.gpu_preview
+	resume := app.preview.gpu_active
 	app_materialize_preview(app, true)
 	app_rebase_transform(app)
 	app.vec_rot_accum_rad = 0
 	app.vec_rot_angle_init = false
-	app.vec_rot_snapped_deg = 0
+	app.preview.angle_deg = 0
 	app.vec_rot_align = Vec_Rot_Align_State{active = true, resume_gpu = resume}
 	// Selection and item order are fixed for the duration of the hold.
 	indices := &app.vector_cache.align_items
@@ -1045,14 +1038,14 @@ app_end_rot_edge_align :: proc(app: ^App_State) {
 	app_rebase_transform(app)
 	app.vec_rot_accum_rad = 0
 	app.vec_rot_angle_init = false
-	app.vec_rot_snapped_deg = 0
+	app.preview.angle_deg = 0
 	app.vec_rot_align = Vec_Rot_Align_State{}
 }
 
 // Rebuild clusters only on a mode change. Mouse motion is affine in scale.
 app_prepare_spacing :: proc(app: ^App_State) {
 	vs := &app.vector_space
-	app.gpu_preview = false
+	app.preview.gpu_active = false
 	app.renderer.vectors_valid = false
 	app.spacing_groups = 0
 	Unit :: struct { b: BBox2_f64, idx, root, members: int, start: f64 }
@@ -1152,7 +1145,7 @@ app_apply_spacing :: proc(app: ^App_State) {
 	vs := &app.vector_space
 	for &it in vs.items {
 		if !it.in_transform { continue }
-		d := it.spacing_shift+it.spacing_rate*(app.vec_spacing_scale-1)
+		d := it.spacing_shift+it.spacing_rate*(app.preview.scale-1)
 		if p := flat_item_geometric_parent_idx(vs,&it); p >= 0 {
 			_,rot := flat_item_world_pose(vs,&vs.items[p])
 			d = rotate_vec2_cw_deg(d,-rot)
@@ -1187,8 +1180,8 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 		inc :: f64(15.0)
 		free_angle := shift_held != (app.draw.tool == .Nodes)
 		applied_deg := free_angle ? raw_deg : (math.round(raw_deg / inc) * inc)
-		app.preview = Preview_Delta{kind = .Rotate, angle_deg = applied_deg, pivot_mm = app.vec_rot_pivot_mm, gpu_active = app.gpu_preview}
-		if app.gpu_preview { app.vec_rot_snapped_deg = applied_deg; return }
+		app.preview = Preview_Delta{kind = .Rotate, angle_deg = applied_deg, pivot_mm = app.vec_rot_pivot_mm, gpu_active = app.preview.gpu_active}
+		if app.preview.gpu_active { return }
 		app_apply_vector_rotation_delta(app, applied_deg)
 		return
 	case .Move:
@@ -1229,8 +1222,8 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 			app.draw.preview.drag += delta_mm
 			return
 		}
-		app.preview = Preview_Delta{kind = .Move, delta_mm = delta_mm, axis = axis, gpu_active = app.gpu_preview}
-		if app.gpu_preview { app.preview_delta = delta_mm; return }
+		app.preview = Preview_Delta{kind = .Move, delta_mm = delta_mm, axis = axis, gpu_active = app.preview.gpu_active}
+		if app.preview.gpu_active { return }
 		for &it in app.vector_space.items {
 			if !it.in_transform { continue }
 			if pidx := flat_item_geometric_parent_idx(&app.vector_space, &it); pidx >= 0 {
@@ -1251,11 +1244,10 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 		} else {
 			scale = max(0.0, 1.0 + (cur_mm.x - app.vec_transform_start_mm.x) / 100.0)
 		}
-		app.vec_spacing_scale = scale
-		app.preview = Preview_Delta{kind = .Spacing, pivot_mm = app.vec_rot_pivot_mm, scale = scale, axis = app.vec_axis_lock, gpu_active = app.gpu_preview}
+		app.preview = Preview_Delta{kind = .Spacing, pivot_mm = app.vec_rot_pivot_mm, scale = scale, axis = app.vec_axis_lock, gpu_active = app.preview.gpu_active}
 		if app.scaling_text {
 			if it := selected_text(&app.vector_space); it != nil {
-				app.vec_spacing_scale = max(scale,1.0/it.text_height_mm)
+				app.preview.scale = max(scale,1.0/it.text_height_mm)
 			}
 			return
 		}
@@ -1263,7 +1255,7 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 			app.draw.preview = {action=.Transform,p=app.vec_rot_pivot_mm,scale=max(1e-6,scale),axis=app.vec_axis_lock,whole=app.draw.tool != .Nodes}
 			return
 		}
-		if app.gpu_preview { return }
+		if app.preview.gpu_active { return }
 		if app.spacing_equal || app.spacing_group { app_apply_spacing(app); return }
 		frames := path_frames(&app.vector_space,true)
 		for &it in app.vector_space.items {
@@ -1307,21 +1299,21 @@ app_update_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, shift_held
 
 // Preview poses stay in the shader until commit or a tool needs world coordinates.
 app_materialize_preview :: proc(app: ^App_State, committing := false) {
-	if !app.gpu_preview { return }
-	app.gpu_preview = false
+	if !app.preview.gpu_active { return }
+	app.preview.gpu_active = false
 	app.renderer.vectors_valid = false
 	if app.vec_transform_mode == .Rotate {
-		app_apply_vector_rotation_delta(app, app.vec_rot_snapped_deg, !committing)
+		app_apply_vector_rotation_delta(app, app.preview.angle_deg, !committing)
 		return
 	}
 	for &it in app.vector_space.items {
 		if !it.in_transform { continue }
-		delta := app.preview_delta
+		delta := app.preview.delta_mm
 		if app.vec_transform_mode == .Spacing {
 			center := flat_item_world_center_mm(&app.vector_space, &it)
-			delta = (center-app.vec_rot_pivot_mm)*(app.vec_spacing_scale-1)
-			if app.vec_axis_lock == .X { delta.y = 0 }
-			if app.vec_axis_lock == .Y { delta.x = 0 }
+			delta = (center-app.preview.pivot_mm)*(app.preview.scale-1)
+			if app.preview.axis == .X { delta.y = 0 }
+			if app.preview.axis == .Y { delta.x = 0 }
 		}
 		if parent := flat_item_geometric_parent_idx(&app.vector_space, &it); parent >= 0 {
 			_, angle := flat_item_world_pose(&app.vector_space, &app.vector_space.items[parent])
@@ -1331,12 +1323,12 @@ app_materialize_preview :: proc(app: ^App_State, committing := false) {
 	}
 	for &tx in app.vector_space.curve_tx {
 		c := &app.vector_space.curves[tx.curve_idx]
-		delta := app.preview_delta
+		delta := app.preview.delta_mm
 		if app.vec_transform_mode == .Spacing {
 			b := draw_bounds(art_to_draw(c))
-			delta = ((b.min + b.max) * 0.5 - app.vec_rot_pivot_mm) * (app.vec_spacing_scale - 1)
-			if app.vec_axis_lock == .X { delta.y = 0 }
-			if app.vec_axis_lock == .Y { delta.x = 0 }
+			delta = ((b.min + b.max) * 0.5 - app.preview.pivot_mm) * (app.preview.scale - 1)
+			if app.preview.axis == .X { delta.y = 0 }
+			if app.preview.axis == .Y { delta.x = 0 }
 		}
 		art_curve_set_from_origin_translate(c, &tx, delta)
 	}
@@ -1349,7 +1341,7 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 		app.vec_mode_key,app.vec_transform_mode,app.vec_axis_lock = 0,.Move,.None
 		if it := selected_text(&app.vector_space); it != nil {
 			it.in_transform = false
-			_ = app_execute_command(app,Cmd_Set_Label_Height{item_id=it.id,text_height_mm=it.text_height_mm*app.vec_spacing_scale,centered=true})
+			_ = app_execute_command(app,Cmd_Set_Label_Height{item_id=it.id,text_height_mm=it.text_height_mm*app.preview.scale,centered=true})
 		}
 		return
 	}
@@ -1367,7 +1359,7 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 		return
 	}
 	// Rigid transforms preserve containment when all sheets and parts move together.
-	whole_move := app.gpu_preview && app.vec_transform_mode != .Spacing && !app.vec_transform_ephemeral
+	whole_move := app.preview.gpu_active && app.vec_transform_mode != .Spacing && !app.vec_transform_ephemeral
 	app_materialize_preview(app, true)
 	if !app.vec_transform_active { return }
 	app.vec_mode_key = 0
@@ -1380,18 +1372,24 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	sheet_moved := false
 	changed := app.vec_transform_ephemeral
 	clear(&app.pending_undo_deltas)
-	record_delta := !app.vec_transform_ephemeral
+	delta_limit := app_undo_delta_limit(vector_space_total_count(&app.vector_space))
+	record_delta := !app.vec_transform_ephemeral && delta_limit > 0
 	for &it,i in app.vector_space.items {
 		if (it.kind == .Part || it.kind == .Sheet) && !it.in_transform { whole_move = false }
 		if it.in_transform {
-			if it.kind == .Sheet { sheet_moved = true }
+			if it.kind == .Sheet { sheet_moved = true; record_delta = false; clear(&app.pending_undo_deltas) }
 			if it.pos_mm != it.tx_origin_mm || it.rot_deg != it.tx_origin_deg || it.label_anchor != it.tx_origin_anchor {
 				changed = true
-				if record_delta && !sheet_moved {
-					orig := it
-					orig.pos_mm, orig.rot_deg, orig.label_anchor = it.tx_origin_mm, it.tx_origin_deg, it.tx_origin_anchor
-					orig.in_transform, orig.ephemeral, orig.prev_selected = false, false, false
-					append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_flat_item(orig)})
+				if record_delta {
+					if len(app.pending_undo_deltas) < delta_limit {
+						orig := it
+						orig.pos_mm, orig.rot_deg, orig.label_anchor = it.tx_origin_mm, it.tx_origin_deg, it.tx_origin_anchor
+						orig.in_transform, orig.ephemeral, orig.prev_selected = false, false, false
+						append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_flat_item(orig)})
+					} else {
+						record_delta = false
+						clear(&app.pending_undo_deltas)
+					}
 				}
 			}
 			art_only = false
@@ -1408,15 +1406,20 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 		slot := base + tx.curve_idx
 		if c.a != tx.orig_a || c.b != tx.orig_b || c.u != tx.orig_u || c.v != tx.orig_v || c.rot_deg != tx.orig_rot_deg {
 			changed = true
-			if record_delta && !sheet_moved {
-				orig := c^
-				orig.a, orig.b, orig.u, orig.v, orig.rot_deg = tx.orig_a, tx.orig_b, tx.orig_u, tx.orig_v, tx.orig_rot_deg
-				art_set_in_transform(&orig, false)
-				art_set_ephemeral(&orig, false)
-				art_set_prev_selected(&orig, false)
-				before_p := draw_pack_curve(art_to_draw(&orig), orig.id, orig.parent_id)
-				before_p.flags |= orig.targets << 1
-				append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = slot, before = before_p})
+			if record_delta {
+				if len(app.pending_undo_deltas) < delta_limit {
+					orig := c^
+					orig.a, orig.b, orig.u, orig.v, orig.rot_deg = tx.orig_a, tx.orig_b, tx.orig_u, tx.orig_v, tx.orig_rot_deg
+					art_set_in_transform(&orig, false)
+					art_set_ephemeral(&orig, false)
+					art_set_prev_selected(&orig, false)
+					before_p := draw_pack_curve(art_to_draw(&orig), orig.id, orig.parent_id)
+					before_p.flags |= orig.targets << 1
+					append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = slot, before = before_p})
+				} else {
+					record_delta = false
+					clear(&app.pending_undo_deltas)
+				}
 			}
 		}
 		if pose.y == 0 { pose.x = slot } else { pose.x = min(pose.x, slot) }
@@ -1447,10 +1450,9 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 
 app_cancel_vector_transform :: proc(app: ^App_State) {
 	app.scaling_text = false
+	unchanged := app.preview.gpu_active && !app.vec_transform_ephemeral
 	app_preview_clear(app)
 	app.draw.preview,app.draw.dragging,app.draw.snapped = {},false,false
-	unchanged := app.gpu_preview && !app.vec_transform_ephemeral
-	app.gpu_preview = false
 	if !app.vec_transform_active { return }
 	app.vec_mode_key = 0
 	app.vec_snap = {}
@@ -1564,10 +1566,12 @@ app_begin_vector_align :: proc(app: ^App_State, mouse_pos: Vec2, center_mode: bo
 		it.tx_origin_anchor = it.label_anchor
 	}
 	if app.vector_space.curve_tx.allocator.procedure == nil && len(app.vector_space.curves) > 0 {
-		app.vector_space.curve_tx = make([dynamic]Art_Curve_Tx, 0, len(app.vector_space.curves), app.vector_space.allocator)
+		app.vector_space.curve_tx = make([dynamic]Art_Curve_Tx, 0, 16, app.vector_space.allocator)
 	}
 	clear(&app.vector_space.curve_tx)
+	_, include_curves, _ := vector_space_collect_include_masks(&app.vector_space, context.temp_allocator)
 	for &c, ci in app.vector_space.curves {
+		if !include_curves[ci] { continue }
 		append(&app.vector_space.curve_tx, Art_Curve_Tx{
 			curve_idx    = ci,
 			orig_a       = c.a,
@@ -2142,10 +2146,11 @@ font_menu_results :: proc(c: ^Font_Catalog) -> []string {
 
 // --- I1: 4-Stage Consumed Input_Event Routing (Text -> Active_Modal -> Global/Chrome -> Focused Studio) ---
 
-app_route_stage_text :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^Panel_Node) -> bool {
+app_route_stage_text :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Event, focused_node: ^Panel_Node) -> bool {
 	if ev.consumed || ev.kind != .Key { return false }
 	ke := &ev.key
-	if app.studio == .Instructions && (app.instr.editing_note || app.instr.editing_color) {
+	#partial switch modal {
+	case .Text_Instr_Note:
 		s := &app.instr
 		if ke.vk == VK_ESCAPE { s.editing_note, s.editing_color = false, false }
 		else if ke.vk == VK_TAB || ke.vk == VK_RETURN {
@@ -2165,8 +2170,8 @@ app_route_stage_text :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^P
 		} else { _, _ = ui_text_input_handle_key(&s.note, ke^) }
 		input_event_consume(ev)
 		return true
-	}
-	if ed := &app.offset_edit; ed.active || ed.scrubbing {
+	case .Text_Offset_Edit:
+		ed := &app.offset_edit
 		if ke.vk == VK_ESCAPE {
 			_ = app_execute_command(app, Cmd_Draw{action = .Offset_Distance, p = {ed.original, 0}})
 			ed^ = {}
@@ -2182,15 +2187,13 @@ app_route_stage_text :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^P
 		}
 		input_event_consume(ev)
 		return true
-	}
-	if app.fx.field != 0 {
+	case .Text_Effect_Field:
 		if ke.vk == VK_ESCAPE { app.fx.field = 0 }
 		else if ke.vk == VK_RETURN { effect_commit_input(app) }
 		else { _, _ = ui_text_input_handle_key(&app.fx.input, ke^) }
 		input_event_consume(ev)
 		return true
-	}
-	if app.palette.kind != .None {
+	case .Text_Palette:
 		if ke.vk == VK_ESCAPE {
 			app_push_command(app, Cmd_Open_Palette{kind = .None})
 		} else if ke.vk == VK_UP {
@@ -2225,12 +2228,7 @@ app_route_stage_text :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^P
 		}
 		input_event_consume(ev)
 		return true
-	}
-	// Exclusive overlay modals (slot/prompt/kb_insert) sit above pane search, font menu, and inspector fields.
-	if app.slot_mode || app.flat_prompt.active || app.kb_insert.active {
-		return false
-	}
-	if focused_node != nil && focused_node.search_open {
+	case .Text_Pane_Search:
 		vk := (focused_node.tab_count > 0) ? focused_node.tabs[focused_node.selected_tab].kind : View_Kind.Design_Space
 		if ke.ctrl && ke.vk == 'F' {
 			if ke.shift {
@@ -2276,31 +2274,25 @@ app_route_stage_text :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^P
 			input_event_consume(ev)
 			return true
 		}
-	}
-	if app.font_menu_item != 0 {
-		if app.vector_space.selected_item != app.font_menu_item {
+	case .Text_Font_Menu:
+		if ke.vk == VK_ESCAPE {
 			app.font_menu_item = 0
-		} else {
-			if ke.vk == VK_ESCAPE {
+		} else if ke.vk == VK_UP || ke.vk == VK_DOWN {
+			app.font_catalog.cursor = max(0, app.font_catalog.cursor + (ke.vk == VK_UP ? -1 : 1))
+			app.font_catalog.reveal = true
+		} else if ke.vk == VK_RETURN && font_catalog_ready(&app.font_catalog) {
+			names := font_menu_results(&app.font_catalog)
+			if len(names) > 0 {
+				name := names[min(app.font_catalog.cursor, len(names)-1)]
+				app_push_command(app, Cmd_Format_Text{family = name, mask = TEXT_FONT_MASK})
 				app.font_menu_item = 0
-			} else if ke.vk == VK_UP || ke.vk == VK_DOWN {
-				app.font_catalog.cursor = max(0, app.font_catalog.cursor + (ke.vk == VK_UP ? -1 : 1))
-				app.font_catalog.reveal = true
-			} else if ke.vk == VK_RETURN && font_catalog_ready(&app.font_catalog) {
-				names := font_menu_results(&app.font_catalog)
-				if len(names) > 0 {
-					name := names[min(app.font_catalog.cursor, len(names)-1)]
-					app_push_command(app, Cmd_Format_Text{family = name, mask = TEXT_FONT_MASK})
-					app.font_menu_item = 0
-				}
-			} else if _, changed := ui_text_input_handle_key(&app.font_catalog.search, ke^); changed {
-				app.font_catalog.cursor, app.font_catalog.reveal = 0, true
 			}
-			input_event_consume(ev)
-			return true
+		} else if _, changed := ui_text_input_handle_key(&app.font_catalog.search, ke^); changed {
+			app.font_catalog.cursor, app.font_catalog.reveal = 0, true
 		}
-	}
-	if app.inspector_edit.field != .None {
+		input_event_consume(ev)
+		return true
+	case .Text_Inspector:
 		if ke.vk == VK_ESCAPE {
 			app.inspector_edit.field = .None
 			input_event_consume(ev)
@@ -2323,40 +2315,41 @@ app_route_stage_text :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^P
 			input_event_consume(ev)
 			return true
 		}
-	}
-	if app.vec_pattern.active && ke.char_rune != 0 && !ke.ctrl && !ke.alt {
-		r := ke.char_rune
-		p := &app.vec_pattern
-		formula := p.num_is_count || (p.num_len > 0 && (p.num_buf[0] == '=' || p.num_buf[0] == '$'))
-		if r == 'x' || r == 'X' || (r == '*' && !formula) {
-			p.num_is_count = true
-			p.num_len = 0
-			input_event_consume(ev)
-			return true
-		}
-		if r == 't' && p.num_len == 0 { input_event_consume(ev); return true }
-		is_num_ch := (r >= '0' && r <= '9') || strings.contains_rune("abcimnopqrstw.-\"+*/^(),$=", r)
-		if is_num_ch {
-			if p.num_len == 0 {
-				count := p.active_axis == 0 ? p.count_1 : p.count_2
-				step := p.active_axis == 0 ? p.step_1_mm : p.step_2_mm
-				p.num_original = p.active_axis == 0 ? p.gap_1_mm : p.gap_2_mm
-				if p.distribute_mode { p.num_original = math.hypot(step.x, step.y)*f64(count-1) }
-				if p.num_is_count { p.num_original = f64(count) }
+	case .Modal_Pattern:
+		if ke.char_rune != 0 && !ke.ctrl && !ke.alt {
+			r := ke.char_rune
+			p := &app.vec_pattern
+			formula := p.num_is_count || (p.num_len > 0 && (p.num_buf[0] == '=' || p.num_buf[0] == '$'))
+			if r == 'x' || r == 'X' || (r == '*' && !formula) {
+				p.num_is_count = true
+				p.num_len = 0
+				input_event_consume(ev)
+				return true
 			}
-			if p.num_len < len(p.num_buf) {
-				p.num_buf[p.num_len] = u8(r)
-				p.num_len += 1
-				app_pattern_apply_typed_buffer(app)
+			if r == 't' && p.num_len == 0 { input_event_consume(ev); return true }
+			is_num_ch := (r >= '0' && r <= '9') || strings.contains_rune("abcimnopqrstw.-\"+*/^(),$=", r)
+			if is_num_ch {
+				if p.num_len == 0 {
+					count := p.active_axis == 0 ? p.count_1 : p.count_2
+					step := p.active_axis == 0 ? p.step_1_mm : p.step_2_mm
+					p.num_original = p.active_axis == 0 ? p.gap_1_mm : p.gap_2_mm
+					if p.distribute_mode { p.num_original = math.hypot(step.x, step.y)*f64(count-1) }
+					if p.num_is_count { p.num_original = f64(count) }
+				}
+				if p.num_len < len(p.num_buf) {
+					p.num_buf[p.num_len] = u8(r)
+					p.num_len += 1
+					app_pattern_apply_typed_buffer(app)
+				}
+				input_event_consume(ev)
+				return true
 			}
-			input_event_consume(ev)
-			return true
 		}
 	}
 	return false
 }
 
-app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^Panel_Node, input: UI_Input) -> bool {
+app_route_stage_modal :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Event, focused_node: ^Panel_Node, input: UI_Input) -> bool {
 	if ev.consumed || ev.kind != .Key { return false }
 	ke := &ev.key
 	if app.fx.scrub != 0 && ke.vk == VK_ESCAPE {
@@ -2370,7 +2363,12 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 		input_event_consume(ev)
 		return true
 	}
-	if app.slot_mode && app.palette.kind == .None {
+	#partial switch modal {
+	case .Modal_Instr_Edit:
+		instr_edit_key(app, ke^)
+		input_event_consume(ev)
+		return true
+	case .Modal_Slot:
 		if ke.vk == VK_ESCAPE {
 			app_push_command(app, Cmd_Slot_Mode{})
 		} else if ke.vk == 'R' && !ke.ctrl && !ke.alt && !ke.repeated {
@@ -2384,8 +2382,7 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 		}
 		input_event_consume(ev)
 		return true
-	}
-	if app.flat_prompt.active {
+	case .Modal_Flat_Prompt:
 		if ke.vk == VK_RETURN && app.flat_prompt.valid_count > 0 {
 			app_push_command(app, Cmd_Send_Flat{skip_non_flat = true})
 		} else if ke.vk == VK_ESCAPE || ke.vk == VK_SPACE {
@@ -2393,8 +2390,7 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 		}
 		input_event_consume(ev)
 		return true
-	}
-	if app.kb_insert.active {
+	case .Modal_KB_Insert:
 		if ke.vk != 0 {
 			target := app.kb_insert.target_panel
 			vk := app.kb_insert.view_kind
@@ -2448,7 +2444,8 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 		}
 		return false
 	}
-	if app.visual_mode {
+	#partial switch modal {
+	case .Modal_Visual_Chord:
 		if ke.vk == 0x10 || ke.vk == 0x11 || ke.vk == 0x12 { input_event_consume(ev); return true }
 		app.visual_mode = false
 		switch ke.vk {
@@ -2461,8 +2458,7 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 		}
 		input_event_consume(ev)
 		return true
-	}
-	if app.draw_pending {
+	case .Modal_Draw_Chord:
 		if ke.repeated || ke.vk == 0x10 { input_event_consume(ev); return true }
 		app.draw_pending = false
 		tool := draw_tool_key(int(ke.vk))
@@ -2471,7 +2467,7 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 		input_event_consume(ev)
 		return true
 	}
-	if ke.vk == 'Z' && !ke.ctrl && !ke.shift && !ke.alt && !ke.repeated && !app.auto_select_pending &&
+	if ke.vk == 'Z' && !ke.ctrl && !ke.shift && !ke.alt && !ke.repeated && modal != .Modal_Auto_Select_Chord &&
 	   !input.focus_lost && !app.ui.mouse_over_ui && !input.mouse_middle && !input.mouse_right {
 		arrange := app.ui.has_vector_rect && rect_contains(app.ui.vector_rect, input.mouse_pos)
 		if arrange || (app.ui.has_design_rect && rect_contains(app.ui.design_rect, input.mouse_pos)) {
@@ -2480,7 +2476,8 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 		input_event_consume(ev)
 		return true
 	}
-	if app.vec_transform_active {
+	#partial switch modal {
+	case .Modal_Transform:
 		switch ke.vk {
 		case 'E', 'G':
 			if !ke.ctrl && !ke.alt && !ke.repeated && app.vec_transform_mode == .Spacing {
@@ -2490,8 +2487,8 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 			if ke.ctrl || ke.alt || app.vec_snap.stage != .Off || app.vec_rot_align.active { input_event_consume(ev); return true }
 			if app.vec_transform_mode == .Rotate {
 				app.vec_rot_accum_rad += math.PI
-				app.vec_rot_snapped_deg += 180
-				if !app.gpu_preview { app_apply_vector_rotation_delta(app, app.vec_rot_snapped_deg) }
+				app.preview.angle_deg += 180
+				if !app.preview.gpu_active { app_apply_vector_rotation_delta(app, app.preview.angle_deg) }
 			} else if app.vec_transform_mode == .Move {
 				if app.draw.tool == .Nodes { app.draw.preview = app.vec_edit_base }
 				for &it in app.vector_space.items {
@@ -2530,8 +2527,8 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 					app.draw.preview, app.draw.snapped = {}, false
 					app.vec_edit_base = {action = .Transform, scale = 1}
 				}
-				app.preview_delta = {}
-				app.vec_rot_snapped_deg = 0
+				app.preview.delta_mm = {}
+				app.preview.angle_deg = 0
 				app.vec_snap = {stage = .Origin, reset_poses = true}
 				app.vec_mode_key = 0
 				app_set_status(app, "Pick a vertex or midpoint on the selection")
@@ -2540,7 +2537,7 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 			if app.vec_snap.stage == .Pivot {
 				if app.draw.tool == .Nodes { app.draw.preview = {} }
 				app.vec_align.suppressed_until_up = true
-				app.vec_rot_snapped_deg = 0
+				app.preview.angle_deg = 0
 				app.vec_snap.stage = .Reference
 				app_set_status(app, "Pick the reference direction")
 			}
@@ -2560,16 +2557,14 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 		if (ke.vk == 'X' || ke.vk == 'V' || ke.vk == 'Y') && (app.spacing_equal || app.spacing_group) { app_prepare_spacing(app) }
 		input_event_consume(ev)
 		return true
-	}
-	if app.vec_align.active {
+	case .Modal_Align:
 		switch ke.vk {
 		case VK_RETURN: app_confirm_vector_align(app, true)
 		case VK_ESCAPE, VK_SPACE: app_cancel_vector_align(app, true)
 		}
 		input_event_consume(ev)
 		return true
-	}
-	if app.vec_pattern.active {
+	case .Modal_Pattern:
 		switch ke.vk {
 		case 'F':
 			if !ke.ctrl && !ke.alt { app.vec_pattern.alternate_flip = !app.vec_pattern.alternate_flip }
@@ -2610,8 +2605,7 @@ app_route_stage_modal :: proc(app: ^App_State, ev: ^Input_Event, focused_node: ^
 		}
 		input_event_consume(ev)
 		return true
-	}
-	if app.auto_select_pending {
+	case .Modal_Auto_Select_Chord:
 		if ke.repeated || ke.vk == 0x10 { input_event_consume(ev); return true }
 		app.auto_select_pending = false
 		filter: Auto_Select
@@ -2925,15 +2919,14 @@ app_route_input_events :: proc(app: ^App_State, q: ^Input_Queue, input: UI_Input
 			ev.key.vk, ev.key.alt = ev.key.vk == 'W' ? VK_UP : VK_DOWN, false
 			ev.alt = false
 		}
-		if app.instr.edit.mode != .None {
-			instr_edit_key(app, ev.key)
-			input_event_consume(ev)
-			continue
+		if app.font_menu_item != 0 && app.vector_space.selected_item != app.font_menu_item {
+			app.font_menu_item = 0
 		}
+		modal := app_active_modal(app)
 		// Stage 1: Native text & inline input controls
-		if app_route_stage_text(app, ev, focused_node) { continue }
+		if app_route_stage_text(app, modal, ev, focused_node) { continue }
 		// Stage 2: Exclusive active modals & chords
-		if app_route_stage_modal(app, ev, focused_node, input) { continue }
+		if app_route_stage_modal(app, modal, ev, focused_node, input) { continue }
 		// Stage 3: Global & UI chrome shortcuts
 		if app_route_stage_global(app, ev, focused_node) { continue }
 		// Stage 4: Focused studio shortcuts
@@ -2941,8 +2934,12 @@ app_route_input_events :: proc(app: ^App_State, q: ^Input_Queue, input: UI_Input
 	}
 }
 
-app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
-	q := input_queue_from_ui_input(input)
+app_process_keyboard_events :: proc(app: ^App_State, input: UI_Input) -> Input_Queue {
+	q := input_queue_from_keys(input)
 	app_route_input_events(app, &q, input)
-	app.last_input_queue = q
+	return q
+}
+
+app_process_keyboard :: proc(app: ^App_State, input: UI_Input) {
+	_ = app_process_keyboard_events(app, input)
 }

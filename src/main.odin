@@ -418,14 +418,14 @@ app_active_modal :: proc(app: ^App_State) -> Active_Modal {
 	if app.studio == .Instructions && (app.instr.editing_note || app.instr.editing_color) { return .Text_Instr_Note }
 	if app.offset_edit.active || app.offset_edit.scrubbing { return .Text_Offset_Edit }
 	if app.fx.field != 0 { return .Text_Effect_Field }
-	if app.fx.picking { return .Modal_Effect_Pick }
 	if app.slot_mode && app.palette.kind == .None { return .Modal_Slot }
 	if app.palette.kind != .None { return .Text_Palette }
 	if app.flat_prompt.active { return .Modal_Flat_Prompt }
 	if app.kb_insert.active { return .Modal_KB_Insert }
 	if focused_node != nil && focused_node.search_open { return .Text_Pane_Search }
-	if app.font_menu_item != 0 { return .Text_Font_Menu }
+	if app.font_menu_item != 0 && app.vector_space.selected_item == app.font_menu_item { return .Text_Font_Menu }
 	if app.inspector_edit.field != .None { return .Text_Inspector }
+	if app.fx.picking { return .Modal_Effect_Pick }
 	if app.ui.drag_tab.active { return .Modal_Drag_Tab }
 	if app.diff.relink_active && !app.diff.relink_pick_3d { return .Modal_Relink }
 	if app.visual_mode { return .Modal_Visual_Chord }
@@ -701,6 +701,7 @@ App_State :: struct {
 		has_anchor: bool,
 	},
 	vector_space:         Vector_Space_State,
+	k3:                   K3_Frame_List,
 
 	snapshot:             ^Render_Snapshot,
 	tab_slots:            Joint_Results,
@@ -732,7 +733,6 @@ App_State :: struct {
 	saved_entry_gen:      u64,
 	restoring_undo:       bool,
 	pending_undo_deltas:  [dynamic]Undo_Delta_Slot,
-	last_input_queue:     Input_Queue,
 	preview:              Preview_Delta,
 
 	// Saved .plyp project state & Win32 dialog hooks
@@ -785,8 +785,6 @@ App_State :: struct {
 	vector_vertices:      [dynamic]Vector_2D_Vertex,
 	release_workspace:    bool,
 	vector_cache:         Vector_Cache,
-	gpu_preview:          bool,
-	preview_delta:        Vec2_f64,
 	last_status:          [256]u8,
 	last_status_len:      int,
 	headless_clipboard:   string,
@@ -818,7 +816,6 @@ App_State :: struct {
 	vec_transform_start_mm:  Vec2_f64,
 	vec_grab_mm:             Vec2_f64,
 	vec_spacing_start_dist:  f64,
-	vec_spacing_scale:       f64,
 	scaling_text:            bool,
 	spacing_equal, spacing_group: bool,
 	spacing_axis: Vec_Axis_Lock,
@@ -827,7 +824,6 @@ App_State :: struct {
 	vec_edit_base:           Cmd_Draw,
 	vec_rot_prev_angle:      f64,
 	vec_rot_accum_rad:       f64,
-	vec_rot_snapped_deg:     f64,
 	vec_rot_angle_init:      bool,
 	vec_align:               Vec_Align_State,
 	vec_rot_align:           Vec_Rot_Align_State,
@@ -1792,6 +1788,7 @@ app_destroy :: proc(app: ^App_State) {
 	delete(app.pending_undo_deltas)
 	delete(app.brep_blobs)
 	version_store_destroy(&app.versions)
+	k3_frame_destroy(&app.k3)
 	vector_space_destroy(&app.vector_space)
 	ui_destroy(&app.ui)
 	instr_destroy(&app.instr)
@@ -2597,6 +2594,7 @@ app_build_render_params :: proc(
 		prev_solid_mode = false,
 		outline_color   = {0.25, 0.61, 1.0, 1.0},
 		vec2d_list      = vec2d_list,
+		k3              = vec2d_list != nil ? &app.k3 : nil,
 		ui_draw_list    = draw_list,
 	}
 	if draw_list != nil && app.studio != .Instructions { score_refresh(app,snap,&p) }
@@ -3050,7 +3048,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 			if app.vec_rot_align.active {
 				resume := app.vec_rot_align.resume_gpu
 				app_end_rot_edge_align(app)
-				app.gpu_preview = resume
+				app.preview.gpu_active = resume
 			}
 			navigating := app.vec_panning || (!app.eagle.active && input.mouse_wheel != 0)
 			app_update_vector_transform(app, input.mouse_pos, input.shift, navigating, free=input.ctrl)
@@ -3117,6 +3115,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	}
 
 	vec2d_list := Vector_2D_Draw_List{verts = app_vector_vertices(app)}
+	k3_frame_begin(&app.k3, app.allocator)
 
 	app.hovered_body = max(u32)
 	app.profiler.sample.input = timer_elapsed_ms(frame_timer)

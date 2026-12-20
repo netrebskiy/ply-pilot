@@ -401,17 +401,17 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	ghost := aligning && app.vec_rot_align.has_edge
 	dl.retained = vs.preview_label == nil && (app.draw.tool == .Off || nodes) && app.renderer.initialized &&
 	              (!app.headless || vector_space_total_count(vs) >= 128 || aligning || app.vec_align.active) && !app.diff.active && len(vs_search) == 0 &&
-	              (!app.vec_transform_active || app.gpu_preview || nodes || aligning)
+	              (!app.vec_transform_active || app.preview.gpu_active || nodes || aligning)
 	miss := &app.profiler.sample.cache_miss
 	miss^ = "disabled"
-	if app.vec_transform_active && !app.gpu_preview && !nodes { miss^ = "cpu_transform" }
+	if app.vec_transform_active && !app.preview.gpu_active && !nodes { miss^ = "cpu_transform" }
 	if app.draw.tool != .Off && !nodes { miss^ = "draw_tool" }
 	if len(vs_search) > 0 { miss^ = "search" }
 	if app.diff.active { miss^ = "diff" }
-	if !dl.retained && app.gpu_preview { app_materialize_preview(app) }
+	if !dl.retained && app.preview.gpu_active { app_materialize_preview(app) }
 	if dl.retained {
 		dl.constants.hover = vs.hovered_item
-		key := Vector_Cache_Key{vs.revision, vector_space_total_count(vs), vs.zoom, vr, col_selected, app.gpu_preview,
+		key := Vector_Cache_Key{vs.revision, vector_space_total_count(vs), vs.zoom, vr, col_selected, app.preview.gpu_active,
 			hash_bytes_simd(transmute([]u8)app.selected_parts), app.bom_hover, app.vec_pattern, aligning}
 		if pat := &app.vec_pattern; pat.active && vector_pattern_dynamic(app) {
 			// Only cell counts and overlap color affect retained geometry.
@@ -454,20 +454,20 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 			// Collapse the ghost offscreen without rebuilding meshes on every edge crossing.
 			dl.constants.pivot = {-1,-1}
 			dl.constants.rotation = {}
-		} else if app.gpu_preview || ghost {
+		} else if app.preview.gpu_active || ghost {
 			cb := &dl.constants
-			cb.pivot = vector_mm_to_screen(vs,vr,app.vec_rot_pivot_mm)
+			cb.pivot = vector_mm_to_screen(vs,vr,app.preview.pivot_mm)
 			cb.rotation = {1,0}
 			switch app.vec_transform_mode {
 			case .Move:
 				cb.pivot = {}
-				cb.delta = {f32(app.preview_delta.x)*vs.zoom,f32(app.preview_delta.y)*vs.zoom}
+				cb.delta = {f32(app.preview.delta_mm.x)*vs.zoom,f32(app.preview.delta_mm.y)*vs.zoom}
 			case .Rotate:
-				a := (ghost ? app.vec_rot_align.delta_deg : app.vec_rot_snapped_deg)*math.PI/180
+				a := (ghost ? app.vec_rot_align.delta_deg : app.preview.angle_deg)*math.PI/180
 				cb.rotation = {f32(math.cos(a)),f32(math.sin(a))}
 			case .Spacing:
-				d := f32(app.vec_spacing_scale-1)
-				cb.spacing = {app.vec_axis_lock == .Y ? 0 : d, app.vec_axis_lock == .X ? 0 : d}
+				d := f32(app.preview.scale-1)
+				cb.spacing = {app.preview.axis == .Y ? 0 : d, app.preview.axis == .X ? 0 : d}
 			}
 		}
 	}
@@ -549,7 +549,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 				is_hov := vs.hovered_item == it.id
 				if dl.retained {
 					dl.instance_flags = 1
-					if app.gpu_preview && it.in_transform { dl.instance_flags |= 2 }
+					if app.preview.gpu_active && it.in_transform { dl.instance_flags |= 2 }
 					dl.hover_id = is_sel ? 0 : it.id
 					is_hov = false
 				}
@@ -565,7 +565,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 				// Sheets and labels are emitted in screen coordinates. Give moving
 				// strokes their own instance, relative to the spacing participant.
 				owner := -1
-				if app.gpu_preview && it.kind != .Part {
+				if app.preview.gpu_active && it.kind != .Part {
 					owner = it.in_transform ? idx : flat_item_geometric_parent_idx(vs, &it)
 					if owner >= 0 && vs.items[owner].in_transform {
 						vec2d_flush_raw(dl)
@@ -856,7 +856,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 			origin.label_anchor = it.tx_origin_anchor
 			a := vector_mm_to_screen(vs, vr, flat_item_world_center_mm(vs, &origin))
 			b := vector_mm_to_screen(vs, vr, flat_item_world_center_mm(vs, &it))
-			if app.gpu_preview { b = a+(a-pivot)*dl.constants.spacing }
+			if app.preview.gpu_active { b = a+(a-pivot)*dl.constants.spacing }
 			if !rect_contains(vr,a) && !rect_contains(vr,b) { continue }
 			guides += 1
 			_ = vec2d_push_line(dl, pivot, a, pack_rgba8(155, 164, 177, 140), 1)
@@ -1003,7 +1003,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 // Keep CPU culling for exceptionally large previews to bound retained uploads.
 vector_pattern_dynamic :: proc(app: ^App_State) -> bool {
 	pat := &app.vec_pattern
-	return !app.gpu_preview && len(app.vector_space.items)*pat.count_1*pat.count_2 <= 262144
+	return !app.preview.gpu_active && len(app.vector_space.items)*pat.count_1*pat.count_2 <= 262144
 }
 
 vector_pattern_overlap :: proc(pat: ^Vec_Pattern_State) -> bool {

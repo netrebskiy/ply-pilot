@@ -1,4 +1,6 @@
 #include "brp0_format.h"
+#include "hierarchy_select.h"
+#include "make_flat.h"
 
 #include <cassert>
 #include <chrono>
@@ -523,7 +525,284 @@ static void test_parallel_direct_serializer_and_benchmark() {
     pool.shutdown();
 }
 
+static void test_hierarchy_selection() {
+    // A face and edge on one body, a sibling body, and a separate assembly.
+    enum { None, Face, Edge, Body, Sibling, Part, Assembly, Other };
+    const int parents[] = {None, Body, Body, Part, Part, Assembly, None, None};
+    hierarchy::History<int> history;
+    std::vector<int> selection;
+    int hit = None;
+    int picks = 0;
+    bool accept = true;
+    auto step = [&](bool up) {
+        return history.step(up, selection, [&](int entity) { return parents[entity]; },
+            [&]() { ++picks; return hit; },
+            [&](const std::vector<int>& next) {
+                if (accept) selection = next;
+                return accept;
+            });
+    };
+    assert(!step(false) && picks == 0);
+    assert(!step(true) && selection.empty());
+    hit = Face;
+    assert(step(true) && selection == std::vector<int>{Body});
+    hit = Other;
+    assert(step(true) && selection == std::vector<int>{Part});
+    assert(step(true) && selection == std::vector<int>{Assembly});
+    assert(!step(true) && picks == 2);
+    accept = false;
+    assert(!step(false) && selection.front() == Assembly);
+    accept = true;
+    assert(step(false) && selection.front() == Part);
+    assert(step(false) && selection.front() == Body);
+    assert(step(false) && selection.front() == Face);
+    assert(!step(false));
+
+    selection = {Face, Edge};
+    assert(step(true) && selection == std::vector<int>{Body});
+    assert(step(false) && selection == std::vector<int>({Face, Edge}));
+    selection = {Face, Sibling};
+    assert(step(true) && selection == std::vector<int>{Part});
+    assert(step(false) && selection == std::vector<int>({Face, Sibling}));
+    selection = {Body, Other};
+    assert(!step(true) && selection == std::vector<int>({Body, Other}));
+    selection = {Body};
+    accept = false;
+    assert(!step(true) && !step(false));
+    accept = true;
+    assert(step(true));
+    selection = {Sibling}; // Manual selection supersedes this hold's history.
+    assert(!step(false) && selection.front() == Sibling && picks == 2);
+}
+
+static void test_make_flat() {
+    // 12 mm between skins, 9 mm from a recessed face to the same back.
+    assert(near_d(plywood::inward_depth(1.2, -0.6), 1.2));
+    assert(near_d(plywood::inward_depth(1.2, -0.3), 0.9));
+    using Role = plywood::PlaneRole;
+    using plywood::plane_role;
+    assert(plane_role(1, 0, 1.2) == Role::Front);
+    assert(plane_role(-1, 1.2, 1.2) == Role::Back);
+    assert(plane_role(-1, 0.4, 1.2) == Role::Project);
+    assert(plane_role(1, 0.8, 1.2) == Role::Project);
+    assert(plane_role(0, 0.6, 1.2) == Role::StraightWall);
+    assert(plane_role(1e-14, 0.2, 1.2) == Role::StraightWall);
+    // Both sides of an oblique notch sweep area regardless of orientation.
+    for (double sign : {-1., 1.}) {
+        assert(plane_role(sign * 0.6, 0.6, 1.2) == Role::Project);
+        assert(plane_role(sign * 0.999, 1.2, 1.2) == Role::Project);
+        assert(plywood::straight_bore(sign));
+        assert(!plywood::straight_bore(sign * 0.8));
+    }
+    assert(!plywood::valid_depth(0.02) && !plywood::valid_depth(-1));
+    assert(!plywood::valid_depth(std::numeric_limits<double>::infinity()));
+    // A 40 cm² overlap extruded to a user-edited 6 mm.
+    assert(plywood::matches_plate(0.6, 0.6, -0.3, 40, 24));
+    assert(!plywood::matches_plate(0.6, 0.6, 0.3, 40, 24));
+    assert(!plywood::matches_plate(0.6, 1.2, -0.3, 40, 24));
+    assert(!plywood::matches_plate(0.6, 0.6, -0.3, 40, 30));
+}
+
+static void test_visual_history() {
+    hierarchy::VisualHistory<int> views, second;
+    int visible = 15; // A, B, C and D.
+    auto apply = [&](int from, int to) { assert(from == visible); visible = to; return true; };
+    views.record(visible);
+    second.record(7);
+    views.record(visible = 10); // Hide A and C together.
+    views.scroll(-1, apply);
+    assert(visible == 15);
+    views.record(visible);
+    views.scroll(1, apply);
+    assert(visible == 10);
+    views.scroll(-1, [](int, int) { return false; });
+    assert(views.cursor == 1);
+    views.scroll(-1, apply);
+    views.record(visible = 12);
+    views.scroll(1, apply);
+    assert(visible == 12 && views.states.size() == 2);
+    for (int i = 1; i <= 60; ++i) views.record(visible = i);
+    views.scroll(-100, apply);
+    assert(visible == 10 && views.states.size() == 51);
+    views.scroll(50, apply);
+    assert(visible == 60 && second.states.size() == 1 && second.states.front() == 7);
+}
+
+static void test_proximity() {
+    hierarchy::Bounds origin{{-3, -4, 0}, {3, 4, 0}};
+    assert(origin.initial_radius() == 10);
+    const hierarchy::Bounds other{{9, 6, -1}, {12, 10, 1}};
+    const double d2 = origin.distance_squared(other);
+    assert(d2 == 117 && origin.distance_squared(origin) == 0);
+    const double r = hierarchy::adjust_radius(origin.initial_radius(), 1);
+    assert(r*r >= d2 && near_d(hierarchy::adjust_radius(r, -1), 10));
+    assert(hierarchy::adjust_radius(1, -2) == 1 && hierarchy::adjust_radius(50000, 2) == 50000);
+    origin.include({{3, 4, 0}, {21, 28, 0}});
+    assert(origin.initial_radius() == 20);
+}
+
+#ifdef _WIN32
+static void test_hierarchy_shortcut() {
+    using Action = hierarchy::Action;
+    hierarchy::Shortcut shortcut;
+    bool canvas = false, held = true, other_modifier = false;
+    DWORD time = 100;
+    Action last = Action::None;
+    int holds = 0, steps = 0;
+    std::vector<MSG> returned;
+    auto replay = [&](const MSG& msg) {
+        if (other_modifier) return false;
+        returned.push_back(msg);
+        return true;
+    };
+    auto send_message = [&](UINT message, WPARAM key, bool shift_only = false, LPARAM flags = 0) {
+        MSG msg{};
+        msg.message = message;
+        msg.wParam = key;
+        msg.lParam = flags;
+        msg.time = time;
+        return shortcut.filter(msg, shift_only, other_modifier, held, [&]() { ++holds; return canvas; },
+            [&](Action action, int delta) {
+                if (!canvas) return false;
+                last = action;
+                steps += delta;
+                return true;
+            }, replay);
+    };
+    auto wheel = [&](int delta, bool shift = false) {
+        return send_message(WM_MOUSEWHEEL, MAKEWPARAM(shift ? MK_SHIFT : 0, delta), shift);
+    };
+    assert(!wheel(120));
+    assert(!send_message(WM_KEYDOWN, 'W') && !wheel(120));
+    canvas = true;
+    assert(!send_message(WM_KEYDOWN, 'W', true) && !wheel(120, true));
+    assert(send_message(WM_KEYDOWN, 'W'));
+    assert(wheel(60) && steps == 0);
+    assert(send_message(WM_KEYDOWN, 'W', false, 1L << 30) && holds == 2);
+    assert(wheel(60) && steps == 1 && last == Action::Hierarchy);
+    assert(wheel(240) && steps == 3);
+    assert(wheel(-120) && steps == 2);
+    assert(!send_message(WM_KEYDOWN, VK_SHIFT, true) && !wheel(120, true));
+    assert(send_message(WM_KEYDOWN, 'W', false, 1L << 30));
+    assert(send_message(WM_KEYUP, 'W', false));
+    assert(send_message(WM_KEYDOWN, 'W') && wheel(60));
+    assert(send_message(WM_KEYUP, 'W') && !wheel(120));
+    assert(send_message(WM_KEYDOWN, 'W') && wheel(60) && steps == 2);
+    canvas = false;
+    assert(!wheel(60) && shortcut.mode == Action::Hierarchy && steps == 2);
+    canvas = true;
+    assert(wheel(60) && steps == 3 && wheel(-120) && steps == 2);
+    assert(send_message(WM_KEYUP, 'W'));
+    assert(send_message(WM_KEYDOWN, 'W'));
+    assert(!send_message(WM_KEYDOWN, VK_ESCAPE) && !wheel(120));
+    assert(!send_message(WM_KEYUP, 'W')); // Unused W returned on Escape.
+    assert(returned.size() == 1 && returned.front().wParam == 'W');
+    returned.clear();
+
+    assert(send_message(WM_KEYDOWN, 'W') && send_message(WM_KEYDOWN, 'R'));
+    assert(last == Action::Proximity && send_message(WM_KEYUP, 'R'));
+    assert(wheel(-120) && last == Action::Proximity && steps == 1);
+    held = false; // Missed W release.
+    assert(!wheel(120) && steps == 1);
+    assert(!send_message(WM_KEYDOWN, 'W', true));
+    assert(!send_message(WM_KEYUP, 'W', true));
+    held = true;
+    assert(send_message(WM_KEYDOWN, 'W'));
+    assert(!send_message(WM_MOUSEWHEEL, MAKEWPARAM(MK_SHIFT, 120)));
+    assert(!send_message(WM_KEYUP, 'W') && !wheel(60));
+    assert(!send_message(WM_KEYDOWN, 'V', true) && !wheel(-120, true));
+    assert(send_message(WM_KEYDOWN, 'V'));
+    time += 2000; // Long holds still own the wheel.
+    assert(wheel(-240));
+    assert(last == Action::History && steps == -1);
+    assert(wheel(120) && steps == 0 && send_message(WM_KEYUP, 'V') && !wheel(120));
+    assert(send_message(WM_KEYDOWN, 'V') && wheel(60));
+    assert(send_message(WM_KEYUP, 'V') && !send_message(WM_KEYDOWN, 'A'));
+    assert(send_message(WM_KEYDOWN, 'V') && send_message(WM_KEYUP, 'V') && !wheel(120));
+    assert(send_message(WM_KEYDOWN, 'V'));
+    held = false;
+    assert(!wheel(60) && !wheel(60) && steps == 0);
+    assert(send_message(WM_KEYUP, 'V'));
+    held = true;
+
+    // QW uses W as a suffix. Neither the prefix nor a held suffix owns the wheel.
+    assert(send_message(WM_KEYDOWN, 'Q') && send_message(WM_KEYUP, 'Q'));
+    assert(send_message(WM_KEYDOWN, 'W') && last == Action::SketchLine);
+    assert(send_message(WM_KEYDOWN, 'W', false, 1L << 30) && !wheel(120));
+    assert(send_message(WM_KEYUP, 'W') && !wheel(-120));
+    assert(send_message(WM_KEYDOWN, 'Q') && send_message(WM_KEYDOWN, 'W'));
+    assert(last == Action::SketchLine && !wheel(120));
+    assert(send_message(WM_KEYUP, 'Q') && send_message(WM_KEYUP, 'W'));
+    assert(send_message(WM_KEYDOWN, 'Q') && !wheel(120) && !send_message(WM_KEYUP, 'Q'));
+    assert(send_message(WM_KEYDOWN, 'Q') && send_message(WM_KEYUP, 'Q'));
+    time += 1600;
+    assert(send_message(WM_KEYDOWN, 'W') && wheel(120) && last == Action::Hierarchy);
+    assert(send_message(WM_KEYUP, 'W') && !wheel(120));
+    assert(send_message(WM_KEYDOWN, 'V') && !send_message(WM_KEYDOWN, VK_SHIFT, true));
+    assert(!wheel(120) && !send_message(WM_KEYUP, 'V'));
+
+    auto prefix = [&]() {
+        assert(send_message(WM_KEYDOWN, 'V', false));
+        assert(send_message(WM_KEYUP, 'V', false));
+    };
+    const Action expected[] = {Action::Hide, Action::Show, Action::Isolate, Action::Activate, Action::ActivateIsolate, Action::MakeFlat};
+    int i = 0;
+    for (char key : std::string("DSEARF")) {
+        prefix();
+        assert(send_message(WM_KEYDOWN, key, false) && last == expected[i++]);
+        assert(send_message(WM_KEYDOWN, key, false, 1L << 30));
+        assert(send_message(WM_KEYUP, key, false) && !wheel(120));
+    }
+    returned.clear();
+    prefix();
+    time += 1600;
+    assert(!send_message(WM_KEYDOWN, 'D', false));
+    assert(returned.size() == 2 && returned[0].message == WM_KEYDOWN && returned[1].message == WM_KEYUP);
+    returned.clear();
+    prefix();
+    assert(!send_message(WM_KEYDOWN, 'X', false) && !send_message(WM_KEYDOWN, 'A', false));
+    assert(returned.size() == 2 && returned[0].wParam == 'V' && returned[1].wParam == 'V');
+    returned.clear();
+    assert(send_message(WM_KEYDOWN, 'Q') && send_message(WM_KEYUP, 'Q') && shortcut.waiting());
+    shortcut.cancel(replay); // Idle timer expiry.
+    assert(returned.size() == 2 && returned.front().wParam == 'Q' && !shortcut.waiting());
+    returned.clear();
+    assert(send_message(WM_KEYDOWN, 'W') && send_message(WM_KEYUP, 'W'));
+    assert(returned.size() == 2 && !wheel(120));
+    returned.clear();
+    // A second chord can start before the previous suffix is released.
+    prefix();
+    assert(send_message(WM_KEYDOWN, 'D'));
+    prefix();
+    assert(send_message(WM_KEYDOWN, 'S') && last == Action::Show);
+    assert(send_message(WM_KEYUP, 'D') && send_message(WM_KEYUP, 'S') && returned.empty());
+    assert(send_message(WM_KEYDOWN, 'W'));
+    shortcut = {}; // App deactivation with no key-up.
+    assert(!wheel(120));
+    assert(send_message(WM_KEYDOWN, 'W') && wheel(120) && send_message(WM_KEYUP, 'W'));
+    assert(!wheel(120) && returned.empty());
+    assert(send_message(WM_KEYDOWN, 'V'));
+    held = false; // A missed key-up must not turn a later D into Hide.
+    assert(!send_message(WM_KEYDOWN, 'D') && shortcut.mode == Action::None);
+    held = true;
+    assert(send_message(WM_KEYDOWN, 'W'));
+    other_modifier = true;
+    assert(!send_message(WM_KEYDOWN, VK_CONTROL) && returned.empty());
+    assert(send_message(WM_KEYDOWN, 'W', false, 1L << 30) && send_message(WM_KEYUP, 'W'));
+    assert(!send_message(WM_KEYDOWN, 'Q') && !send_message(WM_KEYDOWN, 'V') && !send_message(WM_KEYDOWN, 'W'));
+    assert(!wheel(120));
+}
+#endif
+
 int main() {
+    test_hierarchy_selection();
+    test_make_flat();
+    test_visual_history();
+    test_proximity();
+#ifdef _WIN32
+    test_hierarchy_shortcut();
+#endif
+    std::printf("Make Flat dimensions, hierarchy, proximity, visual history and shortcut self-tests OK\n");
     test_serializer_and_instancing();
     test_mirrored_rigid_transform();
     test_area_calculators();

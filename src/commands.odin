@@ -65,7 +65,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	if j := app.warp_job; j != nil && (j.pending || !j.preview) {
 		#partial switch c in cmd {
 		case Cmd_Warp: if c.action != .Publish { return false }
-		case Cmd_Pan_Zoom_Vector,Cmd_Frame_Selection,Cmd_Resize_Split,Cmd_Focus_Panel,Cmd_Profiler,Cmd_Diag_Dump:
+		case Cmd_Pan_Zoom_Vector,Cmd_Frame_Selection,Cmd_Resize_Split,Cmd_Focus_Panel,Cmd_Profiler,Cmd_Diag_Dump,Cmd_Commit_Transform:
 		case:
 			app_set_status(app,"Finishing Warp. Try again when the curves are ready.")
 			return false
@@ -124,7 +124,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		case Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera, Cmd_Pan_Zoom_Vector,
 		     Cmd_Reset_Camera, Cmd_Frame_Selection, Cmd_End_Eagle, Cmd_Set_Camera, Cmd_Set_Font_Size, Cmd_Toggle_Markings,
 		     Cmd_Resize_Split, Cmd_Toggle_Zoom_Panel, Cmd_Select_Tab, Cmd_Focus_Panel,
-		     Cmd_Toggle_Outliner_Section, Cmd_Toggle_Vector_Branch, Cmd_Toggle_Pane_Search, Cmd_Open_Palette, Cmd_Profiler, Cmd_Diag_Dump:
+		     Cmd_Toggle_Outliner_Section, Cmd_Toggle_Vector_Branch, Cmd_Toggle_Pane_Search, Cmd_Open_Palette, Cmd_Profiler, Cmd_Diag_Dump, Cmd_Commit_Transform:
 		case:
 			app_set_status(app, "Background operation in progress")
 			return false
@@ -952,10 +952,19 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		vs := &app.vector_space
 		art_only := true
 		sheet_moved := false
+		delta_limit := app_undo_delta_limit(vector_space_total_count(vs))
+		record_delta := delta_limit > 0
 		for &it,i in vs.items {
 			if !it.in_transform { continue }
-			if it.kind == .Sheet { sheet_moved = true }
-			append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_undo_item(vs, i)})
+			if it.kind == .Sheet { sheet_moved = true; record_delta = false; clear(&app.pending_undo_deltas) }
+			if record_delta {
+				if len(app.pending_undo_deltas) < delta_limit {
+					append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_undo_item(vs, i)})
+				} else {
+					record_delta = false
+					clear(&app.pending_undo_deltas)
+				}
+			}
 			it.in_transform = false
 			art_only = false
 			vector_include_slot(&vs.pose_range,i)
@@ -970,7 +979,14 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		for &ac, ci in vs.curves {
 			if !art_in_transform(&ac) { continue }
 			slot := base + ci
-			append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = slot, before = pack_undo_item(vs, slot)})
+			if record_delta {
+				if len(app.pending_undo_deltas) < delta_limit {
+					append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = slot, before = pack_undo_item(vs, slot)})
+				} else {
+					record_delta = false
+					clear(&app.pending_undo_deltas)
+				}
+			}
 			art_set_in_transform(&ac, false)
 			vector_include_slot(&vs.pose_range, slot)
 			art_curve_translate(&ac, c.delta_mm)
@@ -1005,10 +1021,19 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			if c.custom { pivot = c.pivot }
 			art_only := true
 			sheet_moved := false
+			delta_limit := app_undo_delta_limit(vector_space_total_count(vs))
+			record_delta := delta_limit > 0
 			for &it,i in vs.items {
 				if !it.in_transform { continue }
-				if it.kind == .Sheet { sheet_moved = true }
-				append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_undo_item(vs, i)})
+				if it.kind == .Sheet { sheet_moved = true; record_delta = false; clear(&app.pending_undo_deltas) }
+				if record_delta {
+					if len(app.pending_undo_deltas) < delta_limit {
+						append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_undo_item(vs, i)})
+					} else {
+						record_delta = false
+						clear(&app.pending_undo_deltas)
+					}
+				}
 				it.in_transform = false
 				art_only = false
 				vector_include_slot(&vs.pose_range,i)
@@ -1027,7 +1052,14 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			for &ac, ci in vs.curves {
 				if !art_in_transform(&ac) { continue }
 				slot := base + ci
-				append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = slot, before = pack_undo_item(vs, slot)})
+				if record_delta {
+					if len(app.pending_undo_deltas) < delta_limit {
+						append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = slot, before = pack_undo_item(vs, slot)})
+					} else {
+						record_delta = false
+						clear(&app.pending_undo_deltas)
+					}
+				}
 				art_set_in_transform(&ac, false)
 				vector_include_slot(&vs.pose_range, slot)
 				art_curve_rotate_around(&ac, pivot, c.delta_deg)
@@ -1439,14 +1471,22 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			changed = changed || v != old
 		}
 		if !changed { return true }
-		record_delta := !app.inspector_edit.previewing
+		delta_limit := app_undo_delta_limit(vector_space_total_count(vs))
+		record_delta := !app.inspector_edit.previewing && delta_limit > 0
 		art_only := true
 		has_sheet := false
 		for &it, i in vs.items {
 			if !it.selected { continue }
 			art_only = false
-			if it.kind == .Sheet { has_sheet = true }
-			if record_delta { append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_undo_item(vs, i)}) }
+			if it.kind == .Sheet { has_sheet = true; record_delta = false; clear(&app.pending_undo_deltas) }
+			if record_delta {
+				if len(app.pending_undo_deltas) < delta_limit {
+					append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = i, before = pack_undo_item(vs, i)})
+				} else {
+					record_delta = false
+					clear(&app.pending_undo_deltas)
+				}
+			}
 			v := values[i]
 			#partial switch c.field {
 			case .Pos_X: it.pos_mm.x = v
@@ -1461,7 +1501,14 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		base := len(vs.items)
 		for &ac, ci in vs.curves {
 			if !art_selected(&ac) { continue }
-			if record_delta { append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = base + ci, before = pack_undo_item(vs, base + ci)}) }
+			if record_delta {
+				if len(app.pending_undo_deltas) < delta_limit {
+					append(&app.pending_undo_deltas, Undo_Delta_Slot{slot = base + ci, before = pack_undo_item(vs, base + ci)})
+				} else {
+					record_delta = false
+					clear(&app.pending_undo_deltas)
+				}
+			}
 			v := curve_values[ci]
 			frame := frames[ci]
 			delta := v - path_number(frame, c.field)
@@ -2051,8 +2098,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		prev_snap_anim := app.ui.ui_anim_snap
 		app.ui.ui_anim_snap = true
 		defer app.ui.ui_anim_snap = prev_snap_anim
+		k3_frame_begin(&app.k3, app.allocator)
 		app_build_ui(app, headless_in, &vec_dl)
 		vec_dl = Vector_2D_Draw_List{verts = app_vector_vertices(app)}
+		k3_frame_begin(&app.k3, app.allocator)
 		app_build_ui(app, headless_in, &vec_dl)
 
 		if app.ui.font.unicode_dirty {

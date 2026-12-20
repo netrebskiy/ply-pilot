@@ -42,4 +42,9 @@ main :: proc() {
 	compile("pick_ps_blob", BREP_PICK_SHADER_HLSL, "ps_main", "ps_5_0")
 	compile("edge_vs_blob", BREP_EDGE_SHADER_HLSL, "vs_main", "vs_5_0")
 	compile("edge_ps_blob", BREP_EDGE_SHADER_HLSL, "ps_main", "ps_5_0")
+	compile("k3_fill_vs", K3_SHADER_HLSL, "vs_fill", "vs_5_0")
+	compile("k3_cover_vs", K3_SHADER_HLSL, "vs_cover", "vs_5_0")
+	compile("k3_cover_ps", K3_SHADER_HLSL, "ps_cover", "ps_5_0")
+	compile("k3_stroke_vs", K3_SHADER_HLSL, "vs_stroke", "vs_5_0")
+	compile("k3_stroke_ps", K3_SHADER_HLSL, "ps_stroke", "ps_5_0")
 }

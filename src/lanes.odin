@@ -43,6 +43,7 @@ Lane_Ctx :: struct {
 	pool:           ^Worker_Pool,
 	io:             ^IO_Worker,
 	scratch:        [2]virtual.Arena,
+	scratch1_init:  bool,
 	cancel_epoch:   ^u64,
 	expected_epoch: u64,
 }
@@ -56,6 +57,7 @@ Worker_Pool :: struct {
 	barrier:        sync.Barrier,
 	start_sema:     sync.Sema,
 	done_sema:      sync.Sema,
+	waiters:        i32,
 	broadcast_u64:  u64,
 	shutdown:       bool,
 
@@ -80,10 +82,12 @@ Worker_Pool :: struct {
 }
 
 IO_Worker :: struct {
+	initialized:    bool,
 	thread:         ^thread.Thread,
 	lane:           Lane_Ctx,
 	start_sema:     sync.Sema,
 	done_sema:      sync.Sema,
+	waiters:        i32,
 	shutdown:       bool,
 
 	jobs:           [IO_RING_SIZE]Job_Request,
@@ -162,18 +166,25 @@ lane_sync_u64 :: proc(val: ^u64, src_lane: int) {
 	sync.barrier_wait(&ctx.pool.barrier)
 }
 
-// Secondary scratch arena per lane (conflict-free with context.temp_allocator / scratch[0]).
+// Secondary scratch arena per lane (conflict-free with context.temp_allocator / scratch[0], lazily initialized).
 lane_scratch :: proc() -> mem.Allocator {
 	ctx := lane_ctx()
 	if ctx == nil || (ctx.pool == nil && ctx.io == nil) {
 		return context.temp_allocator
+	}
+	if !ctx.scratch1_init {
+		ctx.scratch[1].minimum_block_size = ctx.io != nil ? 4 * mem.Megabyte : 16 * mem.Megabyte
+		if arena_init(&ctx.scratch[1], 64 * mem.Kilobyte) != .None {
+			return context.temp_allocator
+		}
+		ctx.scratch1_init = true
 	}
 	return arena_allocator(&ctx.scratch[1])
 }
 
 lane_scratch_reset :: proc() {
 	ctx := lane_ctx()
-	if ctx == nil || (ctx.pool == nil && ctx.io == nil) {
+	if ctx == nil || !ctx.scratch1_init {
 		return
 	}
 	arena_reset(&ctx.scratch[1])
@@ -272,9 +283,9 @@ worker_thread_entry :: proc(t: ^thread.Thread) {
 		ctx.cancel_epoch = nil
 		ctx.expected_epoch = 0
 
-		// Reset both scratch arenas after job completion
+		// Reset scratch arenas after job completion
 		arena_reset(&ctx.scratch[0])
-		arena_reset(&ctx.scratch[1])
+		if ctx.scratch1_init { arena_reset(&ctx.scratch[1]) }
 
 		// All lanes must complete before Lane 0 advances tail and signals completion
 		lane_sync()
@@ -283,8 +294,10 @@ worker_thread_entry :: proc(t: ^thread.Thread) {
 			next_tail := pool.tail + 1
 			intrinsics.atomic_store_explicit(&pool.tail, next_tail, .Release)
 			intrinsics.atomic_store_explicit(&pool.active_job, u32(Job_Kind.None), .Release)
-			intrinsics.atomic_store_explicit(&pool.completed_gen, next_tail, .Release)
-			sync.sema_post(&pool.done_sema, 1)
+			intrinsics.atomic_store_explicit(&pool.completed_gen, next_tail, .Seq_Cst)
+			if intrinsics.atomic_load_explicit(&pool.waiters, .Seq_Cst) > 0 {
+				sync.sema_post(&pool.done_sema, 1)
+			}
 			if pool.wake_ui_proc != nil {
 				pool.wake_ui_proc(pool.wake_ui_ctx)
 			}
@@ -325,15 +338,10 @@ worker_pool_init :: proc(
 		pool.lanes[i].pool = pool
 		// Reset retains only the first block. Bound idle commit per lane
 		// while keeping large overflow blocks for geometry jobs.
+		// scratch[1] is initialized lazily on first lane_scratch() call.
 		pool.lanes[i].scratch[0].minimum_block_size = 16 * mem.Megabyte
 		if arena_init(&pool.lanes[i].scratch[0], mem.Megabyte) != .None {
 			log_msg(.Error, "Failed to initialize scratch[0] arena for worker lane %d", i)
-			worker_pool_destroy(pool)
-			return false
-		}
-		pool.lanes[i].scratch[1].minimum_block_size = 16 * mem.Megabyte
-		if arena_init(&pool.lanes[i].scratch[1], 64 * mem.Kilobyte) != .None {
-			log_msg(.Error, "Failed to initialize scratch[1] arena for worker lane %d", i)
 			worker_pool_destroy(pool)
 			return false
 		}
@@ -372,7 +380,10 @@ worker_pool_destroy :: proc(pool: ^Worker_Pool) {
 	}
 	for i in 0 ..< pool.lane_count {
 		arena_destroy(&pool.lanes[i].scratch[0])
-		arena_destroy(&pool.lanes[i].scratch[1])
+		if pool.lanes[i].scratch1_init {
+			arena_destroy(&pool.lanes[i].scratch[1])
+			pool.lanes[i].scratch1_init = false
+		}
 	}
 	pool.lane_count = 0
 }
@@ -422,7 +433,12 @@ worker_pool_dispatch :: proc(pool: ^Worker_Pool, req: Job_Request) -> bool {
 
 worker_pool_wait_idle :: proc(pool: ^Worker_Pool) {
 	target := intrinsics.atomic_load_explicit(&pool.dispatched_gen, .Acquire)
-	for intrinsics.atomic_load_explicit(&pool.completed_gen, .Acquire) < target {
+	if intrinsics.atomic_load_explicit(&pool.completed_gen, .Acquire) >= target {
+		return
+	}
+	intrinsics.atomic_add_explicit(&pool.waiters, 1, .Seq_Cst)
+	defer intrinsics.atomic_sub_explicit(&pool.waiters, 1, .Release)
+	for intrinsics.atomic_load_explicit(&pool.completed_gen, .Seq_Cst) < target {
 		sync.sema_wait(&pool.done_sema)
 	}
 }
@@ -483,13 +499,15 @@ io_worker_thread_entry :: proc(t: ^thread.Thread) {
 		ctx.cancel_epoch = nil
 		ctx.expected_epoch = 0
 		arena_reset(&ctx.scratch[0])
-		arena_reset(&ctx.scratch[1])
+		if ctx.scratch1_init { arena_reset(&ctx.scratch[1]) }
 
 		next_tail := io.tail + 1
 		intrinsics.atomic_store_explicit(&io.tail, next_tail, .Release)
 		intrinsics.atomic_store_explicit(&io.active_job, u32(Job_Kind.None), .Release)
-		intrinsics.atomic_store_explicit(&io.completed_gen, next_tail, .Release)
-		sync.sema_post(&io.done_sema, 1)
+		intrinsics.atomic_store_explicit(&io.completed_gen, next_tail, .Seq_Cst)
+		if intrinsics.atomic_load_explicit(&io.waiters, .Seq_Cst) > 0 {
+			sync.sema_post(&io.done_sema, 1)
+		}
 		if io.wake_ui_proc != nil {
 			io.wake_ui_proc(io.wake_ui_ctx)
 		}
@@ -503,6 +521,7 @@ io_worker_init :: proc(
 	allocator := context.allocator,
 ) -> bool {
 	io^ = IO_Worker{
+		initialized  = true,
 		wake_ui_proc = wake_proc,
 		wake_ui_ctx  = wake_ctx,
 		allocator    = allocator,
@@ -512,19 +531,20 @@ io_worker_init :: proc(
 		count = 1,
 		io    = io,
 	}
+	return true
+}
+
+io_worker_ensure_started :: proc(io: ^IO_Worker) -> bool {
+	if !io.initialized { return false }
+	if io.thread != nil { return true }
+	io.lane.io = io
 	io.lane.scratch[0].minimum_block_size = 4 * mem.Megabyte
 	if arena_init(&io.lane.scratch[0], 64 * mem.Kilobyte) != .None {
-		return false
-	}
-	io.lane.scratch[1].minimum_block_size = 4 * mem.Megabyte
-	if arena_init(&io.lane.scratch[1], 64 * mem.Kilobyte) != .None {
-		arena_destroy(&io.lane.scratch[0])
 		return false
 	}
 	t := thread.create(io_worker_thread_entry)
 	if t == nil {
 		arena_destroy(&io.lane.scratch[0])
-		arena_destroy(&io.lane.scratch[1])
 		return false
 	}
 	t.data = io
@@ -535,6 +555,7 @@ io_worker_init :: proc(
 
 io_worker_destroy :: proc(io: ^IO_Worker) {
 	if io.thread == nil {
+		io.initialized = false
 		return
 	}
 	io_worker_wait_idle(io)
@@ -544,7 +565,11 @@ io_worker_destroy :: proc(io: ^IO_Worker) {
 	thread.destroy(io.thread)
 	io.thread = nil
 	arena_destroy(&io.lane.scratch[0])
-	arena_destroy(&io.lane.scratch[1])
+	if io.lane.scratch1_init {
+		arena_destroy(&io.lane.scratch[1])
+		io.lane.scratch1_init = false
+	}
+	io.initialized = false
 }
 
 io_worker_active_job :: proc(io: ^IO_Worker) -> Job_Kind {
@@ -566,7 +591,7 @@ io_worker_is_busy :: proc(io: ^IO_Worker) -> bool {
 }
 
 io_worker_dispatch :: proc(io: ^IO_Worker, req: Job_Request) -> bool {
-	if io.thread == nil || req.proc_fn == nil {
+	if req.proc_fn == nil || !io_worker_ensure_started(io) {
 		return false
 	}
 	tail := intrinsics.atomic_load_explicit(&io.tail, .Acquire)
@@ -590,7 +615,12 @@ io_worker_wait_idle :: proc(io: ^IO_Worker) {
 		return
 	}
 	target := intrinsics.atomic_load_explicit(&io.dispatched_gen, .Acquire)
-	for intrinsics.atomic_load_explicit(&io.completed_gen, .Acquire) < target {
+	if intrinsics.atomic_load_explicit(&io.completed_gen, .Acquire) >= target {
+		return
+	}
+	intrinsics.atomic_add_explicit(&io.waiters, 1, .Seq_Cst)
+	defer intrinsics.atomic_sub_explicit(&io.waiters, 1, .Release)
+	for intrinsics.atomic_load_explicit(&io.completed_gen, .Seq_Cst) < target {
 		sync.sema_wait(&io.done_sema)
 	}
 }

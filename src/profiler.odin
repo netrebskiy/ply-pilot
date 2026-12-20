@@ -161,7 +161,7 @@ profile_record :: proc(app: ^App_State, input: UI_Input, reuse: bool) {
 	s.stroke_records, s.stroke_instances = len(app.ui.draw_list.strokes), r.stroke_instances
 	s.pan = app.vector_space.pan_mm
 	s.mode = int(app.vec_transform_mode)
-	s.gpu_preview,s.tool = app.gpu_preview,app.draw.tool
+	s.gpu_preview,s.tool = app.preview.gpu_active,app.draw.tool
 	if input.key_count > 0 && input.keys[0].vk == VK_TAB && s.event == "Tool" { s.event = "Tab" }
 	if input.mouse_left_up && s.event == "Commit" { s.event = "Release / Commit" }
 	if s.event == "" {
@@ -173,7 +173,7 @@ profile_record :: proc(app: ^App_State, input: UI_Input, reuse: bool) {
 	}
 	if app.vec_transform_active || s.event == "Commit" || s.event == "Release / Commit" {
 		s.moving_items,s.source = p.gesture.x,p.gesture.y
-		s.desired = app.draw.tool == .Nodes ? app.draw.preview.drag : app.preview_delta
+		s.desired = app.draw.tool == .Nodes ? app.draw.preview.drag : app.preview.delta_mm
 	}
 	s.width, s.height, s.zoom = input.viewport_w, input.viewport_h, app.vector_space.zoom
 	s.dx, s.dy, s.wheel = input.mouse_delta.x, input.mouse_delta.y, input.mouse_wheel

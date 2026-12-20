@@ -1,19 +1,31 @@
 #include "brp0_format.h"
+#include "hierarchy_select.h"
+#include "make_flat.h"
 
 #include <Core/Application/Application.h>
+#include <Core/Application/Camera.h>
 #include <Core/Application/Document.h>
+#include <Core/Application/DocumentEvents.h>
+#include <Core/Application/MeasureManager.h>
+#include <Core/Application/NamedValues.h>
+#include <Core/Application/ObjectCollection.h>
 #include <Core/Application/Product.h>
+#include <Core/Application/ValueInput.h>
+#include <Core/Application/Viewport.h>
 #include <Core/Geometry/Arc3D.h>
 #include <Core/Geometry/BoundingBox3D.h>
 #include <Core/Geometry/Circle3D.h>
 #include <Core/Geometry/Curve3D.h>
 #include <Core/Geometry/Cylinder.h>
 #include <Core/Geometry/Ellipse3D.h>
+#include <Core/Geometry/EllipticalCylinder.h>
 #include <Core/Geometry/EllipticalArc3D.h>
 #include <Core/Geometry/Line3D.h>
 #include <Core/Geometry/Matrix3D.h>
 #include <Core/Geometry/NurbsCurve3D.h>
+#include <Core/Geometry/OrientedBoundingBox3D.h>
 #include <Core/Geometry/Plane.h>
+#include <Core/Geometry/Point2D.h>
 #include <Core/Geometry/Point3D.h>
 #include <Core/Geometry/Surface.h>
 #include <Core/Geometry/SurfaceEvaluator.h>
@@ -28,12 +40,21 @@
 #include <Core/UserInterface/CommandEvent.h>
 #include <Core/UserInterface/CommandEventArgs.h>
 #include <Core/UserInterface/CommandEventHandler.h>
+#include <Core/UserInterface/CommandInputs.h>
 #include <Core/UserInterface/FileDialog.h>
+#include <Core/UserInterface/InputChangedEvent.h>
+#include <Core/UserInterface/InputChangedEventArgs.h>
+#include <Core/UserInterface/InputChangedEventHandler.h>
+#include <Core/UserInterface/Selection.h>
+#include <Core/UserInterface/SelectionCommandInput.h>
+#include <Core/UserInterface/Selections.h>
+#include <Core/UserInterface/StringValueCommandInput.h>
 #include <Core/UserInterface/ToolbarControl.h>
 #include <Core/UserInterface/ToolbarControls.h>
 #include <Core/UserInterface/ToolbarPanel.h>
 #include <Core/UserInterface/ToolbarPanelList.h>
 #include <Core/UserInterface/UserInterface.h>
+#include <Core/UserInterface/ValueCommandInput.h>
 #include <Fusion/BRep/BRepBodies.h>
 #include <Fusion/BRep/BRepBody.h>
 #include <Fusion/BRep/BRepCoEdge.h>
@@ -45,10 +66,18 @@
 #include <Fusion/BRep/BRepLoop.h>
 #include <Fusion/BRep/BRepLoops.h>
 #include <Fusion/BRep/BRepVertex.h>
+#include <Fusion/BRep/TemporaryBRepManager.h>
 #include <Fusion/Components/Component.h>
 #include <Fusion/Components/Occurrence.h>
 #include <Fusion/Components/OccurrenceList.h>
 #include <Fusion/Components/Occurrences.h>
+#include <Fusion/Features/BaseFeature.h>
+#include <Fusion/Features/BaseFeatures.h>
+#include <Fusion/Features/ExtrudeFeature.h>
+#include <Fusion/Features/ExtrudeFeatures.h>
+#include <Fusion/Features/Features.h>
+#include <Fusion/Features/RemoveFeature.h>
+#include <Fusion/Features/RemoveFeatures.h>
 #include <Fusion/Fusion/Design.h>
 #include <Fusion/SheetMetal/FlatPattern.h>
 #include <Fusion/MeshData/MeshManager.h>
@@ -63,13 +92,17 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#pragma comment(lib, "user32.lib")
 
 using namespace adsk::core;
 using namespace adsk::fusion;
@@ -85,6 +118,7 @@ const std::string EXPORT_FILE_CMD_NAME = "Export BRP0 File (Ply-Pilot)";
 const std::string EXPORT_FILE_CMD_DESC = "Serialize B-Rep design data (BRP0 v2) and save to a .brp0 file.";
 
 const std::string PANEL_ID = "SolidScriptsAddinsPanel";
+const std::string MAKE_FLAT_ID = "PlyPilotMakeFlatCmd";
 
 Ptr<Application> g_app;
 Ptr<UserInterface> g_ui;
@@ -1563,6 +1597,756 @@ class ExportFileCommandCreatedHandler : public CommandCreatedEventHandler {
 SendCommandCreatedHandler g_send_created;
 ExportFileCommandCreatedHandler g_export_created;
 
+// Work in the owning component's coordinates. All Fusion lengths here are cm.
+Ptr<BRepFace> flat_face(const Ptr<CommandInputs>& inputs) {
+    Ptr<SelectionCommandInput> pick = inputs->itemById("face");
+    if (!pick || pick->selectionCount() != 1) return nullptr;
+    Ptr<Selection> selection = pick->selection(0);
+    Ptr<BRepFace> face = selection ? selection->entity() : nullptr;
+    if (!face || !face->isValid()) return nullptr;
+    if (auto native = face->nativeObject()) return native;
+    return face;
+}
+
+Ptr<Vector3D> face_normal(const Ptr<BRepFace>& face) {
+    if (!face) return nullptr;
+    Ptr<SurfaceEvaluator> evaluator = face->evaluator();
+    Ptr<Vector3D> normal;
+    if (!evaluator || !evaluator->getNormalAtPoint(face->pointOnFace(), normal) ||
+        !normal || !normal->normalize()) return nullptr;
+    return normal;
+}
+
+struct FlatFrame {
+    Ptr<Plane> plane;
+    Ptr<Vector3D> normal;
+    double height = 0, offset = 0;
+
+    bool measure(const Ptr<BRepBody>& body) {
+        auto manager = g_app->measureManager();
+        if (!manager || !plane || !normal || !body) return false;
+        auto box = manager->getOrientedBoundingBox(body, plane->uDirection(), plane->vDirection());
+        if (!box) return false;
+        auto delta = plane->origin()->vectorTo(box->centerPoint());
+        if (!delta) return false;
+        height = box->height();
+        offset = normal->dotProduct(delta);
+        return true;
+    }
+};
+
+// Collect the faces that occupy area in projection between the two skins.
+// After extrusion, check the planar walls and bore axes in the same frame.
+bool inspect_plate(const Ptr<BRepBody>& body, const FlatFrame& frame,
+                   std::vector<Ptr<BRepFace>>* project) {
+    using Role = plywood::PlaneRole;
+    auto faces = body->faces();
+    if (!faces) return false;
+    const double depth = plywood::inward_depth(frame.height, frame.offset);
+    bool has_front = false, has_back = false;
+    for (size_t i = 0, n = faces->count(); i < n; ++i) {
+        auto face = faces->item(i);
+        if (!face) return false;
+        auto surface = face->geometry();
+        if (!surface) return false;
+        if (Ptr<Plane> plane = surface) {
+            auto normal = plane->normal();
+            auto delta = plane->origin()->vectorTo(frame.plane->origin());
+            if (!normal || !delta) return false;
+            const double dot = normal->dotProduct(frame.normal);
+            const Role role = plywood::plane_role(face->isParamReversed() ? -dot : dot,
+                                                  delta->dotProduct(frame.normal), depth);
+            if (role == Role::Front) has_front = true;
+            if (role == Role::Back) has_back = true;
+            if (role != Role::Project) continue;
+        } else {
+            Ptr<Vector3D> axis;
+            if (Ptr<Cylinder> cylinder = surface) axis = cylinder->axis();
+            else if (Ptr<EllipticalCylinder> ellipse = surface) axis = ellipse->axis();
+            if (axis && plywood::straight_bore(axis->dotProduct(frame.normal))) continue;
+            // An extruded spline has no cylinder axis to check.
+            if (!axis && !project) continue;
+        }
+        if (!project) return false;
+        project->push_back(face);
+    }
+    return has_front && has_back;
+}
+
+// Each surviving point must stay in material all the way to the back.
+// Projecting the walls also clears the strip between offset hole mouths.
+Ptr<BRepBody> flat_profile(const Ptr<BRepFace>& front, const FlatFrame& frame) {
+    auto manager = TemporaryBRepManager::get();
+    Ptr<BRepBody> walls = manager ? manager->copy(front->body()) : nullptr;
+    std::vector<Ptr<BRepFace>> project;
+    if (!walls || !inspect_plate(walls, frame, &project)) return nullptr;
+    auto profile = manager->copy(front);
+    if (!profile || project.empty()) return profile;
+
+    // Keep only the boundaries with a nonzero footprint. Both operands of
+    // the difference are planar sheets. The design is still untouched.
+    if (!manager->deleteFaces(project, false)) return nullptr;
+    auto kept = walls->faces();
+    if (!kept || kept->count() != project.size()) return nullptr;
+    bool approximate = false;
+    auto cuts = manager->createProjectedBodyOutline(walls, frame.plane, plywood::tolerance_cm, approximate);
+    if (!cuts || !manager->booleanOperation(profile, cuts, DifferenceBooleanType)) return nullptr;
+    auto remaining = profile->faces();
+    return remaining && remaining->count() == 1 ? profile : nullptr;
+}
+
+Ptr<BRepBody> add_flat_profile(const Ptr<Component>& owner, const Ptr<BRepBody>& sheet, bool parametric) {
+    auto bodies = owner->bRepBodies();
+    if (!bodies) return nullptr;
+    if (!parametric) return bodies->add(sheet);
+    auto bases = owner->features()->baseFeatures();
+    Ptr<BaseFeature> base = bases ? bases->add() : nullptr;
+    if (!base || !base->startEdit()) return nullptr;
+    auto source = bodies->add(sheet, base);
+    if (!base->finishEdit() || !source) return nullptr;
+    // Outside base edit mode the source body is replaced by its result.
+    auto result = base->bodies();
+    return result && result->count() == 1 ? result->item(0) : nullptr;
+}
+
+const char* make_flat(const Ptr<CommandInputs>& inputs) {
+    Ptr<Design> design = g_app->activeProduct();
+    auto face = flat_face(inputs);
+    Ptr<ValueCommandInput> stock = inputs->itemById("stock");
+    if (!design || !face || !stock) return "Select one planar face of a solid.";
+    const double depth = stock->value();
+    if (!plywood::valid_depth(depth)) return "Thickness must exceed 0.2 mm.";
+    auto body = face->body();
+    if (!body || !body->isSolid() || body->isTransient() || body->isSheetMetal())
+        return "Select a solid body that is not sheet metal.";
+    auto owner = body->parentComponent();
+    Ptr<Features> features = owner ? owner->features() : nullptr;
+    if (!features) return "Cannot edit this component.";
+    const std::string name = body->name();
+    FlatFrame frame{face->geometry(), face_normal(face)};
+    if (!frame.measure(body)) return "Cannot measure this body perpendicular to the face.";
+    if (std::abs(frame.offset + frame.height * 0.5) > plywood::tolerance_cm)
+        return "Select the outside face of the panel, above any recessed cuts.";
+    auto footprint = flat_profile(face, frame);
+    if (!footprint) return "Could not project the cuts into one connected piece. Check the opposite face is parallel and the cuts do not split the panel.";
+
+    const bool parametric = design->designType() == ParametricDesignType;
+    auto sheet = add_flat_profile(owner, footprint, parametric);
+    Ptr<BRepFaces> profiles = sheet ? sheet->faces() : nullptr;
+    if (!profiles || profiles->count() != 1) return "Could not create the common profile.";
+    auto profile = profiles->item(0);
+    auto normal = face_normal(profile);
+    auto extrudes = features->extrudeFeatures();
+    if (!normal || !extrudes) return "Could not determine the extrusion direction.";
+    const double area = profile->area();
+    const double distance = normal->dotProduct(frame.normal) > 0 ? -depth : depth;
+    auto extrude = extrudes->addSimple(profile, ValueInput::createByReal(distance), NewBodyFeatureOperation);
+    Ptr<BRepBodies> result = extrude ? extrude->bodies() : nullptr;
+    Ptr<BRepBody> plate = result && result->count() == 1 ? result->item(0) : nullptr;
+    if (!plate || !plate->isSolid() || !frame.measure(plate) ||
+        !plywood::matches_plate(depth, frame.height, frame.offset, area, plate->volume()) ||
+        !inspect_plate(plate, frame, nullptr))
+        return "The common profile did not produce one inward solid at the requested thickness.";
+
+    // Replace the original only after validation. The command rolls back all
+    // features on failure, including the temporary profile and its extrusion.
+    if (parametric) {
+        auto remove = features->removeFeatures();
+        if (!remove || !remove->add(sheet) || !remove->add(body)) return "Could not replace the original body.";
+    } else if (!sheet->deleteMe() || !body->deleteMe()) return "Could not replace the original body.";
+    if (owner == design->rootComponent()) {
+        plate = plate->createComponent();
+        if (!plate) return "Could not move the root body into a plywood component.";
+    }
+    if (!plate->name(name)) return "Could not restore the body name.";
+    return nullptr;
+}
+
+void suggest_thickness(const Ptr<CommandInputs>& inputs) {
+    auto face = flat_face(inputs);
+    Ptr<ValueCommandInput> stock = inputs->itemById("stock");
+    if (!face || !stock) return;
+    FlatFrame frame{face->geometry(), face_normal(face)};
+    const double depth = frame.measure(face->body()) ? plywood::inward_depth(frame.height, frame.offset) : 0;
+    stock->value(plywood::valid_depth(depth) ? depth : 0);
+}
+
+class FlatChanged : public InputChangedEventHandler {
+    void notify(const Ptr<InputChangedEventArgs>& args) override {
+        if (args && args->input() && args->input()->id() == "face") suggest_thickness(args->inputs());
+    }
+};
+
+class FlatActivated : public CommandEventHandler {
+  public:
+    bool first = true;
+    void notify(const Ptr<CommandEventArgs>& args) override {
+        // Preselection is populated after commandCreated. A resume after
+        // navigation must not overwrite a thickness edited by the user.
+        if (!first) return;
+        first = false;
+        suggest_thickness(args->command()->commandInputs());
+    }
+};
+
+class FlatExecute : public CommandEventHandler {
+    void notify(const Ptr<CommandEventArgs>& args) override {
+        const char* error;
+        try {
+            error = make_flat(args->command()->commandInputs());
+        } catch (...) {
+            error = "Fusion could not rebuild this body.";
+        }
+        if (error) {
+            args->executeFailedMessage(error);
+            args->executeFailed(true);
+        }
+    }
+};
+
+class FlatCreated : public CommandCreatedEventHandler {
+    FlatChanged changed;
+    FlatActivated activated;
+    FlatExecute execute;
+    void notify(const Ptr<CommandCreatedEventArgs>& args) override {
+        auto command = args->command();
+        auto inputs = command->commandInputs();
+        auto pick = inputs->addSelectionInput("face", "Face", "Select the planar face to keep in place");
+        if (!pick) return;
+        pick->addSelectionFilter(SelectionCommandInput::PlanarFaces);
+        pick->setSelectionLimits(1, 1);
+        auto stock = inputs->addValueInput("stock", "Thickness", "mm", ValueInput::createByReal(0));
+        if (!stock) return;
+        stock->minimumValue(plywood::min_depth_cm);
+        stock->isMinimumInclusive(false);
+        auto note = inputs->addStringValueInput("scope", "Replaces", "Body in all component instances");
+        if (note) note->isReadOnly(true);
+        command->okButtonText("Replace Body");
+        activated.first = true;
+        command->activate()->add(&activated);
+        command->inputChanged()->add(&changed);
+        command->execute()->add(&execute);
+    }
+};
+FlatCreated g_flat_created;
+
+// Keep proxies in their original assembly context, including repeated components.
+Ptr<Base> hierarchy_parent(const Ptr<Base>& entity) {
+    if (!entity || !entity->isValid()) return nullptr;
+    if (Ptr<BRepFace> face = entity) return face->body();
+    if (Ptr<BRepEdge> edge = entity) return edge->body();
+    if (Ptr<BRepVertex> vertex = entity) return vertex->body();
+    if (Ptr<BRepBody> body = entity) return body->assemblyContext();
+    if (Ptr<Occurrence> occ = entity) return occ->assemblyContext();
+    return nullptr;
+}
+
+Ptr<Base> hovered_geometry(const Ptr<Design>& design, const Ptr<Viewport>& view, const Ptr<Point2D>& pixel) {
+    Ptr<Camera> camera = view->camera();
+    Ptr<Point3D> point = view->viewToModelSpace(pixel);
+    Ptr<Component> root = design->rootComponent();
+    if (!camera || !point || !root) return nullptr;
+    Ptr<Point3D> eye = camera->eye();
+    Ptr<Point3D> target = camera->target();
+    if (!eye || !target) return nullptr;
+
+    Ptr<Point3D> origin = eye;
+    Ptr<Vector3D> direction = eye->vectorTo(point);
+    double width, height;
+    const auto type = camera->cameraType();
+    if (type == OrthographicCameraType ||
+        (type == PerspectiveWithOrthoFacesCameraType && camera->getExtents(width, height))) {
+        // viewToModelSpace returns an arbitrary depth. Start at the eye plane.
+        Ptr<Vector3D> offset = target->vectorTo(eye);
+        if (!offset || !direction || !offset->normalize() ||
+            !offset->scaleBy(-direction->dotProduct(offset)) || !point->translateBy(offset)) return nullptr;
+        origin = point;
+        direction = eye->vectorTo(target);
+    }
+    if (!direction) return nullptr;
+    Ptr<ObjectCollection> hits = root->findBRepUsingRay(origin, direction, BRepFaceEntityType);
+    if (hits && hits->count()) return hits->item(0);
+    // A highlighted silhouette edge can lie just outside the solid.
+    Ptr<Point3D> a = view->viewToModelSpace(pixel);
+    Ptr<Point3D> b = view->viewToModelSpace(Point2D::create(pixel->x() + 3, pixel->y()));
+    if (!a || !b) return nullptr;
+    hits = root->findBRepUsingRay(origin, direction, BRepEdgeEntityType, a->distanceTo(b));
+    return hits && hits->count() ? hits->item(0) : nullptr;
+}
+
+using SelectionHistory = hierarchy::History<Ptr<Base>>;
+using Entities = SelectionHistory::Selection;
+using Action = hierarchy::Action;
+
+// A native component has no instance path. Prefer the active copy, then a
+// visible copy. A picked proxy always takes precedence over this fallback.
+Ptr<Occurrence> component_occurrence(const Ptr<Design>& design, const Ptr<Component>& component) {
+    Ptr<Occurrence> active = design->activeOccurrence();
+    if (active && active->component() == component) return active;
+    Ptr<Component> root = design->rootComponent();
+    Ptr<OccurrenceList> copies = root ? root->allOccurrencesByComponent(component) : nullptr;
+    if (!copies || !copies->count()) return nullptr;
+    for (size_t i = 0, n = copies->count(); i < n; ++i) {
+        Ptr<Occurrence> copy = copies->item(i);
+        if (copy && copy->isVisible()) return copy;
+    }
+    return copies->item(0);
+}
+
+Ptr<Base> visual_target(const Ptr<Design>& design, const Ptr<Base>& item, Action action) {
+    if (!item || !item->isValid()) return nullptr;
+    if (Ptr<Occurrence> occ = item) return occ;
+    if (Ptr<Component> component = item) {
+        if (component == design->rootComponent()) return action == Action::Activate ? item : nullptr;
+        return component_occurrence(design, component);
+    }
+    Ptr<Occurrence> context;
+    if (Ptr<BRepFace> face = item) context = face->assemblyContext();
+    else if (Ptr<BRepEdge> edge = item) context = edge->assemblyContext();
+    else if (Ptr<BRepVertex> vertex = item) context = vertex->assemblyContext();
+    if (context) return context;
+
+    Ptr<BRepBody> body = item;
+    if (!body) body = hierarchy_parent(item);
+    if (!body) return nullptr;
+    if (auto occ = body->assemblyContext()) return occ;
+    auto owner = body->parentComponent();
+    if (!owner) return nullptr;
+    if (owner == design->rootComponent()) return body;
+    return component_occurrence(design, owner);
+}
+
+Entities visual_targets(const Ptr<Design>& design, const Entities& selected, Action action) {
+    Entities targets;
+    std::unordered_set<Base*> seen;
+    for (const auto& item : selected) {
+        auto target = visual_target(design, item, action);
+        if (target && seen.insert(target.get()).second) targets.push_back(target);
+    }
+    return targets;
+}
+
+struct VisualState {
+    Entities hidden;
+    Ptr<Occurrence> active, isolated;
+
+    bool operator==(const VisualState& rhs) const {
+        return active == rhs.active && isolated == rhs.isolated && hidden == rhs.hidden;
+    }
+};
+
+using Views = hierarchy::VisualHistory<VisualState>;
+std::map<Ptr<Design>, Views> g_views;
+
+bool capture_view(const Ptr<Design>& design, Views& views) {
+    Ptr<Component> root = design->rootComponent();
+    Ptr<OccurrenceList> occurrences = root ? root->allOccurrences() : nullptr;
+    Ptr<BRepBodies> bodies = root ? root->bRepBodies() : nullptr;
+    if (!occurrences || !bodies) return false;
+    VisualState state;
+    state.active = design->activeOccurrence();
+    for (size_t i = 0, n = occurrences->count(); i < n; ++i) {
+        Ptr<Occurrence> occ = occurrences->item(i);
+        if (!occ) return false;
+        if (!occ->isLightBulbOn()) state.hidden.push_back(occ);
+        if (!state.isolated && occ->isIsolated()) state.isolated = occ;
+    }
+    for (size_t i = 0, n = bodies->count(); i < n; ++i) {
+        Ptr<BRepBody> body = bodies->item(i);
+        if (!body) return false;
+        if (!body->isLightBulbOn()) state.hidden.push_back(body);
+    }
+    std::sort(state.hidden.begin(), state.hidden.end());
+    views.record(std::move(state));
+    return true;
+}
+
+// Establish the baseline before the first shortcut, without polling Fusion.
+class ViewDocumentHandler : public DocumentEventHandler {
+  public:
+    void notify(const Ptr<DocumentEventArgs>&) override {
+        for (auto it = g_views.begin(); it != g_views.end();) {
+            if (!it->first->isValid()) it = g_views.erase(it);
+            else ++it;
+        }
+        Ptr<Design> design = g_app->activeProduct();
+        if (design && design->isValid()) {
+            Views& views = g_views[design];
+            if (views.states.empty()) capture_view(design, views);
+        }
+    }
+};
+ViewDocumentHandler g_view_documents;
+
+bool set_light(const Ptr<Base>& entity, bool on) {
+    if (!entity->isValid()) return true; // Deleted since this view was recorded.
+    if (Ptr<Occurrence> occ = entity) return occ->isLightBulbOn() == on || occ->isLightBulbOn(on);
+    Ptr<BRepBody> body = entity;
+    return body && (body->isLightBulbOn() == on || body->isLightBulbOn(on));
+}
+
+bool restore_view(const Ptr<Design>& design, const VisualState& from, const VisualState& to) {
+    if (from.isolated && from.isolated->isValid() && from.isolated != to.isolated &&
+        !from.isolated->isIsolated(false)) return false;
+    if (from.active != to.active) {
+        if (to.active && to.active->isValid()) {
+            if (!to.active->activate()) return false;
+        } else if (!design->activateRootComponent()) return false;
+    }
+    for (const auto& item : from.hidden) {
+        if (!std::binary_search(to.hidden.begin(), to.hidden.end(), item) && !set_light(item, true)) return false;
+    }
+    for (const auto& item : to.hidden) if (!set_light(item, false)) return false;
+    return !to.isolated || !to.isolated->isValid() || to.isolated->isIsolated() || to.isolated->isIsolated(true);
+}
+
+// Fusion can isolate only one occurrence natively. For groups, turn off
+// unrelated branches at their first divergence, preserving child light bulbs.
+void isolate_group(const Ptr<Component>& root, const Entities& targets) {
+    std::unordered_set<Base*> keep, ancestors;
+    for (const auto& item : targets) {
+        keep.insert(item.get());
+        Ptr<Occurrence> occ = item;
+        if (occ) for (auto p = occ->assemblyContext(); p; p = p->assemblyContext()) ancestors.insert(p.get());
+    }
+    Ptr<OccurrenceList> all = root->allOccurrences();
+    Ptr<BRepBodies> bodies = root->bRepBodies();
+    if (!all || !bodies) return;
+    for (size_t i = 0, n = all->count(); i < n; ++i) {
+        Ptr<Occurrence> occ = all->item(i);
+        if (!occ || keep.count(occ.get()) || ancestors.count(occ.get())) continue;
+        Ptr<Occurrence> parent = occ->assemblyContext();
+        if (!parent || (ancestors.count(parent.get()) && !keep.count(parent.get()))) set_light(occ, false);
+    }
+    for (size_t i = 0, n = bodies->count(); i < n; ++i) {
+        Ptr<BRepBody> body = bodies->item(i);
+        if (body && !keep.count(body.get())) set_light(body, false);
+    }
+}
+
+void change_view(const Ptr<Design>& design, Action action, const Entities& targets, const VisualState& before) {
+    Ptr<Occurrence> first;
+    if (!targets.empty()) first = targets.front();
+    if (action == Action::Activate || action == Action::ActivateIsolate) {
+        if (!first) {
+            if (action == Action::Activate && !targets.empty()) design->activateRootComponent();
+            return;
+        }
+        if (first != before.active && !first->activate()) return;
+        if (action == Action::Activate) return;
+    }
+    if (action == Action::Hide) {
+        for (const auto& item : targets) set_light(item, false);
+        return;
+    }
+    if (targets.empty() && action != Action::Show) return;
+    if (before.isolated && !before.isolated->isIsolated(false)) return;
+    if (targets.empty()) {
+        for (const auto& item : before.hidden) set_light(item, true);
+        return;
+    }
+    for (const auto& item : targets) {
+        set_light(item, true);
+        Ptr<Occurrence> occ = item;
+        if (occ) for (auto p = occ->assemblyContext(); p; p = p->assemblyContext()) set_light(p, true);
+    }
+    if (action == Action::Show) return;
+    if (first && targets.size() == 1) first->isIsolated(true);
+    else isolate_group(design->rootComponent(), targets);
+}
+
+struct Proximity {
+    struct Candidate { Ptr<Occurrence> occ; double distance2; };
+    Entities seeds;
+    std::vector<Candidate> candidates;
+    double radius = 0;
+
+    bool start(const Ptr<Design>& design, const Entities& targets) {
+        hierarchy::Bounds origin{};
+        std::unordered_set<Base*> selected;
+        for (const auto& item : targets) {
+            Ptr<Occurrence> occ = item;
+            Ptr<BRepBody> body = item;
+            Ptr<BoundingBox3D> box = occ ? occ->boundingBox() : body->boundingBox();
+            if (!box) continue;
+            hierarchy::Bounds bounds;
+            pt_to_mm(box->minPoint(), bounds.lo);
+            pt_to_mm(box->maxPoint(), bounds.hi);
+            if (seeds.empty()) origin = bounds;
+            else origin.include(bounds);
+            seeds.push_back(item);
+            selected.insert(item.get());
+        }
+        if (seeds.empty()) return false;
+        radius = origin.initial_radius();
+        Ptr<Component> root = design->rootComponent();
+        Ptr<OccurrenceList> all = root ? root->allOccurrences() : nullptr;
+        if (!all) return false;
+        // Cache model-space distances once per hold. Assembly boxes would
+        // select entire subtrees just because the sphere intersects a child.
+        for (size_t i = 0, n = all->count(); i < n; ++i) {
+            Ptr<Occurrence> occ = all->item(i);
+            if (!occ || selected.count(occ.get()) || !occ->isVisible() || !occ->isSelectable()) continue;
+            Ptr<OccurrenceList> children = occ->childOccurrences();
+            if (children && children->count()) continue;
+            Ptr<Occurrence> parent = occ->assemblyContext();
+            while (parent && !selected.count(parent.get())) parent = parent->assemblyContext();
+            if (parent) continue;
+            Ptr<BoundingBox3D> box = occ->boundingBox();
+            if (!box) continue;
+            hierarchy::Bounds bounds;
+            pt_to_mm(box->minPoint(), bounds.lo);
+            pt_to_mm(box->maxPoint(), bounds.hi);
+            candidates.push_back({occ, origin.distance_squared(bounds)});
+        }
+        return true;
+    }
+
+    Entities select(int steps) {
+        const double previous = radius;
+        radius = hierarchy::adjust_radius(previous, steps);
+        if (steps && std::none_of(candidates.begin(), candidates.end(), [&](const Candidate& c) {
+                return (c.distance2 <= previous * previous) != (c.distance2 <= radius * radius);
+            })) return {};
+        Entities next = seeds;
+        for (const auto& c : candidates) if (c.distance2 <= radius * radius) next.push_back(c.occ);
+        return next;
+    }
+};
+
+HHOOK g_input_hook = nullptr;
+HHOOK g_activation_hook = nullptr;
+UINT_PTR g_prefix_timer = 0;
+hierarchy::Shortcut g_shortcut;
+struct ShortcutHold {
+    SelectionHistory history;
+    Ptr<Design> design;
+    HWND window = nullptr;
+    Proximity proximity;
+    bool view_captured = false;
+};
+std::shared_ptr<ShortcutHold> g_hold;
+
+bool run_shortcut(ShortcutHold& hold, Action action, int steps,
+                  const Ptr<Viewport>& view, const Ptr<Point2D>& pixel) {
+    auto design = hold.design;
+    if (action == Action::SketchLine || action == Action::MakeFlat) {
+        Ptr<CommandDefinitions> defs = g_ui->commandDefinitions();
+        const std::string id = action == Action::MakeFlat ? MAKE_FLAT_ID : "DrawPolyline";
+        Ptr<CommandDefinition> def = defs ? defs->itemById(id) : nullptr;
+        if (!def || !def->execute()) {
+            Application::log("[Ply-Pilot] Command unavailable: " + id, ErrorLogLevel, ConsoleLogType);
+            return false;
+        }
+        return true;
+    }
+    if (action == Action::History) {
+        Views& views = g_views[design];
+        if (!hold.view_captured && !capture_view(design, views)) return false;
+        hold.view_captured = true;
+        views.scroll(steps, [&](const VisualState& from, const VisualState& to) {
+            if (restore_view(design, from, to)) return true;
+            restore_view(design, to, from);
+            return false;
+        });
+        return true;
+    }
+    Ptr<Selections> selections = g_ui->activeSelections();
+    if (!selections) return false;
+    auto hover = [&]() -> Ptr<Base> { return pixel ? hovered_geometry(design, view, pixel) : nullptr; };
+    auto targets = [&]() {
+        Ptr<ObjectCollection> objects = selections->all();
+        Entities items = objects ? objects->asArray() : Entities{};
+        if (items.empty() && pixel && selections->count() == 0 && action != Action::Show) {
+            if (auto hit = hover()) items.push_back(hit);
+        }
+        return visual_targets(design, items, action);
+    };
+    if (action != Action::Hierarchy && action != Action::Proximity) {
+        const Entities items = targets();
+        if (items.empty() && (action != Action::Show || selections->count())) return false;
+        Views& views = g_views[design];
+        if (!capture_view(design, views)) return false;
+        change_view(design, action, items, views.states[views.cursor]);
+        capture_view(design, views);
+        return true;
+    }
+    const int count = action == Action::Proximity ? 1 : std::abs(steps);
+    for (int i = 0; i < count; ++i) {
+        Ptr<ObjectCollection> before = selections->all();
+        if (!before) break;
+        auto apply = [&](const SelectionHistory::Selection& next) {
+            for (const auto& entity : next) if (!entity || !entity->isValid()) return false;
+            Ptr<ObjectCollection> objects = ObjectCollection::createWithArray(next);
+            if (!objects) return false;
+            if (selections->all(objects) && selections->count() == next.size()) return true;
+            selections->all(before);
+            return false;
+        };
+        if (action == Action::Proximity) {
+            Proximity& proximity = hold.proximity;
+            if (proximity.seeds.empty() && !proximity.start(design, targets())) return false;
+            const double previous = proximity.radius;
+            const Entities next = proximity.select(steps);
+            if (!next.empty() && !apply(next)) proximity.radius = previous;
+        } else if (!hold.history.step(steps > 0, before->asArray(), hierarchy_parent, hover, apply)) break;
+    }
+    return true; // Consume even at the ends of the path so Fusion doesn't zoom.
+}
+
+// Win32 reserves bits 25-28 of key lParam. Strip our marker before the
+// original window sees the event, so a returned Q cannot arm QW again.
+constexpr LPARAM replay_flag = 1L << 25;
+
+void stop_prefix_timer() {
+    if (g_prefix_timer) KillTimer(nullptr, g_prefix_timer);
+    g_prefix_timer = 0;
+}
+
+HWND shortcut_window() {
+    GUITHREADINFO info{sizeof(GUITHREADINFO)};
+    if (!GetGUIThreadInfo(GetCurrentThreadId(), &info) || !info.hwndFocus ||
+        info.hwndMenuOwner || info.hwndCaret == info.hwndFocus) return nullptr;
+    HWND root = GetAncestor(info.hwndFocus, GA_ROOT);
+    if (!root || root != GetForegroundWindow() || GetAncestor(root, GA_ROOTOWNER) != root) return nullptr;
+    wchar_t name[96]{};
+    GetClassNameW(info.hwndFocus, name, 96);
+    if (!_wcsicmp(name, L"Edit") || !_wcsnicmp(name, L"RichEdit", 8) ||
+        !_wcsnicmp(name, L"Chrome_RenderWidgetHost", 23)) return nullptr;
+    return root;
+}
+
+bool shortcut_modifier() {
+    return GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 ||
+           GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0;
+}
+
+bool return_key(const MSG& msg) {
+    // A late replay under Ctrl could turn a spare W into Close Document.
+    if (!msg.hwnd || msg.hwnd != GetFocus() || !shortcut_window() ||
+        shortcut_modifier() || GetKeyState(VK_SHIFT) < 0) return false;
+    return PostMessageW(msg.hwnd, msg.message, msg.wParam, msg.lParam | replay_flag) != 0;
+}
+
+// Activation changes are sent directly and never reach WH_GETMESSAGE.
+// Forget incomplete chords on Alt-Tab, even if the release goes to another app.
+LRESULT CALLBACK activation_hook(int code, WPARAM action, LPARAM data) {
+    if (code == HC_ACTION) {
+        const auto& msg = *reinterpret_cast<const CWPSTRUCT*>(data);
+        if (msg.message == WM_ACTIVATEAPP && !msg.wParam) {
+            stop_prefix_timer();
+            g_shortcut = {};
+        }
+    }
+    return CallNextHookEx(nullptr, code, action, data);
+}
+
+bool filter_shortcut(MSG& msg) {
+    if (g_prefix_timer && msg.message == WM_TIMER && !msg.hwnd && msg.wParam == g_prefix_timer) {
+        stop_prefix_timer();
+        if (g_shortcut.waiting()) g_shortcut.cancel(return_key);
+        g_hold.reset();
+        return true;
+    }
+    const bool key = msg.message == WM_KEYDOWN || msg.message == WM_KEYUP ||
+                     msg.message == WM_SYSKEYDOWN || msg.message == WM_SYSKEYUP;
+    if (key && (msg.lParam & replay_flag)) {
+        msg.lParam &= ~replay_flag;
+        return false;
+    }
+    if (!key && msg.message != WM_MOUSEWHEEL && msg.message != WM_LBUTTONDOWN &&
+        msg.message != WM_RBUTTONDOWN && msg.message != WM_MBUTTONDOWN) return false;
+    if (g_shortcut.mode == Action::None &&
+        !(key && msg.wParam < 256 && g_shortcut.owned[msg.wParam]) &&
+        (msg.message != WM_KEYDOWN || (msg.wParam != 'W' && msg.wParam != 'V' && msg.wParam != 'Q'))) return false;
+
+    auto begin = [&]() {
+        HWND window = shortcut_window();
+        if (!window || g_ui->activeCommand() == MAKE_FLAT_ID) return false;
+        Ptr<Design> design = g_app->activeProduct();
+        if (!design) return false;
+        g_hold = std::make_shared<ShortcutHold>();
+        g_hold->design = design;
+        g_hold->window = window;
+        return true;
+    };
+    Ptr<Viewport> view;
+    Ptr<Point2D> pixel;
+    Action pending = Action::None;
+    int steps = 0;
+    auto accept = [&](Action action, int delta) {
+        if (!g_hold || shortcut_window() != g_hold->window ||
+            g_ui->activeCommand() == MAKE_FLAT_ID) return false;
+        Ptr<Design> design = g_app->activeProduct();
+        if (!design || design != g_hold->design) return false;
+        view = g_app->activeViewport();
+        if (!view) return false;
+        // The pointer matters only for a pick or wheel gesture. Browser
+        // selections and command chords work across Fusion's child windows.
+        if (GetAncestor(WindowFromPoint(msg.pt), GA_ROOT) == g_hold->window) {
+            pixel = view->screenToView(Point2D::create(msg.pt.x, msg.pt.y));
+            if (pixel && (pixel->x() < 0 || pixel->y() < 0 ||
+                          pixel->x() >= view->width() || pixel->y() >= view->height())) pixel = nullptr;
+        }
+        if (msg.message == WM_MOUSEWHEEL && !pixel) return false;
+        if (msg.message != WM_MOUSEWHEEL || delta) pending = action;
+        steps = delta;
+        return true;
+    };
+    // GetKeyState follows the UI queue. A physical release that is still
+    // queued behind this wheel event must not turn a gesture into zoom.
+    const bool held = g_shortcut.primary && GetKeyState(static_cast<int>(g_shortcut.primary)) < 0;
+    bool returned = false;
+    auto replay = [&](const MSG& input) {
+        const bool sent = return_key(input);
+        returned |= sent;
+        return sent;
+    };
+    const MSG prefix = g_shortcut.prefix, release = g_shortcut.release;
+    bool handled = g_shortcut.filter(msg, GetKeyState(VK_SHIFT) < 0, shortcut_modifier(), held, begin, accept, replay);
+    if (!g_shortcut.waiting()) stop_prefix_timer();
+    else if (!g_prefix_timer) {
+        g_prefix_timer = SetTimer(nullptr, 0, hierarchy::Shortcut::timeout_ms, nullptr);
+        if (!g_prefix_timer) g_shortcut.cancel(replay);
+    }
+
+    // Commit key ownership before calling Fusion. SDK calls can pump nested
+    // messages, including key-up and the beginning of a different hold.
+    auto hold = g_hold;
+    if (g_shortcut.mode == Action::None) g_hold.reset();
+    if (pending != Action::None && (!hold || !run_shortcut(*hold, pending, steps, view, pixel))) {
+        if (g_hold == hold) {
+            g_shortcut.cancel(replay);
+            g_hold.reset();
+        }
+        if (prefix.message) {
+            const bool sent = replay(prefix);
+            if (release.message) replay(release);
+            else if (sent) g_shortcut.owned[prefix.wParam] = false;
+        }
+        if (key && msg.wParam < 256) g_shortcut.owned[msg.wParam] = false;
+        handled = false;
+    }
+    // Place an unmatched suffix behind its prefix in the native queue.
+    if (returned && !handled && msg.message == WM_KEYDOWN) return return_key(msg);
+    return handled;
+}
+
+LRESULT CALLBACK input_hook(int code, WPARAM action, LPARAM data) {
+    if (code == HC_ACTION && action == PM_REMOVE) {
+        MSG& msg = *reinterpret_cast<MSG*>(data);
+        try {
+            if (filter_shortcut(msg)) msg.message = WM_NULL;
+        } catch (...) {
+            stop_prefix_timer();
+            g_shortcut = {};
+            g_hold.reset();
+            OutputDebugStringW(L"[Ply-Pilot] Shortcut failed, input state reset.\n");
+        }
+    }
+    return CallNextHookEx(nullptr, code, action, data);
+}
+
 bool register_button(
     const Ptr<UserInterface>& ui,
     const std::string& cmd_id,
@@ -1629,11 +2413,46 @@ extern "C" XI_EXPORT bool run(const char* context) {
     if (!register_button(g_ui, EXPORT_FILE_CMD_ID, EXPORT_FILE_CMD_NAME, EXPORT_FILE_CMD_DESC, &g_export_created)) {
         return false;
     }
+    if (!register_button(g_ui, MAKE_FLAT_ID, "Make Flat (Ply-Pilot)",
+        "Straighten holes and edges perpendicular to the chosen face, clearing the full width of angled cuts (VF).",
+        &g_flat_created)) {
+        unregister_button(g_ui, MAKE_FLAT_ID);
+        unregister_button(g_ui, EXPORT_FILE_CMD_ID);
+        unregister_button(g_ui, CMD_ID);
+        return false;
+    }
+    g_activation_hook = SetWindowsHookExW(WH_CALLWNDPROC, activation_hook, nullptr, GetCurrentThreadId());
+    if (g_activation_hook) g_input_hook = SetWindowsHookExW(WH_GETMESSAGE, input_hook, nullptr, GetCurrentThreadId());
+    if (!g_input_hook) {
+        if (g_activation_hook) UnhookWindowsHookEx(g_activation_hook);
+        g_activation_hook = nullptr;
+        Application::log("[Ply-Pilot] Could not enable canvas shortcuts.", ErrorLogLevel, ConsoleLogType);
+        unregister_button(g_ui, MAKE_FLAT_ID);
+        unregister_button(g_ui, EXPORT_FILE_CMD_ID);
+        unregister_button(g_ui, CMD_ID);
+        return false;
+    } else {
+        if (auto event = g_app->documentActivated()) event->add(&g_view_documents);
+        if (auto event = g_app->documentClosed()) event->add(&g_view_documents);
+        g_view_documents.notify(nullptr);
+    }
     return true;
 }
 
 extern "C" XI_EXPORT bool stop(const char* context) {
     (void)context;
+    stop_prefix_timer();
+    if (g_activation_hook) UnhookWindowsHookEx(g_activation_hook);
+    g_activation_hook = nullptr;
+    if (g_input_hook) {
+        UnhookWindowsHookEx(g_input_hook);
+        if (auto event = g_app->documentActivated()) event->remove(&g_view_documents);
+        if (auto event = g_app->documentClosed()) event->remove(&g_view_documents);
+    }
+    g_views.clear();
+    g_input_hook = nullptr;
+    g_shortcut = {};
+    g_hold = {};
     join_cache_save_thread();
     if (g_pool) {
         g_pool->shutdown();
@@ -1645,6 +2464,7 @@ extern "C" XI_EXPORT bool stop(const char* context) {
     if (!g_ui) return false;
     unregister_button(g_ui, CMD_ID);
     unregister_button(g_ui, EXPORT_FILE_CMD_ID);
+    unregister_button(g_ui, MAKE_FLAT_ID);
     g_ui = nullptr;
     g_app = nullptr;
     return true;

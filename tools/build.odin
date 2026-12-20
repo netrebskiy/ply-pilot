@@ -76,7 +76,11 @@ fusion :: proc() {
 main :: proc() {
 	mode := len(os.args) > 1 ? os.args[1] : "verify"
 	switch mode {
-	case "verify", "debug", "release", "test", "shaders", "fusion", "tracy":
+	case "fusion":
+		fusion()
+		fmt.println("Fusion checks passed.")
+		return
+	case "verify", "debug", "release", "test", "shaders", "tracy":
 	case:
 		fmt.eprintln("Usage: build.bat [verify|debug|release|test|shaders|fusion|tracy]")
 		os.exit(1)
@@ -118,6 +122,5 @@ main :: proc() {
 	run("odin", "test", "src", "-out:.build/unit_tests.exe", "-collection:ext=./ext", "-vet", "-strict-style",
 	    "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
 	    mode == "test" ? "-define:INTEGRATION=false" : "-define:TEST_EXECUTABLE=true")
-	if mode == "fusion" { fusion() }
 	fmt.println("All checks passed.")
 }

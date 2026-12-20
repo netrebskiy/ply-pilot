@@ -753,15 +753,17 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	}
 	path_insert(vs,rings[:],false)
 	ui_begin_frame(&app.ui,UI_Input{viewport_w=1400,viewport_h=800})
+	k3_frame_begin(&app.k3,app.allocator)
 	draw_fills(&app,vr,path_project(vs))
 	free,masked := 0,0
-	for q in app.ui.draw_list.quads[:app.ui.draw_list.count] {
-		if q.flags_border != 128 || q.color != pack_rgba8(176,101,246,98) { continue }
-		if q.uv_rect.w > 0 {
-			testing.expect_value(t,int(q.uv_rect.y-q.uv_rect.x),3)
+	for b in app.k3.fill_batches {
+		if b.color != pack_rgba8(176,101,246,98) { continue }
+		total := int(b.line_count + b.curve_count)
+		if b.mask_idx >= 0 {
+			testing.expect_value(t,total,3)
 			masked += 1
 		} else {
-			testing.expect_value(t,int(q.uv_rect.y-q.uv_rect.x),6)
+			testing.expect_value(t,total,6)
 			free += 1
 		}
 	}
@@ -1948,8 +1950,8 @@ test_golden_layflat_valid_brp0 :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t, leaf_count, 79)
-	testing.expectf(t,slot_counts == [2]int{113,85},"slots %v",slot_counts)
-	testing.expectf(t,hole_counts == [2]int{82,102},"holes %v",hole_counts)
+	testing.expectf(t,slot_counts == [2]int{0,0},"auto joint detection disabled on load: %v",slot_counts)
+	testing.expectf(t,hole_counts == [2]int{195,187},"holes %v",hole_counts)
 	testing.expect_value(t, engrave_comp_count, 8)
 	testing.expect(t, found_sm, "Component124 sheet metal verified")
 
@@ -4300,9 +4302,9 @@ test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) 
 	a_free := 22.0 * math.PI / 180.0
 	pos_free := Vec2{piv_px.x + f32(100.0 * math.cos(a_free)), piv_px.y + f32(100.0 * math.sin(a_free))}
 	app_update_vector_transform(&app, pos_free, false, false)
-	testing.expect(t, math.abs(app.vec_rot_snapped_deg - 15.0) < 1e-6, "Rotate snaps to 15 deg without Shift")
+	testing.expect(t, math.abs(app.preview.angle_deg - 15.0) < 1e-6, "Rotate snaps to 15 deg without Shift")
 	app_update_vector_transform(&app, pos_free, true, false)
-	testing.expect(t, math.abs(app.vec_rot_snapped_deg - 22.0) < 0.8, "Shift unlocks free angle in standalone R")
+	testing.expect(t, math.abs(app.preview.angle_deg - 22.0) < 0.8, "Shift unlocks free angle in standalone R")
 	app_cancel_vector_transform(&app)
 
 	// 5. 'S' Spacing mode in Vector Space + X/Y lock
@@ -5085,7 +5087,7 @@ test_artifact_cache_lru_and_budget :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_string_pool_hash_and_compact :: proc(t: ^testing.T) {
+test_string_pool_hash_and_rebuild :: proc(t: ^testing.T) {
 	sp: String_Pool
 	str_pool_init(&sp)
 	defer str_pool_destroy(&sp)
@@ -5101,23 +5103,13 @@ test_string_pool_hash_and_compact :: proc(t: ^testing.T) {
 		s := fmt.tprintf("component_token_%04d_payload", i)
 		testing.expect_value(t, str_pool_intern(&sp, s), ids[i])
 	}
-	bytes_before := len(sp.bytes)
-	// Keep only even-numbered strings and compact dead bytes
-	marks := make([]u8, len(sp.hashes), context.temp_allocator)
+	// Rebuilding the bucket index (as done on .plyp load) preserves exact O(1) lookup & IDs
+	clear(&sp.buckets)
+	str_pool_rebuild_index(&sp)
 	for i in 0 ..< 300 {
-		if i % 2 == 0 { marks[i] = 1 }
-	}
-	freed := str_pool_compact_bytes(&sp, marks)
-	testing.expect(t, freed > 0 && len(sp.bytes) < bytes_before)
-	for i in 0 ..< 300 {
-		if i % 2 == 0 {
-			expected := fmt.tprintf("component_token_%04d_payload", i)
-			testing.expect_value(t, str_pool_get(&sp, ids[i]), expected)
-			// Re-interning a live string returns its exact stable ID
-			testing.expect_value(t, str_pool_intern(&sp, expected), ids[i])
-		} else {
-			testing.expect_value(t, str_pool_get(&sp, ids[i]), "")
-		}
+		s := fmt.tprintf("component_token_%04d_payload", i)
+		testing.expect_value(t, str_pool_get(&sp, ids[i]), s)
+		testing.expect_value(t, str_pool_intern(&sp, s), ids[i])
 	}
 }
 
@@ -5181,18 +5173,19 @@ test_i1_four_stage_input_routing_and_modals :: proc(t: ^testing.T) {
 	vs.selected_item = cid
 	vector_space_recompute_ids(vs)
 
-	send_key :: proc(app: ^App_State, ke: UI_Key_Event) {
+	send_key :: proc(app: ^App_State, ke: UI_Key_Event) -> Input_Queue {
 		inp := UI_Input{mouse_pos = {200, 200}, key_count = 1, keys = {0 = ke}}
-		app_process_keyboard(app, inp)
+		q := app_process_keyboard_events(app, inp)
 		_ = app_drain_commands(app)
+		return q
 	}
 
 	// Stage 1 (Text): Inspector inline edit consumes typing & editing keys before studio shortcuts
 	app_inspector_begin_edit(&app, .Pos_X, cid, "10.00")
 	testing.expect_value(t, app_active_modal(&app), Active_Modal.Text_Inspector)
 	testing.expect(t, app_is_text_modal(app_active_modal(&app)))
-	send_key(&app, UI_Key_Event{vk = 'G', char_rune = 'g'})
-	testing.expect(t, app.last_input_queue.count == 1 && app.last_input_queue.events[0].consumed)
+	q0 := send_key(&app, UI_Key_Event{vk = 'G', char_rune = 'g'})
+	testing.expect(t, q0.count == 1 && q0.events[0].consumed)
 	testing.expect(t, !app.vec_transform_active, "Stage 1 text must block Stage 4 Move ('G')")
 	send_key(&app, UI_Key_Event{vk = VK_ESCAPE})
 	testing.expect_value(t, app_active_modal(&app), Active_Modal.None)
@@ -5305,4 +5298,176 @@ test_c3_preview_delta_and_ok_delta_undo :: proc(t: ^testing.T) {
 	app_emit_inspector_preview(&app, app.ui.vector_rect, &dl)
 	app.inspector_edit.scrub_field = .None
 	testing.expect_value(t, vs.curves[0].a, saved_a)
+}
+
+@(test)
+test_k3_gpu_stencil_even_odd_and_masked_fills :: proc(t: ^testing.T) {
+	app: App_State
+	testing.expect(t, app_init(&app, true, 1))
+	defer app_destroy(&app)
+	defer free_all(context.temp_allocator)
+
+	W :: u32(512)
+	H :: u32(320)
+	vr := Rect{0, 0, f32(W), f32(H)}
+	app.ui.has_vector_rect, app.ui.vector_rect = true, vr
+	app.ui.has_design_rect = false
+	ui_begin_frame(&app.ui, UI_Input{viewport_w = f32(W), viewport_h = f32(H)})
+	testing.expect(t, render_init_headless(&app.renderer, W, H, &app.ui.font))
+
+	vs := &app.vector_space
+	vs.zoom = 1.0
+	vs.pan_mm = {-28.0, -28.0} // vector_mm_to_screen(p) == p exactly!
+
+	rgba := make([]u8, int(W) * int(H) * 4, context.temp_allocator)
+	sample_px :: proc(buf: []u8, w: u32, x, y: int) -> [4]u8 {
+		i := (y * int(w) + x) * 4
+		return {buf[i], buf[i + 1], buf[i + 2], buf[i + 3]}
+	}
+	px_close :: proc(a, b: [4]u8, tol := 4) -> bool {
+		return abs(int(a[0]) - int(b[0])) <= tol &&
+			abs(int(a[1]) - int(b[1])) <= tol &&
+			abs(int(a[2]) - int(b[2])) <= tol
+	}
+
+	// 1. Overlapping rectangles (even-odd stencil-invert parity) + Annulus (Circle inside Circle) + Masked Engrave
+	k3_frame_begin(&app.k3, app.allocator)
+	rect_edges := proc(x0, y0, x1, y1: f64, dst: ^[dynamic]Draw_Curve) {
+		append(dst,
+			Draw_Curve{kind = .Line, a = {x0, y0}, b = {x1, y0}},
+			Draw_Curve{kind = .Line, a = {x1, y0}, b = {x1, y1}},
+			Draw_Curve{kind = .Line, a = {x1, y1}, b = {x0, y1}},
+			Draw_Curve{kind = .Line, a = {x0, y1}, b = {x0, y0}},
+		)
+	}
+
+	// Batch 0: Two overlapping rectangles in one compound fill (overlap must punch out!)
+	overlap := make([dynamic]Draw_Curve, context.temp_allocator)
+	rect_edges(20, 60, 120, 140, &overlap)  // Rect A
+	rect_edges(70, 20, 170, 100, &overlap)  // Rect B (overlaps A on [70..120, 60..100])
+	col_green := pack_rgba8(40, 220, 90, 255)
+	b_overlap := k3_encode_fill_batch(&app.k3, vs, vr, overlap[:], col_green)
+	testing.expect(t, b_overlap == 0)
+
+	// Batch 1: Concentric circles (annulus: outer R=45, inner R=20 centered at (250, 90))
+	annulus := [2]Draw_Curve{
+		{kind = .Circle, a = {295, 90}, b = {295, 90}, u = {250, 90}, v = {2 * math.PI, 0}},
+		{kind = .Circle, a = {270, 90}, b = {270, 90}, u = {250, 90}, v = {2 * math.PI, 0}},
+	}
+	col_cyan := pack_rgba8(50, 190, 240, 255)
+	b_annulus := k3_encode_fill_batch(&app.k3, vs, vr, annulus[:], col_cyan)
+	testing.expect(t, b_annulus == 1)
+
+	// Batch 2 (Part silhouette mask) + Batch 3 (Masked Engrave circle half-inside, half-outside Part)
+	part_rect := make([dynamic]Draw_Curve, context.temp_allocator)
+	rect_edges(330, 30, 430, 150, &part_rect)
+	col_part := pack_rgba8(60, 90, 140, 255)
+	b_part := k3_encode_fill_batch(&app.k3, vs, vr, part_rect[:], col_part)
+	testing.expect(t, b_part == 2)
+
+	engrave_circ := [1]Draw_Curve{
+		{kind = .Circle, a = {470, 90}, b = {470, 90}, u = {430, 90}, v = {2 * math.PI, 0}},
+	}
+	col_engrave := pack_rgba8(220, 60, 240, 255)
+	b_engrave := k3_encode_fill_batch(&app.k3, vs, vr, engrave_circ[:], col_engrave, b_part)
+	testing.expect(t, b_engrave == 3)
+
+	// Batch 4: Closed Cubic loop at bottom-left (verifies Cubic VS-Fan evaluation)
+	cubic_loop := [2]Draw_Curve{
+		{kind = .Cubic, a = {30, 230}, u = {30, 180}, v = {130, 180}, b = {130, 230}},
+		{kind = .Cubic, a = {130, 230}, u = {130, 280}, v = {30, 280}, b = {30, 230}},
+	}
+	col_amber := pack_rgba8(240, 170, 40, 255)
+	b_cubic := k3_encode_fill_batch(&app.k3, vs, vr, cubic_loop[:], col_amber)
+	testing.expect(t, b_cubic == 4)
+
+	k3_finalize_frame_hash(&app.k3, vr)
+	rp := Render_Scene_Params{
+		vector_rect     = vr,
+		has_vector_rect = true,
+		k3              = &app.k3,
+	}
+	render_draw_frame(&app.renderer, &rp)
+	testing.expect(t, render_read_image(&app.renderer, "", "", rgba))
+	_ = os.make_directory_all("build/out")
+	_ = render_save_png(&app.renderer, "build/out/k3_stencil_verify.png", "")
+
+	bg := sample_px(rgba, W, 5, 5)
+	// Verify overlapping rectangles even-odd parity:
+	testing.expect(t, px_close(sample_px(rgba, W, 45, 110), {40, 220, 90, 255}))  // inside A only -> FILLED
+	testing.expect(t, px_close(sample_px(rgba, W, 145, 45), {40, 220, 90, 255}))  // inside B only -> FILLED
+	testing.expect(t, px_close(sample_px(rgba, W, 95, 80), bg))                   // inside A∩B overlap -> UNFILLED (even-odd!)
+	testing.expect(t, px_close(sample_px(rgba, W, 45, 35), bg))                   // outside both -> UNFILLED
+
+	// Verify Circle annulus:
+	testing.expect(t, px_close(sample_px(rgba, W, 250, 90), bg))                  // inner hole -> UNFILLED
+	testing.expect(t, px_close(sample_px(rgba, W, 282, 90), {50, 190, 240, 255})) // outer ring -> FILLED
+	testing.expect(t, px_close(sample_px(rgba, W, 305, 90), bg))                  // outside -> UNFILLED
+
+	// Verify 2-bit stencil-masked Engrave on Part:
+	testing.expect(t, px_close(sample_px(rgba, W, 350, 90), {60, 90, 140, 255}))   // Part only -> Part color
+	testing.expect(t, px_close(sample_px(rgba, W, 410, 90), {220, 60, 240, 255}))  // Part ∩ Engrave -> Engrave color
+	testing.expect(t, px_close(sample_px(rgba, W, 450, 90), bg))                   // Engrave outside Part -> CLIPPED OUT (bg!)
+
+	// Verify Cubic loop:
+	testing.expect(t, px_close(sample_px(rgba, W, 80, 230), {240, 170, 40, 255}))  // inside cubic loop -> FILLED
+	testing.expect(t, px_close(sample_px(rgba, W, 80, 175), bg))                   // outside cubic loop -> UNFILLED
+
+	// 2. Retained GPU Analytic Curve Strokes + zero re-upload on pan & GPU Move preview
+	vs.next_item_id += 1
+	append(&vs.curves, art_from_draw(Draw_Curve{kind = .Line, a = {200, 220}, b = {320, 220}, layer = .Score, selected = true}, vs.next_item_id))
+	vs.next_item_id += 1
+	append(&vs.curves, art_from_draw(Draw_Curve{kind = .Arc, a = {360, 220}, b = {400, 260}, u = {360, 260}, v = {math.PI * 0.5, 0}, layer = .Cut}, vs.next_item_id))
+	vs.next_item_id += 1
+	append(&vs.curves, art_from_draw(Draw_Curve{kind = .Circle, a = {470, 250}, b = {470, 250}, u = {450, 250}, v = {2 * math.PI, 0}, layer = .Engrave}, vs.next_item_id))
+	vs.next_item_id += 1
+	append(&vs.curves, art_from_draw(Draw_Curve{kind = .Cubic, a = {200, 270}, u = {240, 240}, v = {280, 300}, b = {320, 270}, layer = .Score}, vs.next_item_id))
+	vector_space_recompute_ids(vs)
+	vs.selected_item = vs.curves[0].id
+
+	app.ui.draw_list.count = 0
+	draw_canvas(&app, vr)
+	testing.expect(t, app.k3.active && app.k3.has_strokes)
+	testing.expect_value(t, len(app.k3.stroke_lines), 1)
+	testing.expect_value(t, len(app.k3.stroke_curves), 3)
+	testing.expect_value(t, app.ui.draw_list.count, 0) // Zero CPU curve quads!
+	gen_initial := app.k3.stroke_gen
+
+	render_draw_frame(&app.renderer, &rp)
+	testing.expect_value(t, app.renderer.k3_stroke_gen, gen_initial)
+	testing.expect(t, render_read_image(&app.renderer, "", "", rgba))
+	// Line stroke at (260, 220) must be painted, and empty space (260, 200) must stay bg
+	testing.expect(t, !px_close(sample_px(rgba, W, 260, 220), bg))
+	testing.expect(t, px_close(sample_px(rgba, W, 260, 200), bg))
+	// Circle top at (450, 230) must be painted
+	testing.expect(t, !px_close(sample_px(rgba, W, 450, 230), bg))
+
+	// Pan camera: zero stroke buffer rebuild / zero GPU re-upload!
+	vs.pan_mm.x += 10.0
+	draw_canvas(&app, vr)
+	testing.expect_value(t, app.k3.stroke_gen, gen_initial)
+	render_draw_frame(&app.renderer, &rp)
+	testing.expect_value(t, app.renderer.k3_stroke_gen, gen_initial)
+	testing.expect(t, render_read_image(&app.renderer, "", "", rgba))
+	// Shifted line covers x = 210..330; x = 205 is now bg, x = 325 is now stroked
+	testing.expect(t, px_close(sample_px(rgba, W, 205, 220), bg))
+	testing.expect(t, !px_close(sample_px(rgba, W, 325, 220), bg))
+
+	// GPU Move preview shifts selected line on GPU without re-uploading across delta updates!
+	vs.pan_mm.x -= 10.0
+	art_set_in_transform(&vs.curves[0], true)
+	app.vec_transform_active = true
+	app.vec_transform_mode = .Move
+	app.preview = Preview_Delta{kind = .Move, delta_mm = {0, -25}, gpu_active = true}
+	draw_canvas(&app, vr)
+	gen_tx := app.k3.stroke_gen
+	testing.expect_value(t, app.k3.cb.preview_mode, u32(1))
+	app.preview.delta_mm = {0, -30}
+	draw_canvas(&app, vr)
+	testing.expect_value(t, app.k3.stroke_gen, gen_tx) // 0 re-upload during drag!
+	render_draw_frame(&app.renderer, &rp)
+	testing.expect(t, render_read_image(&app.renderer, "", "", rgba))
+	// Line moved from y=220 to y=190 on GPU!
+	testing.expect(t, px_close(sample_px(rgba, W, 260, 220), bg))
+	testing.expect(t, !px_close(sample_px(rgba, W, 260, 190), bg))
 }

@@ -110,11 +110,6 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 		q.clip_rect = projected_clip;
 		q.rect = float4(min(q.uv_rect.xy,q.uv_rect.zw)-1.25,max(q.uv_rect.xy,q.uv_rect.zw)+1.25);
 	}
-	if (q.flags_border == 256u) {
-		VS_Out culled = (VS_Out)0;
-		culled.pos = float4(-2.0, -2.0, -2.0, 1.0);
-		return culled;
-	}
 	float2 t = CORNERS[vid];
 	float2 px;
 	if ((q.flags_border & 64u) != 0u) {
@@ -315,83 +310,12 @@ float eval_ui_icon_sdf(uint id, float2 p, float st) {
 	return d;
 }
 
-bool fill_cross(float2 p, float2 a, float2 b) {
-	return (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y-a.y)*(b.x-a.x)/(b.y-a.y);
-}
-
-// Even-odd coverage. The second span, when present, is the component mask.
-bool fill_inside(float2 p, uint first, uint last) {
-	bool parity = false;
-	[branch] if (last-first >= 512) {
-		UI_Quad_GPU header = g_quads[first+1];
-		[branch] if (header.color < 4 && header.border_color == last-first) {
-			float scale = g_quads[first+3].clip_rect.w;
-			uint band = uint(clamp((p.y-header.clip_rect.w)*scale,0.0,127.0));
-			uint slot = first+5+2*band;
-			UI_Quad_GPU range = g_quads[slot];
-			last = first+uint(range.clip_rect.w);
-			first += range.border_color;
-		}
-	}
-	[loop] for (uint j=first; j<last; j++) {
-		UI_Quad_GPU e = g_quads[j];
-		uint run = e.color >> 2;
-		if (run && (p.y < asfloat(e.border_color) || p.y >= e.clip_rect.w)) {
-			j += run - 1;
-			continue;
-		}
-		e.color &= 3u;
-		if (p.y < e.clip_rect.x || p.y >= e.clip_rect.y || p.x >= e.clip_rect.z) continue;
-		if (e.color == 0u) {
-			if (p.x < min(e.rect.x, e.rect.z)) {
-				parity = parity != ((e.rect.y > p.y) != (e.rect.w > p.y));
-			} else {
-				parity = parity != fill_cross(p,e.rect.xy,e.rect.zw);
-			}
-		} else if (e.color == 1u) {
-			float min_x = min(min(e.rect.x, e.rect.z), min(e.uv_rect.x, e.uv_rect.z));
-			if (p.x < min_x) {
-				parity = parity != ((e.rect.y > p.y) != (e.rect.w > p.y));
-			} else {
-				float2 a = e.rect.xy;
-				[loop] for (int k=1; k<=24; k++) {
-					float t=k/24.0, s=1-t;
-					float2 b = s*s*s*e.rect.xy + 3*s*t*(s*e.uv_rect.xy+t*e.uv_rect.zw) + t*t*t*e.rect.zw;
-					parity = parity != fill_cross(p,a,b);
-					a=b;
-				}
-			}
-		} else {
-			float2 d = p-e.uv_rect.xy;
-			float h = e.corner_radius*e.corner_radius-d.y*d.y;
-			if (h <= 0) continue;
-			if (e.color == 3u) {
-				parity = parity != (d.x*d.x < h);
-			} else {
-				[unroll] for (int signX=-1; signX<=1; signX+=2) {
-					float x = signX*sqrt(h);
-					float angle = frac((atan2(d.y,x)-e.uv_rect.z)/6.28318531)*6.28318531;
-					if (x > d.x && angle < e.uv_rect.w) parity = !parity;
-				}
-			}
-		}
-	}
-	return parity;
-}
-
 float4 ps_main(VS_Out i) : SV_TARGET {
 	// Per-quad clip evaluation (zero scissor state switches)
 	float2 clip_pos = (i.flags & 8192u) ? i.pos.xy : i.px_pos;
 	if (clip_pos.x < i.clip_rect.x || clip_pos.y < i.clip_rect.y ||
 		clip_pos.x > i.clip_rect.z || clip_pos.y > i.clip_rect.w) {
 		discard;
-	}
-	if ((i.flags & 128u) != 0u) {
-		uint4 span = uint4(i.uv_rect);
-		float2 pointPos = i.pos.xy;
-		if (!fill_inside(pointPos,span.x,span.y)) discard;
-		if (span.w > span.z && !fill_inside(pointPos,span.z,span.w)) discard;
-		return i.color;
 	}
 	if ((i.flags & 1u) != 0u) {
 		float cov = g_font.Sample(g_samp, i.uv);
@@ -1297,5 +1221,211 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 		}
 	}
 	return i.color;
+}
+`
+
+// Phase 4 (K3 Flavor 2): GPU VS-Fan + Hardware Stencil-Invert Fills + GPU Analytic Curve Strokes.
+K3_SHADER_HLSL :: `
+cbuffer K3_Globals : register(b0) {
+	float2 viewport_size;
+	float2 screen_origin;
+	float4 clip_rect;
+	float4 cover_rect;
+	float4 fill_color;
+	float2 preview_delta;
+	float2 preview_pivot;
+	float2 preview_rot_cs;
+	float2 preview_scale;
+	float  zoom;
+	float  dim_alpha;
+	uint   step_count;
+	uint   preview_mode;
+	uint   first_curve;
+	uint3  _pad;
+};
+
+struct K3_Curve_GPU {
+	float4 ab;         // (a.x, a.y, b.x, b.y) in mm relative to base_mm
+	float4 uv;         // Arc/Circle: (cx, cy, sweep_rad, 0); Cubic: (u.x, u.y, v.x, v.y)
+	float2 anchor_pad; // Fill: (anchor.x, anchor.y) mm; Stroke: (half_width_px, 0)
+	uint   color;      // RGBA8
+	uint   kind_flags; // bits 0..1: kind (0=Line,1=Arc,2=Circle,3=Cubic), bit 2: in_transform, bit 3: selected, bits 8..11: edit nodes
+};
+
+StructuredBuffer<K3_Curve_GPU> g_k3_curves : register(t0);
+
+float4 k3_unpack_rgba8(uint c) {
+	return float4(
+		float(c & 0xFFu) / 255.0,
+		float((c >> 8u) & 0xFFu) / 255.0,
+		float((c >> 16u) & 0xFFu) / 255.0,
+		float((c >> 24u) & 0xFFu) / 255.0
+	);
+}
+
+float2 k3_rot(float2 v, float2 cs) {
+	return float2(v.x * cs.x - v.y * cs.y, v.x * cs.y + v.y * cs.x);
+}
+
+float2 k3_mm_to_px(float2 p_mm) {
+	return screen_origin + p_mm * zoom;
+}
+
+float2 k3_px_to_ndc(float2 px) {
+	return float2(
+		(px.x / max(viewport_size.x, 1.0)) * 2.0 - 1.0,
+		1.0 - (px.y / max(viewport_size.y, 1.0)) * 2.0
+	);
+}
+
+float2 k3_apply_preview(float2 p, uint flags, uint pt_bit) {
+	if (preview_mode == 0u) return p;
+	if (preview_mode == 4u) {
+		if ((flags & (1u << (8u + pt_bit))) == 0u) return p;
+		float2 q = p - preview_pivot;
+		q = float2(q.x * preview_scale.x, q.y * preview_scale.y);
+		q = k3_rot(q, preview_rot_cs);
+		return preview_pivot + q + preview_delta;
+	}
+	if ((flags & 4u) == 0u) return p;
+	if (preview_mode == 1u) {
+		return p + preview_delta;
+	} else if (preview_mode == 2u) {
+		return preview_pivot + k3_rot(p - preview_pivot, preview_rot_cs);
+	}
+	return p;
+}
+
+float2 k3_eval(K3_Curve_GPU c, float t) {
+	uint kind = c.kind_flags & 3u;
+	float2 a = k3_apply_preview(c.ab.xy, c.kind_flags, 0u);
+	float2 b = k3_apply_preview(c.ab.zw, c.kind_flags, 1u);
+	if (kind == 0u) {
+		return lerp(a, b, t);
+	}
+	if (kind == 1u || kind == 2u) {
+		float2 center = k3_apply_preview(c.uv.xy, c.kind_flags, 2u);
+		float s, cs;
+		sincos(c.uv.z * t, s, cs);
+		return center + k3_rot(a - center, float2(cs, s));
+	}
+	float2 u = k3_apply_preview(c.uv.xy, c.kind_flags, 2u);
+	float2 v = k3_apply_preview(c.uv.zw, c.kind_flags, 3u);
+	float om = 1.0 - t;
+	return om*om*om*a + 3.0*om*om*t*u + 3.0*om*t*t*v + t*t*t*b;
+}
+
+// Pass A1: Stencil-Invert Triangle Fan (PS = NULL, ColorWriteMask = 0, STENCIL_OP_INVERT).
+float4 vs_fill(uint vid : SV_VertexID, uint iid : SV_InstanceID) : SV_POSITION {
+	K3_Curve_GPU c = g_k3_curves[first_curve + iid];
+	uint steps = max(step_count, 1u);
+	uint seg = vid / 3u;
+	uint corner = vid % 3u;
+	float2 p_mm;
+	if (corner == 0u) {
+		p_mm = c.anchor_pad;
+	} else {
+		float t = float(seg + (corner - 1u)) / float(steps);
+		p_mm = k3_eval(c, t);
+	}
+	return float4(k3_px_to_ndc(k3_mm_to_px(p_mm)), 0.0, 1.0);
+}
+
+// Pass A2: Bounding Cover Quad (tests stencil bit and resets to 0).
+struct K3_Cover_Out {
+	float4 pos : SV_POSITION;
+	float2 px  : TEXCOORD0;
+};
+
+K3_Cover_Out vs_cover(uint vid : SV_VertexID) {
+	static const float2 CORNERS[4] = {
+		float2(0.0, 0.0),
+		float2(1.0, 0.0),
+		float2(0.0, 1.0),
+		float2(1.0, 1.0),
+	};
+	float2 px = lerp(cover_rect.xy, cover_rect.zw, CORNERS[vid]);
+	K3_Cover_Out o;
+	o.pos = float4(k3_px_to_ndc(px), 0.0, 1.0);
+	o.px = px;
+	return o;
+}
+
+float4 ps_cover(K3_Cover_Out i) : SV_TARGET {
+	if (i.px.x < clip_rect.x || i.px.x > clip_rect.z || i.px.y < clip_rect.y || i.px.y > clip_rect.w) {
+		discard;
+	}
+	return fill_color;
+}
+
+// Pass B: GPU Analytic Curve Strokes (VS chord expansion + PS exact segment AA).
+struct K3_Stroke_Out {
+	float4 pos           : SV_POSITION;
+	float2 px            : TEXCOORD0;
+	nointerpolation float2 p0    : TEXCOORD1;
+	nointerpolation float2 p1    : TEXCOORD2;
+	nointerpolation float  hw    : TEXCOORD3;
+	nointerpolation float4 color : COLOR0;
+};
+
+K3_Stroke_Out vs_stroke(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+	static const float2 TRI_UV[6] = {
+		float2(0.0, -1.0),
+		float2(1.0, -1.0),
+		float2(0.0,  1.0),
+		float2(1.0, -1.0),
+		float2(1.0,  1.0),
+		float2(0.0,  1.0),
+	};
+	K3_Curve_GPU c = g_k3_curves[first_curve + iid];
+	uint steps = max(step_count, 1u);
+	uint seg = vid / 6u;
+	float2 uv = TRI_UV[vid % 6u];
+
+	float t0 = float(seg) / float(steps);
+	float t1 = float(seg + 1u) / float(steps);
+	float2 p0 = k3_mm_to_px(k3_eval(c, t0));
+	float2 p1 = k3_mm_to_px(k3_eval(c, t1));
+
+	float hw = max(c.anchor_pad.x, 0.5);
+	float pad = hw + 1.25;
+
+	K3_Stroke_Out o = (K3_Stroke_Out)0;
+	if (max(p0.x, p1.x) + pad < clip_rect.x || min(p0.x, p1.x) - pad > clip_rect.z ||
+	    max(p0.y, p1.y) + pad < clip_rect.y || min(p0.y, p1.y) - pad > clip_rect.w) {
+		o.pos = float4(-2.0, -2.0, -2.0, 1.0);
+		return o;
+	}
+
+	float2 d = p1 - p0;
+	float len = length(d);
+	float2 dir = len > 1e-4 ? (d / len) : float2(1.0, 0.0);
+	float2 perp = float2(-dir.y, dir.x);
+	float cap_start = (seg == 0u) ? pad : 0.45;
+	float cap_end   = (seg + 1u == steps) ? pad : 0.45;
+	float2 along = (uv.x < 0.5) ? (p0 - dir * cap_start) : (p1 + dir * cap_end);
+	float2 px = along + perp * (uv.y * pad);
+
+	o.pos = float4(k3_px_to_ndc(px), 0.0, 1.0);
+	o.px = px;
+	o.p0 = p0;
+	o.p1 = p1;
+	o.hw = hw;
+	o.color = k3_unpack_rgba8(c.color);
+	o.color.a *= dim_alpha;
+	return o;
+}
+
+float4 ps_stroke(K3_Stroke_Out i) : SV_TARGET {
+	if (i.px.x < clip_rect.x || i.px.x > clip_rect.z || i.px.y < clip_rect.y || i.px.y > clip_rect.w) {
+		discard;
+	}
+	float2 pa = i.px - i.p0;
+	float2 ba = i.p1 - i.p0;
+	float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+	float d = length(pa - ba * h) - i.hw;
+	float alpha = saturate(0.5 - d);
+	if (alpha <= 0.001) discard;
+	return float4(i.color.rgb, i.color.a * alpha);
 }
 `
