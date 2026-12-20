@@ -16,6 +16,7 @@ import "core:c"
 WM_APP_WAKE :: windows.WM_APP + 1
 MODAL_RESIZE_TIMER_ID :: windows.UINT_PTR(1)
 TOUCH_SCROLL_TIMER :: windows.UINT_PTR(2)
+NOTICE_TIMER :: windows.UINT_PTR(5)
 
 foreign import touch_user32 "system:user32.lib"
 foreign touch_user32 {
@@ -375,6 +376,12 @@ win32_wndproc :: proc "system" (
 		return 0
 
 	case windows.WM_TIMER:
+		if windows.UINT_PTR(wparam) == NOTICE_TIMER {
+			windows.KillTimer(hwnd,NOTICE_TIMER)
+			if win.app != nil && win.app.notice == .Visible {
+				win.app.notice,win.needs_redraw = .Hidden,true
+			}
+		}
 		if windows.UINT_PTR(wparam) == THREE_FINGER_TIMER { raw_pad_end(win) }
 		if windows.UINT_PTR(wparam) == TRACKPAD_TIMER { trackpad_update(win) }
 		if windows.UINT_PTR(wparam) == TOUCH_SCROLL_TIMER {
@@ -414,6 +421,8 @@ win32_wndproc :: proc "system" (
 	case windows.WM_LBUTTONDBLCLK:
 		mx, my := win32_lparam_xy(lparam)
 		win.mouse_pos = {mx, my}
+		win.mouse_left = true
+		windows.SetCapture(hwnd)
 		win.mouse_left_dbl = true
 		win.needs_redraw = true
 		return 0
@@ -732,6 +741,11 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 	win.needs_redraw = false
 
 	app_gui_frame(win.app, input)
+	// One wake-up to dismiss the notice. No continuous redraw while idle.
+	if win.app.notice == .New {
+		windows.SetTimer(win.hwnd,NOTICE_TIMER,3000,nil)
+		win.app.notice = .Visible
+	}
 	if r.rebuild_pending && !win.minimized {
 		// A failing software device must not spin.
 		win.recovery_failed = recovering && r.software
@@ -1136,7 +1150,7 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		hidden := win.minimized || app.renderer.occluded && !app.renderer.rebuild_pending
 		should_sleep := (hidden || !app.ui.animating && !app.needs_redraw) && !win.needs_redraw && !has_pending_ingest && !has_async_ready && len(app.cmd_queue) == 0
 
-		if should_sleep || win.recovery_failed {
+		if (should_sleep || win.recovery_failed) && !windows.PeekMessageW(&msg,nil,0,0,windows.PM_NOREMOVE) {
 			if windows.WaitMessage() == false {
 				break
 			}
@@ -1149,6 +1163,10 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 			}
 			windows.TranslateMessage(&msg)
 			windows.DispatchMessageW(&msg)
+			// A frame consumes one transition at its actual pointer position.
+			// Leave later presses and releases in the ordered OS queue.
+			if win.mouse_left_dn || win.mouse_left_up || win.mouse_left_dbl ||
+			   win.mouse_right_dn || win.mouse_right_up || win.mouse_middle_dn || win.mouse_middle_up { break }
 		}
 
 		if !win.running {

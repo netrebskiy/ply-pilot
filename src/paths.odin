@@ -116,7 +116,7 @@ path_preview :: proc(c: Draw_Curve,cmd: Cmd_Draw,invalid: ^bool = nil) -> Draw_C
 	return r
 }
 
-Path_Op :: enum { Union, Intersect, Subtract, Reverse_Subtract, Exclude, Divide, Cut, Combine, Break_Apart, Join, Close }
+Path_Op :: enum { Union, Intersect, Subtract, Reverse_Subtract, Exclude, Divide, Cut, Combine, Break_Apart, Join, Close, Clip }
 
 // Split in curve parameter space so circles and cubics stay analytic.
 path_splits :: proc(c: Draw_Curve,fences: []Draw_Curve,skip := -1) -> []f64 {
@@ -245,6 +245,7 @@ path_boolean :: proc(art: []Draw_Curve,ids: []int,op: Path_Op,out: ^[dynamic]Dra
 
 path_result :: proc(src: []Draw_Curve,op: Path_Op,tag: u32) -> (result: []Draw_Curve,ok: bool) {
 	if len(src) == 0 { return }
+	if op == .Clip { return clipped_copy(src,tag) }
 	ids := path_ids(src)
 	count := 0
 	for id,i in ids { if id == i { count += 1 } }
@@ -284,6 +285,7 @@ path_insert :: proc(vs: ^Vector_Space_State,curves: []Draw_Curve,replace: bool) 
 
 path_combine :: proc(app: ^App_State,op: Path_Op) -> bool {
 	vs := &app.vector_space
+	if op == .Clip { return make_clipped_shape(app) }
 	if op == .Join || op == .Close {
 		app.draw.changed = art_bridge_selection(vs,op == .Close)
 		if !app.draw.changed { app_set_status(app,"Select compatible open paths") }
@@ -365,11 +367,12 @@ path_preview_contours :: proc(app: ^App_State,slots: []int,edited: []Draw_Curve)
 	return ct
 }
 
-path_project :: proc(vs: ^Vector_Space_State,selection_export := false,profile: ^Profile_Sample = nil,include_originals := true) -> []Path_Piece {
+path_project :: proc(vs: ^Vector_Space_State,selection_export := false,profile: ^Profile_Sample = nil,include_originals := true,svg := false) -> []Path_Piece {
 	begin := timer_start()
 	defer { if profile != nil { profile.projection += timer_elapsed_ms(begin) } }
+	if svg { contour_table_sync(vs) }
 	art := draw_collect(vs)
-	return path_project_curves(vs,art[:],selection_export,profile,include_originals)
+	return path_project_curves(vs,art[:],selection_export,profile,include_originals,svg)
 }
 
 // Inverse-map the pointer through eligible linked placements. Only nearby
@@ -426,12 +429,30 @@ path_near :: proc(vs: ^Vector_Space_State,p: Vec2_f64,radius: f64,editing := fal
 	return out[:]
 }
 
-path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_export: bool,profile: ^Profile_Sample,include_originals := true) -> []Path_Piece {
+path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_export: bool,profile: ^Profile_Sample,include_originals := true,svg := false) -> []Path_Piece {
 	if len(art) == 0 { return nil }
 	out := make([dynamic]Path_Piece,0,len(art),context.temp_allocator)
 	bounds := make([]BBox2_f64,len(art),context.temp_allocator)
 	for c, i in art {
 		bounds[i] = draw_bounds(c)
+	}
+	// A closed engraving can cover a part even when no source edge touches it.
+	filled: []bool
+	if svg {
+		filled = make([]bool,len(art),context.temp_allocator)
+		for path in vs.contours.paths {
+			order := vs.contours.order[path.first:path.first+path.count]
+			if !path.closed || art[order[0]/2].layer != .Engrave { continue }
+			box := bounds[order[0]/2]
+			valid,partial := true,false
+			for end in order {
+				if selection_export && art[end/2].selected != art[order[0]/2].selected { partial = true; break }
+				b := bounds[end/2]
+				bbox2_expand_point(&box,b.min,&valid)
+				bbox2_expand_point(&box,b.max,&valid)
+			}
+			if !partial { for end in order { bounds[end/2],filled[end/2] = box,true } }
+		}
 	}
 	// Reuse a single ordered placement list per component across all clipped spans.
 	first := make(map[u32]int,context.temp_allocator)
@@ -443,6 +464,28 @@ path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_
 		next[k],first[group] = first[group],k+1
 	}
 	edges := make([dynamic]Draw_Curve,context.temp_allocator)
+	// Free, explicitly selected and bound fills have different replication rules.
+	fills: [3][dynamic]Draw_Curve
+	sources: [3]int
+	for &f in fills { f = make([dynamic]Draw_Curve,context.temp_allocator) }
+	emit :: proc(vs: ^Vector_Space_State,out: ^[dynamic]Path_Piece,span: Path_Piece,art: []Draw_Curve,export_part: bool,first: int,next: []int,profile: ^Profile_Sample) {
+		c := &art[span.source]
+		// Selected free artwork already exports its complete original.
+		if c.group != 0 || export_part && !c.selected { append(out,span) }
+		if c.group != 0 || first == 0 { return }
+		t: Timer
+		if profile != nil { t = timer_start() }
+		part := &vs.items[span.target]
+		local := draw_pose(vs,part,span.curve,true)
+		for link := first; link != 0; link = next[link-1] {
+			m := link-1
+			if span.target == m { continue }
+			dst := &vs.items[m]
+			if dst.proj_id != part.proj_id && dst.source_face_id != part.source_face_id { continue }
+			append(out,Path_Piece{draw_pose(vs,dst,local),span.source,m,span.target})
+		}
+		if profile != nil { profile.replication += timer_elapsed_ms(t) }
+	}
 	for &item,j in vs.items {
 		if item.kind != .Part || item.diff_kind == .Removed { continue }
 		part := item
@@ -452,11 +495,14 @@ path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_
 		box,valid := flat_item_world_bbox_mm(vs,&part)
 		if !valid { continue }
 		clear(&edges)
+		if svg { for &f in fills { clear(&f) } }
+		head := has_copies ? first[group] : 0
 		for c,i in art {
 			if c.group == 0 && !has_copies && !export_part { continue }
 			b := bounds[i]
 			if c.group == 0 && (b.min.x > box.max.x || b.min.y > box.max.y || b.max.x < box.min.x || b.max.y < box.min.y) { continue }
 			if c.group != 0 && !draw_match(&part,c.group) { continue }
+			if svg && selection_export && c.group != 0 && !export_part && !c.selected { continue }
 			if len(edges) == 0 {
 				t := timer_start()
 				draw_contours(vs,&part,&edges,true)
@@ -467,6 +513,12 @@ path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_
 			}
 			if len(edges) == 0 { continue }
 			world := c.group == 0 ? c : draw_pose(vs,&part,c)
+			if svg && filled[i] {
+				batch := c.group != 0 ? 2 : int(selection_export && c.selected)
+				append(&fills[batch],world)
+				sources[batch] = i
+				continue
+			}
 			ts := path_splits(world,edges[:])
 			for k in 1 ..< len(ts) {
 				r := path_interval(world,ts[k-1],ts[k])
@@ -476,22 +528,14 @@ path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_
 				inside := part_contour_hit(vs,&part,{p,p},true,true,&dist)
 				if !inside && dist >= 1e-6 { continue }
 				r.group = 0
-				// A part-only export needs the material span even at the source placement.
-				if c.group != 0 || (export_part && !c.selected) {
-					append(&out,Path_Piece{r,i,j,-1})
-				}
-				if c.group != 0 || !has_copies { continue }
-				t: Timer
-				if profile != nil { t = timer_start() }
-				local := draw_pose(vs,&part,r,true)
-				for link := first[part.part_group_id]; link != 0; link = next[link-1] {
-					m := link-1
-					if j == m { continue }
-					copy_item := vs.items[m]
-					if copy_item.proj_id != part.proj_id && copy_item.source_face_id != part.source_face_id { continue }
-					append(&out,Path_Piece{draw_pose(vs,&copy_item,local),i,m,j})
-				}
-				if profile != nil { profile.replication += timer_elapsed_ms(t) }
+				emit(vs,&out,{r,i,j,-1},art,export_part,head,next,profile)
+			}
+		}
+		if !svg { continue }
+		for &fill,k in fills {
+			if len(fill) == 0 { continue }
+			for r in svg_clip_engraving(fill[:],edges[:]) {
+				emit(vs,&out,{r,sources[k],j,-1},art,export_part,head,next,profile)
 			}
 		}
 	}

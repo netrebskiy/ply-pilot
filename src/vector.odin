@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:mem/virtual"
 import "core:slice"
 import "core:strings"
 
@@ -822,9 +823,8 @@ Label_Cache_Entry :: struct {
 	next: u32,
 	hash:      u64,
 	height_mm: f64,
-	text:      [UI_TEXT_INPUT_CAP]u8,
+	text:      string,
 	family_id: u32,
-	text_len:  u8,
 	proj:      Proj_Face_2D,
 }
 
@@ -839,6 +839,26 @@ Flat_Item_Kind :: enum u8 {
 	Part,
 	Label,
 	Group,
+}
+
+// Kind determines behavior, never selection, visibility or the validity of geometry.
+// Groups delegate their operations to members. Curves use the same operation
+// tests while retaining their own topology and transform storage.
+Item_Capability :: enum u8 {
+	Selectable, Movable, Rotatable, Duplicable, Alignable, Editable_Text, Flippable, Receives_Artwork,
+}
+Item_Capabilities :: bit_set[Item_Capability; u16]
+CURVE_CAPABILITIES :: Item_Capabilities{.Selectable,.Movable,.Rotatable,.Duplicable,.Alignable}
+@(private)
+ITEM_CAPABILITIES := [Flat_Item_Kind]Item_Capabilities{
+	.Sheet = {.Selectable,.Movable,.Rotatable,.Duplicable,.Alignable},
+	.Part = {.Selectable,.Movable,.Rotatable,.Duplicable,.Alignable,.Flippable,.Receives_Artwork},
+	.Label = {.Selectable,.Movable,.Rotatable,.Duplicable,.Alignable,.Editable_Text},
+	.Group = {.Selectable,.Movable,.Rotatable,.Duplicable,.Alignable},
+}
+
+item_capabilities :: #force_inline proc(it: ^Flat_Item) -> Item_Capabilities {
+	return ITEM_CAPABILITIES[it.kind]
 }
 
 ART_SELECTED     :: u8(1 << 0)
@@ -1106,6 +1126,7 @@ Item_Tx :: struct {
 	index: int,
 	original, base, spacing_shift, spacing_rate: Vec2_f64,
 	host: u32,
+	rank: u16,
 	angle, base_angle: f64,
 	anchor: Label_Anchor,
 }
@@ -1113,7 +1134,7 @@ Item_Tx :: struct {
 item_capture :: proc(vs: ^Vector_Space_State,i: int) {
 	it := &vs.items[i]
 	it.tx = u32(len(vs.item_tx))
-	append(&vs.item_tx,Item_Tx{index=i,host=it.host_sheet_id,original=it.pos_mm,base=it.pos_mm,
+	append(&vs.item_tx,Item_Tx{index=i,host=it.host_sheet_id,rank=it.sheet_rank,original=it.pos_mm,base=it.pos_mm,
 	                          angle=it.rot_deg,base_angle=it.rot_deg,anchor=it.label_anchor})
 }
 
@@ -1124,7 +1145,6 @@ Flat_Item :: struct {
 	parent_id:        u32,
 	kind:             Flat_Item_Kind,
 	selected:         bool,
-	hovered:          bool,
 	in_transform:     bool,
 	ephemeral:        bool,
 	prev_selected:    bool,
@@ -1163,14 +1183,12 @@ Flat_Item :: struct {
 	label_anchor:     Label_Anchor,
 	text_style:       u8,
 	text_height_mm:   f64,
-	geom_text:        [64]u8,
-	geom_text_len:    u8,
 	geom_height_mm:   f64,
 
 	// Derived / live recomputed state (zero-alloc)
 	host_sheet_id:    u32,
-	computed_id:      [UI_TEXT_INPUT_CAP]u8,
-	computed_id_len:  u8,
+	instances:        int,
+	computed_id:      string, // Borrowed until the next numbering pass.
 	overhang_warn:    bool,
 	arrival_t:        f32,
 	// Translation-independent, excluded from Packed_Flat_Item.
@@ -1286,6 +1304,9 @@ Vector_Space_State :: struct {
 	undo_selection,pose_range: [2]int, // half-open item ranges
 	undo_slots: [dynamic]int, // Selection changes since the last history entry.
 	item_slots: map[u32]int,
+	members: Item_Members,
+	hidden: map[u32]bool, // Session-only Arrange visibility.
+	numbering: ^virtual.Arena,
 	sheet_slots: [dynamic]int,
 	curve_slots: map[u32]int,
 	curves_sorted_by_id: bool,
@@ -1299,6 +1320,7 @@ Vector_Space_State :: struct {
 	preview_label: ^Proj_Face_2D, // Scoped to the selected item's canvas draw.
 	label_heads: [256]u32, // One-based indices survive label_cache reallocations.
 	revision: u64,
+	parts_revision: u64, // Component membership, displayed IDs and valid placement counts.
 	path_revision: u64,
 	pieces: [dynamic]Path_Piece,
 	artifacts: Artifact_Cache,
@@ -1351,25 +1373,7 @@ flat_visible_projections :: proc(it: ^Flat_Item, active: bool, mode: Diff_Mode) 
 }
 
 flat_item_computed_id :: proc(it: ^Flat_Item) -> string {
-	n := clamp(int(it.computed_id_len), 0, len(it.computed_id))
-	return string(it.computed_id[:n])
-}
-
-flat_item_set_computed_id :: proc(it: ^Flat_Item, s: string) {
-	n := min(len(s), len(it.computed_id))
-	if n > 0 { mem.copy(&it.computed_id[0], raw_data(s), n) }
-	it.computed_id_len = u8(n)
-}
-
-flat_item_geom_text :: proc(it: ^Flat_Item) -> string {
-	n := clamp(int(it.geom_text_len), 0, len(it.geom_text))
-	return string(it.geom_text[:n])
-}
-
-flat_item_set_geom_text :: proc(it: ^Flat_Item, s: string) {
-	n := min(len(s), len(it.geom_text))
-	if n > 0 { mem.copy(&it.geom_text[0], raw_data(s), n) }
-	it.geom_text_len = u8(n)
+	return it.computed_id
 }
 
 normalize_deg_180 :: proc(deg: f64) -> f64 {
@@ -1643,39 +1647,41 @@ label_text_proj :: proc(text,family: string,h: f64,style: u8,allocator: mem.Allo
 	return result
 }
 
+label_cache_clear :: proc(vs: ^Vector_Space_State) {
+	for &e in vs.label_cache {
+		proj_face_destroy(&e.proj,vs.allocator)
+		if e.text != "" { delete(e.text,vs.allocator) }
+	}
+	clear(&vs.label_cache)
+	vs.label_heads = {}
+}
+
 vector_space_ensure_label_proj :: proc(vs: ^Vector_Space_State, text: string, height_mm: f64, style: u8 = 0, family_id: u32 = 0) -> ^Proj_Face_2D {
 	h := max(f64(1.0), height_mm)
-	n := min(len(text), UI_TEXT_INPUT_CAP)
-	tstr := text[:n]
-	key_h := fnv64a_str(tstr) ~ u64(style) ~ (u64(family_id) << 8)
+	key_h := fnv64a_str(text) ~ u64(style) ~ (u64(family_id) << 8)
 	bucket := key_h % len(vs.label_heads)
 	for link := vs.label_heads[bucket]; link != 0; {
 		e := &vs.label_cache[link-1]
 		link = e.next
-		if e.family_id == family_id && e.style == style && e.hash == key_h && int(e.text_len) == n && math.abs(e.height_mm - h) <= 1e-6 && string(e.text[:n]) == tstr {
+		if e.family_id == family_id && e.style == style && e.hash == key_h && math.abs(e.height_mm - h) <= 1e-6 && e.text == text {
 			return &e.proj
 		}
 	}
 	// Keep at least one working set of sheet labels across redraws.
 	if len(vs.label_cache) >= max(256, 2*vs.label_count) {
-		for &e in vs.label_cache {
-			proj_face_destroy(&e.proj, vs.allocator)
-		}
-		clear(&vs.label_cache)
-		vs.label_heads = {}
+		label_cache_clear(vs)
 	}
 	entry := Label_Cache_Entry{
 		next      = vs.label_heads[bucket],
 		hash      = key_h,
 		style     = style,
 		height_mm = h,
-		text_len  = u8(n),
+		text = strings.clone(text,vs.allocator),
 		family_id = family_id,
 	}
-	if n > 0 {
-		mem.copy(&entry.text[0], raw_data(tstr), n)
+	if len(text) > 0 {
 		family := str_pool_get(&vs.str_pool,family_id)
-		entry.proj = label_text_proj(tstr,family,h,style,vs.allocator)
+		entry.proj = label_text_proj(text,family,h,style,vs.allocator)
 	}
 	append(&vs.label_cache, entry)
 	vs.label_heads[bucket] = u32(len(vs.label_cache))
@@ -1687,8 +1693,7 @@ vector_space_get_label_proj :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> 
 		return nil
 	}
 	if vs.preview_label != nil && it.id == vs.selected_item { return vs.preview_label }
-	t := flat_item_geom_text(it)
-	if content := flat_item_name(vs,it); content != "" { t = content }
+	t := flat_item_name(vs,it)
 	if len(t) == 0 {
 		t = flat_item_computed_id(it)
 	}
@@ -1910,21 +1915,17 @@ flat_item_world_corners_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> [
 flat_item_world_bbox_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, rotated: ^map[[2]u64]BBox2_f64 = nil) -> (b: BBox2_f64, ok: bool) {
 	if it.kind == .Group {
 		init := false
-		for &ch in vs.items {
-			if ch.kind == .Group { continue }
-			if flat_item_is_descendant_of(vs, ch.id, it.id) {
-				if cb, has_cb := flat_item_world_bbox_mm(vs, &ch, rotated); has_cb {
-					bbox2_expand_point(&b, cb.min, &init)
-					bbox2_expand_point(&b, cb.max, &init)
-				}
+		items,curves := group_contents(vs,it.id)
+		for i in items {
+			if cb,has := flat_item_world_bbox_mm(vs,&vs.items[i],rotated); has {
+				bbox2_expand_point(&b,cb.min,&init)
+				bbox2_expand_point(&b,cb.max,&init)
 			}
 		}
-		for &c in vs.curves {
-			if c.parent_id == it.id || (c.parent_id != FLAT_ITEM_NONE && flat_item_is_descendant_of(vs, c.parent_id, it.id)) {
-				if cb, has_cb := art_curve_world_bounds(vs, &c); has_cb {
-					bbox2_expand_point(&b, cb.min, &init)
-					bbox2_expand_point(&b, cb.max, &init)
-				}
+		for i in curves {
+			if cb, has_cb := art_curve_world_bounds(vs,&vs.curves[i]); has_cb {
+				bbox2_expand_point(&b,cb.min,&init)
+				bbox2_expand_point(&b,cb.max,&init)
 			}
 		}
 		return b, init
@@ -2271,7 +2272,139 @@ flat_item_is_descendant_of :: proc(vs: ^Vector_Space_State, item_id, ancestor_id
 }
 
 // Rebuild slot indexes and warp ownership after structural changes only.
+// Sparse ranges are keyed by stable owner ID. A sheet host is spatial,
+// a parent is explicit, and component identity never implies pose ownership.
+Member_Kind :: enum { Child, Hosted, Artwork }
+Member_Range :: struct { first, count: u32 }
+Item_Members :: struct {
+	ranges: map[u32][Member_Kind]Member_Range,
+	slots: [dynamic]u32,
+	items, curves: int,
+	valid: bool,
+}
+
+members_destroy :: proc(m: ^Item_Members) {
+	delete(m.ranges)
+	delete(m.slots)
+	m^ = {}
+}
+
+members_index :: proc(vs: ^Vector_Space_State) {
+	m := &vs.members
+	if m.valid && m.items == len(vs.items) && m.curves == len(vs.curves) { return }
+	if m.ranges == nil {
+		m.ranges = make(map[u32][Member_Kind]Member_Range,vs.allocator)
+		m.slots = make([dynamic]u32,vs.allocator)
+	}
+	clear(&m.ranges)
+	m.items,m.curves,m.valid = len(vs.items),len(vs.curves),true
+	add :: proc(m: ^Item_Members,id: u32,kind: Member_Kind,i: int,fill: bool) {
+		if id == FLAT_ITEM_NONE || id == 0 { return }
+		if !fill && id not_in m.ranges { m.ranges[id] = {} }
+		ranges := &m.ranges[id]
+		r := &ranges[kind]
+		if fill { m.slots[r.first+r.count] = u32(i) }
+		r.count += 1
+	}
+	for pass in 0..<2 {
+		for &it,i in vs.items {
+			add(m,it.parent_id,.Child,i,pass == 1)
+			if it.kind == .Part { add(m,it.host_sheet_id,.Hosted,i,pass == 1) }
+		}
+		for &c,i in vs.curves { add(m,c.parent_id,.Artwork,i,pass == 1) }
+		if pass == 0 {
+			total: u32
+			for _,&ranges in m.ranges {
+				for &r in ranges {
+					r.first = total
+					total += r.count
+					r.count = 0
+				}
+			}
+			resize(&m.slots,int(total))
+			if total == 0 { return }
+		}
+	}
+}
+
+member_slots :: proc(vs: ^Vector_Space_State,id: u32,kind: Member_Kind) -> []u32 {
+	ranges,ok := vs.members.ranges[id]
+	if !ok { return nil }
+	r := ranges[kind]
+	return vs.members.slots[r.first:r.first+r.count]
+}
+
+group_contents :: proc(vs: ^Vector_Space_State,id: u32) -> (items,curves: []int) {
+	members_index(vs)
+	owners := make([dynamic]u32,context.temp_allocator)
+	leaves := make([dynamic]int,context.temp_allocator)
+	edges := make([dynamic]int,context.temp_allocator)
+	append(&owners,id)
+	for k := 0; k < len(owners) && k <= len(vs.items); k += 1 {
+		for i in member_slots(vs,owners[k],.Child) {
+			it := &vs.items[i]
+			if it.kind != .Group { append(&leaves,int(i)) }
+			append(&owners,it.id)
+		}
+		for i in member_slots(vs,owners[k],.Artwork) { append(&edges,int(i)) }
+	}
+	return leaves[:],edges[:]
+}
+
+// Enumerate explicit children once. Sheet hosting is opt-in for duplication
+// and deliberately excluded from deletion, patterns and group bounds.
+collect_children :: proc(vs: ^Vector_Space_State,work: ^[dynamic]int,include,art: []bool,hosted: bool) {
+	members_index(vs)
+	for k := 0; k < len(work^); k += 1 {
+		it := &vs.items[work^[k]]
+		for kind in ([2]Member_Kind{.Child,.Hosted}) {
+			if kind == .Hosted && (!hosted || it.kind != .Sheet) { continue }
+			for i in member_slots(vs,it.id,kind) {
+				if include[i] { continue }
+				include[i] = true
+				append(work,int(i))
+			}
+		}
+		for i in member_slots(vs,it.id,.Artwork) { art[i] = true }
+	}
+}
+
+// Preserve document order, even for a child selected before its owner.
+// Geometric children inherit their pose, so they need no additional delta.
+selection_members :: proc(vs: ^Vector_Space_State,sel: ^Arrange_Selection,carry_sheets: bool) -> (items,curves: []int) {
+	if !sel.has_group && !(carry_sheets && sel.has_sheet) && !(sel.parented_art && sel.first >= 0) {
+		return sel.item_slots[:],sel.curve_slots[:]
+	}
+	members_index(vs)
+	work := make([dynamic]int,context.temp_allocator)
+	art := make([dynamic]int,context.temp_allocator)
+	seen := make(map[int]bool,context.temp_allocator)
+	append(&work,..sel.item_slots[:])
+	append(&art,..sel.curve_slots[:])
+	for k := 0; k < len(work); k += 1 {
+		i := work[k]
+		if seen[i] { continue }
+		seen[i] = true
+		it := &vs.items[i]
+		if it.kind == .Group {
+			for j in member_slots(vs,it.id,.Child) { append(&work,int(j)) }
+		}
+		if carry_sheets && it.kind == .Sheet {
+			for j in member_slots(vs,it.id,.Hosted) { append(&work,int(j)) }
+		}
+		for j in member_slots(vs,it.id,.Artwork) {
+			if !art_selected(&vs.curves[j]) { append(&art,int(j)) }
+		}
+	}
+	clear(&work)
+	for i in seen { append(&work,i) }
+	slice.sort(work[:])
+	slice.sort(art[:])
+	return work[:],art[:]
+}
+
 vector_index_items :: proc(vs: ^Vector_Space_State) {
+	vs.members.valid = false
 	clear(&vs.item_slots)
 	clear(&vs.sheet_slots)
 	clear(&vs.curve_slots)
@@ -2328,22 +2461,8 @@ vector_space_recompute_ids :: proc(vs: ^Vector_Space_State) {
 }
 
 vector_refresh_ids :: proc(vs: ^Vector_Space_State) {
-	// 1. Sheet & Group IDs & reset sheet-derived fields
-	for &it in vs.items {
-		if it.kind == .Sheet {
-			buf: [2]u8
-			flat_item_set_computed_id(&it, sheet_rank_to_str(it.sheet_rank, &buf))
-			it.host_sheet_id = FLAT_ITEM_NONE
-			it.overhang_warn = false
-		} else if it.kind == .Group {
-			gn := flat_item_name(vs, &it)
-			flat_item_set_computed_id(&it, (len(gn) > 0) ? gn : "Group")
-			it.host_sheet_id = FLAT_ITEM_NONE
-			it.overhang_warn = false
-		}
-	}
-
 	vector_update_hosts(vs, false)
+	members_index(vs)
 	vector_update_part_ids(vs)
 }
 
@@ -2424,10 +2543,12 @@ vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool,slots: []int 
 			continue
 		}
 		if it.host_sheet_id != host_id {
+			if vs.preview_items == nil { vs.members.valid = false }
 			changed = true
 			if preview { vs.revision += 1 }
 		}
 		if it.host_sheet_id != host_id || it.sheet_rank != rank || it.overhang_warn != overhang {
+			if vs.preview_items == nil { vs.parts_revision += 1 }
 			it = vector_edit_item(vs,idx)
 			it.host_sheet_id,it.sheet_rank,it.overhang_warn = host_id,rank,overhang
 		}
@@ -2436,9 +2557,35 @@ vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool,slots: []int 
 }
 
 vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
-	// 3. Part sheet_group_id + stable creation-order numbering per group
+	// Rebuild every reference together. Inspector previews only write temporary
+	// copies, and cannot invalidate the committed strings.
+	owner := context.temp_allocator
+	if vs.preview_items == nil {
+		vs.parts_revision += 1
+		if vs.numbering != nil { arena_reset(vs.numbering) }
+		else {
+			vs.numbering = new(virtual.Arena,vs.allocator)
+			assert(arena_init(vs.numbering,64*mem.Kilobyte) == .None)
+		}
+		owner = arena_allocator(vs.numbering)
+		for &it in vs.items {
+			it.computed_id,it.instances = "",0
+			if it.kind == .Sheet || it.kind == .Group {
+				it.host_sheet_id,it.overhang_warn = FLAT_ITEM_NONE,false
+				if it.kind == .Sheet {
+					buf: [2]u8
+					it.computed_id = strings.clone(sheet_rank_to_str(it.sheet_rank,&buf),owner)
+				} else {
+					name := flat_item_name(vs,&it)
+					it.computed_id = name != "" ? strings.clone(name,owner) : "Group"
+				}
+			}
+		}
+	}
+	// Part sheet_group_id + stable creation-order numbering per group
 	if len(vs.items) > 0 {
 		Group_Entry :: struct {
+			instances: int,
 			min_item_id:   u32,
 			group_str:     string,
 			first:         int,
@@ -2456,6 +2603,7 @@ vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 				append(&groups, Group_Entry{min_item_id = it.id, first = -1})
 			}
 			g := &groups[gi]
+			g.instances += 1
 			g.min_item_id = min(g.min_item_id, it.id)
 			next[i] = g.first
 			g.first = i
@@ -2505,9 +2653,10 @@ vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 			} else {
 				seq_num += 1
 			}
-			full_id := fmt.tprintf("%s%d", g.group_str, seq_num)
+			full_id := fmt.aprintf("%s%d", g.group_str, seq_num, allocator=owner)
 			for i := g.first; i >= 0; i = next[i] {
-				if flat_item_computed_id(&vs.items[i]) != full_id { flat_item_set_computed_id(vector_edit_item(vs,i),full_id) }
+				if vs.preview_items == nil { vs.items[i].instances = g.instances }
+				if vs.preview_items == nil || vs.items[i].computed_id != full_id { vector_edit_item(vs,i).computed_id = full_id }
 			}
 		}
 	}
@@ -2525,11 +2674,10 @@ vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 		// Keep tree rows and Inspector headings single-line.
 		title := target_id
 		if end := strings.index_byte(title,'\n'); end >= 0 { title = title[:end] }
-		if vs.preview_items != nil && target_id == flat_item_geom_text(&it) { continue }
+		if vs.preview_items != nil && title == it.computed_id { continue }
 		label := vector_edit_item(vs,i)
-		flat_item_set_computed_id(label, title)
+		label.computed_id = it.name_str_id == 0 ? title : strings.clone(title,owner)
 		th := max(f64(1.0), it.text_height_mm)
-		flat_item_set_geom_text(label, target_id)
 		label.geom_height_mm = th
 		_ = vector_space_ensure_label_proj(vs, target_id, th, it.text_style,it.token_str_id)
 	}
@@ -2642,6 +2790,13 @@ vector_space_init :: proc(vs: ^Vector_Space_State, allocator := context.allocato
 	vector_space_seed_initial_sheet(vs)
 }
 
+numbering_destroy :: proc(vs: ^Vector_Space_State) {
+	if vs.numbering == nil { return }
+	arena_destroy(vs.numbering)
+	free(vs.numbering,vs.allocator)
+	vs.numbering = nil
+}
+
 vector_space_destroy :: proc(vs: ^Vector_Space_State) {
 	// Flat items and Art_Curves own no allocations. Their projections and strings live in the pools.
 	delete(vs.items)
@@ -2654,11 +2809,12 @@ vector_space_destroy :: proc(vs: ^Vector_Space_State) {
 	delete(vs.undo_slots)
 	delete(vs.pieces)
 	ac_destroy(&vs.artifacts)
-	for &e in vs.label_cache {
-		proj_face_destroy(&e.proj, vs.allocator)
-	}
+	label_cache_clear(vs)
 	delete(vs.label_cache)
 	delete(vs.item_slots)
+	delete(vs.hidden)
+	members_destroy(&vs.members)
+	numbering_destroy(vs)
 	delete(vs.sheet_slots)
 	delete(vs.curve_slots)
 	delete(vs.warp_groups)
@@ -2683,11 +2839,9 @@ vector_space_clear :: proc(vs: ^Vector_Space_State, keep_history_pools := false)
 	clear(&vs.curve_tx)
 	clear(&vs.node_tx)
 	contour_table_clear(&vs.contours)
-	for &e in vs.label_cache {
-		proj_face_destroy(&e.proj, vs.allocator)
-	}
-	clear(&vs.label_cache)
-	vs.label_heads = {}
+	label_cache_clear(vs)
+	clear(&vs.hidden)
+	vs.members.valid = false
 	ac_clear(&vs.artifacts)
 	if !keep_history_pools {
 		proj_pool_clear(&vs.proj_pool)
@@ -2920,14 +3074,16 @@ vector_space_delete_selected :: proc(vs: ^Vector_Space_State) -> int {
 	return deleted
 }
 
-vector_space_collect_include_masks :: proc(vs: ^Vector_Space_State, allocator := context.temp_allocator) -> (include: []bool, include_curves: []bool, any_sel: bool) {
+vector_space_collect_include_masks :: proc(vs: ^Vector_Space_State, allocator := context.temp_allocator,hosted := false) -> (include: []bool, include_curves: []bool, any_sel: bool) {
 	n := len(vs.items)
 	nc := len(vs.curves)
 	include = make([]bool, n, allocator)
 	include_curves = make([]bool, nc, allocator)
-	for it, i in vs.items {
+	work := make([dynamic]int,context.temp_allocator)
+	for &it, i in vs.items {
 		if it.selected {
 			include[i] = true
+			append(&work,i)
 			any_sel = true
 		}
 	}
@@ -2942,31 +3098,14 @@ vector_space_collect_include_masks :: proc(vs: ^Vector_Space_State, allocator :=
 	if vs.warp_group_count > 0 {
 		for &c, i in vs.curves {
 			if !include_curves[i] || c.parent_id == FLAT_ITEM_NONE { continue }
-			if parent := warp_parent_curve(vs, &c); parent >= 0 { include[parent] = true }
+			if parent := warp_parent_curve(vs, &c); parent >= 0 && !include[parent] {
+				include[parent] = true
+				append(&work,parent)
+			}
 		}
 	}
 
-	// Include attached parent_id children (e.g. Sheet's Label, Part's Label, Group's Curves), but NOT unselected Parts on a Sheet
-	for it, i in vs.items {
-		if include[i] { continue }
-		parent := it.parent_id
-		for depth := 0; parent != FLAT_ITEM_NONE && depth < 16; depth += 1 {
-			pi := vector_space_find_by_id(vs, parent)
-			if pi < 0 { break }
-			if include[pi] { include[i] = true; break }
-			parent = vs.items[pi].parent_id
-		}
-	}
-	for &c, i in vs.curves {
-		if include_curves[i] { continue }
-		parent := c.parent_id
-		for depth := 0; parent != FLAT_ITEM_NONE && depth < 16; depth += 1 {
-			pi := vector_space_find_by_id(vs, parent)
-			if pi < 0 { break }
-			if include[pi] { include_curves[i] = true; break }
-			parent = vs.items[pi].parent_id
-		}
-	}
+	collect_children(vs,&work,include,include_curves,hosted)
 	return include, include_curves, true
 }
 
@@ -2998,15 +3137,10 @@ flat_item_clone_for_vs :: proc(vs: ^Vector_Space_State, src: ^Flat_Item, new_id:
 	clone := src^
 	clone.id = new_id
 	clone.selected = selected_flag
-	clone.hovered = false
 	clone.ephemeral = ephemeral_flag
 	clone.prev_selected = false
 	clone.in_transform = false
 	clone.arrival_t = 1.0
-	if clone.kind == .Label {
-		// Clear cached geom_text so recompute_ids rebuilds stroke geometry for the new parent ID
-		clone.geom_text_len = 0
-	}
 	return clone
 }
 
@@ -3031,7 +3165,7 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 	nc_orig := len(vs.curves)
 	if n_orig == 0 && nc_orig == 0 { return 0, false }
 
-	include, include_curves, any_sel := vector_space_collect_include_masks(vs, context.temp_allocator)
+	include, include_curves, any_sel := vector_space_collect_include_masks(vs,context.temp_allocator,hosted=true)
 	if !any_sel { return 0, false }
 	// A bound path already appears on the new placement.
 	for &c, i in vs.curves {
@@ -3040,18 +3174,6 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 			if include[j] && draw_match(&part, c.group) { include_curves[i] = false; break }
 		}
 	}
-	// Hosted parts use spatial ownership. Labels use explicit parents.
-	for it, i in vs.items {
-		if it.kind != .Part || it.host_sheet_id == FLAT_ITEM_NONE { continue }
-		if si := vector_space_find_by_id(vs, it.host_sheet_id); si >= 0 && include[si] {
-			include[i] = true
-		}
-	}
-	for it, i in vs.items {
-		if it.kind != .Label || include[i] { continue }
-		if pi := vector_space_find_by_id(vs, it.parent_id); pi >= 0 { include[i] = include[pi] }
-	}
-
 	// Pre-check available sheet ranks before mutating anything
 	clone_count := 0
 	sheet_clone_cnt := 0
@@ -3647,7 +3769,7 @@ selected_text :: proc(app: ^App_State) -> ^Flat_Item {
 	sel := app_selection(app)
 	if sel.sel_cnt != 1 || sel.first < 0 { return nil }
 	it := &app.vector_space.items[sel.first]
-	if it.kind != .Label || it.name_str_id == 0 || it.id != app.vector_space.selected_item { return nil }
+	if .Editable_Text not_in item_capabilities(it) || it.name_str_id == 0 || it.id != app.vector_space.selected_item { return nil }
 	return it
 }
 
@@ -3764,35 +3886,23 @@ flat_apply_rotation_around_pivot :: proc(
 app_selection_midpoint :: proc(app: ^App_State) -> (mid: Vec2_f64, ok: bool) {
 	vs,selection := &app.vector_space,app_selection(app)
 	if selection.sel_cnt == 0 { return {},false }
-	if selection.sel_cnt == 1 && selection.first >= 0 {
+	if selection.sel_cnt == 1 && selection.first >= 0 && !selection.has_group {
 		return flat_item_world_center_mm(vs, &vs.items[selection.first]), true
 	}
-	has_groups := selection.has_group
-	// Visit each leaf once, even when both it and several ancestors are selected.
+	items,curves := selection_members(vs,selection,false)
 	rotated := make(map[[2]u64]BBox2_f64, context.temp_allocator)
 	b: BBox2_f64
 	init := false
-	count := has_groups ? len(vs.items) : len(selection.item_slots)
-	for k in 0 ..< count {
-		it := &vs.items[has_groups ? k : selection.item_slots[k]]
+	for i in items {
+		it := &vs.items[i]
 		if it.kind == .Group { continue }
-		if !it.selected && !flat_item_has_selected_group_ancestor(vs,it,8) { continue }
 		if fb, has := flat_item_world_bbox_mm(vs, it, &rotated); has {
 			bbox2_expand_point(&b, fb.min, &init)
 			bbox2_expand_point(&b, fb.max, &init)
 		}
 	}
-	expand := has_groups && selection.parented_art
-	count = expand ? len(vs.curves) : len(selection.curve_slots)
-	for k in 0 ..< count {
-		c := &vs.curves[expand ? k : selection.curve_slots[k]]
-		sel := art_selected(c)
-		if !sel && has_groups && c.parent_id != FLAT_ITEM_NONE {
-			if pi := vector_space_find_by_id(vs, c.parent_id); pi >= 0 {
-				sel = vs.items[pi].selected || flat_item_has_selected_group_ancestor(vs, &vs.items[pi], 8)
-			}
-		}
-		if !sel { continue }
+	for i in curves {
+		c := &vs.curves[i]
 		if fb, has := art_curve_world_bounds(vs, c); has {
 			bbox2_expand_point(&b, fb.min, &init)
 			bbox2_expand_point(&b, fb.max, &init)
@@ -4076,7 +4186,7 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 		fmt.sbprint(&sb, "    </g>\n")
 	}
 	fmt.sbprint(&sb, "  </g>\n")
-	draw_export(&sb,vs,sheet_box,true)
+	draw_export_svg(&sb,vs,sheet_box)
 	fmt.sbprint(&sb, "</svg>\n")
 	return strings.to_string(sb), true
 }
@@ -4226,7 +4336,7 @@ export_vector_space_dxf :: proc(vs: ^Vector_Space_State, allocator := context.te
 			}
 		}
 	}
-	draw_export(&sb,vs,sheet_box,false)
+	draw_export_dxf(&sb,vs,sheet_box)
 	fmt.sbprint(&sb, "0\nENDSEC\n0\nEOF\n")
 	return strings.to_string(sb), true
 }

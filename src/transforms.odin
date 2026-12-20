@@ -40,7 +40,9 @@ apply_rigid_transform :: proc(vs: ^Vector_Space_State,p: Preview_Delta) {
 
 execute_rigid_transform :: proc(app: ^App_State,p: Preview_Delta) -> bool {
 	vs := &app.vector_space
-	if app_compute_transform_participants(app) == 0 { return true }
+	required := p.kind == .Move ? Item_Capability.Movable : Item_Capability.Rotatable
+	if required not_in app_selection(app).all_capabilities { return false }
+	if app_compute_transform_participants(app) == 0 { return false }
 	apply_rigid_transform(vs,p)
 	c,changed := capture_transform(app,false)
 	if changed { finish_transform(app,c) }
@@ -69,6 +71,7 @@ capture_transform :: proc(app: ^App_State,ephemeral: bool) -> (c: Cmd_Commit_Tra
 		if len(app.pending_undo_deltas) >= limit { limit = 0; continue }
 		orig := it^
 		orig.pos_mm,orig.rot_deg,orig.label_anchor = tx.original,tx.angle,tx.anchor
+		orig.sheet_rank = tx.rank
 		orig.ephemeral,orig.prev_selected = false,false
 		append(&app.pending_undo_deltas,Undo_Delta_Slot{slot=tx.index,before=pack_flat_item(orig)})
 	}
@@ -88,6 +91,7 @@ capture_transform :: proc(app: ^App_State,ephemeral: bool) -> (c: Cmd_Commit_Tra
 	if !all_items && !ephemeral { c.moved_items = items[:] }
 	if limit == 0 { clear(&app.pending_undo_deltas) }
 	if ephemeral {
+		vs.parts_revision += 1
 		for &it in vs.items { it.ephemeral,it.prev_selected = false,false }
 		for &e in vs.curves { art_set_ephemeral(&e,false); art_set_prev_selected(&e,false) }
 	}
@@ -290,6 +294,7 @@ alignment_owner :: proc(vs: ^Vector_Space_State,slot: int) -> int {
 
 alignment_reference :: proc(app: ^App_State) -> (box: BBox2_f64,ok: bool) {
 	vs,sel := &app.vector_space,app_selection(app)
+	if !sel.can_align { return }
 	count,single := 0,-1
 	for i in sel.item_slots {
 		if alignment_owner(vs,i) != i { continue }

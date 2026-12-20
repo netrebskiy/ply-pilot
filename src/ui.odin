@@ -123,6 +123,15 @@ UI_Icon :: enum u8 {
 	Eye           = 28,
 	Eye_Off       = 29,
 	Eye_Mixed     = 30,
+	Close,
+	Maximize,
+	Restore,
+	Save,
+	Layout,
+	Tree,
+	Sliders,
+	Table,
+	History,
 }
 
 UI_Box_Flags :: bit_set[UI_Box_Flag; u32]
@@ -493,6 +502,8 @@ UI_State :: struct {
 	drag_tab:            UI_Drag_Tab_State,
 	drop_hot_key:        u64,
 	box_select:          UI_Box_Select,
+	pane_frames:         [PANEL_POOL_MAX]Pane_Frame,
+	pane_count:          int,
 
 	// Custom borderless titlebar state (read by Win32 WM_NCHITTEST & window controls)
 	titlebar_h:          f32,
@@ -572,21 +583,32 @@ view_kind_from_name :: proc(name: string) -> (View_Kind, bool) {
 
 // --- Built-in Semantic Tag Theme (Dark Black + Crisp White Highlights + Git-Diff tokens) ---
 
+UI_DEFAULT_FONT_SIZE :: f32(13)
+
+UI_Chrome :: struct {
+	bar, icon, pad: f32,
+}
+
+ui_chrome :: proc(ui: ^UI_State) -> UI_Chrome {
+	scale := ui.font_size / UI_DEFAULT_FONT_SIZE
+	return {math.round(20*scale), math.round(12*scale), math.round(4*scale)}
+}
+
 ui_default_theme :: proc() -> UI_Theme {
 	t: UI_Theme
-	t.colors[.Root]             = pack_rgba8(9, 9, 10, 255)
+	t.colors[.Root]             = pack_rgba8(9, 9, 11, 255)
 	t.colors[.Toolbar]          = pack_rgba8(14, 14, 16, 255)
 	t.colors[.Floating]         = pack_rgba8(13, 13, 15, 252)
 	t.colors[.Accent]           = pack_rgba8(242, 242, 246, 255)
 	t.colors[.Button]           = pack_rgba8(20, 20, 24, 255)
 	t.colors[.Button_Hot]       = pack_rgba8(34, 34, 40, 255)
 	t.colors[.Button_Active]    = pack_rgba8(54, 54, 62, 255)
-	t.colors[.Selected]          = pack_rgba8(42, 42, 48, 255)
+	t.colors[.Selected]          = pack_rgba8(33, 34, 39, 255)
 	t.colors[.Selection_Outline] = pack_rgba8(64, 156, 255, 255)
-	t.colors[.Border]            = pack_rgba8(36, 36, 40, 255)
-	t.colors[.Border_Focused]   = pack_rgba8(232, 232, 238, 255)
+	t.colors[.Border]            = pack_rgba8(37, 38, 43, 255)
+	t.colors[.Border_Focused]   = pack_rgba8(134, 140, 151, 255)
 	t.colors[.Text]             = pack_rgba8(240, 240, 244, 255)
-	t.colors[.Text_Muted]       = pack_rgba8(126, 126, 136, 255)
+	t.colors[.Text_Muted]       = pack_rgba8(136, 143, 156, 255)
 	t.colors[.Text_Accent]      = pack_rgba8(255, 255, 255, 255)
 	t.colors[.Axis_X] = pack_rgba8(239,89,99,255)
 	t.colors[.Axis_Y] = pack_rgba8(123,208,82,255)
@@ -681,7 +703,7 @@ ui_auto_pop_all :: proc(ui: ^UI_State) {
 
 // --- Font Baking (stb_truetype with zero-fail fallback, supports dynamic zoom re-bake) ---
 
-ui_font_init :: proc(font: ^UI_Font, allocator: mem.Allocator, pixel_height: f32 = 15.0) {
+ui_font_init :: proc(font: ^UI_Font, allocator: mem.Allocator, pixel_height: f32 = UI_DEFAULT_FONT_SIZE) {
 	font.atlas_w = UI_FONT_ATLAS_W
 	font.unicode_count = 0
 	font.atlas_h = UI_FONT_ATLAS_H
@@ -802,7 +824,7 @@ ui_init :: proc(ui: ^UI_State, defer_font := false) -> bool {
 	}
 	ui.theme = ui_default_theme()
 	ui.draw_storage = make([dynamic]UI_Quad,1024,context.allocator)
-	ui.font_size = 15.0
+	ui.font_size = UI_DEFAULT_FONT_SIZE
 	if !defer_font { ui_font_init(&ui.font, arena_allocator(&ui.persist_arena), ui.font_size) }
 	return true
 }
@@ -874,7 +896,7 @@ ui_prune_stale_boxes :: proc(ui: ^UI_State) {
 	}
 }
 
-ui_anim :: proc(ui: ^UI_State, key_str: string, target: f32, initial: f32, rate: f32 = 20.0) -> f32 {
+ui_anim :: proc(ui: ^UI_State, key_str: string, target: f32, initial: f32, rate: f32 = 20.0, snap := false) -> f32 {
 	key := fnv64a_str(key_str)
 	box := ui_box_lookup_or_create(ui, key)
 	box.last_frame_index = ui.frame_index
@@ -883,10 +905,11 @@ ui_anim :: proc(ui: ^UI_State, key_str: string, target: f32, initial: f32, rate:
 		box.anim_init = true
 	}
 	dt := clamp_f32(ui.input.dt, 0.001, 0.05)
-	if ui.ui_anim_snap {
+	if ui.ui_anim_snap || snap {
 		box.anim_val = target
 		return target
 	}
+	if rate == 0 { return box.anim_val }
 	next_v, anim := exp_smooth_f32(box.anim_val, target, rate, dt)
 	box.anim_val = next_v
 	if anim {
@@ -925,13 +948,13 @@ ui_begin_frame :: proc(ui: ^UI_State, input: UI_Input) {
 	root.pref_size = {ui_px(input.viewport_w, 1.0), ui_px(input.viewport_h, 1.0)}
 	root.child_layout_axis = .Y
 	ui.root = root
-	ui_push_parent(ui, root)
 
-	// Floating overlay root (sibling layer evaluated & drawn last)
+	// Lay out overlays independently so they can anchor to this frame's controls.
 	flt := ui_make_box(ui, "###__floating_root__", {.Floating_X, .Floating_Y})
 	flt.pref_size = {ui_px(input.viewport_w, 1.0), ui_px(input.viewport_h, 1.0)}
 	flt.fixed_pos = {0, 0}
 	ui.floating_root = flt
+	ui_push_parent(ui, root)
 }
 
 ui_make_box :: proc(ui: ^UI_State, spec: string, flags: UI_Box_Flags) -> ^UI_Box {
@@ -988,6 +1011,16 @@ ui_make_box :: proc(ui: ^UI_State, spec: string, flags: UI_Box_Flags) -> ^UI_Box
 
 	ui_auto_pop_all(ui)
 	return box
+}
+
+// Press-activated controls can consume either Windows press event before
+// layout changes their hit target. Release-activated widgets use sig.clicked.
+ui_consume_press :: proc(ui: ^UI_State,box: ^UI_Box) -> bool {
+	if box == nil || !(ui.input.mouse_left_dn || ui.input.mouse_left_dbl) ||
+	   !rect_contains(box.rect,ui.input.mouse_pos) { return false }
+	ui.input.mouse_left_dn,ui.input.mouse_left_dbl = false,false
+	ui.mouse_over_ui = true
+	return true
 }
 
 // Interaction against previous-frame rect + exponential hot_t/active_t animation
@@ -1064,8 +1097,8 @@ ui_signal_from_box :: proc(ui: ^UI_State, box: ^UI_Box) -> UI_Signal {
 	hot_target: f32 = sig.hovering ? 1.0 : 0.0
 	act_target: f32 = (ui.active_key == box.key && ui.input.mouse_left) ? 1.0 : 0.0
 	anim_h, anim_a: bool
-	box.hot_t, anim_h = exp_smooth_f32(box.hot_t, hot_target, 18.0, dt)
-	box.active_t, anim_a = exp_smooth_f32(box.active_t, act_target, 24.0, dt)
+	box.hot_t, anim_h = exp_smooth_f32(box.hot_t, hot_target, 48.0, dt)
+	box.active_t, anim_a = exp_smooth_f32(box.active_t, act_target, 60.0, dt)
 	if anim_h || anim_a {
 		ui.animating = true
 	}
@@ -1487,37 +1520,39 @@ ui_emit_box_recursive :: proc(ui: ^UI_State, box: ^UI_Box, parent_clip: Rect) {
 		}
 	}
 
-	// Render non-floating children first, then floating_root last so overlays sit on top
 	for child := box.first; child != nil; child = child.next {
-		if child == ui.floating_root {
-			continue
-		}
 		ui_emit_box_recursive(ui, child, clip)
-	}
-	if box == ui.root && ui.floating_root != nil {
-		ui_emit_box_recursive(ui, ui.floating_root, clip)
 	}
 }
 
-ui_end_frame :: proc(ui: ^UI_State) {
-	ui.draw_list.chrome_start = ui.draw_list.count
-	ui_pop_parent(ui) // pop root
-
-	// 5-pass layout solver on X, then Y
+ui_emit_layer :: proc(ui: ^UI_State, root: ^UI_Box) {
 	for axis in UI_Axis {
-		ui_layout_standalone(ui, ui.root, axis)
-		ui_layout_upwards(ui.root, axis)
-		ui_layout_downwards(ui.root, axis)
-		ui_layout_violations(ui.root, axis)
-		ui_layout_positions(ui.root, axis)
+		ui_layout_standalone(ui, root, axis)
+		ui_layout_upwards(root, axis)
+		ui_layout_downwards(root, axis)
+		ui_layout_violations(root, axis)
+		ui_layout_positions(root, axis)
 	}
+	ui_emit_box_recursive(ui, root, {0,0,ui.input.viewport_w,ui.input.viewport_h})
+}
 
-	// Emit flat Draw_List in one pass
-	full_clip := Rect{0, 0, ui.input.viewport_w, ui.input.viewport_h}
-	ui_emit_box_recursive(ui, ui.root, full_clip)
+ui_layout_frame :: proc(ui: ^UI_State) {
+	ui.draw_list.chrome_start = ui.draw_list.count
+	ui_pop_parent(ui)
+	ui_emit_layer(ui, ui.root)
+}
 
+ui_finish_frame :: proc(ui: ^UI_State) {
+	if ui.floating_root != nil && ui.floating_root.first != nil {
+		ui_emit_layer(ui, ui.floating_root)
+	}
 	// Reclaim stale cached UI_Boxes to intrusive free list
 	ui_prune_stale_boxes(ui)
+}
+
+ui_end_frame :: proc(ui: ^UI_State) {
+	ui_layout_frame(ui)
+	ui_finish_frame(ui)
 }
 
 // --- High-Level Widget Builders (Em-Scaled, Theme-Tagged) ---
@@ -2340,7 +2375,7 @@ panel_fix_axes_recursive :: proc(pt: ^Panel_Tree, id: u32, axis: UI_Axis) {
 	}
 }
 
-// Default Workspace: 4-Pane Horizontal Split — Outliner (15%) | Design Space (35%) | Vector Space (35%) | Inspector (15%)
+// New workspaces and explicit resets only. Saved projects restore their own tree.
 panel_tree_init_default :: proc(pt: ^Panel_Tree, studio: Studio_Kind = .Arrange) {
 	pt^ = Panel_Tree{
 		root      = PANEL_NULL,
@@ -2365,35 +2400,43 @@ panel_tree_init_default :: proc(pt: ^Panel_Tree, studio: Studio_Kind = .Arrange)
 		pt.nodes[id].selected_tab = 0
 	}
 
+	right, _ := panel_alloc_node(pt)
+	pt.nodes[right].split_axis = .Y
 	if studio == .Instructions {
 		setup_leaf(pt, outliner_id, 0.14, .Outliner)
 		setup_leaf(pt, design_id, 0.41, .Step_3D)
 		setup_leaf(pt, vector_id, 0.72, .Instructions_Canvas)
+		setup_leaf(pt, inspector_id, 0.28, .Inspector)
+		pt.nodes[right].pct_of_parent = 0.45
+		panel_link_child_back(pt, root_id, outliner_id)
+		panel_link_child_back(pt, root_id, design_id)
+		panel_link_child_back(pt, root_id, right)
+		panel_link_child_back(pt, right, vector_id)
+		panel_link_child_back(pt, right, inspector_id)
+		pt.focused = design_id
 	} else {
-		setup_leaf(pt, outliner_id,  0.15, .Outliner)
-		setup_leaf(pt, design_id,    0.35, .Design_Space)
-		setup_leaf(pt, vector_id,    0.35, .Vector_Space)
+		left, _ := panel_alloc_node(pt)
+		parts, _ := panel_alloc_node(pt)
+		pt.nodes[left].split_axis = .Y
+		pt.nodes[left].pct_of_parent = 0.28
+		pt.nodes[right].pct_of_parent = 0.22
+		setup_leaf(pt, design_id, 0.40, .Design_Space)
+		setup_leaf(pt, outliner_id, 0.60, .Outliner)
+		setup_leaf(pt, vector_id, 0.50, .Vector_Space)
+		setup_leaf(pt, inspector_id, 0.74, .Inspector)
+		setup_leaf(pt, parts, 0.26, .BOM)
+		panel_link_child_back(pt, root_id, left)
+		panel_link_child_back(pt, root_id, vector_id)
+		panel_link_child_back(pt, root_id, right)
+		panel_link_child_back(pt, left, design_id)
+		panel_link_child_back(pt, left, outliner_id)
+		panel_link_child_back(pt, right, inspector_id)
+		panel_link_child_back(pt, right, parts)
+		pt.focused = vector_id
 	}
-	setup_leaf(pt, inspector_id, 0.15, .Inspector)
 	pt.nodes[inspector_id].tabs[1] = Panel_Tab{view_id = panel_next_view_id(pt), kind = .Versions}
 	pt.nodes[inspector_id].tab_count = 2
-
-	// Both studios share the Inspector and Versions pane.
-	panel_link_child_back(pt, root_id, outliner_id)
-	panel_link_child_back(pt, root_id, design_id)
-	right := root_id
-	if studio == .Instructions {
-		right, _ = panel_alloc_node(pt)
-		pt.nodes[right].split_axis = .Y
-		pt.nodes[right].pct_of_parent = 0.45
-		pt.nodes[inspector_id].pct_of_parent = 0.28
-		panel_link_child_back(pt,root_id,right)
-	}
-	panel_link_child_back(pt, right, vector_id)
-	panel_link_child_back(pt, right, inspector_id)
-
 	pt.root = root_id
-	pt.focused = design_id
 	pt.zoom_root = PANEL_NULL
 }
 
@@ -2762,9 +2805,13 @@ panel_resize_pair :: proc(pt: ^Panel_Tree, min_child, max_child: u32, new_min_pc
 	return true
 }
 
+panel_visible_root :: proc(pt: ^Panel_Tree) -> u32 {
+	return panel_is_valid(pt,pt.zoom_root) ? pt.zoom_root : pt.root
+}
+
 panel_focus_cycle :: proc(pt: ^Panel_Tree, delta: int) {
 	leaves := make([dynamic]u32, 0, 16, context.temp_allocator)
-	panel_collect_leaves_recursive(pt, pt.root, &leaves)
+	panel_collect_leaves_recursive(pt, panel_visible_root(pt), &leaves)
 	if len(leaves) == 0 {
 		return
 	}
@@ -2787,8 +2834,9 @@ panel_focus_direction :: proc(pt: ^Panel_Tree, content_rect: Rect, dir: Panel_Sp
 		return
 	}
 	leaves := make([dynamic]u32, 0, 16, context.temp_allocator)
-	panel_collect_leaves_recursive(pt, pt.root, &leaves)
-	cur_rect := panel_target_rect(pt, content_rect, pt.root, pt.focused)
+	root := panel_visible_root(pt)
+	panel_collect_leaves_recursive(pt, root, &leaves)
+	cur_rect := panel_target_rect(pt, content_rect, root, pt.focused)
 	cur_c := rect_center(cur_rect)
 
 	best_id := pt.focused
@@ -2797,7 +2845,7 @@ panel_focus_direction :: proc(pt: ^Panel_Tree, content_rect: Rect, dir: Panel_Sp
 		if lid == pt.focused {
 			continue
 		}
-		r := panel_target_rect(pt, content_rect, pt.root, lid)
+		r := panel_target_rect(pt, content_rect, root, lid)
 		c := rect_center(r)
 		d := c - cur_c
 		valid := false

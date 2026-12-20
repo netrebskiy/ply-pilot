@@ -8,6 +8,9 @@ import "core:strings"
 import "core:unicode"
 
 Arrange_Selection :: struct {
+	any_capabilities, all_capabilities: Item_Capabilities,
+	can_align: bool,
+	flip_target: u32,
 	valid, receivers_ready, details_ready, has_parts, has_sheet, parented_art: bool,
 	item_slots, curve_slots, receivers: [dynamic]int,
 	frames: [dynamic]Path_Frame,
@@ -25,12 +28,16 @@ Arrange_Selection :: struct {
 
 // Selection flags belong to the document. Keep the ordered slots alongside
 // the shared summary for numeric edits, the palette and the Inspector.
+selection_current :: proc(app: ^App_State) -> bool {
+	vs,sel := &app.vector_space,&app.selection
+	return sel.valid && sel.revision == vs.revision && sel.snapshot == app_get_snapshot(app) &&
+	       sel.items == raw_data(vs.items) && sel.count == len(vs.items) &&
+	       sel.curves == raw_data(vs.curves) && sel.curve_count == len(vs.curves)
+}
+
 app_selection :: proc(app: ^App_State) -> ^Arrange_Selection {
 	vs,sel := &app.vector_space,&app.selection
-	snap := app_get_snapshot(app)
-	if sel.valid && sel.revision == vs.revision && sel.snapshot == snap &&
-	   sel.items == raw_data(vs.items) && sel.count == len(vs.items) &&
-	   sel.curves == raw_data(vs.curves) && sel.curve_count == len(vs.curves) { return sel }
+	if selection_current(app) { return sel }
 	if sel.item_slots.allocator.procedure == nil {
 		sel.item_slots = make([dynamic]int,app.allocator)
 		sel.curve_slots = make([dynamic]int,app.allocator)
@@ -56,13 +63,19 @@ selection_summarize :: proc(app: ^App_State) {
 	vs,sel := &app.vector_space,&app.selection
 	clear(&sel.frames)
 	clear(&sel.receivers)
-	sel^ = {valid=true,revision=vs.revision,snapshot=app_get_snapshot(app),items=raw_data(vs.items),count=len(vs.items),
+	sel^ = {valid=true,flip_target=FLAT_ITEM_NONE,revision=vs.revision,snapshot=app_get_snapshot(app),items=raw_data(vs.items),count=len(vs.items),
 	        curves=raw_data(vs.curves),curve_count=len(vs.curves),first=-1,first_curve=-1,
 	        has_parts=sel.has_parts,parented_art=sel.parented_art,same_kind=true,same_group=true,
 	        frames=sel.frames,item_slots=sel.item_slots,curve_slots=sel.curve_slots,receivers=sel.receivers}
 	for i in sel.item_slots {
 		it := &vs.items[i]
-		if sel.first < 0 { sel.first = i }
+		caps := item_capabilities(it)
+		if sel.first < 0 { sel.first = i; sel.all_capabilities = caps }
+		sel.all_capabilities &= caps
+		sel.any_capabilities |= caps
+		if .Flippable in caps && (sel.flip_target == FLAT_ITEM_NONE || it.id == vs.selected_item) {
+			sel.flip_target = it.id
+		}
 		first := &vs.items[sel.first]
 		if it.kind == .Part { sel.parts += 1 }
 		sel.has_group = sel.has_group || it.kind == .Group
@@ -79,7 +92,36 @@ selection_summarize :: proc(app: ^App_State) {
 		else if !art_warp_output(c) { sel.free_art += 1 }
 		if sel.first >= 0 { sel.same_kind,sel.same_group = false,false }
 	}
+	if len(sel.curve_slots) > 0 {
+		if sel.first < 0 { sel.all_capabilities = CURVE_CAPABILITIES }
+		sel.all_capabilities &= CURVE_CAPABILITIES
+		sel.any_capabilities |= CURVE_CAPABILITIES
+	}
 	sel.sel_cnt = len(sel.item_slots)+len(sel.curve_slots)
+	sel.can_align = selection_can_align(vs,sel)
+}
+
+selection_can_align :: proc(vs: ^Vector_Space_State,sel: ^Arrange_Selection) -> bool {
+	if .Alignable not_in sel.all_capabilities { return false }
+	root := -1
+	for i in sel.item_slots {
+		if alignment_owner(vs,i) != i { continue }
+		if root >= 0 { return true }
+		root = i
+	}
+	for i in sel.curve_slots {
+		if alignment_owner(vs,vector_space_find_by_id(vs,vs.curves[i].parent_id)) >= 0 { continue }
+		if root != -1 { return true }
+		root = -2
+	}
+	if root < 0 { return false }
+	it := &vs.items[root]
+	return flat_item_geometric_parent_idx(vs,it) >= 0 ||
+	       it.kind == .Part && vector_space_find_by_id(vs,it.host_sheet_id) >= 0
+}
+
+can_space :: proc(sel: ^Arrange_Selection) -> bool {
+	return sel.sel_cnt >= 2 && .Movable in sel.all_capabilities
 }
 
 selection_receivers :: proc(app: ^App_State) -> ^Arrange_Selection {
@@ -175,11 +217,15 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		return items[:]
 	}
 
-	parts := app_selected_part_count(app)
 	append(&items,
 		Palette_Item{"Arrange Studio", "Ctrl+1", Cmd_Switch_Studio{.Arrange}},
 		Palette_Item{"Instructions Studio", "Ctrl+2", Cmd_Switch_Studio{.Instructions}},
 	)
+	if app.palette.kind == .Studio {
+		append(&items, Palette_Item{"Reset Layout", "", Cmd_Reset_Layout{}})
+		return items[:]
+	}
+	parts := app_selected_part_count(app)
 	for mode in Scroll_Mode {
 		if mode == app.scroll_mode { continue }
 		label := mode == .Auto ? "3D scrolling · Auto detect" : mode == .Touchpad ? "3D scrolling · Touchpad (orbit)" : "3D scrolling · Mouse wheel (zoom)"
@@ -355,6 +401,9 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Reset Warp", "", Cmd_Warp{action=.Reset}},
 		Palette_Item{"Remove Warp", "", Cmd_Warp{action=.Remove}},
 		Palette_Item{"Apply Warp", "", Cmd_Warp{action=.Apply}},
+		Palette_Item{"Make Clipped Shape", "Q D", Cmd_Draw{action=.Combine,operation=.Clip}},
+		Palette_Item{"Trim / Lasso Trim", "Q T", Cmd_Draw{action=.Tool,tool=.Trim}},
+		Palette_Item{"Healing Trim", "Q T 4", Cmd_Draw{action=.Tool,tool=.Trim,mode=4}},
 		Palette_Item{"Combine Paths / Union", "", Cmd_Draw{action=.Combine,operation=.Union}},
 		Palette_Item{"Combine Paths / Intersect", "", Cmd_Draw{action=.Combine,operation=.Intersect}},
 		Palette_Item{"Combine Paths / Subtract Front", "", Cmd_Draw{action=.Combine,operation=.Subtract}},
@@ -422,7 +471,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Stop Profiling", "", Cmd_Profiler{action=.Stop}},
 		Palette_Item{"Profiler / Freeze or Resume Timeline", "", Cmd_Profiler{action=.Freeze}},
 		Palette_Item{"Write Diagnostic Dump", "", Cmd_Diag_Dump{include_minidump = true}},
-		Palette_Item{"Reset Layout (4-Pane Default)", "", Cmd_Reset_Layout{}},
+		Palette_Item{"Reset Layout", "", Cmd_Reset_Layout{}},
 		Palette_Item{"Frame Selection", "Shift+F", Cmd_Frame_Selection{arrange = app_vector_pane_active(app, app.ui.input.mouse_pos)}},
 		Palette_Item{"Reset 3D Camera", "", Cmd_Reset_Camera{}},
 		Palette_Item{"Fit All Geometry", "", Cmd_Frame_Selection{all_geometry = true}},
@@ -466,10 +515,11 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		case Cmd_Export_SVG: if c.selection_only && sel.sel_cnt == 0 { continue }
 		case Cmd_Export_DXF: if c.selection_only && sel.sel_cnt == 0 { continue }
 		case Cmd_Copy_SVG: if c.selection_only && sel.sel_cnt == 0 { continue }
-		case Cmd_Duplicate_Selected_Flats,Cmd_Delete_Selected_Flats,Cmd_Add_Label:
+		case Cmd_Duplicate_Selected_Flats: if .Duplicable not_in sel.all_capabilities { continue }
+		case Cmd_Delete_Selected_Flats,Cmd_Add_Label:
 			if sel.sel_cnt == 0 { continue }
-		case Cmd_Align_Selected_Flats: if sel.sel_cnt < 2 { continue }
-		case Cmd_Flip_Flat_Side: if sel.parts == 0 { continue }
+		case Cmd_Align_Selected_Flats: if !sel.can_align && app.draw.tool != .Nodes { continue }
+		case Cmd_Flip_Flat_Side: if sel.flip_target == FLAT_ITEM_NONE || app_get_snapshot(app) == nil { continue }
 		case Cmd_Send_Flat,Cmd_Isolate_Selection: if parts == 0 { continue }
 		case Cmd_Warp:
 			if c.action == .Create {
@@ -479,9 +529,10 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			#partial switch c.action {
 			case .Combine:
 				if warp || sel.bound_art > 0 || sel.free_art == 0 { continue }
-				if !sel.multiple_paths && c.operation != .Close && c.operation != .Break_Apart { continue }
+				if c.operation == .Clip { if sel.multiple_paths { continue } }
+				else if !sel.multiple_paths && c.operation != .Close && c.operation != .Break_Apart { continue }
 			case .Delete_Nodes: if app.draw.tool != .Nodes { continue }
-			case .Bind: if sel.free_art == 0 || sel.parts == 0 { continue }
+			case .Bind: if sel.free_art == 0 || .Receives_Artwork not_in sel.any_capabilities { continue }
 			case .Unbind: if sel.bound_art == 0 { continue }
 			case .Copy: if sel.parts == 0 { continue }
 			}
@@ -854,16 +905,13 @@ app_update_snap :: proc(app: ^App_State, input: UI_Input) {
 			app.vec_rot_angle_init = false
 			app.vec_rot_accum_rad = 0
 			s.stage = .Pivot
-			app_set_status(app,"Rotate freely or press A to pick a reference")
 		} else {
 			s.stage = .Target
-			app_set_status(app,"Pick the destination vertex or midpoint")
 		}
 	case .Reference:
 		if s.hit == s.origin { return }
 		s.reference = s.hit
 		s.stage = .Target
-		app_set_status(app,"Pick a point, edge or tangent")
 	case .Target:
 		app.vec_transform_start_mm = s.origin
 		app.vec_axis_lock = .None
@@ -887,7 +935,11 @@ app_capture_nodes :: proc(app: ^App_State) -> []int {
 app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: bool = false, mode: Vec_Transform_Mode = .Move) {
 	nodes := app.draw.tool == .Nodes
 	scale_text := !nodes && mode == .Spacing && selected_text(app) != nil
-	if mode == .Spacing && !nodes && !scale_text && !path_scale_active(app) && app_selection(app).sel_cnt < 2 { return }
+	if !nodes {
+		sel := app_selection(app)
+		if (mode == .Rotate ? Item_Capability.Rotatable : Item_Capability.Movable) not_in sel.all_capabilities { return }
+		if mode == .Spacing && !scale_text && !path_scale_active(app) && !can_space(sel) { return }
+	}
 	count := 0
 	pivot := Vec2_f64{}
 	app.profiler.gesture = {}
@@ -900,19 +952,25 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 		for &it in app.vector_space.items { it.in_transform = false }
 		clear(&app.vector_space.item_tx)
 		clear(&app.vector_space.curve_tx)
-	} else { count = app_compute_transform_participants(app) }
+	} else {
+		if mode != .Move {
+			ok: bool
+			pivot,ok = app_selection_midpoint(app)
+			if !ok { return }
+		}
+		count = app_compute_transform_participants(app,mode == .Spacing)
+	}
 	if count == 0 || (mode == .Spacing && count < 2 && !scale_text && !path_scale_active(app)) {
 		clear(&app.vec_edit_slots)
+		clear(&app.vector_space.item_tx)
+		clear(&app.vector_space.curve_tx)
+		clear(&app.vector_space.node_tx)
 		if nodes { app_set_status(app,"Select editable geometry to transform") }
 		return
 	}
 	vr := app_vector_rect_or_default(app)
 	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
-	if !nodes && (mode == .Rotate || mode == .Spacing) {
-		ok: bool
-		pivot, ok = app_selection_midpoint(app)
-		if !ok { return }
-	}
+	if !nodes && mode == .Spacing { activate_participants(&app.vector_space) }
 	if !nodes {
 		for tx in app.vector_space.item_tx {
 			if app.profiler.gesture.x == 0 { app.profiler.gesture.y = int(app.vector_space.items[tx.index].id) }
@@ -949,8 +1007,7 @@ app_begin_vector_transform :: proc(app: ^App_State, mouse_pos: Vec2, ephemeral: 
 	app.renderer.vectors_valid = false
 	app.vec_transform_active = true
 	app.vec_transform_mode = mode
-	app.vec_transform_rotating = (mode == .Rotate)
-	app.vec_transform_standalone_rot = (mode == .Rotate)
+	app.vec_original_mode = mode
 	app.vec_axis_lock = .None
 	app.vec_transform_ephemeral = ephemeral
 	app.vec_transform_start_mm = cur_mm
@@ -999,7 +1056,7 @@ app_rebase_transform :: proc(app: ^App_State) {
 }
 
 app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos: Vec2) {
-	if !app.vec_transform_active || app.vec_transform_rotating == want_rotating { return }
+	if !app.vec_transform_active || (app.vec_transform_mode == .Rotate) == want_rotating { return }
 	resume_gpu := app.preview.gpu_active || app.vec_rot_align.resume_gpu
 	app_materialize_preview(app, true)
 	if !want_rotating && app.vec_rot_align.active {
@@ -1014,7 +1071,6 @@ app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos:
 		pivot, ok := app_transform_midpoint(app)
 		if !ok { return }
 		app.vec_transform_mode = .Rotate
-		app.vec_transform_rotating = true
 		app.vec_rot_pivot_mm = pivot
 		d := cur_mm - pivot
 		if math.hypot(d.x, d.y) > 1e-3 {
@@ -1027,7 +1083,6 @@ app_set_vector_rotation :: proc(app: ^App_State, want_rotating: bool, mouse_pos:
 		app.vec_rot_accum_rad = 0
 	} else {
 		app.vec_transform_mode = .Move
-		app.vec_transform_rotating = false
 		app.vec_transform_start_mm = cur_mm
 	}
 	app.preview = Preview_Delta{
@@ -1379,19 +1434,30 @@ app_materialize_preview :: proc(app: ^App_State, committing := false) {
 	apply_spacing(app)
 }
 
+// Finish only after the caller has committed or restored the captured data.
+app_reset_transform :: proc(app: ^App_State) {
+	app.vec_transform_active,app.vec_transform_ephemeral,app.scaling_text = false,false,false
+	app.vec_mode_key,app.vec_transform_mode,app.vec_original_mode = 0,.Move,.Move
+	app.vec_axis_lock,app.vec_snap,app.vec_rot_align = .None,{},{}
+	clear(&app.vec_edit_slots)
+	clear(&app.vector_space.node_tx)
+	app_preview_clear(app)
+}
+
 app_confirm_vector_transform :: proc(app: ^App_State) {
+	if !app.vec_transform_active { return }
 	app.draw.dragging,app.draw.snapped = false,false
-	if app.vec_transform_active && app.scaling_text {
-		app.scaling_text,app.vec_transform_active = false,false
-		app.vec_mode_key,app.vec_transform_mode,app.vec_axis_lock = 0,.Move,.None
+	if app.scaling_text {
+		scale := app.preview.scale
+		app_reset_transform(app)
 		if it := selected_text(app); it != nil {
 			it.in_transform = false
 			clear(&app.vector_space.item_tx)
-			_ = app_execute_command(app,Cmd_Set_Label_Height{item_id=it.id,text_height_mm=it.text_height_mm*app.preview.scale,centered=true})
+			_ = app_execute_command(app,Cmd_Set_Label_Height{item_id=it.id,text_height_mm=it.text_height_mm*scale,centered=true})
 		}
 		return
 	}
-	if app.vec_transform_active && (app.draw.tool == .Nodes || app.draw.preview.whole) {
+	if app.draw.tool == .Nodes || app.draw.preview.whole {
 		if app.vec_rot_align.active { app_end_rot_edge_align(app) }
 		app.vec_snap = {}
 		if app.vec_transform_ephemeral || app.draw.preview.whole {
@@ -1400,11 +1466,10 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 		}
 		clear(&app.vector_space.item_tx)
 		clear(&app.vector_space.curve_tx)
-		app.vec_transform_ephemeral = false
-		app.vec_transform_active,app.vec_transform_rotating,app.vec_transform_standalone_rot = false,false,false
-		app.vec_mode_key,app.vec_transform_mode,app.vec_axis_lock = 0,.Move,.None
+		// Keep captured node slots until the command has consumed them.
+		app.vec_transform_active = false
 		if app.draw.preview.action == .Transform { _ = app_execute_command(app,app.draw.preview) }
-		clear(&app.vec_edit_slots)
+		app_reset_transform(app)
 		app.draw.preview = {}
 		return
 	}
@@ -1424,14 +1489,7 @@ app_confirm_vector_transform :: proc(app: ^App_State) {
 	}
 	commit,changed := capture_transform(app,app.vec_transform_ephemeral)
 	commit.whole_move = whole_move
-	app.vec_transform_active = false
-	app.vec_transform_rotating = false
-	app.vec_transform_standalone_rot = false
-	app.vec_transform_mode = .Move
-	app.vec_axis_lock = .None
-	app.vec_transform_ephemeral = false
-	app.vec_rot_align = Vec_Rot_Align_State{}
-	app_preview_clear(app)
+	app_reset_transform(app)
 	if !changed {
 		clear(&app.pending_undo_deltas)
 		return
@@ -1500,13 +1558,7 @@ app_cancel_vector_transform :: proc(app: ^App_State) {
 		clear(&app.vector_space.item_tx)
 		clear(&app.vector_space.curve_tx)
 	}
-	app.vec_transform_active = false
-	app.vec_transform_rotating = false
-	app.vec_transform_standalone_rot = false
-	app.vec_transform_mode = .Move
-	app.vec_axis_lock = .None
-	app.vec_transform_ephemeral = false
-	app.vec_rot_align = Vec_Rot_Align_State{}
+	app_reset_transform(app)
 	if !unchanged { app.vector_space.revision += 1; vector_refresh_ids(&app.vector_space) }
 }
 
@@ -1671,6 +1723,7 @@ app_pattern_recalc_axis_step :: proc(app: ^App_State, axis: u8) {
 }
 
 app_begin_vector_pattern :: proc(app: ^App_State, mouse_pos: Vec2) {
+	if .Duplicable not_in app_selection(app).all_capabilities { return }
 	include, include_curves, any_sel := vector_space_collect_include_masks(&app.vector_space, context.temp_allocator)
 	if !any_sel {
 		app_set_status(app, "Pattern: select item(s) in Arrange first")
@@ -1978,7 +2031,7 @@ inspector_number :: proc(it: ^Flat_Item, field: Inspector_Field) -> (f64, bool) 
 	case .Rot_Deg: return it.rot_deg, it.kind != .Group
 	case .Sheet_W: return it.size_mm.x, it.kind == .Sheet
 	case .Sheet_H: return it.size_mm.y, it.kind == .Sheet
-	case .Label_Height: return it.text_height_mm, it.kind == .Label
+	case .Label_Height: return it.text_height_mm, .Editable_Text in item_capabilities(it)
 	}
 	return 0, false
 }
@@ -2178,13 +2231,29 @@ app_route_stage_text :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Ev
 					matched_idx += 1
 				}
 			}
-		} else {
+		} else if app.palette.kind != .Studio {
 			_, changed := ui_text_input_handle_key(&app.palette.input, ke^)
 			if changed { app.palette.sel_idx = 0 }
 		}
 		input_event_consume(ev)
 		return true
 	case .Text_Pane_Search:
+		if outliner_editing(app) {
+			o := &app.outliner
+			field := &o.inputs[o.active-1]
+			if ke.vk == VK_ESCAPE {
+				ui_text_input_clear(field)
+				o.valid,o.active = false,0
+			} else if ke.vk == VK_RETURN {
+				o.active = 0
+			} else if ke.vk == VK_TAB {
+				o.active = 1+(o.active+(ke.shift ? 2 : 0))%4
+			} else if _,changed := ui_text_input_handle_key(field,ke^); changed {
+				o.valid = false
+			}
+			input_event_consume(ev)
+			return true
+		}
 		vk := (focused_node.tab_count > 0) ? focused_node.tabs[focused_node.selected_tab].kind : View_Kind.Design_Space
 		if ke.ctrl && ke.vk == 'F' {
 			if ke.shift {
@@ -2320,6 +2389,11 @@ app_route_stage_modal :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_E
 		return true
 	}
 	#partial switch modal {
+	case .Modal_Drag_Tab:
+		if ke.vk != VK_ESCAPE { return false }
+		app.ui.drag_tab.active = false
+		input_event_consume(ev)
+		return true
 	case .Modal_Instr_Edit:
 		instr_edit_key(app, ke^)
 		input_event_consume(ev)
@@ -2404,19 +2478,20 @@ app_route_stage_modal :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_E
 	case .Modal_Visual_Chord:
 		if ke.vk == 0x10 || ke.vk == 0x11 || ke.vk == 0x12 { input_event_consume(ev); return true }
 		app.visual_mode = false
-		switch ke.vk {
-		case 'E': app_push_command(app, Cmd_Isolate_Selection{})
-		case 'A': app_push_command(app, Cmd_Show_All{})
-		case 'F': app_push_command(app, Cmd_Isolate_Unlaid{})
-		case 'D': app_push_command(app, Cmd_Isolate_Laid{})
-		case 'S': app_push_command(app, Cmd_Toggle_Markings{})
-		case VK_ESCAPE, VK_SPACE: app_set_status(app, "Visual mode cancelled")
+		for &binding in VISUAL_KEYS {
+			if ke.vk == u32(binding.hint.key[0]) { app_push_command(app,binding.cmd); break }
 		}
+		if ke.vk == VK_ESCAPE || ke.vk == VK_SPACE { app_set_status(app,"Visual mode cancelled") }
 		input_event_consume(ev)
 		return true
 	case .Modal_Draw_Chord:
 		if ke.repeated || ke.vk == 0x10 { input_event_consume(ev); return true }
 		app.draw_pending = false
+		if ke.vk == 'D' && !ke.ctrl && !ke.alt && !ke.shift {
+			_ = app_execute_command(app,Cmd_Draw{action=.Combine,operation=.Clip})
+			input_event_consume(ev)
+			return true
+		}
 		tool := draw_tool_key(int(ke.vk))
 		if ke.shift && ke.vk == 'C' { tool = .Contours }
 		if !ke.ctrl && !ke.alt && tool != .Off { _ = app_execute_command(app, Cmd_Draw{action = .Tool, tool = tool}) }
@@ -2484,7 +2559,6 @@ app_route_stage_modal :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_E
 				app.preview.angle_deg = 0
 				app.vec_snap = {stage = .Origin, reset_poses = true}
 				app.vec_mode_key = 0
-				app_set_status(app, "Pick a vertex or midpoint on the selection")
 			}
 		case 'A':
 			if app.vec_snap.stage == .Pivot {
@@ -2492,7 +2566,6 @@ app_route_stage_modal :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_E
 				app.vec_align.suppressed_until_up = true
 				app.preview.angle_deg = 0
 				app.vec_snap.stage = .Reference
-				app_set_status(app, "Pick the reference direction")
 			}
 		case VK_RETURN:
 			if app.vec_snap.stage == .Off { app_confirm_vector_transform(app) }
@@ -2561,21 +2634,15 @@ app_route_stage_modal :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_E
 	case .Modal_Auto_Select_Chord:
 		if ke.repeated || ke.vk == 0x10 { input_event_consume(ev); return true }
 		app.auto_select_pending = false
-		filter: Auto_Select
-		switch ke.vk {
-		case 'C': filter = .Components
-		case 'S': filter = .Sheets
-		case 'T': filter = .Text
-		case 'V', 'N': filter = .Nodes
-		case 'A':
-			filter = .Everything
-			app.vec_align.suppressed_until_up = true
-		case:
-			app_set_status(app, "Auto select cancelled")
+		key := ke.vk == 'N' ? u32('V') : ke.vk
+		for binding in AUTO_KEYS {
+			if key != u32(binding.hint.key[0]) { continue }
+			if binding.filter == .Everything { app.vec_align.suppressed_until_up = true }
+			_ = app_execute_command(app, Cmd_Draw{action = .Auto_Select, filter = binding.filter})
 			input_event_consume(ev)
 			return true
 		}
-		_ = app_execute_command(app, Cmd_Draw{action = .Auto_Select, filter = filter})
+		app_set_status(app,"Auto select cancelled")
 		input_event_consume(ev)
 		return true
 	}
@@ -2695,7 +2762,7 @@ app_route_stage_studio :: proc(app: ^App_State, ev: ^Input_Event, input: UI_Inpu
 			input_event_consume(ev)
 			return true
 		}
-		last_mode := app.draw.tool == .Nodes ? u32('5') : u32('3')
+		last_mode := app.draw.tool == .Nodes ? u32('5') : app.draw.tool == .Trim ? u32('4') : u32('3')
 		if app.draw.tool != .Off && ke.vk >= '1' && ke.vk <= last_mode {
 			_ = app_execute_command(app, Cmd_Draw{action = .Mode, mode = int(ke.vk)-'0'})
 			input_event_consume(ev)
@@ -2725,7 +2792,7 @@ app_route_stage_studio :: proc(app: ^App_State, ev: ^Input_Event, input: UI_Inpu
 	switch ke.vk {
 	case 'D':
 		if ke.shift && !ke.alt {
-			if app_selection(app).sel_cnt > 0 {
+			if .Duplicable in app_selection(app).all_capabilities {
 				if app_execute_command(app, Cmd_Duplicate_Selected_Flats{ephemeral = true}) {
 					app_begin_vector_transform(app, input.mouse_pos, true)
 				}
@@ -2733,15 +2800,15 @@ app_route_stage_studio :: proc(app: ^App_State, ev: ^Input_Event, input: UI_Inpu
 			input_event_consume(ev)
 			return true
 		}
-	case 'A':
+	case u32(ALIGN_SHORTCUT.key[0]):
 		if app_vector_pane_active(app, input.mouse_pos) && !app.vec_align.suppressed_until_up {
 			app_begin_vector_align(app, input.mouse_pos, input.e_held)
 			app.vec_mode_key, app.vec_mode_timer = 'A', timer_start()
 			input_event_consume(ev)
 			return true
 		}
-	case 'S':
-		if selected_text(app) != nil || (app_vector_pane_active(app, input.mouse_pos) && (app.draw.tool == .Nodes || path_scale_active(app) || app_selection(app).sel_cnt >= 2)) {
+	case u32(SPACING_SHORTCUT.key[0]):
+		if selected_text(app) != nil || (app_vector_pane_active(app, input.mouse_pos) && (app.draw.tool == .Nodes || path_scale_active(app) || can_space(app_selection(app)))) {
 			_ = app_execute_command(app, Cmd_Preview_Spacing{start_px = input.mouse_pos, end_px = input.mouse_pos})
 			if app.vec_transform_active { app.vec_mode_key, app.vec_mode_timer = ke.vk, timer_start() }
 			input_event_consume(ev)
@@ -2767,7 +2834,7 @@ app_route_stage_studio :: proc(app: ^App_State, ev: ^Input_Event, input: UI_Inpu
 		app.visual_mode = true
 		input_event_consume(ev)
 		return true
-	case 'R':
+	case u32(ROTATE_SHORTCUT.key[0]):
 		if input.w_held {
 			in_design := app.ui.has_design_rect && rect_contains(app.ui.design_rect, input.mouse_pos) && !app.ui.mouse_over_ui
 			in_vec := app.ui.has_vector_rect && rect_contains(app.ui.vector_rect, input.mouse_pos) && !app.ui.mouse_over_ui
@@ -2802,14 +2869,14 @@ app_route_stage_studio :: proc(app: ^App_State, ev: ^Input_Event, input: UI_Inpu
 			input_event_consume(ev)
 			return true
 		}
-	case 'G':
+	case u32(MOVE_SHORTCUT.key[0]):
 		if app_vector_pane_active(app, input.mouse_pos) {
 			app_begin_vector_transform(app, input.mouse_pos, false)
 			if app.vec_transform_active { app.vec_mode_key, app.vec_mode_timer = ke.vk, timer_start() }
 			input_event_consume(ev)
 			return true
 		}
-	case 'T':
+	case u32(PATTERN_SHORTCUT.key[0]):
 		if app_vector_pane_active(app, input.mouse_pos) {
 			app_begin_vector_pattern(app, input.mouse_pos)
 			input_event_consume(ev)
@@ -2828,8 +2895,6 @@ app_route_stage_studio :: proc(app: ^App_State, ev: ^Input_Event, input: UI_Inpu
 			app_push_command(app, Cmd_Cancel_Relink_Picker{})
 		} else if app.flat_face_select_active {
 			app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = true})
-		} else if app.ui.drag_tab.active {
-			app.ui.drag_tab.active = false
 		} else {
 			closed_search := false
 			for i in 0 ..< PANEL_POOL_MAX {

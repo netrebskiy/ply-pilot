@@ -59,6 +59,7 @@ Cmd_Edit_Slots :: struct {
 Cmd_Select_All_Parts :: struct {}
 
 Cmd_Draw :: struct {
+	stroke: []Vec2_f64,
 	action: Draw_Action,
 	filter: Auto_Select,
 	tool: Draw_Tool,
@@ -92,6 +93,7 @@ Cmd_Cancel_Spacing :: struct {}
 Cmd_Toggle_Spacing :: struct { group: bool }
 Cmd_Collapse_All_Child_Nodes :: struct { node_idx: u32 }
 Cmd_Toggle_Hide_Selected :: struct {}
+Cmd_Row_Visibility :: struct { id: u32, source: enum {Node,Body,Item} }
 Cmd_Toggle_Markings :: struct {}
 Cmd_Isolate_Selection :: struct {}
 Cmd_Show_All :: struct {}
@@ -199,11 +201,13 @@ Palette_Kind :: enum u8 {
 	None,
 	Command,
 	Add_Tab,
+	Studio,
 }
 
 Cmd_Open_Palette :: struct {
 	kind:         Palette_Kind,
 	target_panel: u32,
+	anchor:       Rect,
 }
 
 Cmd_Begin_KB_Insert :: struct {
@@ -331,6 +335,7 @@ Command :: union {
 	Cmd_Toggle_Spacing,
 	Cmd_Collapse_All_Child_Nodes,
 	Cmd_Toggle_Hide_Selected,
+	Cmd_Row_Visibility,
 	Cmd_Toggle_Markings,
 	Cmd_Isolate_Selection,
 	Cmd_Show_All,
@@ -424,7 +429,7 @@ app_active_modal :: proc(app: ^App_State) -> Active_Modal {
 	if app.palette.kind != .None { return .Text_Palette }
 	if app.flat_prompt.active { return .Modal_Flat_Prompt }
 	if app.kb_insert.active { return .Modal_KB_Insert }
-	if focused_node != nil && focused_node.search_open { return .Text_Pane_Search }
+	if outliner_editing(app) || focused_node != nil && focused_node.search_open { return .Text_Pane_Search }
 	if app.font_menu_item != 0 && app.vector_space.selected_item == app.font_menu_item { return .Text_Font_Menu }
 	if app.inspector_edit.field != .None { return .Text_Inspector }
 	if app.fx.picking { return .Modal_Effect_Pick }
@@ -449,7 +454,7 @@ app_is_overlay_modal :: proc(app: ^App_State) -> bool {
 
 app_is_text_editing :: proc(app: ^App_State) -> bool {
 	focused_node: ^Panel_Node = panel_is_leaf(app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
-	return app.draw_pending || app.offset_edit.active || app.offset_edit.scrubbing || app.slot_mode || app.fx.field != 0 || app.fx.picking || (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
+	return outliner_editing(app) || app.draw_pending || app.offset_edit.active || app.offset_edit.scrubbing || app.slot_mode || app.fx.field != 0 || app.fx.picking || (focused_node != nil && focused_node.search_open) || app.inspector_edit.field != .None
 }
 
 app_is_vec_modal :: proc(app: ^App_State) -> bool {
@@ -466,6 +471,7 @@ Log_Entry :: struct {
 Palette_State :: struct {
 	kind:         Palette_Kind,
 	target_panel: u32,
+	anchor:       Rect,
 	input:        UI_Text_Input,
 	sel_idx:      int,
 }
@@ -516,6 +522,7 @@ Async_Load_State :: struct {
 	artwork, operands: []Draw_Curve,
 	operation: Path_Op,
 	art_tag: u32,
+	art_revision: u64,
 	art_layer: Proj_Layer,
 	branch_base:         ^Render_Snapshot,
 	branch_target:       int,
@@ -649,7 +656,6 @@ Flat_Prompt_State :: struct {
 }
 
 MAX_HIER_SEL_STACK :: 16
-MAX_VEC_W_SEL_IDS  :: 256
 
 Hier_Sel_Step :: struct {
 	selected: []bool,
@@ -657,8 +663,8 @@ Hier_Sel_Step :: struct {
 }
 
 Vec_Hier_Sel_Step :: struct {
-	ids:           [MAX_VEC_W_SEL_IDS]u32,
-	count:         int,
+	first: int,
+	primary: u32,
 	cur_parent_id: u32,
 }
 
@@ -675,8 +681,6 @@ W_Select_State :: struct {
 	vec_cur_parent_id: u32,
 	vec_origin_mm:     Vec2_f64,
 	vec_base_kinds:    [5]bool,
-	vec_stack:         [MAX_HIER_SEL_STACK]Vec_Hier_Sel_Step,
-	vec_stack_len:     int,
 }
 
 // --- Application State ---
@@ -720,6 +724,7 @@ App_State :: struct {
 	async_save:           Async_Save_State,
 	flat_job:             Send_Flat_Job_Data,
 	draw: Draw_State,
+	trim: Trim_Stroke,
 	export_job:           Export_Job,
 	next_gen:             u64,
 	last_file_path:       [260]u8,
@@ -768,6 +773,7 @@ App_State :: struct {
 	selected_face:        u32,
 	hovered_face:           u32,
 	bom_hover:              u32, // component index + 1, zero when idle
+	parts_list:             Parts_List,
 	hovered_body:           u32,
 	flat_prompt:                 Flat_Prompt_State,
 	flat_face_select_active:     bool,
@@ -775,9 +781,11 @@ App_State :: struct {
 	last_part_in_design:         bool,
 	flat_face_select_dirty:      bool,
 	flat_face_select_undo_cursor: int,
-	outliner_collapsed:        [1024]bool,
-	outliner_vec_collapsed:    [1024]u32,
-	outliner_vec_collapsed_len: int,
+	outliner: Outliner_State,
+	outliner_collapsed: [dynamic]bool,
+	outliner_vec_collapsed: map[u32]bool,
+	hierarchy_steps: [dynamic]Vec_Hier_Sel_Step,
+	hierarchy_ids: [dynamic]u32,
 	outliner_design_collapsed: bool,
 	outliner_vector_collapsed: bool,
 	diff_panel_auto_opened: bool,
@@ -795,6 +803,7 @@ App_State :: struct {
 	selection:            Arrange_Selection,
 	last_status:          [256]u8,
 	last_status_len:      int,
+	notice:               enum {Hidden, New, Visible},
 	headless_clipboard:   string,
 	last_export:          [256]u8,
 	last_export_len:      int,
@@ -816,8 +825,7 @@ App_State :: struct {
 	vec_mode_key: u32,
 	vec_mode_timer: Timer,
 	vec_snap: Vector_Snap,
-	vec_transform_rotating:       bool,
-	vec_transform_standalone_rot: bool,
+	vec_original_mode: Vec_Transform_Mode,
 	vec_transform_mode:           Vec_Transform_Mode,
 	vec_axis_lock:           Vec_Axis_Lock,
 	vec_transform_ephemeral: bool,
@@ -843,6 +851,7 @@ App_State :: struct {
 	hovered_slot:            Slot_Ref,
 	fx:                      Effect_Editor,
 	slot_mode:               bool,
+	show_all_joints:         bool,
 	tab_mode:                bool,
 	notch_mode:              bool,
 	slot_targets:            [dynamic]Slot_Target,
@@ -934,6 +943,7 @@ app_set_status :: proc(app: ^App_State, format: string, args: ..any) {
 	n := min(len(s), len(app.last_status))
 	if n > 0 { mem.copy(&app.last_status[0], raw_data(s), n) }
 	app.last_status_len = n
+	app.notice = .New
 	app_push_log(app, s)
 }
 
@@ -955,6 +965,7 @@ app_set_last_file :: proc(app: ^App_State, path: string) {
 
 // One allocation per model. Rows 0..2 hold selection, visibility and prompt marks.
 app_resize_body_state :: proc(app: ^App_State, snap: ^Render_Snapshot) {
+	app.show_all_joints = false
 	n := snap == nil ? 0 : len(snap.model.bodies)
 	if n == len(app.selected_parts) { return }
 	if app.body_state != nil { delete(app.body_state, app.allocator) }
@@ -1038,15 +1049,13 @@ app_is_body_hidden_in_design :: proc(app: ^App_State, body_id: u32) -> bool {
 }
 
 app_collapse_all_outliner_nodes :: proc(app: ^App_State, root_node: u32 = max(u32)) {
+	app.outliner.valid,app.outliner.selection_valid = false,false
 	snap := app_get_snapshot(app)
-	if snap == nil {
-		for i in 0 ..< len(app.outliner_collapsed) {
-			app.outliner_collapsed[i] = false
-		}
-		return
-	}
+	if snap == nil { clear(&app.outliner_collapsed); return }
 	nodes := snap.model.nodes
-	limit := min(len(nodes), len(app.outliner_collapsed))
+	limit := len(nodes)
+	if app.outliner_collapsed.allocator.procedure == nil { app.outliner_collapsed = make([dynamic]bool,app.allocator) }
+	resize(&app.outliner_collapsed,limit)
 	if root_node == max(u32) {
 		for ni in 0 ..< limit {
 			app.outliner_collapsed[ni] = (nodes[ni].flags & BRP0_NODE_FLAG_LEAF) == 0
@@ -1246,6 +1255,12 @@ app_w_select_begin :: proc(app: ^App_State) {
 }
 
 app_w_select_begin_vector :: proc(app: ^App_State) {
+	if app.hierarchy_ids.allocator.procedure == nil {
+		app.hierarchy_ids = make([dynamic]u32,app.allocator)
+		app.hierarchy_steps = make([dynamic]Vec_Hier_Sel_Step,app.allocator)
+	}
+	clear(&app.hierarchy_ids)
+	clear(&app.hierarchy_steps)
 	app.w_select = W_Select_State{
 		active            = true,
 		in_vector         = true,
@@ -1549,6 +1564,7 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 		return app.headless && c.node_idx != FUSION_CHOOSE_TARGET
 	case Cmd_Restore_Version, Cmd_Reject_Update, Cmd_Reject_Changes:
 		return app.headless
+	case Cmd_Row_Visibility: return c.source != .Item
 	case Cmd_Instr: return app.instr.changed
 	case Cmd_Instr_PDF, Cmd_Instr_PNG: return false
 	case Cmd_Warp:
@@ -1669,6 +1685,7 @@ app_init :: proc(
 	}
 
 	app_set_status(app, "Ready")
+	app.notice = .Hidden
 	return true
 }
 
@@ -1745,6 +1762,7 @@ async_save_cleanup_unconsumed :: proc(st: ^Async_Save_State, alloc: mem.Allocato
 }
 
 app_release_workspace :: proc(app: ^App_State) {
+	trim_reset(&app.trim)
 	delete(app.selection.item_slots)
 	delete(app.selection.curve_slots)
 	delete(app.selection.frames)
@@ -1760,6 +1778,13 @@ app_release_workspace :: proc(app: ^App_State) {
 }
 
 app_destroy :: proc(app: ^App_State) {
+	delete(app.hierarchy_steps)
+	delete(app.hierarchy_ids)
+	outliner_destroy(&app.outliner)
+	delete(app.outliner_collapsed)
+	delete(app.outliner_vec_collapsed)
+	delete(app.parts_list.rows)
+	delete(app.parts_list.next)
 	delete(app.list_heights_em)
 	delete(app.slot_targets)
 	font_catalog_close(&app.font_catalog)
@@ -2089,7 +2114,7 @@ app_pick_vector_item :: proc(vs: ^Vector_Space_State, vr: Rect, mouse_pos: Vec2,
 				}
 			}
 			it := &vs.items[i]
-			if it.kind != k { continue }
+			if it.kind != k || arrange_hidden(vs,it) { continue }
 			before := nearest
 			if it.kind == .Part && diff_active {
 				old, current := flat_visible_projections(it, true, diff_mode)
@@ -2121,17 +2146,14 @@ transform_includes_item :: proc(vs: ^Vector_Space_State,it: ^Flat_Item,sel: ^Arr
 	return false
 }
 
-app_compute_transform_participants :: proc(app: ^App_State, aligning := false) -> int {
+app_compute_transform_participants :: proc(app: ^App_State, capture_only := false) -> int {
 	vs,sel := &app.vector_space,app_selection(app)
 	clear(&vs.item_tx)
 	if vs.item_tx.allocator.procedure == nil { vs.item_tx = make([dynamic]Item_Tx,vs.allocator) }
-	expand := sel.has_group || sel.has_sheet
-	count := expand ? len(vs.items) : len(sel.item_slots)
-	for k in 0 ..< count {
-		i := expand ? k : sel.item_slots[k]
+	items,slots := selection_members(vs,sel,true)
+	for i in items {
 		it := &vs.items[i]
 		if it.kind == .Group { continue }
-		if !transform_includes_item(vs,it,sel) { continue }
 		move := true
 		gp := flat_item_geometric_parent_idx(vs,it)
 		for depth := 0; gp >= 0 && depth < 8; depth += 1 {
@@ -2141,28 +2163,22 @@ app_compute_transform_participants :: proc(app: ^App_State, aligning := false) -
 		}
 		if !move { continue }
 		item_capture(vs,i)
-		if aligning { continue }
+	}
+	art_capture_transform(vs,slots)
+	if !capture_only { activate_participants(vs) }
+	return len(vs.item_tx)+len(slots)
+}
+
+// Alignment and spacing can reject the selection after resolving ownership.
+// Delay all live flags and anchor conversion until the gesture is accepted.
+activate_participants :: proc(vs: ^Vector_Space_State) {
+	for &tx in vs.item_tx {
+		it := &vs.items[tx.index]
 		it.in_transform = true
 		flat_item_bake_bottom_right_anchor(vs,it)
-		vs.item_tx[it.tx].base = it.pos_mm
+		tx.base = it.pos_mm
 	}
-	slots := sel.curve_slots[:]
-	if sel.parented_art && len(sel.item_slots) > 0 {
-		expanded := make([dynamic]int,context.temp_allocator)
-		for &c,i in vs.curves {
-			move := art_selected(&c)
-			if !move && c.parent_id != FLAT_ITEM_NONE {
-				if pi := vector_space_find_by_id(vs,c.parent_id); pi >= 0 {
-					move = vs.items[pi].selected || flat_item_has_selected_group_ancestor(vs,&vs.items[pi])
-				}
-			}
-			if move { append(&expanded,i) }
-		}
-		slots = expanded[:]
-	}
-	if !aligning { for i in slots { art_set_in_transform(&vs.curves[i],true) } }
-	art_capture_transform(vs,slots)
-	return len(vs.item_tx)+len(slots)
+	for tx in vs.curve_tx { art_set_in_transform(&vs.curves[tx.curve_idx],true) }
 }
 
 app_body_screen_rect :: proc(vp: Mat4, dr: Rect, body: BRP0_Body) -> Rect {
@@ -2558,7 +2574,7 @@ app_build_render_params :: proc(
 		hide_markings   = app.hide_markings,
 		draw_prev_ghost = false,
 		prev_solid_mode = false,
-		outline_color   = {0.25, 0.61, 1.0, 1.0},
+		outline_color   = {0.42, 0.70, 1.0, 1.0},
 		vec2d_list      = vec2d_list,
 		k3              = vec2d_list != nil ? &app.k3 : nil,
 		ui_draw_list    = draw_list,
@@ -2818,11 +2834,22 @@ app_vector_pointer :: proc(app: ^App_State,input: UI_Input) {
 				start = vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
 				app_push_command(app,Cmd_Draw{action=.Begin,p=start,constrain=input.shift,free=input.ctrl})
 			}
+			if app.draw.tool == .Trim && app.draw.mode == 1 && app.draw.pressed && !down &&
+			   (input.mouse_left || input.mouse_left_up) && !input.focus_lost && !input.mouse_right_dn {
+				p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
+				if app.draw.pending_revision != app.vector_space.revision {
+					trim_reset(&app.trim)
+					app.draw.pressed = false
+				} else if len(app.trim.points)>0 || draw_len(p-start)*f64(app.vector_space.zoom) >= 3 {
+					trim_sample(app,start,p)
+				}
+			}
 			if input.mouse_left_up && (down || app.draw.pressed) && !input.focus_lost && !input.mouse_right_dn {
 				p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
 				d := p-start
 				if draw_len(d)*f64(app.vector_space.zoom) < 3 { d = {} }
-				app_push_command(app,Cmd_Draw{action=.Point,p=start,drag=d,free=input.ctrl,constrain=input.shift})
+				tool := app.draw.tool == .Trim ? Draw_Tool.Trim : .Off
+				app_push_command(app,Cmd_Draw{action=.Point,p=start,drag=d,tool=tool,free=input.ctrl,constrain=input.shift})
 			}
 			app.vec_lmb_down = false
 		} else if !app.slot_mode && !app.fx.picking && in_vec && input.mouse_left_dbl {
@@ -2964,7 +2991,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		app.vec_align.suppressed_until_up = false
 	}
 
-	if app.vec_transform_active && app.vec_snap.stage == .Off && !app.vec_transform_standalone_rot && app.vec_transform_mode != .Spacing {
+	if app.vec_transform_active && app.vec_snap.stage == .Off && app.vec_original_mode != .Rotate && app.vec_transform_mode != .Spacing {
 		app_set_vector_rotation(app, input.r_held || (input.a_held && !input.ctrl && !input.alt), input.mouse_pos)
 	}
 

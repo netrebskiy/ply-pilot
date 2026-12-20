@@ -1570,7 +1570,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		return
 	}
 	// Deep black canvas clear on 4x MSAA target
-	clear_col := [4]f32{0.035, 0.035, 0.040, 1.0}
+	clear_col := [4]f32{0.035, 0.035, 0.043, 1.0}
 	if p.print_background == .Paper { clear_col = {1,1,1,1} }
 	if p.print_background == .Transparent { clear_col = {} }
 

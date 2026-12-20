@@ -1100,6 +1100,8 @@ joint_consume :: proc(app: ^App_State) {
 	r := &app.tab_slots
 	snap := app_get_snapshot(app)
 	if snap == nil || snap.generation != r.generation { joint_clear(r); return }
+	app.show_all_joints = !r.scoped
+	app.selection.valid = false
 	changed := false
 	tab_tips := make([]u32,r.counts[0],context.temp_allocator)
 	tip_count := 0
@@ -1112,7 +1114,6 @@ joint_consume :: proc(app: ^App_State) {
 	if changed {
 		app.vector_space.revision += 1
 		app.renderer.vectors_valid = false
-		app.selection.valid = false
 		app.undo_synced = false
 		app_push_undo_snapshot(app)
 	}
@@ -1352,7 +1353,7 @@ slot_scope :: proc(app: ^App_State) -> Slot_Scope {
 	if app_selection(app).parts > 0 { return .Arrange }
 	if app_selected_part_count(app) > 0 { return .Design }
 	// Publish the assembly list only after an unscoped scan finishes.
-	if app.joint_job.model == nil && app.tab_slots.valid && !app.tab_slots.scoped { return .All }
+	if app.joint_job.model == nil && app.show_all_joints { return .All }
 	return .None
 }
 

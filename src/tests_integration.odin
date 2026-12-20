@@ -594,9 +594,9 @@ integration_vector_space :: proc(t: ^testing.T) {
 	if !scenario_begin(&s, t, ".build/out/vector_space") { return }
 	defer scenario_end(&s, ".build/state_vector.json", 9, 3, 23, false)
 
-	// Exercises: Default 4-pane layout (Outliner | 3D | Arrange | Inspector),
+	// Exercises: Default Arrange workspace,
 	// initial 12x12" Sheet A + Label A, Send Flat, Sheet duplication (B), Part duplication (AB1/AB2),
-	// single-line stroke Part Label, Inspector selection, multi-color SVG/DXF export, and 4-pane PNG render.
+	// single-line stroke Part Label, Inspector selection, multi-color SVG/DXF export, and PNG render.
 
 	// 1. Load 3-part cabinet assembly and Send Flat parts 0 and 2 onto Sheet A
 	step(&s, Cmd_Load_Sample{"cabinet_v1"})
@@ -718,7 +718,7 @@ integration_vector_space :: proc(t: ^testing.T) {
 	step(&s, Cmd_Toggle_Outliner_Section{section = .Vector_Space})
 	step(&s, Cmd_Toggle_Outliner_Section{section = .Vector_Space})
 
-	// 5. Export single-file multi-color SVG + DXF and render 4-pane workspace PNG
+	// 5. Export single-file multi-color SVG + DXF and render workspace PNG
 	step(&s, Cmd_Export_SVG{face_id = max(u32), out_path = "vector_space_v2.svg"})
 	step(&s, Cmd_Export_DXF{face_id = max(u32), out_path = "vector_space_v2.dxf"})
 	cli(&s, "copy_sheet_svg vector_space_v2.svg")
@@ -748,7 +748,7 @@ integration_vector_align_pattern :: proc(t: ^testing.T) {
 	defer scenario_end(&s, ".build/state_align_pattern.json", 14, 3, 23, false)
 
 	// Exercises: pattern_flats (1D linear & 2D rectangular), align_flats (left/right/top/bottom/center_h/center_v),
-	// Undo/Redo, SVG/DXF export, and 4-pane PNG render.
+	// Undo/Redo, SVG/DXF export, and PNG render.
 
 	step(&s, Cmd_Load_Sample{"cabinet_v1"})
 	step(&s, Cmd_Select_Part{0, false})
@@ -770,7 +770,7 @@ integration_vector_align_pattern :: proc(t: ^testing.T) {
 	step(&s, Cmd_Undo{})
 	step(&s, Cmd_Redo{})
 
-	// 4. Export SVG, DXF, and render 4-pane PNG
+	// 4. Export SVG, DXF, and render PNG
 	step(&s, Cmd_Export_SVG{face_id = max(u32), out_path = "align_pattern.svg"})
 	// The golden includes the export path in the status bar.
 	step(&s, Cmd_Export_DXF{face_id = max(u32), out_path = `build\out\align_pattern.dxf`})
@@ -1354,8 +1354,11 @@ integration_3d_markings :: proc(t: ^testing.T) {
 		if !testing.expect(t,image != nil) { return }
 		defer stbi.image_free(image)
 		black, brown := 0,0
-		for y in int(h)/4 ..< 3*int(h)/4 {
-			for x in int(w)/6 ..< int(w)/2 {
+		dr := s.app.ui.design_rect
+		if !testing.expect(t,s.app.ui.has_design_rect && dr.x0 >= 0 && dr.y0 >= 0 &&
+		                   dr.x1 <= f32(w) && dr.y1 <= f32(h)) { return }
+		for y in int(dr.y0)+1 ..< int(dr.y1)-1 {
+			for x in int(dr.x0)+1 ..< int(dr.x1)-1 {
 				k := (y*int(w)+x)*4
 				r,g,b := int(image[k]),int(image[k+1]),int(image[k+2])
 				if r == 0 && g == 0 && b == 0 { black += 1 }
@@ -1532,6 +1535,51 @@ integration_layflat_valid :: proc(t: ^testing.T) {
 	step(&s, Cmd_Render_PNG{"layflat_valid.png", 1600, 900, ""})
 	step(&s, Cmd_Export_SVG{face_id = max(u32), out_path = "layflat_valid.svg"})
 	step(&s, Cmd_Export_DXF{face_id = max(u32), out_path = "layflat_valid.dxf"})
+}
+
+@(test)
+integration_saved_joints :: proc(t: ^testing.T) {
+	s: Scenario
+	if !scenario_begin(&s,t,".build/out/saved_joints") { return }
+	defer app_destroy(&s.app)
+	for sample in ([2]string{"tab_slots","notches"}) {
+		step(&s,Cmd_New_Project{})
+		step(&s,Cmd_Load_Sample{sample})
+		step(&s,Cmd_Select_All_Parts{})
+		step(&s,Cmd_Send_Flat{})
+		if sample == "tab_slots" {
+			step(&s,Cmd_Select_Flat{4,false})
+			cli(&s,"slot_mode on")
+			cli(&s,"expect_slot_count 0")
+			cli(&s,"slot_box add -10000 -10000 10000 10000")
+			step(&s,Cmd_Save_Project{path="manual.plyp"})
+			step(&s,Cmd_Load_Project{path="manual.plyp"})
+			cli(&s,"slot_mode on")
+			cli(&s,"expect_slot_count 1")
+			cli(&s,"reset_slots")
+			cli(&s,"expect_slot_count 0")
+			cli(&s,"slot_mode off")
+		}
+		step(&s,Cmd_Clear_Selection{})
+		step(&s,Cmd_Detect_Tab_Slots{JOINT_DEFAULT_CLEARANCE})
+		cli(&s,"tab_mode on")
+		cli(&s,"expect_tab_count 1")
+		cli(&s,"tab_box remove -10000 -10000 10000 10000")
+		cli(&s,"tab_mode off")
+		step(&s,Cmd_Save_Project{path="joints.plyp"})
+		step(&s,Cmd_Load_Project{path="joints.plyp"})
+		cli(&s,"tab_mode on")
+		cli(&s,"expect_tab_count 0")
+		cli(&s,"reset_tabs")
+		cli(&s,"expect_tab_count 1")
+		if sample == "tab_slots" {
+			cli(&s,"slot_mode on")
+			cli(&s,"expect_slot_count 1")
+		} else {
+			cli(&s,"notch_mode on")
+			cli(&s,"expect_notch_count 1")
+		}
+	}
 }
 
 @(test)

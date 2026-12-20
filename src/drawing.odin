@@ -597,83 +597,36 @@ draw_roots :: proc(a,b: Draw_Curve,lo,hi: f64,ts: ^[dynamic]f64,depth := 0) {
 	}
 }
 
-draw_trim :: proc(art: ^[dynamic]Draw_Curve,i: int,p: Vec2_f64,mode: int,extend: bool) -> bool {
+draw_extend :: proc(art: ^[dynamic]Draw_Curve,i: int,p: Vec2_f64,mode: int) -> bool {
 	c := art^[i]
-	t := draw_near(c,p)
-	ts := make([dynamic]f64,0,16,context.temp_allocator)
-	start := mode == 2 || (mode == 1 && t < 0.5)
-	lo,hi := f64(0),f64(1)
-	if extend {
-		if c.kind == .Circle { return false }
-		len_t := f64(2)
-		if c.kind == .Arc { len_t = 2*math.PI/math.abs(c.v.x)-1 }
-		if c.kind == .Line {
-			for other in art^ {
-				box := draw_bounds(other)
-				len_t = max(len_t,1+(draw_len(box.min-c.a)+draw_len(box.max-box.min))/draw_len(c.b-c.a))
-			}
+	if c.kind == .Circle { return false }
+	start := mode == 2 || mode == 1 && draw_near(c,p) < 0.5
+	len_t := f64(2)
+	if c.kind == .Arc { len_t = 2*math.PI/math.abs(c.v.x)-1 }
+	if c.kind == .Line {
+		for other in art^ {
+			box := draw_bounds(other)
+			len_t = max(len_t,1+(draw_len(box.min-c.a)+draw_len(box.max-box.min))/draw_len(c.b-c.a))
 		}
-		if start { lo,hi = -len_t,0 } else { lo,hi = 1,1+len_t }
 	}
-	if mode != 3 || extend {
-		span := draw_sub(c,lo,hi)
-		roots := make([dynamic]f64,0,16,context.temp_allocator)
-		for other,j in art^ {
-			if i == j || other.group != c.group { continue }
-			clear(&roots)
-			draw_roots(span,other,lo,hi,&roots)
-			append(&ts,..roots[:])
-		}
-		slice.sort(ts[:])
-		unique := 0
-		for k in ts {
-			if unique == 0 || k-ts[unique-1] > 1e-8 {
-				ts[unique] = k
-				unique += 1
-			}
-		}
-		resize(&ts,unique)
-	}
-	if extend {
-		end := start ? lo-1 : hi+1
-		for k in ts {
+	lo,hi := f64(1),1+len_t
+	if start { lo,hi = -len_t,0 }
+	span := draw_sub(c,lo,hi)
+	end := start ? lo-1 : hi+1
+	roots := make([dynamic]f64,0,16,context.temp_allocator)
+	for other,j in art^ {
+		if i == j || other.group != c.group { continue }
+		clear(&roots)
+		draw_roots(span,other,lo,hi,&roots)
+		for k in roots {
 			if start && k < -1e-8 { end = max(end,k) }
 			if !start && k > 1+1e-8 { end = min(end,k) }
 		}
-		if end < lo || end > hi { return false }
-		r := start ? draw_sub(c,end,1) : draw_sub(c,0,end)
-		if !draw_valid(r) { return false }
-		art^[i] = r
-		return true
 	}
-	if mode == 3 {
-		if t <= 1e-8 || t >= 1-1e-8 { return false }
-		lo,hi = t,t
-	} else {
-		for k in ts {
-			if k < t { lo = max(lo,k) } else { hi = min(hi,k) }
-		}
-		if c.kind == .Circle {
-			if len(ts) < 2 { return false }
-			if lo == 0 { lo = ts[len(ts)-1]-1 }
-			if hi == 1 { hi = ts[0]+1 }
-			if hi-lo >= 1-1e-8 { return false }
-			r := mode == 2 ? draw_sub(c,lo,hi) : draw_sub(c,hi,1+lo)
-			if !draw_valid(r) { return false }
-			art^[i] = r
-			return true
-		}
-		if lo < 1e-8 && hi > 1-1e-8 { return false }
-	}
-	if mode == 2 {
-		r := draw_sub(c,lo,hi)
-		if !draw_valid(r) { return false }
-		art^[i] = r
-	} else if lo <= 1e-8 { art^[i] = draw_sub(c,hi,1) }
-	else {
-		art^[i] = draw_sub(c,0,lo)
-		if hi < 1-1e-8 { append(art,draw_sub(c,hi,1)) }
-	}
+	if end < lo || end > hi { return false }
+	r := start ? draw_sub(c,end,1) : draw_sub(c,0,end)
+	if !draw_valid(r) { return false }
+	art^[i] = r
 	return true
 }
 
@@ -840,12 +793,12 @@ OFFSET_JOIN_TOL :: 1e-5
 // intersection candidates, then Newton steps recover both curve parameters.
 Draw_Chord :: struct { p: Vec2_f64, t: f64 }
 
-draw_chords :: proc(c: Draw_Curve,lo,hi: f64,out: ^[dynamic]Draw_Chord,depth := 0) {
+draw_chords :: proc(c: Draw_Curve,lo,hi: f64,out: ^[dynamic]Draw_Chord,depth := 0,tol := 0.002) {
 	if depth < 12 && c.kind == .Cubic &&
-	   max(point_to_segment_dist2d(c.u,c.a,c.b),point_to_segment_dist2d(c.v,c.a,c.b)) > 0.002 {
+	   max(point_to_segment_dist2d(c.u,c.a,c.b),point_to_segment_dist2d(c.v,c.a,c.b)) > tol {
 		mid := (lo+hi)*0.5
-		draw_chords(draw_sub(c,0,0.5),lo,mid,out,depth+1)
-		draw_chords(draw_sub(c,0.5,1),mid,hi,out,depth+1)
+		draw_chords(draw_sub(c,0,0.5),lo,mid,out,depth+1,tol)
+		draw_chords(draw_sub(c,0.5,1),mid,hi,out,depth+1,tol)
 	} else { append(out,Draw_Chord{c.b,hi}) }
 }
 
@@ -887,7 +840,7 @@ draw_chord_roots :: proc(a,b: Draw_Curve,x,y: []Draw_Chord,ts,us: ^[dynamic]f64)
 
 // Broad phase once for the whole offset. Never recursively intersect an
 // adjacent pair of tangent cubic pieces merely to rediscover their joint.
-draw_offset_crosses :: proc(path: []Draw_Curve,splits: [][dynamic]f64 = nil,profile := false,cancel: ^bool = nil) -> bool {
+draw_offset_crosses :: proc(path: []Draw_Curve,splits: [][dynamic]f64 = nil,profile := false,cancel: ^bool = nil,tol := 0.002) -> bool {
 	found := false
 	Extent :: struct { box: BBox2_f64, index: int }
 	order := make([]Extent,len(path),context.temp_allocator)
@@ -897,7 +850,7 @@ draw_offset_crosses :: proc(path: []Draw_Curve,splits: [][dynamic]f64 = nil,prof
 		start[i] = len(chords)
 		if profile && (c.kind == .Line || c.kind == .Cubic) {
 			append(&chords,Draw_Chord{c.a,0})
-			draw_chords(c,0,1,&chords)
+			draw_chords(c,0,1,&chords,tol=tol)
 		}
 		order[i] = {draw_bounds(c),i}
 		if c.kind != .Cubic { continue }
@@ -1498,12 +1451,14 @@ draw_area2 :: proc(ring: []Draw_Curve) -> f64 {
 
 // Split at intersections, then visit each directed edge once. Taking the
 // first clockwise departure from the reverse tangent keeps one face on the left.
-draw_faces :: proc(src: []Draw_Curve,cancel: ^bool = nil) -> [dynamic][]Draw_Curve {
+draw_faces :: proc(src: []Draw_Curve,cancel: ^bool = nil,exterior := false) -> [dynamic][]Draw_Curve {
 	faces := make([dynamic][]Draw_Curve,context.temp_allocator)
 	edges := make([dynamic]Draw_Curve,context.temp_allocator)
 	splits := make([][dynamic]f64,len(src),context.temp_allocator)
 	for &ts in splits { ts = make([dynamic]f64,context.temp_allocator) }
-	_ = draw_offset_crosses(src,splits,true,cancel)
+	// A fill and its receiving part can follow nearly identical cubics.
+	// Bracket crossings down to the endpoint weld tolerance in that case.
+	_ = draw_offset_crosses(src,splits,true,cancel,exterior ? OFFSET_JOIN_TOL : 0.002)
 	for c,i in src {
 		if clip_stop(cancel) { return faces }
 		ts := splits[i]
@@ -1518,6 +1473,11 @@ draw_faces :: proc(src: []Draw_Curve,cancel: ^bool = nil) -> [dynamic][]Draw_Cur
 				single := make([]Draw_Curve,1,context.temp_allocator)
 				single[0] = r
 				append(&faces,single)
+				if exterior {
+					reverse := make([]Draw_Curve,1,context.temp_allocator)
+					reverse[0] = draw_reverse(r)
+					append(&faces,reverse)
+				}
 				continue
 			}
 			append(&edges,r)
@@ -1574,7 +1534,7 @@ draw_faces :: proc(src: []Draw_Curve,cancel: ^bool = nil) -> [dynamic][]Draw_Cur
 		for j in walk {
 			if visited[j~1] != start+1 { append(&ring,dirs[j]) }
 		}
-		if draw_area2(ring[:]) > 1e-10 { append(&faces,ring[:]) }
+		if area := draw_area2(ring[:]); area > 1e-10 || exterior && area < -1e-10 { append(&faces,ring[:]) }
 	}
 	return faces
 }
@@ -2512,6 +2472,15 @@ art_select_path :: proc(vs: ^Vector_Space_State,index: int,on: bool) {
 draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 	vs,s := &app.vector_space,&app.draw
 	s.changed,s.position_edit = false,false
+	if cmd.action == .Begin || cmd.action == .Mode || cmd.action == .Tool { trim_reset(&app.trim) }
+	if cmd.action == .Point && cmd.tool == .Trim && (s.tool != .Trim || !s.pressed) { return false }
+	if cmd.action == .Point && s.tool == .Trim {
+		defer trim_reset(&app.trim)
+		if s.pressed && s.pending_revision != vs.revision { s.pressed = false; return false }
+		s.pressed = false
+		s.changed = trim_execute(app,cmd)
+		return s.changed
+	}
 	if cmd.action == .Topology {
 		if vs.warp.owner != 0 || s.parts_only { return false }
 		s.changed = art_execute(vs,cmd.topology)
@@ -2663,6 +2632,7 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 	}
 	#partial switch cmd.action {
 	case .Begin:
+		if s.tool == .Trim { s.pending_revision = vs.revision }
 		if s.tool == .Pen {
 			s.pressed = false
 			s.pen_node,_,_,_ = draw_placement(vs,s,cmd.p,{},cmd.constrain,cmd.free)
@@ -2684,15 +2654,17 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 		}
 		commit_edit_masks(vs,art)
 		s^ = {layer=s.layer,tool=cmd.tool,mode=1,join=s.join}
+		if cmd.tool == .Trim && cmd.mode == 4 { s.mode = 4 }
 		if s.tool == .Off { app_set_status(app,"Arrange  /  Hybrid") }
 		else { app_set_status(app,"Edit  /  %v    Esc cancel    Tab normal",s.tool) }
+		app.notice = .Hidden
 		return true
 	case .Join_Style:
 		if cmd.mode < 0 || cmd.mode > 2 { return false }
 		s.join = Draw_Join(cmd.mode)
 		return true
 	case .Mode:
-		if cmd.mode < 1 || cmd.mode > (s.tool == .Nodes ? 5 : 3) { return false }
+		if cmd.mode < 1 || cmd.mode > (s.tool == .Nodes ? 5 : s.tool == .Trim ? 4 : 3) { return false }
 		if s.tool == .Nodes && cmd.mode != s.mode {
 			art := edit_masks(vs)
 			draw_filter_nodes(vs,art,cmd.mode)
@@ -2701,6 +2673,7 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 		s.mode,s.count,s.pressed = cmd.mode,0,false
 		if s.tool == .Nodes { app_set_status(app,"Edit  /  %s",EDIT_NAMES[s.mode]) }
 		else { app_set_status(app,"%v  /  Mode %d",s.tool,s.mode) }
+		app.notice = .Hidden
 		return true
 	}
 	art := draw_collect(vs)
@@ -2845,11 +2818,12 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 			s.tool,s.mode,s.changed = .Nodes,1,true
 			app_set_status(app,"Copied %d segments  /  Tab normal",len(curves))
 		case .Nodes: unreachable()
-		case .Trim,.Extend:
+		case .Trim: unreachable()
+		case .Extend:
 			idx,part := draw_pick(vs,cmd.p)
 			if idx < 0 { app_set_status(app,"Pick artwork or copy a contour first"); return false }
 			if part >= 0 { app_set_status(app,"Trim or extend the free source path"); return false }
-			s.changed = draw_trim(&art,idx,cmd.p,s.mode,s.tool == .Extend)
+			s.changed = draw_extend(&art,idx,cmd.p,s.mode)
 			if !s.changed { app_set_status(app,"No intersection in that direction") }
 		case .Mirror,.Offset:
 			if !draw_selected(vs) {
@@ -2946,19 +2920,9 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 }
 
 draw_tool_key :: proc(key: int) -> Draw_Tool {
-	switch key {
-	case 'W': return .Line
-	case 'B': return .Text
-	case 'G': return .Rectangle
-	case 'E': return .Pen
-	case 'C': return .Circle
-	case 'A': return .Arc
-	case 'V': return .Nodes
-	case 'T': return .Trim
-	case 'X': return .Extend
-	case 'S': return .Offset
-	case 'F','P': return .Profile
-	case 'R': return .Mirror
+	if key == 'P' { return .Profile }
+	for binding in DRAW_KEYS {
+		if int(binding.hint.key[0]) == key { return binding.tool }
 	}
 	return .Off
 }
@@ -2967,6 +2931,16 @@ draw_script :: proc(app: ^App_State,args: []string) -> bool {
 	if len(args) == 0 { return false }
 	c := Cmd_Draw{action=.Tool}
 	switch args[0] {
+	case "clip": c = {action=.Combine,operation=.Clip}
+	case "heal": c = {action=.Tool,tool=.Trim,mode=4}
+	case "lasso":
+		if len(args) < 5 || len(args)%2 == 0 || app.draw.tool != .Trim || app.draw.mode != 1 { return false }
+		c = {action=.Point,stroke=make([]Vec2_f64,len(args)/2,context.temp_allocator)}
+		for tok,i in args[1:] {
+			v,ok := strconv.parse_f64(tok)
+			if !ok || math.is_inf(v) || math.is_nan(v) { return false }
+			c.stroke[i/2][i%2] = v
+		}
 	case "pattern_preview":
 		app_begin_vector_pattern(app,{})
 		return app.vec_pattern.active
@@ -3177,49 +3151,106 @@ draw_world :: proc(vs: ^Vector_Space_State) -> []Draw_Curve {
 	return out[:]
 }
 
-draw_export :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,box: BBox2_f64,svg: bool) {
+// Walk the actual faces formed by the artwork and the cut, including the
+// outside of an isolated ring (a hole). Adjacent filled faces share no stroke.
+svg_clip_engraving :: proc(ink,mask: []Draw_Curve) -> []Draw_Curve {
+	both := make([]Draw_Curve,len(ink)+len(mask),context.temp_allocator)
+	copy(both,ink)
+	copy(both[len(ink):],mask)
+	boundary := make(map[Draw_Curve]bool,context.temp_allocator)
+	out := make([dynamic]Draw_Curve,context.temp_allocator)
+	for ring in draw_faces(both,exterior=true) {
+		// Probe away from short fragments near tangencies.
+		edge := ring[0]
+		for c in ring {
+			if draw_len(c.b-c.a) > draw_len(edge.b-edge.a) { edge = c }
+		}
+		p := draw_eval(edge,0.5)+draw_normal(edge,0.5)*OFFSET_JOIN_TOL
+		if !path_inside(ink,p) || !path_inside(mask,p) { continue }
+		for c in ring {
+			boundary[c] = true
+			append(&out,c)
+		}
+	}
+	n := 0
+	for c in out {
+		if boundary[draw_reverse(c)] { continue }
+		out[n] = c
+		out[n].layer,out[n].group = .Engrave,0
+		n += 1
+	}
+	return out[:n]
+}
+
+draw_export_svg :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,box: BBox2_f64) {
+	if len(vs.curves) == 0 { return }
+	contour_table_sync(vs)
+	ct := &vs.contours
+	for path in ct.paths {
+		order := ct.order[path.first:path.first+path.count]
+		emit :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,box: BBox2_f64,order: []int,closed: bool,it: ^Flat_Item) {
+			names := [Proj_Layer]string{.Cut="OUTER",.Score="SCORE",.Engrave="ENGRAVE"}
+			colors := [Proj_Layer]string{.Cut="#000000",.Score="#16A34A",.Engrave="#9333EA"}
+			for end,i in order {
+				c := art_to_draw(vs,&vs.curves[end/2])
+				if end%2 != 0 { c = draw_reverse(c) }
+				if it != nil { c = draw_pose(vs,it,c) }
+				c.a -= box.min
+				c.b -= box.min
+				c.u -= box.min
+				if c.kind == .Cubic { c.v -= box.min }
+				if i == 0 {
+					fmt.sbprintf(sb,"  <path data-layer=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.2f\" d=\"M %.6f %.6f ",names[c.layer],colors[c.layer],c.layer == .Engrave ? 0.15 : 0.2,c.a.x,c.a.y)
+				}
+				switch c.kind {
+				case .Line: fmt.sbprintf(sb,"L %.6f %.6f ",c.b.x,c.b.y)
+				case .Cubic: fmt.sbprintf(sb,"C %.6f %.6f %.6f %.6f %.6f %.6f ",c.u.x,c.u.y,c.v.x,c.v.y,c.b.x,c.b.y)
+				case .Circle,.Arc:
+					r := draw_len(c.a-c.u)
+					if c.kind == .Circle {
+						mid := 2*c.u-c.a
+						fmt.sbprintf(sb,"A %.6f %.6f 0 0 %d %.6f %.6f ",r,r,int(c.v.x>0),mid.x,mid.y)
+					}
+					fmt.sbprintf(sb,"A %.6f %.6f 0 %d %d %.6f %.6f ",r,r,int(c.kind == .Arc && math.abs(c.v.x)>math.PI),int(c.v.x>0),c.b.x,c.b.y)
+				}
+			}
+			if closed { fmt.sbprint(sb,"Z") }
+			fmt.sbprint(sb,"\" />\n")
+		}
+		if path.group == 0 { emit(sb,vs,box,order,path.closed,nil); continue }
+		for &it in vs.items {
+			if draw_match(&it,path.group) { emit(sb,vs,box,order,path.closed,&it) }
+		}
+	}
+}
+
+draw_export_dxf :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,box: BBox2_f64) {
 	names := [Proj_Layer]string{.Cut="OUTER",.Score="SCORE",.Engrave="ENGRAVE"}
-	colors := [Proj_Layer]string{.Cut="#000000",.Score="#16A34A",.Engrave="#9333EA"}
 	aci := [Proj_Layer]int{.Cut=7,.Score=3,.Engrave=6}
 	for curve in draw_world(vs) {
 		c := curve
 		for p in ([4]^Vec2_f64{&c.a,&c.b,&c.u,&c.v}) {
 			p.x -= box.min.x
-			p.y = svg ? p.y-box.min.y : box.max.y-p.y
+			p.y = box.max.y-p.y
 		}
 		name,col := names[c.layer],aci[c.layer]
 		r := draw_len(c.a-c.u)
-		if svg {
-			fmt.sbprintf(sb,"  <path data-layer=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.2f\" d=\"M %.6f %.6f ",name,colors[c.layer],c.layer == .Engrave ? 0.15 : 0.2,c.a.x,c.a.y)
-			switch c.kind {
-			case .Line: fmt.sbprintf(sb,"L %.6f %.6f",c.b.x,c.b.y)
-			case .Cubic: fmt.sbprintf(sb,"C %.6f %.6f %.6f %.6f %.6f %.6f",c.u.x,c.u.y,c.v.x,c.v.y,c.b.x,c.b.y)
-			case .Circle,.Arc:
-				if c.kind == .Circle {
-					mid := 2*c.u-c.a
-					fmt.sbprintf(sb,"A %.6f %.6f 0 0 %d %.6f %.6f ",r,r,int(curve.v.x>0),mid.x,mid.y)
-				}
-				fmt.sbprintf(sb,"A %.6f %.6f 0 %d %d %.6f %.6f",r,r,int(c.kind == .Arc && math.abs(curve.v.x)>math.PI),int(curve.v.x>0),c.b.x,c.b.y)
+		switch c.kind {
+		case .Line,.Cubic:
+			pts := make([dynamic]Vec2_f64,0,2,context.temp_allocator)
+			append(&pts,c.a)
+			if c.kind == .Line { append(&pts,c.b) }
+			else { cubic_bezier_flatten(c.a,c.u,c.v,c.b,NURBS_CHORD_TOL_MM,&pts) }
+			for i in 1 ..< len(pts) {
+				a,b := pts[i-1],pts[i]
+				fmt.sbprintf(sb,"0\nLINE\n8\n%s\n62\n%d\n10\n%.6f\n20\n%.6f\n30\n0.0\n11\n%.6f\n21\n%.6f\n31\n0.0\n",name,col,a.x,a.y,b.x,b.y)
 			}
-			fmt.sbprint(sb,"\" />\n")
-		} else {
-			switch c.kind {
-			case .Line,.Cubic:
-				pts := make([dynamic]Vec2_f64,0,2,context.temp_allocator)
-				append(&pts,c.a)
-				if c.kind == .Line { append(&pts,c.b) }
-				else { cubic_bezier_flatten(c.a,c.u,c.v,c.b,NURBS_CHORD_TOL_MM,&pts) }
-				for i in 1 ..< len(pts) {
-					a,b := pts[i-1],pts[i]
-					fmt.sbprintf(sb,"0\nLINE\n8\n%s\n62\n%d\n10\n%.6f\n20\n%.6f\n30\n0.0\n11\n%.6f\n21\n%.6f\n31\n0.0\n",name,col,a.x,a.y,b.x,b.y)
-				}
-			case .Arc,.Circle:
-				fmt.sbprintf(sb,"0\n%s\n8\n%s\n62\n%d\n10\n%.6f\n20\n%.6f\n30\n0.0\n40\n%.6f\n",c.kind == .Arc ? "ARC" : "CIRCLE",name,col,c.u.x,c.u.y,r)
-				if c.kind == .Arc {
-					a,b := normalize_angle_2pi(draw_angle(c.a-c.u)),normalize_angle_2pi(draw_angle(c.b-c.u))
-					if curve.v.x > 0 { a,b = b,a }
-					fmt.sbprintf(sb,"50\n%.6f\n51\n%.6f\n",a*180/math.PI,b*180/math.PI)
-				}
+		case .Arc,.Circle:
+			fmt.sbprintf(sb,"0\n%s\n8\n%s\n62\n%d\n10\n%.6f\n20\n%.6f\n30\n0.0\n40\n%.6f\n",c.kind == .Arc ? "ARC" : "CIRCLE",name,col,c.u.x,c.u.y,r)
+			if c.kind == .Arc {
+				a,b := normalize_angle_2pi(draw_angle(c.a-c.u)),normalize_angle_2pi(draw_angle(c.b-c.u))
+				if curve.v.x > 0 { a,b = b,a }
+				fmt.sbprintf(sb,"50\n%.6f\n51\n%.6f\n",a*180/math.PI,b*180/math.PI)
 			}
 		}
 	}
@@ -3731,6 +3762,10 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 	}
 	if s.tool == .Off || s.tool == .Nodes || s.tool == .Prefix || app.palette.kind != .None { return }
 	mouse := vector_screen_to_mm(vs,vr,input.mouse_pos)
+	if s.tool == .Trim {
+		trim_preview(app,vr,mouse)
+		return
+	}
 	if s.tool == .Offset {
 		ed := &app.offset_edit
 		if rect_contains(vr,input.mouse_pos) && !ed.scrubbing {

@@ -226,6 +226,147 @@ test_ui_layout_and_2px_max_rounding :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_arrange_workspace :: proc(t: ^testing.T) {
+	app: App_State
+	if !testing.expect(t, app_init(&app, true, 0)) { return }
+	defer app_destroy(&app)
+	pt := app.panels
+	testing.expect_value(t, panel_leaf_count(pt), 5)
+	input := UI_Input{viewport_w=1350, viewport_h=790, dt=0.016}
+	app.ui.ui_anim_snap = true
+	app_build_ui(&app, input, nil)
+	testing.expect_value(t, app.ui.vector_rect, Rect{378,40,1053,770})
+	testing.expect_value(t, app.ui.content_rect, Rect{0,20,1350,770})
+	for kind,i in ([5]View_Kind{.Design_Space,.Outliner,.Vector_Space,.Inspector,.BOM}) {
+		rects := [5]Rect{{0,20,378,320},{0,320,378,770},{378,20,1053,770},{1053,20,1350,575},{1053,575,1350,770}}
+		id, _, found := panel_find_view(pt,kind)
+		if !testing.expect(t,found) { return }
+		testing.expect_value(t,panel_target_rect(pt,app.ui.content_rect,pt.root,id),rects[i])
+		if kind == .Vector_Space { testing.expect_value(t,pt.focused,id) }
+		if kind == .Inspector {
+			testing.expect_value(t,pt.nodes[id].tabs[1].kind,View_Kind.Versions)
+			testing.expect_value(t,pt.nodes[id].selected_tab,0)
+		}
+	}
+
+	click :: proc(a: ^App_State, input: UI_Input, key: string) {
+		ev := input
+		ev.mouse_pos = rect_center(ui_box_lookup_or_create(&a.ui,fnv64a_str(key)).rect)
+		ev.mouse_left,ev.mouse_left_dn = true,true
+		app_build_ui(a,ev,nil)
+		ev.mouse_left,ev.mouse_left_dn,ev.mouse_left_up = false,false,true
+		app_build_ui(a,ev,nil)
+		_ = app_drain_commands(a)
+		app_build_ui(a,input,nil)
+	}
+	pid := pt.focused
+	plus := fmt.tprintf("tadd_%d",pid)
+	open_from_keyboard :: proc(a: ^App_State, input: UI_Input) {
+		ev := input
+		ev.key_count = 1
+		ev.keys[0] = {vk='T', ctrl=true}
+		app_process_keyboard(a,ev)
+		_ = app_drain_commands(a)
+		app_build_ui(a,input,nil)
+	}
+	open_from_keyboard(&app,input)
+	testing.expect_value(t,app.palette.kind,Palette_Kind.Add_Tab)
+	testing.expect_value(t,app.palette.target_panel,pid)
+	testing.expect_value(t,app.palette.anchor,ui_box_lookup_or_create(&app.ui,fnv64a_str(plus)).rect)
+	key_popup := ui_box_lookup_or_create(&app.ui,fnv64a_str("unified_palette")).rect
+	testing.expect(t,app_execute_command(&app,Cmd_Open_Palette{kind=.None}))
+	app_build_ui(&app,input,nil)
+	click(&app,input,plus)
+	testing.expect_value(t,app.palette.kind,Palette_Kind.Add_Tab)
+	popup := ui_box_lookup_or_create(&app.ui,fnv64a_str("unified_palette"))
+	testing.expect_value(t,popup.rect,key_popup)
+	testing.expect_value(t,popup.rect.y0,app.palette.anchor.y1)
+	testing.expect_value(t,popup.rect.x0,app.palette.anchor.x0)
+	click(&app,input,"pal_row_0")
+	testing.expect_value(t,app.palette.kind,Palette_Kind.None)
+	testing.expect_value(t,pt.nodes[pid].tab_count,2)
+	testing.expect_value(t,pt.nodes[pid].tabs[1].kind,View_Kind.Design_Space)
+	testing.expect(t,app_execute_command(&app,Cmd_Toggle_Tab_Bar_Side{panel_id=pid}))
+	testing.expect(t,app_execute_command(&app,Cmd_Set_Font_Size{delta_px=3}))
+	app_build_ui(&app,input,nil)
+	open_from_keyboard(&app,input)
+	popup = ui_box_lookup_or_create(&app.ui,fnv64a_str("unified_palette"))
+	testing.expect_value(t,app.palette.anchor,ui_box_lookup_or_create(&app.ui,fnv64a_str(plus)).rect)
+	testing.expect_value(t,popup.rect.y1,app.palette.anchor.y0)
+	testing.expect(t,popup.rect.y0 >= 0 && popup.rect.x1 <= input.viewport_w)
+	// Dismissing a popup must not close a tab or trigger the underlying button.
+	click(&app,input,fmt.tprintf("tzoom_%d",pid))
+	testing.expect_value(t,app.palette.kind,Palette_Kind.None)
+	testing.expect_value(t,pt.zoom_root,PANEL_NULL)
+	custom := plyp_pack_layout(pt)
+	click(&app,input,"studio_picker")
+	testing.expect_value(t,app.palette.kind,Palette_Kind.Studio)
+	click(&app,input,"pal_row_1")
+	testing.expect_value(t,app.studio,Studio_Kind.Instructions)
+	testing.expect_value(t,panel_leaf_count(app.panels),4)
+	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Arrange}))
+	testing.expect(t,plyp_pack_layout(app.panels) == custom)
+	testing.expect(t,app_execute_command(&app,Cmd_Reset_Layout{}))
+	testing.expect_value(t,pt.nodes[pt.focused].tab_count,1)
+	testing.expect_value(t,pt.nodes[pt.focused].tab_side,Panel_Tab_Side.Top)
+	app_build_ui(&app,input,nil)
+	app.ui.ui_anim_snap = false
+	left := pt.nodes[pt.root].first
+	center := pt.nodes[left].next
+	testing.expect(t,app_execute_command(&app,Cmd_Resize_Split{left,center,0.33,0.45}))
+	app_build_ui(&app,input,nil)
+	testing.expect(t,app.ui.vector_rect.x0 > 378 && app.ui.vector_rect.x0 < 446)
+	zoom := ui_box_lookup_or_create(&app.ui,fnv64a_str(fmt.tprintf("tzoom_%d",center)))
+	press := input
+	press.mouse_pos = rect_center(zoom.rect)
+	press.mouse_left_dn,press.mouse_left = true,true
+	before := app.ui.vector_rect
+	app_build_ui(&app,press,nil)
+	testing.expect_value(t,pt.zoom_root,center)
+	testing.expect(t,app.ui.vector_rect.x0 > 0 && app.ui.vector_rect.x0 < before.x0)
+	up := input
+	up.mouse_left_up,up.mouse_pos = true,press.mouse_pos
+	app_build_ui(&app,up,nil)
+	_ = app_drain_commands(&app)
+	testing.expect_value(t,pt.zoom_root,center)
+	// The next press can arrive as WM_LBUTTONDBLCLK during expansion.
+	press.mouse_left_dn,press.mouse_left,press.mouse_left_dbl = false,false,true
+	press.mouse_pos = rect_center(zoom.rect)
+	expanding := app.ui.vector_rect
+	app_build_ui(&app,press,nil)
+	testing.expect_value(t,pt.zoom_root,PANEL_NULL)
+	testing.expect(t,app.ui.vector_rect.x0 > expanding.x0 && app.ui.vector_rect.x0 < 446)
+	up.mouse_pos = press.mouse_pos
+	app_build_ui(&app,up,nil)
+	_ = app_drain_commands(&app)
+	testing.expect_value(t,pt.zoom_root,PANEL_NULL)
+	// Inspector's expand and restore buttons share the same screen position.
+	inspector,_,_ := panel_find_view(pt,.Inspector)
+	press = input
+	press.mouse_pos = rect_center(ui_box_lookup_or_create(&app.ui,fnv64a_str(fmt.tprintf("tzoom_%d",inspector))).rect)
+	press.mouse_left_dn,press.mouse_left_up = true,true
+	app_build_ui(&app,press,nil)
+	testing.expect_value(t,pt.zoom_root,inspector)
+	testing.expect_value(t,pt.focused,inspector)
+	panel_focus_cycle(pt,1)
+	open_from_keyboard(&app,input)
+	testing.expect_value(t,app.palette.target_panel,inspector)
+	testing.expect_value(t,app.palette.anchor,ui_box_lookup_or_create(&app.ui,fnv64a_str(fmt.tprintf("tadd_%d",inspector))).rect)
+	testing.expect_value(t,ui_box_lookup_or_create(&app.ui,fnv64a_str("unified_palette")).rect.y0,app.palette.anchor.y1)
+	testing.expect(t,app_execute_command(&app,Cmd_Open_Palette{kind=.None}))
+	press.mouse_left_dn,press.mouse_left_dbl = false,true
+	app_build_ui(&app,press,nil)
+	testing.expect_value(t,pt.zoom_root,PANEL_NULL)
+	input.viewport_w = 640
+	app.draw_pending = true
+	app_build_ui(&app,input,nil)
+	more := ui_box_lookup_or_create(&app.ui,fnv64a_str("st_more"))
+	testing.expect(t,rect_width(more.rect) > 0 && more.rect.x1 <= input.viewport_w)
+	app.draw_pending = false
+	testing.expect(t,plyp_restore_layout(&custom,pt) && plyp_pack_layout(pt) == custom)
+}
+
+@(test)
 test_panel_tree_and_box_select_and_hide_arranged :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
@@ -535,7 +676,7 @@ test_arrange_artwork_input :: proc(t: ^testing.T) {
 	moved := app.draw.preview.drag
 	testing.expect(t,math.abs(moved.x*f64(vs.zoom)-20)<1e-4)
 	frame(&app,p+{20,0},{r_held=true},'R')
-	testing.expect(t,app.vec_transform_rotating)
+	testing.expect(t,app.vec_transform_mode == .Rotate)
 	frame(&app,p+{20,60},{r_held=true})
 	testing.expect(t,math.abs(app.draw.preview.angle-90)<1e-4)
 	rotated := path_preview(orig[0],app.draw.preview)
@@ -1158,7 +1299,7 @@ test_vector_transform_pan_zoom_and_alt_rotation :: proc(t: ^testing.T) {
 	piv_mm := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[pidx])
 	start_px := vector_mm_to_screen(&app.vector_space, vr, piv_mm + Vec2_f64{80, 0})
 	app_begin_vector_transform(&app, start_px)
-	testing.expect(t, app.vec_transform_active && !app.vec_transform_rotating, "G transform starts in move sub-mode")
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode != .Rotate, "G transform starts in move sub-mode")
 
 	// Zoom originates from mouse position: world point under cursor stays pinned to the same screen pixel
 	zoom_anchor_px := Vec2{vr.x0 + 320, vr.y0 + 210}
@@ -1177,7 +1318,7 @@ test_vector_transform_pan_zoom_and_alt_rotation :: proc(t: ^testing.T) {
 	piv_px := vector_mm_to_screen(&app.vector_space, vr, piv_mm)
 	right_px := Vec2{piv_px.x + 100, piv_px.y}
 	app_set_vector_rotation(&app, true, right_px)
-	testing.expect(t, app.vec_transform_active && app.vec_transform_rotating, "R enters rotation sub-mode")
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate, "R enters rotation sub-mode")
 	testing.expect(t, math.abs(app.vec_rot_pivot_mm.x - piv_mm.x) < 1e-6 && math.abs(app.vec_rot_pivot_mm.y - piv_mm.y) < 1e-6, "midpoint origin")
 
 	// Rotate cursor by ~32 deg without Shift -> snaps to 30 deg (15 deg increments)
@@ -1200,12 +1341,12 @@ test_vector_transform_pan_zoom_and_alt_rotation :: proc(t: ^testing.T) {
 
 	// Pressing R again exits rotation sub-mode back to Move while preserving the rotated angle
 	app_set_vector_rotation(&app, false, pos70)
-	testing.expect(t, app.vec_transform_active && !app.vec_transform_rotating, "R exits rotation sub-mode")
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode != .Rotate, "R exits rotation sub-mode")
 	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg - 70.0) < 0.8, "rotation preserved on R exit")
 
 	// Cancel restores both pos_mm and rot_deg
 	app_cancel_vector_transform(&app)
-	testing.expect(t, !app.vec_transform_active && !app.vec_transform_rotating, "cancel clears transform state")
+	testing.expect(t, !app.vec_transform_active && app.vec_transform_mode != .Rotate, "cancel clears transform state")
 	testing.expect(t, math.abs(app.vector_space.items[pidx].rot_deg) < 1e-6, "cancel restores rot_deg = 0")
 
 	// Multi-color SVG/DXF export with Sheet A + Part + Label A present
@@ -3332,7 +3473,7 @@ test_bom_hover_press_and_frame :: proc(t: ^testing.T) {
 	testing.expect(t, rows[0].component == 2 && rows[0].missing == 2)
 	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {-450, 30}}))
 	rows = parts_list_rows(&app, model)
-	testing.expect(t, rows[1].component == 2 && rows[1].flat_id == "A1" && rows[1].missing == 1)
+	testing.expect(t, rows[1].component == 2 && rows[1].id_item > 0 && vs.items[rows[1].id_item-1].computed_id == "A1" && rows[1].missing == 1)
 	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {-50, 0}}))
 	rows = parts_list_rows(&app, model)
 	testing.expect(t, rows[0].component == 2 && rows[0].missing == 2, "Overhang does not count")
@@ -3615,6 +3756,9 @@ test_vector_pattern_linear_and_rectangular_ux :: proc(t: ^testing.T) {
 	in_t.keys[0] = UI_Key_Event{vk = 'T'}
 	app_gui_frame(&app, in_t)
 	testing.expect(t, app.vec_pattern.active && !app.vec_pattern.rectangular, "T enters 1D pattern")
+	bar: Shortcut_Bar
+	resolve_shortcuts(&app,&bar)
+	testing.expect_value(t,bar.items[2].action,"Second axis")
 	testing.expect_value(t, app.vec_pattern.count_1, 2)
 	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Part), 1) // zero mutation during preview
 
@@ -3649,6 +3793,8 @@ test_vector_pattern_linear_and_rectangular_ux :: proc(t: ^testing.T) {
 	in_tab.keys[0] = UI_Key_Event{vk = VK_TAB}
 	app_gui_frame(&app, in_tab)
 	testing.expect(t, app.vec_pattern.rectangular && app.vec_pattern.active_axis == 1 && app.vec_pattern.count_2 == 2, "Tab enters 2D rect")
+	resolve_shortcuts(&app,&bar)
+	testing.expect_value(t,bar.items[2].action,"Switch axis")
 
 	// Type '10' for Axis 2 gap -> 80 + 10 = 90 mm step_2.y
 	in_10 := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 2}
@@ -4377,9 +4523,9 @@ test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) 
 
 	// Hold R inside G mode -> Rotate while held, return to Move on release, then cancel
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}, r_held = true})
-	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate && app.vec_transform_rotating, "Holding R enters rotation inside G mode")
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate, "Holding R enters rotation inside G mode")
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}, r_held = false})
-	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Move && !app.vec_transform_rotating, "Releasing R returns to Move inside G mode")
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Move, "Releasing R returns to Move inside G mode")
 	app_cancel_vector_transform(&app)
 
 	// 4. Standalone 'R' mode + Shift free angle (stays active without holding R)
@@ -4388,9 +4534,9 @@ test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) 
 	piv_px := vector_mm_to_screen(&app.vector_space, vr, mid_r_mm)
 	start_r_px := Vec2{piv_px.x + 100, piv_px.y}
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = start_r_px, key_count = 1, keys = {0 = UI_Key_Event{vk = 'R'}}})
-	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate && app.vec_transform_rotating, "Standalone R enters Rotate mode")
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate, "Standalone R enters Rotate mode")
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = start_r_px, r_held = false})
-	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate && app.vec_transform_rotating, "Standalone R stays in Rotate mode when R released")
+	testing.expect(t, app.vec_transform_active && app.vec_transform_mode == .Rotate, "Standalone R stays in Rotate mode when R released")
 	a_free := 22.0 * math.PI / 180.0
 	pos_free := Vec2{piv_px.x + f32(100.0 * math.cos(a_free)), piv_px.y + f32(100.0 * math.sin(a_free))}
 	app_update_vector_transform(&app, pos_free, false, false)
@@ -5708,7 +5854,7 @@ test_arrange_search :: proc(t: ^testing.T) {
 	i := len(vs.items)
 	vs.next_item_id += 1
 	part := Flat_Item{kind=.Part,id=vs.next_item_id,name_str_id=str_pool_intern(&vs.str_pool,"Pl\u00e0te AAAB")}
-	flat_item_set_computed_id(&part,"A1")
+	part.computed_id = "A1"
 	append(&vs.items,part)
 	vector_index_items(vs)
 	for query in ([]string{"a1 PL\u00c0","aab","TE aa"}) {
@@ -5717,4 +5863,49 @@ test_arrange_search :: proc(t: ^testing.T) {
 	}
 	testing.expect(t,!vector_tree_rows(vs,cache,"a1pl")[i].visible)
 	testing.expect(t,vector_tree_rows(vs,cache,"")[i].visible)
+}
+
+@(test)
+test_svg_projected_engraving :: proc(t: ^testing.T) {
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,0)) { return }
+	defer app_destroy(&app)
+	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Part{body_id=0}))
+	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
+	vs := &app.vector_space
+	i := vector_space_find_by_body(vs,0)
+	if !testing.expect(t,i >= 0) { return }
+	id := vs.items[i].id
+	pos,_ := flat_item_world_pose(vs,&vs.items[i])
+	// One closed design crosses the left edge. A circular hole lies inside
+	// the overlap, and an independent two-segment engraving stays open.
+	ink,_ := draw_construct({count=1,tool=.Rectangle,mode=1,layer=.Engrave,p=pos+{-10,20}},pos+{40,55},{})
+	ink[1] = draw_reverse(ink[1])
+	ink[2].kind,ink[2].u,ink[2].v = .Cubic,pos+{32,60},pos+{4,54}
+	path_insert(vs,ink[:],false)
+	ring,_ := draw_construct({count=1,tool=.Circle,mode=1,layer=.Engrave,p=pos+{20,35}},pos+{24,35},{})
+	path_insert(vs,ring[:1],false)
+	path_insert(vs,[]Draw_Curve{
+		{a=pos+{14,30},b=pos+{10,25},layer=.Engrave},
+		{a=pos+{14,30},b=pos+{16,29},layer=.Engrave},
+	},false)
+	app.selection.valid = false
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=id}))
+	testing.expect(t,app_execute_command(&app,Cmd_Copy_SVG{selection_only=true}))
+	svg := app.headless_clipboard
+	closed,open := 0,0
+	for line in strings.split_lines(svg,context.temp_allocator) {
+		if !strings.contains(line,"data-layer=\"ENGRAVE\"") { continue }
+		testing.expect_value(t,strings.count(line,"M "),1)
+		if strings.contains(line,"Z\"") { closed += 1 }
+		else {
+			open += 1
+			testing.expect_value(t,strings.count(line,"L "),2)
+		}
+	}
+	testing.expect_value(t,closed,2)
+	testing.expect_value(t,open,1)
+	testing.expect(t,strings.contains(svg," C ") && strings.contains(svg," A 4.000000 "))
+	testing.expect_value(t,len(vs.curves),7)
 }

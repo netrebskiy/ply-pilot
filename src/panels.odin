@@ -358,31 +358,19 @@ app_build_diff_solver_actions :: proc(app: ^App_State, ci: int, ch: Diff_Change_
 // --- Typed View Builders ---
 
 app_vec_outliner_is_collapsed :: proc(app: ^App_State, item_id: u32) -> bool {
-	for i in 0 ..< app.outliner_vec_collapsed_len {
-		if app.outliner_vec_collapsed[i] == item_id { return true }
-	}
-	return false
+	return app.outliner_vec_collapsed[item_id]
 }
 
 app_vec_outliner_toggle_collapsed :: proc(app: ^App_State, item_id: u32) {
-	for i in 0 ..< app.outliner_vec_collapsed_len {
-		if app.outliner_vec_collapsed[i] == item_id {
-			app.outliner_vec_collapsed_len -= 1
-			app.outliner_vec_collapsed[i] = app.outliner_vec_collapsed[app.outliner_vec_collapsed_len]
-			return
-		}
-	}
-	if app.outliner_vec_collapsed_len < len(app.outliner_vec_collapsed) {
-		app.outliner_vec_collapsed[app.outliner_vec_collapsed_len] = item_id
-		app.outliner_vec_collapsed_len += 1
-	}
+	app.outliner.valid = false
+	if app.outliner_vec_collapsed == nil { app.outliner_vec_collapsed = make(map[u32]bool,app.allocator) }
+	if app.outliner_vec_collapsed[item_id] { delete_key(&app.outliner_vec_collapsed,item_id) }
+	else { app.outliner_vec_collapsed[item_id] = true }
 }
 
 // Frame-local display links. Spatial ownership must never change a part's transform parent.
 Vector_Tree_Row :: struct {
-	parent, first, next: int,
-	leaf_count, after_leaves: int,
-	rank: int,
+	parent, rank: int,
 	host: u32,
 	visible, mixed: bool,
 }
@@ -428,7 +416,7 @@ vector_tree_rows :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache, query: s
 	rows := cache.tree[:]
 	if rebuild { vector_tree_parents(vs,rows) }
 	else {
-		for &row in rows { row.visible,row.first,row.next,row.leaf_count = false,-1,-1,0 }
+		for &row in rows { row.visible = false }
 	}
 	// Filter once and expose the ancestor path even when a matching leaf is collapsed.
 	count := query == "" ? root : len(matches)
@@ -436,31 +424,12 @@ vector_tree_rows :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache, query: s
 		i := query == "" ? k : matches[k]
 		for p := i; p != root && !rows[p].visible; p = rows[p].parent { rows[p].visible = true }
 	}
-	// Reverse insertion retains creation order for all non-sheet siblings.
-	for i := root - 1; i >= 0; i -= 1 {
-		if !rows[i].visible { continue }
-		link := &rows[rows[i].parent].first
-		for link^ >= 0 && rows[link^].rank < rows[i].rank { link = &rows[link^].next }
-		rows[i].next = link^
-		link^ = i
-	}
-	// Consecutive leaves have no collapsible descendants. Skip a whole run
-	// above or below the viewport without visiting every artwork item.
-	for i := root-1; i >= 0; i -= 1 {
-		if rows[i].first >= 0 { continue }
-		next := rows[i].next
-		rows[i].leaf_count,rows[i].after_leaves = 1,next
-		if next > i && rows[next].leaf_count > 0 {
-			rows[i].leaf_count += rows[next].leaf_count
-			rows[i].after_leaves = rows[next].after_leaves
-		}
-	}
 	return rows
 }
 
 vector_tree_parents :: proc(vs: ^Vector_Space_State,rows: []Vector_Tree_Row) {
 	root,loose := len(vs.items),len(vs.items)+1
-	for &row in rows { row = {parent = root, first = -1, next = -1, rank = MAX_SHEET_COUNT} }
+	for &row in rows { row = {parent = root, rank = MAX_SHEET_COUNT} }
 	for &it, i in vs.items {
 		if p := vector_space_find_by_id(vs,it.parent_id); p >= 0 && (it.kind == .Label || vs.items[p].kind == .Group) {
 			rows[i].parent = p
@@ -509,50 +478,22 @@ vector_flush_skipped :: proc(ui: ^UI_State, window: ^Vector_Row_Window) {
 	window.skipped = 0
 }
 
-app_emit_vec_outliner_children :: proc(
-	app: ^App_State, panel_id: u32, rows: []Vector_Tree_Row, parent, depth: int, searching: bool, item_hit: ^bool, window: ^Vector_Row_Window,
-) {
-	if depth > 16 { return }
-	vs := &app.vector_space
-	ui := &app.ui
-	for cursor := rows[parent].first; cursor >= 0; {
-		idx := cursor
-		cursor = rows[idx].next
-		if rows[idx].leaf_count > 1 {
-			n := rows[idx].leaf_count
-			end := window.y + f32(n)*window.stride
-			if end < -3*window.stride || window.y > window.height+2*window.stride {
-				window.y = end
-				window.skipped += n
-				cursor = rows[idx].after_leaves
-				continue
-			}
-		}
+app_emit_vec_outliner :: proc(app: ^App_State,panel_id: u32,sc: ^UI_Box,rows: []Outliner_Row,searching: bool,item_hit: ^bool) {
+	vs,ui := &app.vector_space,&app.ui
+	first,end := outliner_window(ui,sc,len(rows))
+	defer outliner_gap(ui,len(rows)-end)
+	for k in first..<end {
+		idx,depth := rows[k].index,rows[k].depth
 		it := &vs.items[idx]
-		has_children := rows[idx].first >= 0
-		collapsed := has_children && !searching && app_vec_outliner_is_collapsed(app, it.id)
-		y := window.y
-		window.y += window.stride
-		if y < -3*window.stride || y > window.height + 2*window.stride {
-			window.skipped += 1
-			if has_children && !collapsed {
-				app_emit_vec_outliner_children(app,panel_id,rows,idx,depth+1,searching,item_hit,window)
-			}
-			continue
-		}
-		vector_flush_skipped(ui,window)
-		cid := flat_item_computed_id(it)
+		has_children := rows[k].branch
+		collapsed := has_children && !searching && app_vec_outliner_is_collapsed(app,it.id)
+		cells := outline_cells(app,true,idx)
 		v_icon := UI_Icon.Flat_Part
 		v_ic_col := ui_theme_color(ui, .Text)
-		v_name := flat_item_name(vs, it)
+		v_name := cells.name
 		switch it.kind {
-		case .Sheet:
-			v_icon = .Sheet
-			v_name = (len(cid) > 0) ? fmt.tprintf("Sheet %s (%.0fx%.0f)", cid, it.size_mm.x, it.size_mm.y) : fmt.tprintf("Sheet %.0fx%.0f", it.size_mm.x, it.size_mm.y)
-		case .Group:
-			v_icon = .Assembly
-			if len(v_name) == 0 { v_name = "Group" }
-			if rows[idx].mixed && !has_children { v_name = fmt.tprintf("%s (split)", v_name) }
+		case .Sheet: v_icon = .Sheet
+		case .Group: v_icon = .Assembly
 		case .Part:
 			v_icon = .Flat_Part
 			v_ic_col = flat_item_has_pending_proj(it) ? ui_theme_color(ui, .Diff_Modified) : ui_theme_color(ui, .Text)
@@ -560,20 +501,19 @@ app_emit_vec_outliner_children :: proc(
 		case .Label:
 			v_icon = .Tag
 			v_ic_col = it.selected ? ui_theme_color(ui, .Text) : ui_theme_color(ui, .Text_Muted)
-			v_name = fmt.tprintf("\"%s\" Label", cid)
 		}
 
 		row := ui_make_box(ui, fmt.tprintf("###out_v_%d_%d", panel_id, it.id), {
 			.Clickable, .Draw_Background, .Draw_Hot_Effects, .Draw_Active_Effects, .Clip,
 		})
-		row.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.62, 1.0)}
+		row.pref_size = {ui_pct(1.0, 0.0), ui_em(ui,OUTLINE_EM,1)}
 		row.child_layout_axis = .X
-		row.padding = {math.round(ui.font_size * (0.4 + f32(depth) * 0.95)), 2}
+		row.padding = {math.round(ui.font_size * (0.4 + f32(depth) * 0.95)), 0}
 		row.gap = math.round(ui.font_size * 0.3)
-		row.bg_color = it.selected ? ui_theme_color(ui, .Selected) : 0
+		row.bg_color = outliner_background(ui,it.selected,k)
 		row.hot_bg_color = it.selected ? ui_theme_color(ui, .Selected) : ui_theme_color(ui, .Button_Hot)
 		row.active_bg_color = ui_theme_color(ui, .Button_Active)
-		row.corner_radius = 2.0
+		row.corner_radius = 0
 		row.hover_cursor = .Hand
 		sig := ui_signal_from_box(ui, row)
 		if it.selected {
@@ -593,6 +533,7 @@ app_emit_vec_outliner_children :: proc(
 		_ = ui_icon_box(ui, fmt.tprintf("###out_vic_%d_%d", panel_id, it.id), v_icon, v_ic_col, math.round(ui.font_size * 1.0), math.round(ui.font_size * 0.80))
 		nlbl := ui_make_box(ui, fmt.tprintf("%s###out_vt_%d_%d", v_name, panel_id, it.id), {.Draw_Text})
 		nlbl.pref_size = {ui_text_dim(0, 0.2), ui_pct(1.0, 0.0)}
+		eye := outliner_cells(app,row,nlbl,cells,arrange_hidden(vs,it) ? .Eye_Off : .Eye)
 		nlbl.text_color = it.selected ? ui_theme_color(ui, .Text) : ((it.kind == .Label) ? ui_theme_color(ui, .Text_Muted) : ui_theme_color(ui, .Text))
 		ui_pop_parent(ui)
 
@@ -602,42 +543,79 @@ app_emit_vec_outliner_children :: proc(
 		}
 		if sig.clicked {
 			item_hit^ = true
-			if has_children && ui.input.mouse_pos.x < sig.box.rect.x0 + sig.box.padding[0] + ui.font_size * 1.35 {
+			if eye {
+				app_push_command(app,Cmd_Row_Visibility{id=it.id,source=.Item})
+			} else if has_children && ui.input.mouse_pos.x < sig.box.rect.x0 + sig.box.padding[0] + ui.font_size * 1.35 {
 				app_push_command(app, Cmd_Toggle_Vector_Branch{item_id = it.id})
 			} else {
 				app_push_command(app, Cmd_Select_Flat{flat_id = it.id, additive = ui.input.ctrl || ui.input.shift})
 			}
 		}
 
-		if has_children && !collapsed {
-			app_emit_vec_outliner_children(app, panel_id, rows, idx, depth + 1, searching, item_hit, window)
-		}
+
 	}
 }
 
 Parts_List_Row :: struct {
-	component: int,
-	flat_id: string,
-	missing: int,
-	selected: bool,
+	component, missing: int,
+	id_item: u32, // One-based slot, resolved only for visible cells.
+	first_body, first_item: u32,
+}
+
+// The table owns only the order, totals and one-based links. Visible rows read
+// current selection through those links without rebuilding or sorting on picks.
+Parts_List :: struct {
+	rows: [dynamic]Parts_List_Row,
+	next: [dynamic]u32,
+	items, components: rawptr,
+	generation, revision: u64,
+	bodies: int,
+}
+
+parts_list_selected :: proc(app: ^App_State, row: Parts_List_Row) -> bool {
+	list := &app.parts_list
+	for i := row.first_body; i != 0; i = list.next[i-1] {
+		if app.selected_parts[i-1] { return true }
+	}
+	for i := row.first_item; i != 0; i = list.next[list.bodies+int(i)-1] {
+		if app.vector_space.items[i-1].selected { return true }
+	}
+	return false
 }
 
 parts_list_rows :: proc(app: ^App_State, model: ^BRP0_Model) -> []Parts_List_Row {
-	vs := &app.vector_space
-	rows := make([]Parts_List_Row, len(model.components), context.temp_allocator)
+	vs, list := &app.vector_space, &app.parts_list
+	generation := u64(0)
+	if snap := app_get_snapshot(app); snap != nil { generation = snap.generation }
+	total := len(model.bodies)+len(vs.items)
+	if list.rows.allocator.procedure == nil {
+		list.rows = make([dynamic]Parts_List_Row,app.allocator)
+		list.next = make([dynamic]u32,app.allocator)
+	} else if list.revision == vs.parts_revision && list.generation == generation &&
+	          list.items == raw_data(vs.items) && list.components == raw_data(model.components) &&
+	          list.bodies == len(model.bodies) && len(list.next) == total {
+		return list.rows[:]
+	}
+	list.items, list.components = raw_data(vs.items), raw_data(model.components)
+	list.revision, list.generation, list.bodies = vs.parts_revision, generation, len(model.bodies)
+	resize(&list.rows,len(model.components))
+	resize(&list.next,total)
+	rows := list.rows[:]
 	for comp, ci in model.components {
 		rows[ci] = {component = ci, missing = int(comp.visible_qty)}
 	}
 	for body, bi in model.bodies {
-		if int(body.component_idx) < len(rows) && app.selected_parts[bi] { rows[body.component_idx].selected = true }
+		if int(body.component_idx) >= len(rows) { continue }
+		row := &rows[body.component_idx]
+		list.next[bi], row.first_body = row.first_body, u32(bi+1)
 	}
-	for &it in vs.items {
+	for &it,i in vs.items {
 		if it.ephemeral { continue }
 		if id := bom_component_id(vs, &it, model); id != max(u32) {
 			row := &rows[id]
-			if len(row.flat_id) == 0 { row.flat_id = flat_item_computed_id(&it) }
+			if row.id_item == 0 && it.computed_id != "" { row.id_item = u32(i+1) }
 			if it.host_sheet_id != FLAT_ITEM_NONE && !it.overhang_warn { row.missing -= 1 }
-			if it.selected { row.selected = true }
+			list.next[list.bodies+i], row.first_item = row.first_item, u32(i+1)
 		}
 	}
 	n := 0
@@ -646,18 +624,22 @@ parts_list_rows :: proc(app: ^App_State, model: ^BRP0_Model) -> []Parts_List_Row
 		rows[n] = rows[ci]
 		n += 1
 	}
-	slice.sort_by(rows[:n], proc(a, b: Parts_List_Row) -> bool {
+	resize(&list.rows,n)
+	slice.sort_by(list.rows[:], proc(a, b: Parts_List_Row) -> bool {
 		if a.missing == b.missing { return a.component < b.component }
 		return a.missing > b.missing
 	})
-	return rows[:n]
+	return list.rows[:]
 }
 
-app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: string) {
+app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: string, width: f32) {
 	ui := &app.ui
 	rows := parts_list_rows(app, model)
 	pattern := search_pattern(query)
 
+	// Leave space for the component name even in a narrow dock.
+	id_width := min(ui_em(ui, 4).value, width*0.14)
+	qty_width := min(ui_em(ui, 5.5).value, width*0.26)
 	sc := ui_make_box(ui, fmt.tprintf("###bom_%d", panel), {.Clip, .Scroll_Y, .Allow_Overflow_Y})
 	sc.pref_size = {ui_fill(), ui_fill()}
 	sc.child_layout_axis = .Y
@@ -666,13 +648,11 @@ app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: st
 	defer ui_pop_parent(ui)
 	// Filter before indexing the scroll range. Row keys still use component IDs.
 	if query != "" {
-		n := 0
+		filtered := make([dynamic]Parts_List_Row,context.temp_allocator)
 		for r in rows {
-			if !search_contains(pattern,brep_component_name(model,r.component)) { continue }
-			rows[n] = r
-			n += 1
+			if search_contains(pattern,brep_component_name(model,r.component)) { append(&filtered,r) }
 		}
-		rows = rows[:n]
+		rows = filtered[:]
 	}
 	stride := ui_em(ui,1.65).value+sc.gap
 	height := rect_height(sc.rect)
@@ -695,14 +675,15 @@ app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: st
 		if !header {
 			name := brep_component_name(model, ci)
 			original := int(model.components[ci].visible_qty)
-			cells = {name, len(part.flat_id) > 0 ? part.flat_id : "-", fmt.tprintf("%d", original), fmt.tprintf("%d", original-part.missing)}
+			id := part.id_item > 0 ? app.vector_space.items[part.id_item-1].computed_id : "-"
+			cells = {name, id, fmt.tprintf("%d", original), fmt.tprintf("%d", original-part.missing)}
 		}
 		row := ui_make_box(ui, fmt.tprintf("###bom_row_%d_%d", panel, i), {.Clip, .Draw_Background})
 		row.pref_size = {ui_pct(1, 1), ui_em(ui, 1.65, 1)}
 		row.child_layout_axis = .X
 		if !header {
 			row.flags += {.Clickable, .Draw_Hot_Effects, .Draw_Active_Effects}
-			row.bg_color = part.selected ? ui_theme_color(ui, .Selected) : 0
+			row.bg_color = parts_list_selected(app,part) ? ui_theme_color(ui, .Selected) : 0
 			row.hot_bg_color = ui_theme_color(ui, .Button_Hot)
 			if rect_contains(sc.rect, ui.input.mouse_pos) || ui.active_key == row.key {
 				sig := ui_signal_from_box(ui, row)
@@ -715,7 +696,7 @@ app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: st
 			cell := ui_label(ui, fmt.tprintf("%s###bom_cell_%d_%d_%d", value, panel, i, col), header, 1.65)
 			cell.flags += {.Clip}
 			if part.missing > 0 { cell.text_color = ui_theme_color(ui, .Diff_Removed) }
-			cell.pref_size[0] = col == 0 ? ui_fill() : ui_em(ui, col == 1 ? 4 : 5.5, 0.75)
+			cell.pref_size[0] = col == 0 ? ui_fill() : ui_px(col == 1 ? id_width : qty_width)
 			cell.text_align_center = col != 0
 		}
 		ui_pop_parent(ui)
@@ -877,7 +858,7 @@ app_build_view_contents :: proc(
 		for step_mm * vs.zoom < 18.0 { step_mm *= 2.0 }
 		for step_mm * vs.zoom > 44.0 && step_mm > 2.5 { step_mm *= 0.5 }
 		origin_px := vector_mm_to_screen(vs, view_rect, {0, 0})
-		ui_push_bullet_grid(ui, view_rect, origin_px, step_mm * vs.zoom, 1.2, pack_rgba8(72, 72, 82, 190))
+		ui_push_bullet_grid(ui, view_rect, origin_px, step_mm * vs.zoom, 1.1, pack_rgba8(60, 65, 76, 190))
 
 	case .Instructions_Canvas:
 		if !app.async_load.in_flight { instr_canvas(app,panel_id,view_rect); return }
@@ -890,7 +871,7 @@ app_build_view_contents :: proc(
 			_ = ui_label(ui, fmt.tprintf("No components###bom_empty_%d", panel_id), true)
 			return
 		}
-		app_build_bom(app, panel_id, &snap.model, search_query)
+		app_build_bom(app, panel_id, &snap.model, search_query, rect_width(view_rect))
 
 	case .Outliner:
 		if app.async_load.in_flight {
@@ -898,11 +879,13 @@ app_build_view_contents :: proc(
 			return
 		}
 		if app.studio == .Instructions { instr_outliner(app,panel_id,snap,search_query); return }
+		outliner_header(app,panel_id,rect_width(view_rect))
+		o := outliner_project(app,search_query)
+		searching := search_query != "" || outliner_searching(o)
 		sc := ui_make_box(ui, fmt.tprintf("###outliner_sc_%d", panel_id), {.Clickable, .Clip, .Scroll_Y, .Allow_Overflow_Y})
 		sc.pref_size = {ui_pct(1.0, 0.0), ui_pct(1.0, 0.0)}
 		sc.child_layout_axis = .Y
-		sc.padding = {math.round(ui.font_size * 0.45), math.round(ui.font_size * 0.35)}
-		sc.gap = 2
+		sc.pref_size[1] = ui_fill()
 		sc_sig := ui_signal_from_box(ui, sc)
 		item_hit := false
 		ui_push_parent(ui, sc)
@@ -922,7 +905,7 @@ app_build_view_contents :: proc(
 				app_push_command(app, Cmd_Target_Update{node_idx = FUSION_CHOOSE_TARGET})
 			}
 		}
-		if !app.outliner_design_collapsed || len(search_query) > 0 {
+		if !app.outliner_design_collapsed || searching {
 			if snap != nil {
 				tree := diff_tree(app)
 				filter := app.diff.active && app.diff.mode == .Changes_Only && app.pending_update == nil
@@ -935,38 +918,30 @@ app_build_view_contents :: proc(
 				if len(snap.model.nodes) > 0 {
 					// BRP0 parents precede their children. Bits denote selected and
 					// unselected visible leaves respectively. Hidden leaves contribute neither.
-					leaves := make([]u8,len(snap.model.nodes),context.temp_allocator)
-					for i := len(leaves)-1; i >= 0; i -= 1 {
-						n := snap.model.nodes[i]
-						b := n.display_body_id
-						if n.flags & BRP0_NODE_FLAG_LEAF != 0 && b != max(u32) && !app_is_body_hidden_in_design(app,b) {
-							leaves[i] |= int(b) < len(app.selected_parts) && app.selected_parts[b] ? 1 : 2
+					if !o.selection_valid || len(o.leaves) != len(snap.model.nodes) || app.diff.active {
+						resize(&o.leaves,len(snap.model.nodes))
+						for &v in o.leaves { v = 0 }
+						leaves := o.leaves[:]
+						for i := len(leaves)-1; i >= 0; i -= 1 {
+							n := snap.model.nodes[i]
+							b := n.display_body_id
+							if n.flags & BRP0_NODE_FLAG_LEAF != 0 && b != max(u32) && !app_is_body_hidden_in_design(app,b) {
+								leaves[i] |= int(b) < len(app.selected_parts) && app.selected_parts[b] ? 1 : 2
+							}
+							if n.parent_node != max(u32) { leaves[n.parent_node] |= leaves[i] }
 						}
-						if n.parent_node != max(u32) { leaves[n.parent_node] |= leaves[i] }
+						o.selection_valid = true
 					}
-					match_idx := 0
-					for ni in 0 ..< len(snap.model.nodes) {
+					leaves := o.leaves[:]
+					first,end := outliner_window(ui,sc,len(o.design),app.diff.active)
+					defer outliner_gap(ui,len(o.design)-end)
+					for k in first..<end {
+						ni := o.design[k].index
 						node := snap.model.nodes[ni]
 						nname := brep_node_name(&snap.model, ni)
 						pending := ni < len(tree.pending) ? tree.pending[ni] : 0
 						if filter && pending == 0 { continue }
-						if len(search_query) > 0 {
-							if !search_contains(pattern,nname) { continue }
-						} else {
-							ancestor_collapsed := false
-							p := node.parent_node
-							for p != max(u32) && int(p) < len(snap.model.nodes) {
-								if int(p) < len(app.outliner_collapsed) && app.outliner_collapsed[p] {
-									ancestor_collapsed = true
-									break
-								}
-								p = snap.model.nodes[p].parent_node
-							}
-							if ancestor_collapsed && !filter { continue }
-						}
-
-						is_find_cur := len(search_query) > 0 && match_idx == search_sel_idx
-						match_idx += 1
+						is_find_cur := len(search_query) > 0 && k == search_sel_idx
 						is_leaf := (node.flags & BRP0_NODE_FLAG_LEAF) != 0
 						cidx := int(node.component_idx)
 						lay_ok := (cidx >= 0 && cidx < len(snap.comp_analysis)) ? snap.comp_analysis[cidx].lay_flattable : true
@@ -1033,14 +1008,14 @@ app_build_view_contents :: proc(
 						row := ui_make_box(ui, fmt.tprintf("###out_n_%d_%d", panel_id, ni), {
 							.Clickable, .Draw_Background, .Draw_Hot_Effects, .Draw_Active_Effects, .Clip,
 						})
-						row.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.65, 1.0)}
+						row.pref_size = {ui_pct(1.0, 0.0), ui_em(ui,OUTLINE_EM,1)}
 						row.child_layout_axis = .X
-						row.padding = {math.round(ui.font_size * (0.4 + f32(node.depth) * 0.95)), 2}
+						row.padding = {math.round(ui.font_size * (0.4 + f32(node.depth) * 0.95)), 0}
 						row.gap = math.round(ui.font_size * 0.3)
-						row.bg_color = is_sel ? ui_theme_color(ui, .Selected) : 0
+						row.bg_color = outliner_background(ui,is_sel,k)
 						row.hot_bg_color = is_sel ? ui_theme_color(ui, .Selected) : ui_theme_color(ui, .Button_Hot)
 						row.active_bg_color = ui_theme_color(ui, .Button_Active)
-						row.corner_radius = 2.0
+						row.corner_radius = 0
 						row.hover_cursor = .Hand
 						sig := ui_signal_from_box(ui, row)
 
@@ -1054,7 +1029,7 @@ app_build_view_contents :: proc(
 
 						ui_push_parent(ui, row)
 						if !is_leaf {
-							collapsed := !filter && ni < len(app.outliner_collapsed) && app.outliner_collapsed[ni]
+							collapsed := !searching && !filter && ni < len(app.outliner_collapsed) && app.outliner_collapsed[ni]
 							_ = ui_icon_box(ui, fmt.tprintf("###out_chv_%d_%d", panel_id, ni), collapsed ? .Chevron_Right : .Chevron_Down, ui_theme_color(ui, .Text_Muted), math.round(ui.font_size * 0.85), math.round(ui.font_size * 0.68))
 						} else if node.depth > 0 {
 							sp_in := ui_make_box(ui, "", {})
@@ -1064,6 +1039,10 @@ app_build_view_contents :: proc(
 						nlbl := ui_make_box(ui, fmt.tprintf("%s###out_nt_%d_%d", nname, panel_id, ni), {.Draw_Text, .Clip})
 						nlbl.pref_size = {ui_text_dim(0, 0.2), ui_pct(1.0, 0.0)}
 						nlbl.text_color = txt_col
+						eye := false
+						if pending == 0 {
+							eye = outliner_cells(app,row,nlbl,outline_cells(app,false,ni),is_hidden || !is_leaf && leaves[ni] == 0 ? .Eye_Off : .Eye)
+						}
 						if pending > 0 && (!is_leaf || rect_width(row.rect) >= ui.font_size*14) {
 							ui_spacer(ui)
 							if v := tree.change[ni]; v > 0 {
@@ -1079,11 +1058,11 @@ app_build_view_contents :: proc(
 							actions.pref_size = {ui_pct(1,0), ui_children_sum(1)}
 							actions.child_layout_axis = .X
 							ui_push_parent(ui, actions)
-							for title, k in ([2]string{"Accept safe", "Reject"}) {
-								btn := ui_icon_button(ui, fmt.tprintf("%s###review_%d_%d_%d", title, panel_id, ni, k), .None, false, false, false)
+							for title, action in ([2]string{"Accept safe", "Reject"}) {
+								btn := ui_icon_button(ui, fmt.tprintf("%s###review_%d_%d_%d", title, panel_id, ni, action), .None, false, false, false)
 								btn.box.pref_size[0] = ui_pct(0.5,0)
 								if btn.clicked {
-									if k == 0 { app_push_command(app, Cmd_Review_Branch{node = ni}) } else { app_push_command(app, Cmd_Reject_Changes{node = ni}) }
+									if action == 0 { app_push_command(app, Cmd_Review_Branch{node = ni}) } else { app_push_command(app, Cmd_Reject_Changes{node = ni}) }
 								}
 							}
 							ui_pop_parent(ui)
@@ -1098,8 +1077,11 @@ app_build_view_contents :: proc(
 						}
 						if sig.clicked {
 							item_hit = true
-							if !is_leaf && ni < len(app.outliner_collapsed) && ui.input.mouse_pos.x < sig.box.rect.x0 + sig.box.padding[0] + ui.font_size * 1.35 {
+							if eye {
+								app_push_command(app,Cmd_Row_Visibility{id=u32(ni),source=.Node})
+							} else if !is_leaf && ni < len(app.outliner_collapsed) && ui.input.mouse_pos.x < sig.box.rect.x0 + sig.box.padding[0] + ui.font_size * 1.35 {
 								app.outliner_collapsed[ni] = !app.outliner_collapsed[ni]
+								o.valid = false
 							} else if app.pending_update != nil {
 								app_push_command(app, Cmd_Target_Update{node_idx = ni})
 							} else if pending > 0 && tree.change[ni] > 0 {
@@ -1110,12 +1092,12 @@ app_build_view_contents :: proc(
 						}
 					}
 				} else {
-					match_idx := 0
-					for bi in 0 ..< len(snap.model.bodies) {
-						name := brep_body_name(&snap.model, bi)
-						if !search_contains(pattern,name) { continue }
-						is_find_cur := len(search_query) > 0 && match_idx == search_sel_idx
-						match_idx += 1
+					first,end := outliner_window(ui,sc,len(o.design))
+					defer outliner_gap(ui,len(o.design)-end)
+					for k in first..<end {
+						bi := o.design[k].index
+						name := brep_body_name(&snap.model,bi)
+						is_find_cur := search_query != "" && k == search_sel_idx
 						is_sel := (bi < len(app.selected_parts) && app.selected_parts[bi]) || is_find_cur
 						is_hidden := app_is_body_hidden_in_design(app, u32(bi))
 
@@ -1152,14 +1134,14 @@ app_build_view_contents :: proc(
 						row := ui_make_box(ui, fmt.tprintf("###out_b_%d_%d", panel_id, bi), {
 							.Clickable, .Draw_Background, .Draw_Hot_Effects, .Draw_Active_Effects, .Clip,
 						})
-						row.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.65, 1.0)}
+						row.pref_size = {ui_pct(1.0, 0.0), ui_em(ui,OUTLINE_EM,1)}
 						row.child_layout_axis = .X
 						row.padding = {math.round(ui.font_size * 0.45), 2}
 						row.gap = math.round(ui.font_size * 0.35)
-						row.bg_color = is_sel ? ui_theme_color(ui, .Selected) : 0
+						row.bg_color = outliner_background(ui,is_sel,k)
 						row.hot_bg_color = is_sel ? ui_theme_color(ui, .Selected) : ui_theme_color(ui, .Button_Hot)
 						row.active_bg_color = ui_theme_color(ui, .Button_Active)
-						row.corner_radius = 2.0
+						row.corner_radius = 0
 						row.hover_cursor = .Hand
 						sig := ui_signal_from_box(ui, row)
 
@@ -1174,6 +1156,7 @@ app_build_view_contents :: proc(
 						nlbl := ui_make_box(ui, fmt.tprintf("%s###out_bt_%d_%d", name, panel_id, bi), {.Draw_Text})
 						nlbl.pref_size = {ui_text_dim(0, 0.2), ui_pct(1.0, 0.0)}
 						nlbl.text_color = txt_col
+						eye := outliner_cells(app,row,nlbl,outline_cells(app,false,bi),is_hidden ? .Eye_Off : .Eye)
 						ui_pop_parent(ui)
 						if sig.hovering {
 							app.hovered_body = u32(bi)
@@ -1181,7 +1164,8 @@ app_build_view_contents :: proc(
 						}
 						if sig.clicked {
 							item_hit = true
-							app_push_command(app, Cmd_Select_Part{body_id = u32(bi), additive = ui.input.ctrl || ui.input.shift})
+							if eye { app_push_command(app,Cmd_Row_Visibility{id=u32(bi),source=.Body}) }
+							else { app_push_command(app, Cmd_Select_Part{body_id = u32(bi), additive = ui.input.ctrl || ui.input.shift}) }
 						}
 					}
 				}
@@ -1190,7 +1174,6 @@ app_build_view_contents :: proc(
 			}
 		}
 
-		ui_divider(ui, fmt.tprintf("###out_div_%d", panel_id))
 		vs_sig := ui_collapsible_section_header(ui, fmt.tprintf("out_vs_hdr_%d", panel_id), "ARRANGE", app.outliner_vector_collapsed, .Sheet)
 		if vs_sig.hovering { item_hit = true }
 		if vs_sig.clicked {
@@ -1198,23 +1181,15 @@ app_build_view_contents :: proc(
 			app_push_command(app, Cmd_Toggle_Outliner_Section{section = .Vector_Space})
 		}
 
-		if !app.outliner_vector_collapsed || len(search_query) > 0 {
-			rows := vector_tree_rows(&app.vector_space,&app.vector_cache,search_query)
-			root := len(app.vector_space.items)
-			searching := search_query != ""
-			window := Vector_Row_Window{stride = ui_em(ui, 1.62).value + sc.gap, height = max(rect_height(sc.rect), ui.input.viewport_h)}
-			window.y = sc.last.rel_pos[1] + sc.last.calc_size[1] + sc.gap - sc.view_off_y
-			app_emit_vec_outliner_children(app, panel_id, rows, root, 0, searching, &item_hit, &window)
-			vector_flush_skipped(ui, &window)
-			if rows[root + 1].first >= 0 {
+		if !app.outliner_vector_collapsed || searching {
+			app_emit_vec_outliner(app,panel_id,sc,o.arranged[:],searching,&item_hit)
+			if len(o.loose) > 0 {
 				collapsed := !searching && app_vec_outliner_is_collapsed(app, 0)
 				sig := ui_collapsible_section_header(ui, fmt.tprintf("out_loose_%d", panel_id), "Unassigned Parts", collapsed, .Flat_Part)
 				if sig.hovering || sig.clicked { item_hit = true }
 				if sig.clicked { app_push_command(app, Cmd_Toggle_Vector_Branch{item_id = 0}) }
 				if !collapsed {
-					window.y += window.stride
-					app_emit_vec_outliner_children(app, panel_id, rows, root + 1, 1, searching, &item_hit, &window)
-					vector_flush_skipped(ui, &window)
+					app_emit_vec_outliner(app,panel_id,sc,o.loose[:],searching,&item_hit)
 				}
 			}
 		}
@@ -1437,18 +1412,8 @@ app_build_view_contents :: proc(
 
 				if sel_cnt == 1 && sel_it != nil && sel_it.kind == .Group {
 					if refresh {
-						mcnt := 0
-						for &ch in app.vector_space.items {
-							if ch.kind != .Group && flat_item_is_descendant_of(&app.vector_space, ch.id, sel_it.id) {
-								mcnt += 1
-							}
-						}
-						for &c in app.vector_space.curves {
-							if c.parent_id == sel_it.id || (c.parent_id != FLAT_ITEM_NONE && flat_item_is_descendant_of(&app.vector_space, c.parent_id, sel_it.id)) {
-								mcnt += 1
-							}
-						}
-						summary.members = mcnt
+						items,curves := group_contents(&app.vector_space,sel_it.id)
+						summary.members = len(items)+len(curves)
 					}
 					mcnt := summary.members
 					badge_txt = fmt.tprintf("%d items", mcnt)
@@ -1471,7 +1436,7 @@ app_build_view_contents :: proc(
 				}
 				ui_pop_parent(ui)
 
-				if !has_group {
+				if !has_group && .Movable in summary.all_capabilities {
 					ui_section_header(ui, fmt.tprintf("insp_tr_h_%d", panel_id), "POSITION", "mm")
 					_ = ui_card_begin(ui, fmt.tprintf("###insp_tr_card_%d", panel_id))
 					{
@@ -1501,18 +1466,14 @@ app_build_view_contents :: proc(
 						}
 					}
 					if refresh {
-						inst_cnt := 0
-						mixed_side, mixed_size := false, false
-						sz := flat_item_local_size_mm(&app.vector_space, sel_it)
-						for &it2 in app.vector_space.items {
-							if it2.selected {
-								if it2.host_sheet_id != sel_it.host_sheet_id { summary.mixed_host = true }
-								mixed_side = mixed_side || it2.flipped_side != sel_it.flipped_side
-								mixed_size = mixed_size || (it2.proj_id != sel_it.proj_id && flat_item_local_size_mm(&app.vector_space, &it2) != sz)
-							}
-							if it2.kind == .Part && it2.part_group_id == sel_it.part_group_id { inst_cnt += 1 }
+						sz := flat_item_local_size_mm(&app.vector_space,sel_it)
+						summary.instances = sel_it.instances
+						for i in summary.item_slots {
+							it := &app.vector_space.items[i]
+							if it.host_sheet_id != sel_it.host_sheet_id { summary.mixed_host = true }
+							summary.mixed_side = summary.mixed_side || it.flipped_side != sel_it.flipped_side
+							summary.mixed_size = summary.mixed_size || it.proj_id != sel_it.proj_id && flat_item_local_size_mm(&app.vector_space,it) != sz
 						}
-						summary.instances, summary.mixed_side, summary.mixed_size = inst_cnt, mixed_side, mixed_size
 					}
 					if summary.mixed_host { host_str = "Mixed" }
 					inst_cnt, mixed_side, mixed_size := summary.instances, summary.mixed_side, summary.mixed_size
@@ -1532,7 +1493,9 @@ app_build_view_contents :: proc(
 					_ = ui_card_begin(ui, fmt.tprintf("###insp_pt_card_%d", panel_id))
 					{
 						insp_kv_row(ui, fmt.tprintf("###insp_ph_%d", panel_id), "Host", host_str)
-						insp_kv_row(ui, fmt.tprintf("###insp_pi_%d", panel_id), "Side", mixed_side ? "Mixed" : (sel_it.flipped_side ? "Flipped (Back)" : "Front"))
+						if .Flippable in summary.all_capabilities {
+							insp_kv_row(ui, fmt.tprintf("###insp_pi_%d", panel_id), "Side", mixed_side ? "Mixed" : (sel_it.flipped_side ? "Flipped (Back)" : "Front"))
+						}
 						insp_kv_row(ui, fmt.tprintf("###insp_pb_%d", panel_id), "Size", mixed_size ? "Mixed" : fmt.tprintf("%.1f x %.1f mm", sz.x, sz.y))
 						insp_kv_row(ui, fmt.tprintf("###insp_pl_%d", panel_id), "Layers", !same_group ? "By part" : fmt.tprintf("Cut, Engr:%d, Score:%d", engr_cnt, score_cnt), ui_theme_color(ui, .Text_Muted))
 						if same_group && inst_cnt > 1 {
@@ -2041,22 +2004,90 @@ app_build_dock_icon_site :: proc(
 	return dropped
 }
 
-// --- Tiled Panel Tree UI (Image-1 Docking, Borderless Tabs, Single/Double Rect Zoom, Ctrl+F Search) ---
+Pane_Frame :: struct {
+	id: u32,
+	rect: Rect,
+	tab, plus, zoom: ^UI_Box,
+	top, focused: bool,
+}
 
-app_build_panel_splitters_and_boundaries :: proc(app: ^App_State, root_id, panel_id: u32, content_rect: Rect) {
-	pt := app.panels
-	ui := &app.ui
-	if !panel_is_valid(pt, panel_id) || panel_is_leaf(pt, panel_id) { return }
+// All three edges are known after layout. Leave the tab and zoom button
+// open towards the body. Inactive panes don't draw a second divider.
+draw_pane_frame :: proc(ui: ^UI_State, frame: Pane_Frame) {
+	if frame.tab == nil || frame.zoom == nil { return }
+	r,t,z := frame.rect,frame.tab.rect,frame.zoom.rect
+	color := ui_theme_color(ui, frame.focused ? .Border_Focused : .Border)
+	line :: proc(ui: ^UI_State, clip: Rect, color: u32, r: Rect) {
+		if r.x1 <= r.x0 || r.y1 <= r.y0 { return }
+		ui_push_quad(&ui.draw_list,{rect={r.x0,r.y0,r.x1,r.y1},
+		             clip_rect={clip.x0,clip.y0,clip.x1,clip.y1},color=color})
+	}
+	seam := frame.top ? t.y1-1 : t.y0
+	cap := frame.top ? r.y0 : r.y1-1
+	line(ui,r,color,{r.x0,seam,t.x0,seam+1})
+	line(ui,r,color,{t.x1,seam,z.x0,seam+1})
+	for b in ([2]Rect{t,z}) {
+		line(ui,r,color,{b.x0,b.y0,b.x0+1,b.y1})
+		line(ui,r,color,{b.x1-1,b.y0,b.x1,b.y1})
+		line(ui,r,color,{b.x0,cap,b.x1,cap+1})
+	}
+	if frame.focused {
+		base := frame.top ? r.y1-1 : r.y0
+		y0,y1 := min(base,seam),max(base,seam)+1
+		line(ui,r,color,{r.x0,y0,r.x0+1,y1})
+		line(ui,r,color,{r.x1-1,y0,r.x1,y1})
+		line(ui,r,color,{r.x0,base,r.x1,base+1})
+	}
+}
 
+// Compute each shared boundary once. Splitters, content and tab controls use
+// the same rounded coordinates while the layout settles.
+layout_panels :: proc(app: ^App_State, panel_id: u32, content_rect: Rect, rects: ^[PANEL_POOL_MAX]Rect, zoom := PANEL_NULL) {
+	pt,ui := app.panels,&app.ui
+	if panel_is_leaf(pt,panel_id) { return }
 	n := &pt.nodes[panel_id]
-	panel_rect := (panel_id == root_id) ? content_rect : panel_target_rect(pt, content_rect, root_id, panel_id)
+	panel_rect := rects[panel_id]
+	// Expand by moving the existing boundaries. Reversing the transition
+	// reuses their current positions and leaves the saved split ratios intact.
+	branch := zoom
+	if branch == panel_id { branch = PANEL_NULL }
+	for branch != PANEL_NULL && pt.nodes[branch].parent != panel_id {
+		branch = pt.nodes[branch].parent
+	}
+	prev := panel_rect
+	pct := f32(0)
+	for cid := n.first; cid != PANEL_NULL; cid = pt.nodes[cid].next {
+		child := &pt.nodes[cid]
+		if branch == PANEL_NULL { pct += child.pct_of_parent }
+		else if cid == branch { pct = 1 }
+		r := prev
+		if child.next != PANEL_NULL {
+			key := fmt.tprintf("split_%d_%d", cid, child.next)
+			resizing := ui.active_key == fnv64a_str(key)
+			// Hold the target under a press through release. A dragged splitter
+			// itself tracks the pointer without easing.
+			hold := ui.input.mouse_left_dn || ui.active_key != 0 && (ui.input.mouse_left || ui.input.mouse_left_up)
+			pos := ui_anim(ui,fmt.tprintf("split_pos_%d_%s",app.studio,key),pct,pct,hold ? 0 : 64,snap=resizing)
+			if n.split_axis == .X {
+				r.x1 = clamp(math.round(panel_rect.x0 + pos*rect_width(panel_rect)),prev.x0,prev.x1)
+				prev.x0 = r.x1
+			} else {
+				r.y1 = clamp(math.round(panel_rect.y0 + pos*rect_height(panel_rect)),prev.y0,prev.y1)
+				prev.y0 = r.y1
+			}
+		}
+		rects[cid] = r
+	}
+	if branch != PANEL_NULL {
+		layout_panels(app,branch,content_rect,rects,zoom)
+		return
+	}
 	hit_half := max(f32(4.0), math.round(ui.font_size / 3.0))
 
 	for cid := n.first; cid != PANEL_NULL && pt.nodes[cid].next != PANEL_NULL; cid = pt.nodes[cid].next {
 		min_child := cid
 		max_child := pt.nodes[cid].next
-		r_min := panel_target_rect_child(pt, panel_rect, panel_id, min_child)
-		r_max := panel_target_rect_child(pt, panel_rect, panel_id, max_child)
+		r_min, r_max := rects[min_child], rects[max_child]
 
 		b_rect: Rect
 		if n.split_axis == .X {
@@ -2070,19 +2101,20 @@ app_build_panel_splitters_and_boundaries :: proc(app: ^App_State, root_id, panel
 		sbox := ui_make_box(ui, fmt.tprintf("###split_%d_%d", min_child, max_child), {.Floating_X, .Floating_Y, .Clickable})
 		sbox.fixed_pos = {b_rect.x0 - content_rect.x0, b_rect.y0 - content_rect.y0}
 		sbox.pref_size = {ui_px(rect_width(b_rect), 1.0), ui_px(rect_height(b_rect), 1.0)}
+		sbox.rect = b_rect
 		sig := ui_signal_from_box(ui, sbox)
-
-		line := ui_make_box(ui, fmt.tprintf("###split_ln_%d_%d", min_child, max_child), {.Floating_X, .Floating_Y, .Draw_Background})
-		if n.split_axis == .X {
-			lx := math.round((r_min.x1 + r_max.x0) * 0.5) - content_rect.x0
-			line.fixed_pos = {lx, panel_rect.y0 - content_rect.y0}
-			line.pref_size = {ui_px(1.0, 1.0), ui_px(rect_height(panel_rect), 1.0)}
-		} else {
-			ly := math.round((r_min.y1 + r_max.y0) * 0.5) - content_rect.y0
-			line.fixed_pos = {panel_rect.x0 - content_rect.x0, ly}
-			line.pref_size = {ui_px(rect_width(panel_rect), 1.0), ui_px(1.0, 1.0)}
+		if n.split_axis == .X || sig.hovering || sig.dragging {
+			line := ui_make_box(ui, "", {.Floating_X, .Floating_Y, .Draw_Background})
+			line.fixed_pos = {r_min.x0-content_rect.x0,r_min.y0-content_rect.y0}
+			if n.split_axis == .X {
+				line.fixed_pos.x += rect_width(r_min)
+				line.pref_size = {ui_px(1),ui_px(rect_height(panel_rect))}
+			} else {
+				line.fixed_pos.y += rect_height(r_min)
+				line.pref_size = {ui_px(rect_width(panel_rect)),ui_px(1)}
+			}
+			line.bg_color = ui_theme_color(ui, sig.hovering || sig.dragging ? .Border_Focused : .Border)
 		}
-		line.bg_color = (sig.hovering || sig.dragging) ? ui_theme_color(ui, .Border) : pack_rgba8(22, 22, 26, 255)
 
 		if sig.double_clicked {
 			comb := pt.nodes[min_child].pct_of_parent + pt.nodes[max_child].pct_of_parent
@@ -2131,59 +2163,66 @@ app_build_panel_splitters_and_boundaries :: proc(app: ^App_State, root_id, panel
 	}
 
 	for cid := n.first; cid != PANEL_NULL; cid = pt.nodes[cid].next {
-		app_build_panel_splitters_and_boundaries(app, root_id, cid, content_rect)
+		layout_panels(app, cid, content_rect, rects)
 	}
+}
+
+view_kind_icon :: proc(kind: View_Kind) -> UI_Icon {
+	switch kind {
+	case .Design_Space, .Step_3D: return .Cube
+	case .Vector_Space: return .Layout
+	case .Outliner: return .Tree
+	case .Inspector: return .Sliders
+	case .Versions: return .History
+	case .BOM, .Profiler: return .Table
+	case .Diff_Inspector: return .Diff
+	case .Instructions_Canvas, .Export_Log: return .Sheet
+	}
+	return .None
+}
+
+chrome_button :: proc(ui: ^UI_State, key: string, icon: UI_Icon, width: f32, titlebar := false) -> UI_Signal {
+	b := ui_icon_box(ui, key, icon, ui_theme_color(ui, .Text_Muted), width, ui_chrome(ui).icon)
+	b.flags += {.Clickable, .Draw_Background, .Draw_Hot_Effects, .Draw_Active_Effects}
+	b.hot_bg_color = ui_theme_color(ui, .Button_Hot)
+	b.active_bg_color = ui_theme_color(ui, .Button_Active)
+	b.hover_cursor = .Hand
+	if titlebar {
+		ui_register_titlebar_hit(ui, b.rect)
+		if icon == .Close {
+			b.hot_bg_color = ui_theme_color(ui, .Diff_Removed_Bg)
+			b.active_bg_color = pack_rgba8(140, 28, 36, 255)
+		}
+	}
+	sig := ui_signal_from_box(ui, b)
+	if sig.hovering { b.text_color = ui_theme_color(ui, .Text) }
+	return sig
 }
 
 app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 	ui := &app.ui
 	pt := app.panels
-	content_rect := content_box.rect
-	if rect_width(content_rect) < 8 || rect_height(content_rect) < 8 {
-		content_rect = Rect{0, ui.titlebar_h, ui.input.viewport_w, ui.input.viewport_h - math.round(ui.font_size * 1.65)}
-	}
+	bar := ui_chrome(ui).bar
+	content_rect := Rect{0, bar, ui.input.viewport_w, ui.input.viewport_h - bar}
 	ui.content_rect = content_rect
 
-	active_root := (pt.zoom_root != PANEL_NULL && panel_is_valid(pt, pt.zoom_root)) ? pt.zoom_root : pt.root
+	active_root := panel_visible_root(pt)
 	overlay_open := app.palette.kind != .None || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
 
 	ui_push_parent(ui, content_box)
 	defer ui_pop_parent(ui)
 
-	// Pass 1: Non-leaf splitter handles + Image-1 between-pane boundary drop sites
-	app_build_panel_splitters_and_boundaries(app, active_root, active_root, content_rect)
-
-	// Pass 2: Leaf panels
+	rects: [PANEL_POOL_MAX]Rect
+	rects[pt.root] = content_rect
+	layout_panels(app, pt.root, content_rect, &rects,active_root)
 	leaves := make([dynamic]u32, 0, 16, context.temp_allocator)
 	panel_collect_leaves_recursive(pt, active_root, &leaves)
-
-	cw := max(f32(1), rect_width(content_rect))
-	ch := max(f32(1), rect_height(content_rect))
-	gutter := f32(0)
-	tab_bar_h := math.round(ui.font_size * 1.9)
+	multiple_panes := panel_leaf_count(pt) > 1
 	search_bar_h := math.round(ui.font_size * 1.85)
-
+	ui.pane_count = 0
 	for pid in leaves {
 		n := &pt.nodes[pid]
-		target_px := panel_target_rect(pt, content_rect, active_root, pid)
-
-		tx0 := (target_px.x0 - content_rect.x0) / cw
-		ty0 := (target_px.y0 - content_rect.y0) / ch
-		tx1 := (target_px.x1 - content_rect.x0) / cw
-		ty1 := (target_px.y1 - content_rect.y0) / ch
-
-		ax0 := ui_anim(ui, fmt.tprintf("p_%d_x0", pid), tx0, tx0, 22.0)
-		ay0 := ui_anim(ui, fmt.tprintf("p_%d_y0", pid), ty0, ty0, 22.0)
-		ax1 := ui_anim(ui, fmt.tprintf("p_%d_x1", pid), tx1, tx1, 22.0)
-		ay1 := ui_anim(ui, fmt.tprintf("p_%d_y1", pid), ty1, ty1, 22.0)
-
-		panel_rect := rect_round(rect_pad(Rect{
-			content_rect.x0 + ax0 * cw,
-			content_rect.y0 + ay0 * ch,
-			content_rect.x0 + ax1 * cw,
-			content_rect.y0 + ay1 * ch,
-		}, -gutter))
-
+		panel_rect := rects[pid]
 		if rect_width(panel_rect) < 24 || rect_height(panel_rect) < 24 { continue }
 
 		is_focused := !overlay_open && pt.focused == pid
@@ -2192,38 +2231,33 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 			app_push_command(app, Cmd_Focus_Panel{panel_id = pid})
 		}
 
-		active_kind := (n.tab_count > 0 && n.selected_tab >= 0 && n.selected_tab < n.tab_count) ? n.tabs[n.selected_tab].kind : View_Kind.Design_Space
-		is_viewport_view := (active_kind == .Design_Space || active_kind == .Vector_Space)
-
-		pbox_flags := UI_Box_Flags{.Floating_X, .Floating_Y, .Clip}
-		pbox := ui_make_box(ui, fmt.tprintf("###panel_leaf_%d", pid), pbox_flags)
+		frame := &ui.pane_frames[ui.pane_count]
+		ui.pane_count += 1
+		frame^ = {id=pid, rect=panel_rect, top=n.tab_side == .Top, focused=is_focused}
+		pbox := ui_make_box(ui, fmt.tprintf("###panel_leaf_%d", pid), {.Floating_X, .Floating_Y, .Clip})
 		pbox.fixed_pos = {panel_rect.x0 - content_rect.x0, panel_rect.y0 - content_rect.y0}
 		pbox.pref_size = {ui_px(rect_width(panel_rect), 1.0), ui_px(rect_height(panel_rect), 1.0)}
 		pbox.padding = {0, 0}
 		pbox.child_layout_axis = .Y
-		pbox.border_px = 0.0
 
 		extra_top := n.search_open ? search_bar_h : 0
 		view_rect := Rect{
 			panel_rect.x0,
-			(n.tab_side == .Top) ? (panel_rect.y0 + tab_bar_h + extra_top) : (panel_rect.y0 + extra_top),
+			panel_rect.y0 + extra_top + (n.tab_side == .Top ? bar : 0),
 			panel_rect.x1,
-			(n.tab_side == .Top) ? panel_rect.y1 : (panel_rect.y1 - tab_bar_h),
+			panel_rect.y1 - (n.tab_side == .Top ? 0 : bar),
 		}
 
-		build_tab_bar :: proc(app: ^App_State, pid: u32, n: ^Panel_Node, tab_bar_h: f32, is_focused: bool, is_viewport: bool) {
-			_ = is_viewport
+		build_tab_bar :: proc(app: ^App_State, pid: u32, n: ^Panel_Node, frame: ^Pane_Frame, multiple_panes: bool) {
+			width := rect_width(frame.rect)
 			ui := &app.ui
-			// Strictly borderless tab bar: no background fill, no container border
+			m := ui_chrome(ui)
 			tbar := ui_make_box(ui, fmt.tprintf("###tbar_%d", pid), {.Clip})
-			tbar.pref_size = {ui_pct(1.0, 0.0), ui_px(tab_bar_h, 1.0)}
+			tbar.pref_size = {ui_pct(1, 0), ui_px(m.bar)}
 			tbar.child_layout_axis = .X
-			tbar.padding = {math.round(ui.font_size * 0.45), math.round(ui.font_size * 0.15)}
-			tbar.gap = math.round(ui.font_size * 0.65)
-
 			ui_push_parent(ui, tbar)
-			can_close := n.tab_count > 1 || panel_leaf_count(app.panels) > 1
-			active_tab_btn: ^UI_Box = nil
+			can_close := n.tab_count > 1 || multiple_panes
+			narrow := width < 2*m.bar + f32(n.tab_count)*3*m.bar
 			for ti in 0 ..< n.tab_count {
 				tab := n.tabs[ti]
 				is_sel := ti == n.selected_tab
@@ -2237,29 +2271,38 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 					title = fmt.tprintf("%s (%d)", title, app.diff.unresolved_count)
 				}
 
-				// Zero visual containers for tabs; combined inline tab name + close cross
-				tab_lbl := can_close ? fmt.tprintf("%s  x###tab_%d_%d", title, pid, tab.view_id) : fmt.tprintf("%s###tab_%d_%d", title, pid, tab.view_id)
-				tbtn := ui_make_box(ui, tab_lbl, {.Clickable, .Drop_Site, .Draw_Text})
-				tbtn.padding = {math.round(ui.font_size * 0.2), math.round(ui.font_size * 0.15)}
-				tbtn.pref_size = {ui_text_dim(0, 1.0), ui_pct(1.0, 0.0)}
-				tbtn.text_color = is_sel ? (is_focused ? ui_theme_color(ui, .Text_Accent) : ui_theme_color(ui, .Text)) : ui_theme_color(ui, .Text_Muted)
-				if tab.kind == .Diff_Inspector && app.diff.active && app.diff.unresolved_count > 0 && !is_sel {
-					tbtn.text_color = ui_theme_color(ui, .Diff_Modified)
-				}
+				tbtn := ui_make_box(ui, fmt.tprintf("###tab_%d_%d", pid, tab.view_id), {.Clickable, .Drop_Site, .Clip})
+				tbtn.pref_size = {ui_children_sum(0), ui_pct(1, 0)}
+				tbtn.child_layout_axis = .X
+				tbtn.padding.x = m.pad
 				tbtn.hover_cursor = .Hand
-
+				if is_sel { frame.tab = tbtn }
 				tsig := ui_signal_from_box(ui, tbtn)
-				if tsig.hovering && !is_sel {
-					tbtn.text_color = ui_theme_color(ui, .Text)
+				color := ui_theme_color(ui, is_sel || tsig.hovering ? .Text : .Text_Muted)
+				if is_sel && frame.focused { color = ui_theme_color(ui, .Text_Accent) }
+				if tab.kind == .Diff_Inspector && app.diff.active && app.diff.unresolved_count > 0 && !is_sel {
+					color = ui_theme_color(ui, .Diff_Modified)
 				}
-				if is_sel {
-					active_tab_btn = tbtn
+
+				ui_push_parent(ui, tbtn)
+				_ = ui_icon_box(ui, "", view_kind_icon(tab.kind), color, m.icon, m.icon)
+				show_title := !narrow || is_sel
+				over_close := show_title && can_close && tsig.hovering && ui.input.mouse_pos.x >= tbtn.rect.x1-m.icon-m.pad
+				if show_title {
+					label := ui_label(ui, "")
+					label.label = title
+					label.flags += {.Clip}
+					label.text_color = color
+					label.pref_size[1] = ui_pct(1, 0)
+					label.padding.x = m.pad
 				}
+				if show_title && can_close {
+					_ = ui_icon_box(ui, "", .Close, ui_theme_color(ui, over_close ? .Text : .Text_Muted), m.icon, m.icon-2)
+				}
+				ui_pop_parent(ui)
 
 				if tsig.clicked {
-					// Check if click landed on the trailing inline 'x' region
-					x_zone := ui.font_size * 1.15
-					if can_close && ui.input.mouse_pos.x >= tbtn.rect.x1 - x_zone {
+					if over_close {
 						app_push_command(app, Cmd_Close_Tab{panel_id = pid, tab_idx = ti})
 					} else {
 						app_push_command(app, Cmd_Select_Tab{panel_id = pid, tab_idx = ti})
@@ -2290,27 +2333,9 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 				}
 			}
 
-			// Smoothly sliding active tab underline (no visual box around tabs!)
-			if active_tab_btn != nil && rect_width(tbar.rect) > 1 {
-				tx := active_tab_btn.rect.x0 - tbar.rect.x0
-				tw := max(f32(1), rect_width(active_tab_btn.rect))
-				ul_x := ui_anim(ui, fmt.tprintf("tul_x_%d", pid), tx, tx, 24.0)
-				ul_w := ui_anim(ui, fmt.tprintf("tul_w_%d", pid), tw, tw, 24.0)
-				ul := ui_make_box(ui, fmt.tprintf("###tab_ul_%d", pid), {.Floating_X, .Floating_Y, .Draw_Background})
-				ul.fixed_pos = {math.round(ul_x), tab_bar_h - 2.0}
-				ul.pref_size = {ui_px(math.round(ul_w), 1.0), ui_px(1.5, 1.0)}
-				ul.bg_color = is_focused ? ui_theme_color(ui, .Border_Focused) : ui_theme_color(ui, .Text_Muted)
-			}
-
-			// Borderless '+' button directly after the last tab -> opens unified Palette in Add_Tab mode
-			plus := ui_make_box(ui, fmt.tprintf("+###tadd_%d", pid), {.Clickable, .Draw_Text})
-			plus.pref_size = {ui_em(ui, 1.35, 1.0), ui_pct(1.0, 0.0)}
-			plus.text_color = ui_theme_color(ui, .Text_Muted)
-			plus.text_align_center = true
-			plus.hover_cursor = .Hand
-			psig := ui_signal_from_box(ui, plus)
-			if psig.hovering { plus.text_color = ui_theme_color(ui, .Text) }
-			if psig.clicked {
+			plus := chrome_button(ui, fmt.tprintf("###tadd_%d", pid), .Plus, m.bar)
+			frame.plus = plus.box
+			if plus.clicked {
 				app_push_command(app, Cmd_Open_Palette{kind = .Add_Tab, target_panel = pid})
 			}
 
@@ -2326,38 +2351,16 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 				}
 			}
 
-			// Borderless Zoom button: small single rectangle (or double overlapping rectangle when zoomed)
-			zbtn := ui_make_box(ui, fmt.tprintf("###tzoom_%d", pid), {.Clickable})
-			zbtn.pref_size = {ui_em(ui, 1.6, 1.0), ui_pct(1.0, 0.0)}
-			zbtn.hover_cursor = .Hand
-			zsig := ui_signal_from_box(ui, zbtn)
-			is_zoomed := app.panels.zoom_root == pid
-			zcol := (is_zoomed || zsig.hovering) ? ui_theme_color(ui, .Text) : ui_theme_color(ui, .Text_Muted)
-			zcut := ui_theme_color(ui, .Root)
-
-			ui_push_parent(ui, zbtn)
-			rw := math.round(ui.font_size * 0.65)
-			rh := math.round(ui.font_size * 0.52)
-			cx := math.round((rect_width(zbtn.rect) - rw) * 0.5)
-			cy := math.round((rect_height(zbtn.rect) - rh) * 0.5)
-			if is_zoomed {
-				ui_emit_mini_rect_icon(ui, fmt.tprintf("###zr1_%d", pid), {cx + 2, cy - 2}, {rw, rh}, zcol)
-				ui_emit_mini_rect_icon(ui, fmt.tprintf("###zr2_%d", pid), {cx - 2, cy + 2}, {rw, rh}, zcol, zcut)
-			} else {
-				ui_emit_mini_rect_icon(ui, fmt.tprintf("###zr0_%d", pid), {cx, cy}, {rw, rh}, zcol)
-			}
-			ui_pop_parent(ui)
-
-			if zsig.clicked {
-				app_push_command(app, Cmd_Toggle_Zoom_Panel{panel_id = pid})
-			}
+			zoomed := app.panels.zoom_root == pid
+			zsig := chrome_button(ui, fmt.tprintf("###tzoom_%d", pid), zoomed ? .Restore : .Maximize, m.bar)
+			frame.zoom = zsig.box
 
 			ui_pop_parent(ui)
 		}
 
 		ui_push_parent(ui, pbox)
 		if n.tab_side == .Top {
-			build_tab_bar(app, pid, n, tab_bar_h, is_focused, is_viewport_view)
+			build_tab_bar(app, pid, n, frame, multiple_panes)
 		}
 
 		// Per-pane Ctrl+F search bar (reuses unified ui_text_input_box widget)
@@ -2382,7 +2385,7 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 		ui_pop_parent(ui)
 
 		if n.tab_side == .Bottom {
-			build_tab_bar(app, pid, n, tab_bar_h, is_focused, is_viewport_view)
+			build_tab_bar(app, pid, n, frame, multiple_panes)
 		}
 		ui_pop_parent(ui)
 
@@ -2461,8 +2464,8 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 	if ui.drag_tab.active {
 		ui_push_parent(ui, ui.floating_root)
 		rc := rect_center(content_rect)
-		ew := min(f32(240), cw * 0.25)
-		eh := min(f32(180), ch * 0.25)
+		ew := min(f32(240), rect_width(content_rect) * 0.25)
+		eh := min(f32(180), rect_height(content_rect) * 0.25)
 		if app_build_dock_icon_site(app, "###root_e_l", {content_rect.x0 + 8, rc.y - 34}, {36, 68}, 2, -1, {content_rect.x0, content_rect.y0, content_rect.x0 + ew, content_rect.y1}) {
 			app_push_command(app, Cmd_Dock_Tab_Split{src_panel = ui.drag_tab.src_panel, src_tab = ui.drag_tab.src_tab_idx, dst_panel = active_root, dir = .Left})
 			ui.drag_tab.active = false
@@ -2686,61 +2689,10 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 			}
 			ui_pop_parent(ui)
 
-			Relink_Cand :: struct {
-				comp_idx: u32,
-				body_id:  u32,
-				name:     string,
-				is_added: bool,
-				w, h, t:  f64,
-				score:    f64,
-			}
-			cands := make([dynamic]Relink_Cand, 0, 16, context.temp_allocator)
-			ref_w := math.abs(rch.delta_w_mm)
-			ref_h := math.abs(rch.delta_h_mm)
-			model := &snap.model
-			if len(model.components) > 0 {
-				for ci in 0 ..< len(model.components) {
-					if ci < len(snap.comp_analysis) && !snap.comp_analysis[ci].lay_flattable { continue }
-					dbi := brep_component_first_display_body(model, ci)
-					if dbi < 0 { continue }
-					p_bi := brep_component_primary_body(model, ci)
-					csig := (p_bi >= 0) ? brep_body_extract_invariants(model, p_bi, context.temp_allocator) : Body_Invariant_Sig{}
-					cw, ch_d, ct_d := f64(0), f64(0), f64(0)
-					if p_bi >= 0 { cw, ch_d, ct_d = brep_component_local_dims(snap, ci, p_bi, csig) }
-					is_add := false
-					for dch in app.diff.changes {
-						if dch.conflict == .Added_Part && dch.resolution == .Pending && dch.curr_comp_idx == u32(ci) {
-							is_add = true
-							break
-						}
-					}
-					dim_diff := min(math.abs(cw - ref_w) + math.abs(ch_d - ref_h), math.abs(cw - ref_h) + math.abs(ch_d - ref_w))
-					sc := (is_add ? 0.0 : 1000.0) + dim_diff
-					append(&cands, Relink_Cand{u32(ci), u32(dbi), brep_component_name(model, ci), is_add, cw, ch_d, ct_d, sc})
-				}
-			} else {
-				for bi in 0 ..< len(model.bodies) {
-					if brep_body_is_flat_only(model, u32(bi)) { continue }
-					if _, ok_f := brep_best_planar_face_for_body(model, u32(bi)); !ok_f { continue }
-					bsig := brep_body_extract_invariants(model, bi, context.temp_allocator)
-					cw, ch_d, ct_d := brep_body_local_dims(model, bi, bsig)
-					is_add := false
-					for dch in app.diff.changes {
-						if dch.conflict == .Added_Part && dch.resolution == .Pending && dch.curr_body_id == u32(bi) {
-							is_add = true
-							break
-						}
-					}
-					dim_diff := min(math.abs(cw - ref_w) + math.abs(ch_d - ref_h), math.abs(cw - ref_h) + math.abs(ch_d - ref_w))
-					sc := (is_add ? 0.0 : 1000.0) + dim_diff
-					append(&cands, Relink_Cand{max(u32), u32(bi), brep_body_name(model, bi), is_add, cw, ch_d, ct_d, sc})
-				}
-			}
-			slice.sort_by(cands[:], proc(a, b: Relink_Cand) -> bool { return a.score < b.score })
-
+			cands := app.diff.candidates[:app.diff.candidate_count]
 			app.diff.relink_hover_comp = max(u32)
 			app.diff.relink_hover_body = max(u32)
-			limit_c := min(len(cands), 10)
+			limit_c := len(cands)
 			if limit_c == 0 {
 				_ = ui_label(ui, "No lay-flattable candidate parts available###rl_none", true, 1.3)
 			}
@@ -2772,9 +2724,24 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 	if app.palette.kind == .None { return }
 
 	ui_push_parent(ui, ui.floating_root)
-	pal_w := min(ui.input.viewport_w - 48, math.round(ui.font_size * 40.0))
+	anchor := app.palette.anchor
+	studio_menu := app.palette.kind == .Studio
+	anchored := rect_width(anchor) > 0
+	m := ui_chrome(ui)
+	pal_w := min(max(f32(1), ui.input.viewport_w - 8), math.round(ui.font_size * (anchored ? 15 : 40)))
 	pal_x := math.round((ui.input.viewport_w - pal_w) * 0.5)
 	pal_y := math.round(ui.titlebar_h + ui.font_size * 1.5)
+	items := app_build_palette_items(app)
+	row_h := anchored ? m.bar : ui_em(ui, 1.65).value
+	rows := clamp(int((ui.input.viewport_h-pal_y-4*ui.font_size-20)/(row_h+3)),1,16)
+	if anchored {
+		pal_x = clamp(anchor.x0, 0, max(f32(0), ui.input.viewport_w-pal_w))
+		above, below := anchor.y0, ui.input.viewport_h-anchor.y1
+		header := (studio_menu ? 0 : ui_em(ui, 1.9).value) + 2*m.pad
+		rows = clamp(int((max(above,below)-header)/row_h),1,len(items))
+		height := header + f32(rows)*row_h
+		pal_y = below >= height || below >= above ? anchor.y1 : max(f32(0), anchor.y0-height)
+	}
 
 	pal := ui_make_box(ui, "###unified_palette", {
 		.Floating_X, .Floating_Y, .Draw_Background, .Draw_Border, .Draw_Drop_Shadow, .Clip,
@@ -2782,26 +2749,31 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 	pal.fixed_pos = {pal_x, pal_y}
 	pal.pref_size = {ui_px(pal_w, 1.0), ui_children_sum(1.0)}
 	pal.child_layout_axis = .Y
-	pal.padding = {6, 6}
-	pal.gap = 3
+	pad := anchored ? m.pad : f32(6)
+	pal.padding = {pad, pad}
+	pal.gap = anchored ? 0 : 3
 	pal.bg_color = ui_theme_color(ui, .Floating)
 	pal.border_color = ui_theme_color(ui, .Border_Focused)
 	pal.border_px = 1.0
 	pal.corner_radius = 2.0
 
+	if (ui.input.mouse_left_dn || ui.input.mouse_right_dn || ui.input.mouse_middle_dn) &&
+	   !rect_contains(pal.rect, ui.input.mouse_pos) {
+		app_push_command(app, Cmd_Open_Palette{kind=.None})
+	}
 	ui_push_parent(ui, pal)
 	{
 		q := ui_text_input_str(&app.palette.input)
 		pattern := search_pattern(q)
-		placeholder := (app.palette.kind == .Add_Tab) ? "Add tab view..." : "Search commands..."
-		_ = ui_text_input_box(ui, "pal_in", &app.palette.input, "> ", placeholder, "", true, ui_em(ui, 1.9, 1.0), 2.0)
+		if !studio_menu {
+			placeholder := app.palette.kind == .Add_Tab ? "Add tab view..." : "Search commands..."
+			_ = ui_text_input_box(ui, "pal_in", &app.palette.input, "> ", placeholder, "", true, ui_em(ui, 1.9, 1.0), 2.0)
+		}
 
-		items := app_build_palette_items(app)
 		n := 0
 		for item in items {
 			if search_contains(pattern,item.title) { items[n] = item; n += 1 }
 		}
-		rows := clamp(int((ui.input.viewport_h-pal_y-4*ui.font_size-20)/(1.65*ui.font_size+3)),1,16)
 		if rect_contains(pal.rect,ui.input.mouse_pos) { app.palette.sel_idx -= int(ui.input.mouse_wheel) }
 		app.palette.sel_idx = clamp(app.palette.sel_idx,0,max(0,n-1))
 		first := max(0,app.palette.sel_idx-rows+1)
@@ -2810,7 +2782,7 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 			is_sel := idx == app.palette.sel_idx
 
 			row := ui_make_box(ui, fmt.tprintf("###pal_row_%d", idx), {.Clickable, .Draw_Background, .Draw_Hot_Effects})
-			row.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.65, 1.0)}
+			row.pref_size = {ui_pct(1.0, 0.0), ui_px(row_h)}
 			row.child_layout_axis = .X
 			row.padding = {8, 2}
 			row.bg_color = is_sel ? ui_theme_color(ui, .Selected) : 0
@@ -2837,26 +2809,25 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 			if rsig.clicked { palette_choose(app,item.cmd) }
 		}
 		if n == 0 { _ = ui_label(ui,"No matching commands###pal_none",true,1.4) }
-		ftr := ui_make_box(ui, "###pal_ftr", {})
-		ftr.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.55, 1.0)}
-		ftr.child_layout_axis = .X
-		ftr.padding = {8, 2}
-		ftr.border_px = 0.0
-		ui_push_parent(ui, ftr)
-		ui_spacer(ui)
-		if app.palette.kind == .Add_Tab {
-			ui_label(ui,"Ctrl+Space adds tab    Ctrl+Shift+Space splits###pal_hint",true,1.25)
-		} else if n > rows {
-			ui_label(ui,fmt.tprintf("%d of %d###pal_hint",app.palette.sel_idx+1,n),true,1.25)
+		if !anchored {
+			ftr := ui_make_box(ui, "###pal_ftr", {})
+			ftr.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.55, 1.0)}
+			ftr.child_layout_axis = .X
+			ftr.padding = {8, 2}
+			ui_push_parent(ui, ftr)
+			ui_spacer(ui)
+			if app.palette.kind == .Add_Tab {
+				ui_label(ui,"Ctrl+Space adds tab    Ctrl+Shift+Space splits###pal_hint",true,1.25)
+			} else if n > rows {
+				ui_label(ui,fmt.tprintf("%d of %d###pal_hint",app.palette.sel_idx+1,n),true,1.25)
+			}
+			ui_spacer(ui)
+			ui_pop_parent(ui)
 		}
-		ui_spacer(ui)
-		ui_pop_parent(ui)
 	}
 	ui_pop_parent(ui)
 	ui_pop_parent(ui)
 }
-
-// --- Top-Level Immediate-Mode UI Frame Builder (Custom Title Bar + Zero Top Action Buttons) ---
 
 inspector_scrub_command :: proc(ed: ^Inspector_Edit_State) -> Command {
 	return Cmd_Edit_Selected{ed.scrub_field, fmt.tprintf("$+(%.2f)", ed.scrub_delta)}
@@ -2937,7 +2908,7 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 			sheet := vector_edit_item(vs,i)
 			sheet.sheet_rank = c.rank
 			buf: [2]u8
-			flat_item_set_computed_id(sheet,sheet_rank_to_str(c.rank,&buf))
+			sheet.computed_id = strings.clone(sheet_rank_to_str(c.rank,&buf),context.temp_allocator)
 			vector_update_part_ids(vs)
 		}
 	case Cmd_Set_Flat_Parent:
@@ -2948,7 +2919,7 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 			for i in app_selection(app).item_slots {
 				if vs.items[i].kind != .Label || flat_item_name(vs,&vs.items[i]) != "" { continue }
 				it := vector_edit_item(vs,i)
-				flat_item_set_geom_text(it,parent >= 0 ? flat_item_computed_id(&vs.items[parent]) : "?")
+				it.computed_id = parent >= 0 ? flat_item_computed_id(&vs.items[parent]) : "?"
 			}
 		}
 	}
@@ -3047,103 +3018,188 @@ app_font_popup :: proc(app: ^App_State) {
 	ui_pop_parent(ui)
 }
 
+status_hint :: proc(ui: ^UI_State, key, action: string) {
+	cap := ui_label(ui, "")
+	cap.label = key
+	cap.flags += {.Draw_Border}
+	cap.border_color = ui_theme_color(ui, .Border_Focused)
+	cap.border_px = 1
+	cap.pref_size[0] = ui_text_dim(0, 1)
+	cap.pref_size[1] = ui_px(ui_chrome(ui).bar - 4)
+	label := ui_label(ui, "", true)
+	label.label = action
+	label.padding.x = 0
+	label.pref_size = {ui_text_dim(0, 1), ui_pct(1, 0)}
+}
+
+app_status_bar :: proc(app: ^App_State, mouse: Vec2) {
+	ui := &app.ui
+	m := ui_chrome(ui)
+	h: Shortcut_Bar
+	resolve_shortcuts(app,&h)
+	bar := ui_make_box(ui, "###status_bar", {.Draw_Background, .Clip})
+	bar.bg_color = ui_theme_color(ui, .Toolbar)
+	bar.pref_size = {ui_pct(1, 1), ui_px(m.bar)}
+	bar.child_layout_axis = .X
+	bar.padding = {m.pad, 2}
+	bar.gap = m.pad
+	ui_push_parent(ui, bar)
+	defer ui_pop_parent(ui)
+
+	title := ui_label(ui, "###st_pane")
+	title.label = h.title
+	title.padding = {}
+	title.pref_size = {ui_text_dim(0,1),ui_pct(1,0)}
+	space := ui.input.viewport_w - 4*m.pad - ui_measure_text(&ui.font,h.title).x
+	widths: [20]f32
+	for item,i in h.items[:h.count] {
+		widths[i] = ui_measure_text(&ui.font,item.key).x + ui_measure_text(&ui.font,item.action).x + 4*m.pad
+	}
+	// Keep the first two actions and live operation state ahead of diagnostics.
+	reserve := min(space,widths[0]+widths[1]+2*m.bar)
+	notice := app.notice != .Hidden ? app_get_status(app) : ""
+	if notice != "" { reserve += min(space/3,ui_measure_text(&ui.font,notice).x+3*m.pad) }
+
+	selection := ""
+	if app.studio == .Arrange && !app.last_part_in_design && selection_current(app) {
+		sel := &app.selection
+		if sel.sel_cnt == 1 && sel.first >= 0 {
+			it := &app.vector_space.items[sel.first]
+			selection = fmt.tprintf("%s   %s   1 selected",flat_item_name(&app.vector_space,it),flat_item_computed_id(it))
+		} else if sel.sel_cnt > 0 { selection = fmt.tprintf("%d selected",sel.sel_cnt) }
+	}
+	if selection != "" {
+		w := ui_measure_text(&ui.font,selection).x + 3*m.pad
+		if w <= space-reserve { space -= w } else { selection = "" }
+	}
+	p := app.renderer.profile
+	timing := app.headless ? fmt.tprintf("%.2f ms",app.last_frame_ms) :
+	          fmt.tprintf("%sCPU %.2f   GPU %.2f   Present %.2f ms",app.profiler.recording ? "REC  " : "",app.last_frame_ms-p.present_ms,p.gpu_ms,p.present_ms)
+	timing_width := ui_measure_text(&ui.font,timing).x + 3*m.pad
+	if timing_width <= space-reserve { space -= timing_width } else { timing = "" }
+	if notice != "" { space -= min(space/3,ui_measure_text(&ui.font,notice).x+3*m.pad) }
+
+	for item,i in h.items[:h.count] {
+		if widths[i] + (i+1 < h.count ? 2*m.bar : 0) > space {
+			// Show every remaining shortcut on hover without growing the bar.
+			more := ui_label(ui,fmt.tprintf("+%d###st_more",h.count-i))
+			more.pref_size[1] = ui_pct(1,0)
+			if rect_contains(more.rect,mouse) {
+				ui_push_parent(ui,ui.floating_root)
+				tip := ui_make_box(ui,"",{.Floating_X,.Floating_Y,.Draw_Background,.Draw_Border,.Clip})
+				tip.bg_color = ui_theme_color(ui,.Floating)
+				tip.border_px = 1
+				tip.child_layout_axis = .Y
+				tip.pref_size = {ui_em(ui,18),ui_children_sum()}
+				tip.fixed_pos = {max(f32(0),min(more.rect.x0,ui.input.viewport_w-tip.pref_size[0].value)),
+				                 max(f32(0),ui.input.viewport_h-m.bar*f32(h.count-i+1))}
+				ui_push_parent(ui,tip)
+				for rest in h.items[i:h.count] {
+					row := ui_make_box(ui,"",{})
+					row.pref_size = {ui_pct(1),ui_px(m.bar)}
+					row.padding = {m.pad,2}
+					ui_push_parent(ui,row)
+					status_hint(ui,rest.key,rest.action)
+					ui_pop_parent(ui)
+				}
+				ui_pop_parent(ui)
+				ui_pop_parent(ui)
+			}
+			break
+		}
+		status_hint(ui,item.key,item.action)
+		space -= widths[i]
+	}
+	message := ui_label(ui,"###st_msg",true)
+	message.label = notice
+	message.flags += {.Clip}
+	message.pref_size = {ui_fill(),ui_pct(1,0)}
+	if selection != "" {
+		label := ui_label(ui,"###st_selection",true)
+		label.label = selection
+		label.pref_size[1] = ui_pct(1,0)
+	}
+	if timing != "" {
+		stats := ui_label(ui,"###st_fps",true)
+		stats.label = timing
+		stats.pref_size = {ui_text_dim(0,1),ui_pct(1,0)}
+		stats.flags += {.Clickable}
+		stats.hover_cursor = .Hand
+		if ui_signal_from_box(ui,stats).clicked {
+			target, _, found := panel_find_view(app.panels, .Profiler)
+			if !found { target, _, _ = panel_find_view(app.panels, .Inspector) }
+			app_push_command(app, Cmd_Open_View{panel_id = target, view_kind = .Profiler})
+		}
+	}
+}
+
 app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Draw_List, pointer_consumed := true) {
 	app.instr.board.bounds = nil
 	app.instr.board.rect = {}
 	ui := &app.ui
 	ui_begin_frame(ui, input)
+	// Handle the press against the button the user saw, before moving any
+	// edges. Windows sends the second press as a double-click instead of down.
+	if (input.mouse_left_dn || input.mouse_left_dbl) && !app_is_overlay_modal(app) {
+		for frame in ui.pane_frames[:ui.pane_count] {
+			if !panel_is_leaf(app.panels,frame.id) || !ui_consume_press(ui,frame.zoom) { continue }
+			_ = app_execute_command(app,Cmd_Focus_Panel{panel_id=frame.id})
+			_ = app_execute_command(app,Cmd_Toggle_Zoom_Panel{panel_id=frame.id})
+			break
+		}
+	}
 	app.font_catalog.anchor = nil
-	if app.font_menu_item != 0 {
+	if app.font_menu_item != 0 || app.palette.kind != .None {
 		// Route pointer events exclusively to the floating list.
 		ui.input.mouse_pos = {-10000,-10000}
 		ui.input.mouse_wheel = 0
 	}
 	app.inspector_edit.scrub_field = .None
 
-	// 1. Custom Borderless Top Bar (NO native OS titlebar, NO action buttons, uniform window buttons)
-	ui.titlebar_h = math.round(ui.font_size * 2.05)
-	btn_h := ui.titlebar_h - 1.0
-	btn_w := math.round(ui.font_size * 3.0)
-
-	titlebar := ui_make_box(ui, "###titlebar", {})
-	titlebar.pref_size = {ui_pct(1.0, 1.0), ui_px(ui.titlebar_h, 1.0)}
+	m := ui_chrome(ui)
+	ui.titlebar_h = m.bar
+	titlebar := ui_make_box(ui, "###titlebar", {.Clip})
+	titlebar.pref_size = {ui_pct(1, 1), ui_px(m.bar)}
 	titlebar.child_layout_axis = .X
-	titlebar.padding = {0, 0}
-	titlebar.gap = 0
 	ui_push_parent(ui, titlebar)
 	{
-		tb_left := ui_make_box(ui, "###tb_left", {})
-		tb_left.pref_size = {ui_children_sum(1.0), ui_px(btn_h, 1.0)}
-		tb_left.child_layout_axis = .X
-		tb_left.padding = {math.round(ui.font_size * 0.65), 3}
-		tb_left.gap = math.round(ui.font_size * 0.6)
-		ui_push_parent(ui, tb_left)
-		{
-			t_lbl := ui_label(ui, "PLY-PILOT###tb_title", false, 1.45)
-			t_lbl.padding = {0, 0}
-			t_lbl.pref_size[1] = ui_pct(1.0, 0.0)
-			t_lbl.text_color = ui_theme_color(ui, .Text_Muted)
-			// Keep the project name stationary when the pointer enters the title bar.
-			t_lbl.flags += {.Clickable}
-			t_lbl.hover_cursor = .Hand
-			ui_register_titlebar_hit(ui,t_lbl.rect)
-			if ui_signal_from_box(ui,t_lbl).clicked {
-				app_push_command(app, Cmd_Switch_Studio{app.studio == .Arrange ? .Instructions : .Arrange})
-			}
+		brand := ui_label(ui, "PlyPilot###tb_title", true)
+		brand.pref_size = {ui_text_dim(0, 1), ui_pct(1, 0)}
+		brand.padding.x = m.pad*2
+		dirty := app_project_is_dirty(app)
+		name := app.project_path_len > 0 ? filepath.base(app_get_project_path(app)) : "Untitled.plyp"
+		project := ui_label(ui, fmt.tprintf("%s%s###tb_project", name, dirty ? "*" : ""), !dirty)
+		project.flags += {.Clip}
+		project.pref_size = {ui_fill(), ui_pct(1, 0)}
+		project.padding = {}
 
-			if app.project_path_len > 0 || app_project_is_dirty(app) {
-				proj_base := app.project_path_len > 0 ? filepath.base(app_get_project_path(app)) : "untitled.plyp"
-				dirty_suffix := app_project_is_dirty(app) ? "*" : ""
-				proj_lbl_str := fmt.tprintf("%s%s###tb_project", proj_base, dirty_suffix)
-				p_lbl := ui_label(ui, proj_lbl_str, true, 1.2)
-				p_lbl.padding = {6, 0}
-				p_lbl.pref_size[1] = ui_pct(1.0, 0.0)
-				p_lbl.text_color = app_project_is_dirty(app) ? ui_theme_color(ui, .Accent) : ui_theme_color(ui, .Text_Muted)
-			}
-			if app.studio == .Instructions || (ui.input.mouse_pos.y > 0 && ui.input.mouse_pos.y < ui.titlebar_h) {
-				for studio in Studio_Kind {
-					button := ui_button(ui, studio == .Arrange ? "Arrange###studio_arrange" : "Instructions###studio_instructions", 0, app.studio == studio)
-					ui_register_titlebar_hit(ui, button.box.rect)
-					if button.clicked { app_push_command(app, Cmd_Switch_Studio{studio}) }
-				}
-			}
+		picker := ui_make_box(ui, "###studio_picker", {.Clickable, .Draw_Background, .Draw_Hot_Effects})
+		picker.pref_size = {ui_px(m.bar*7), ui_pct(1, 0)}
+		picker.child_layout_axis = .X
+		picker.bg_color = ui_theme_color(ui, .Button)
+		picker.hot_bg_color = ui_theme_color(ui, .Button_Hot)
+		picker.hover_cursor = .Hand
+		ui_register_titlebar_hit(ui, picker.rect)
+		if ui_signal_from_box(ui, picker).clicked {
+			app_push_command(app, Cmd_Open_Palette{kind=.Studio, anchor=picker.rect})
 		}
+		ui_push_parent(ui, picker)
+		muted := ui_theme_color(ui, .Text_Muted)
+		_ = ui_icon_box(ui, "", .Layout, muted, m.bar, m.icon)
+		studio := ui_label(ui, app.studio == .Arrange ? "Arrange###studio" : "Instructions###studio", true)
+		studio.pref_size = {ui_fill(), ui_pct(1, 0)}
+		_ = ui_icon_box(ui, "", .Chevron_Down, muted, m.bar, m.icon)
 		ui_pop_parent(ui)
-
-		ui_spacer(ui)
-
-		// Uniform flush window control buttons (Minimize / Maximize / Close) — strictly identical size always
-		win_ctrls := ui_make_box(ui, "###win_ctrls", {})
-		win_ctrls.pref_size = {ui_px(btn_w * 3.0, 1.0), ui_px(btn_h, 1.0)}
-		win_ctrls.min_size = {btn_w * 3.0, btn_h}
-		win_ctrls.child_layout_axis = .X
-		win_ctrls.padding = {0, 0}
-		win_ctrls.gap = 0
-		ui_push_parent(ui, win_ctrls)
-		{
-			win_btn :: proc(ui: ^UI_State, spec: string, w, h: f32, close_red: bool) -> UI_Signal {
-				b := ui_make_box(ui, spec, {.Clickable, .Draw_Background, .Draw_Text, .Draw_Hot_Effects, .Draw_Active_Effects})
-				b.pref_size = {ui_px(w, 1.0), ui_px(h, 1.0)}
-				b.min_size = {w, h}
-				b.padding = {0, 0}
-				b.corner_radius = 0
-				b.bg_color = 0
-				b.hot_bg_color = close_red ? ui_theme_color(ui, .Diff_Removed_Bg) : ui_theme_color(ui, .Button_Hot)
-				b.active_bg_color = close_red ? pack_rgba8(140, 28, 36, 255) : ui_theme_color(ui, .Button_Active)
-				b.text_color = ui_theme_color(ui, .Text_Muted)
-				b.text_align_center = true
-				b.hover_cursor = .Hand
-				ui_register_titlebar_hit(ui, b.rect)
-				s := ui_signal_from_box(ui, b)
-				if s.hovering { b.text_color = ui_theme_color(ui, .Text) }
-				return s
-			}
-			if win_btn(ui, "-###win_min", btn_w, btn_h, false).clicked { ui.window_action = .Minimize }
-			max_lbl := ui.window_maximized ? "=###win_max" : "[]###win_max"
-			if win_btn(ui, max_lbl, btn_w, btn_h, false).clicked { ui.window_action = .Toggle_Maximize }
-			if win_btn(ui, "x###win_cls", btn_w, btn_h, true).clicked { ui.window_action = .Close }
+		if chrome_button(ui, "###tb_save", .Save, m.bar*1.6, true).clicked {
+			app_push_command(app, Cmd_Save_Project{})
 		}
-		ui_pop_parent(ui)
+
+		w := math.round(m.bar*1.25)
+		if chrome_button(ui, "###win_min", .Minus, w, true).clicked { ui.window_action = .Minimize }
+		if chrome_button(ui, "###win_max", ui.window_maximized ? .Restore : .Maximize, w, true).clicked {
+			ui.window_action = .Toggle_Maximize
+		}
+		if chrome_button(ui, "###win_cls", .Close, w, true).clicked { ui.window_action = .Close }
 	}
 	ui_pop_parent(ui)
 
@@ -3158,10 +3214,11 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 		vs := &app.vector_space
 		app.hovered_slot = slot_pick(app,vector_screen_to_mm(vs,ui.vector_rect,input.mouse_pos),4/f64(vs.zoom))
 	}
+	if input.mouse_left_dn || input.mouse_left_dbl || input.focus_lost { app.outliner.active = 0 }
 	app_build_panel_tree_ui(app, content_box)
 	// Resolve row hover before drawing Arrange regardless of dock order.
 	if ui.has_vector_rect {
-		if !pointer_consumed { app_vector_pointer(app,input) }
+		if !pointer_consumed && app.palette.kind == .None { app_vector_pointer(app,input) }
 		section := timer_start()
 		first := ui.draw_list.count
 		app_emit_inspector_preview(app, ui.vector_rect, vec2d_list)
@@ -3171,110 +3228,21 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 		app.profiler.sample.vector += timer_elapsed_ms(section)
 	}
 
-	// 3. Minimal Dark Bottom Status Bar
-	status_bar := ui_make_box(ui, "###status_bar", {})
-	status_bar.pref_size = {ui_pct(1.0, 1.0), ui_em(ui, 1.55, 1.0)}
-	status_bar.child_layout_axis = .X
-	status_bar.padding = {math.round(ui.font_size * 0.6), math.round(ui.font_size * 0.15)}
-	status_bar.gap = math.round(ui.font_size * 0.8)
-	status_bar.border_px = 0.0
-	ui_push_parent(ui, status_bar)
-	{
-		st_txt: string
-		if app.kb_insert.active {
-			st_txt = "Split with W A S D   Space adds tab   Esc cancels###st_msg"
-		} else if app.instr.edit.mode != .None {
-			e := &app.instr.edit
-			axis := e.axis == 1 ? "X" : e.axis == 2 ? "Y" : e.axis == 3 ? "Z" : "Free"
-			if e.axis == 4 || e.axis == 5 {
-				axis = fmt.tprintf("%snormal · %s",e.axis == 5 ? "Reverse " : "",e.individual ? "individual" : "rigid")
-			} else if e.face_lock { axis = "Face normal" } else if e.axis == 6 { axis = fmt.tprintf("Joint %d",e.joint+1) }
-			if e.local { axis = fmt.tprintf("Local %s",axis) }
-			if e.plane { axis = fmt.tprintf("Exclude %s",axis) }
-			if e.trackball { axis = "Trackball" }
-			if e.picking_normal {
-				st_txt = "Pick a face for the movement normal   Esc cancel###st_msg"
-			} else if e.awaiting_joint {
-				st_txt = "Finding joint directions · Esc cancel###st_msg"
-			} else if !e.canvas && e.mode == .Move {
-				st_txt = fmt.tprintf("%s · %s · %.2f mm   %s   F cycle   Shift+F individual   Space apply   Esc cancel###st_msg","Move",axis,e.preview_mm,e.valid ? ui_text_input_str(&e.input) : "Invalid value or direction")
-			} else {
-				st_txt = fmt.tprintf("%v   %s   %s   %s   Shift snap   Space apply   Esc cancel###st_msg",e.mode,axis,ui_text_input_str(&e.input),e.valid ? (e.canvas ? "X / V axes" : "X / V / Z axes") : "Invalid value")
-			}
-		} else if app.instr.prefix == 'G' {
-			st_txt = "C Same component   T Same thickness   S Same sheet   V Invert   A All visible###st_msg"
-		} else if app.instr.prefix == 'V' {
-			toggle := "   T Show assembly"
-			st_txt = fmt.tprintf("E Isolate   A Show all   D Hide   S Show   G Ghost   R Reset%s###st_msg",toggle)
-		} else if app.instr.prefix == 'C' {
-			st_txt = instr_draft(&app.instr) ? "F Fit assembly   R Reset roll   1 Front   2 Right   3 Top   4 Iso   5 Reverse###st_msg" : "A Orientation   S Framing   D Camera   F Fit   R Reset roll   1 Front   2 Right   3 Top   4 Iso   5 Reverse###st_msg"
-		} else if app.draw_pending {
-			st_txt = "W Line   G Rectangle   E Pen   C Circle   A Arc   V Nodes   T Trim   X Extend   S Offset   R Mirror   F Profile   B Text   Shift+C Contours###st_msg"
-		} else if app.auto_select_pending {
-			st_txt = "C Components   S Sheets   T Text   V Nodes   A Everything###st_msg"
-		} else if app.visual_mode {
-			st_txt = "E Isolate selection   A Show all   F Unlaid   D Laid   S Scores and engravings###st_msg"
-		} else if app.w_select.active {
-			if app.w_select.radius_mode {
-				st_txt = fmt.tprintf("Radius Select (%.1f mm): Wheel adjusts radius | Release W to finish###st_msg", app.w_select.radius_mm)
-			} else {
-				st_txt = "Hierarchy Select: Wheel Up=Expand Parent | Wheel Down=Shrink | R=Radius Mode | Release W to finish###st_msg"
-			}
-		} else if app.vec_transform_active {
-			axis_tag := ""
-			if app.vec_axis_lock == .X { axis_tag = " [X]" }
-			if app.vec_axis_lock == .Y { axis_tag = " [Y]" }
-			switch app.vec_transform_mode {
-			case .Rotate:
-				snap_lbl := (input.shift != (app.draw.tool == .Nodes)) ? "free" : "15 deg step"
-				st_txt = fmt.tprintf("Rotate   %+.1f deg   %s###st_msg",app.preview.angle_deg,snap_lbl)
-			case .Spacing:
-				if app.scaling_text {
-					st_txt = fmt.tprintf("Scale text   %.2fx###st_msg",app.preview.scale)
-				} else {
-					if app.spacing_equal { axis_tag = app.spacing_axis == .X ? "   Equal gaps X" : "   Equal gaps Y" }
-					groups := app.spacing_group ? fmt.tprintf("   %d groups",app.spacing_groups) : ""
-					st_txt = fmt.tprintf("Spacing   %.2fx%s%s###st_msg",app.preview.scale,axis_tag,groups)
-				}
-			case .Move:
-				st_txt = fmt.tprintf("Move%s   X horizontal   V vertical   R rotate###st_msg",axis_tag)
-			}
-		} else if app.vec_align.active {
-			st_txt = fmt.tprintf("Align   %s   E center###st_msg",align_mode_label(app.vec_align.mode))
-		} else if app.vec_pattern.active {
-			p := &app.vec_pattern
-			count := p.rectangular ? fmt.tprintf("%dx%d", p.count_1, p.count_2) : fmt.tprintf("%d", p.count_1)
-			gap := p.active_axis == 0 ? p.gap_1_mm : p.gap_2_mm
-			entry := ""
-			if p.num_len > 0 || p.num_is_count {
-				entry = fmt.tprintf("  [%s%s_]", p.num_is_count ? "*" : "", string(p.num_buf[:p.num_len]))
-			}
-			st_txt = fmt.tprintf("Pattern %s  |  %s  |  Axis %d gap %.1f mm%s  |  Enter Apply  |  Esc Cancel###st_msg",
-				count, p.distribute_mode ? "Distribute" : "Step", p.active_axis+1, gap, entry)
-		} else {
-			st_txt = fmt.tprintf("%s###st_msg", app_get_status(app))
-		}
-		ui_label(ui, st_txt, true, 1.2)
-		ui_spacer(ui)
-		pending := app.draw_pending || app.visual_mode || app.auto_select_pending || app.instr.prefix != 0 || app.instr.edit.mode != .None
-		if !pending && app.headless {
-			ui_label(ui, fmt.tprintf("%.2f ms###st_fps", app.last_frame_ms), true, 1.2)
-		} else if !pending {
-			p := app.renderer.profile
-			if ui_button(ui, fmt.tprintf("%sCPU %.2f   GPU %.2f   Present %.2f ms###st_fps", app.profiler.recording ? "REC  " : "", app.last_frame_ms-p.present_ms, p.gpu_ms, p.present_ms)).clicked {
-				target, _, found := panel_find_view(app.panels, .Profiler)
-				if !found { target, _, _ = panel_find_view(app.panels, .Inspector) }
-				app_push_command(app, Cmd_Open_View{panel_id = target, view_kind = .Profiler})
-			}
+	app_status_bar(app,input.mouse_pos)
+	ui_layout_frame(ui)
+	for frame in ui.pane_frames[:ui.pane_count] {
+		draw_pane_frame(ui,frame)
+		if app.palette.kind == .Add_Tab && app.palette.target_panel == frame.id {
+			app.palette.anchor = frame.plus.rect
 		}
 	}
-	ui_pop_parent(ui)
 
 	// 4. Floating Overlays (Box-Select Rect + Unified Palette)
+	if app.palette.kind != .None { ui.input = input }
 	app_build_floating_overlays(app)
 	if app.font_menu_item != 0 {
 		ui.input = input
 		app_font_popup(app)
 	}
-	ui_end_frame(ui)
+	ui_finish_frame(ui)
 }

@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ply Pilot · Joint editing study</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,CanvasText);--line:var(--border,#8886);--cy:#65e1da;--gold:#ffc17c;--lilac:#c3a3ff;--quiet:#a8b1c1;--cut:#0e1219;--stock:#252e3b}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.45 var(--font-sans,"Segoe UI",sans-serif)}
+main{max-width:960px;margin:auto}
+button,input,select{font:inherit;color:inherit}
+button,select{cursor:pointer}
+button{border:1px solid transparent;background:transparent;padding:6px 9px;border-radius:5px;font-weight:500;line-height:1.25;white-space:nowrap}
+button:disabled{opacity:.4;cursor:default}
+button:hover:not(:disabled){background:#939eba20}
+button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:2px solid #55a1ff;outline-offset:1px}
+nav{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;border-bottom:1px solid var(--line)}
+nav button{display:flex;justify-content:center;gap:9px;align-items:center;padding:10px 2px 12px;color:inherit;font-size:14px;border:0;border-bottom:2px solid transparent;border-radius:0;opacity:.72}
+nav button[aria-pressed=true]{border-color:currentColor;opacity:1;font-weight:650}
+nav b,.mono{font:12px var(--font-mono,Consolas,monospace)}
+nav b{border:1px solid var(--line);border-radius:5px;padding:3px 6px}
+nav button[aria-pressed=true] b{background:var(--ink);color:var(--background,Canvas)}
+#guide{padding:11px 0 13px;font-size:13px;min-height:44px}
+.app{font-size:13px;color:#edf2f9;background:#151921;border:1px solid #343b46;border-radius:var(--radius,10px);overflow:hidden;color-scheme:dark;--border:#353d4a}
+.row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.grow{flex:1}
+.top{padding:8px 12px;border-bottom:1px solid var(--border);background:#1a1f28;gap:10px}
+.brand{font-size:13px;display:flex;align-items:center;gap:8px;font-weight:600}
+.muted,.app small{color:var(--quiet)}
+.app small,small{font-size:12px}
+.app button{color:#d3dae7;font-size:12px}
+.app button[aria-pressed=true]{color:#f3f8ff;background:#313e50;border-color:#526078}
+.app button.active{color:var(--cy);background:#203839;border-color:#38615e}
+.app button.outline{border-color:#434e60}
+.app button.count{font-size:13px;padding:5px 10px;display:flex;align-items:center;gap:7px}
+.app button.count span{font:12px Consolas,monospace;opacity:.8}
+.top .sep{height:18px;border-left:1px solid #46505e}
+.work{background-color:var(--cut);background-image:radial-gradient(#34404d 0.78px,transparent .92px);background-size:18px 18px;background-position:3px 6px}
+#drawing svg.sheet{display:block;width:100%;user-select:none;touch-action:manipulation}
+#drawing.paint svg.sheet{touch-action:none;cursor:crosshair}
+svg text{font-family:"Segoe UI",sans-serif;font-size:11px;letter-spacing:1.2px;fill:#9fadc1;pointer-events:none}
+svg g[data-id]{cursor:pointer;outline:none}
+svg g[data-id] .ring{opacity:0}
+svg g[data-id]:hover .ring,svg g[data-id]:focus-visible .ring,svg g[data-id].sel .ring{opacity:1}
+svg g[data-id].dim{opacity:.23}
+svg g[data-id].dim:hover{opacity:.95}
+svg g[data-id].sel .ring{fill:#fff1;stroke-width:1.55}
+.paint svg g[data-id]{cursor:crosshair}
+.key{border-top:1px solid #29303b;gap:14px;background:#11161e;padding:7px 14px;font-size:12px;color:#b1bbca}
+.key span{display:flex;gap:6px;align-items:center}
+.key i{width:15px;border-top:2px solid var(--cy)}
+.key i.off{border-color:var(--gold);border-top-style:dashed}
+.key i.local{width:8px;height:8px;border:1.5px solid var(--lilac);transform:rotate(45deg)}
+.key i.plain{border-color:#909baa}
+#brush:empty,#update:empty{display:none}
+#brush,#update{padding:7px 12px;background:#202733;border-bottom:1px solid var(--border)}
+#update{color:#ffdbad;font-size:12px}
+#brush button[aria-pressed=true]{background:#3c4c62}
+.edit{padding:13px 14px 15px;display:flex;gap:16px;align-items:stretch;border-top:1px solid var(--border)}
+.loupe{align-self:stretch;width:116px;border:1px solid var(--border);background:#10151d;border-radius:6px;display:grid;place-content:center;justify-items:center;gap:5px}
+.loupe svg{width:100px;height:60px}
+.loupe small{font-size:10px;letter-spacing:1.2px;text-transform:uppercase}
+.scope{display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-height:29px}
+.scope strong{font-size:14px;font-weight:600}
+.actions{margin-top:6px;gap:3px}
+.actions button{border:1px solid #394453}
+.actions button[aria-pressed=true]{background:#314a50;color:#9ef1eb;border-color:#4b8786}
+.fields{display:flex;margin-top:10px;gap:10px;flex-wrap:wrap}
+.fields label{font-size:12px;color:var(--quiet);display:flex;flex-direction:column;gap:4px}
+.fields input,.fields select{font-size:13px;color:#e0e9f6;background:#0d1219;border:1px solid #3a4554;padding:5px 7px;border-radius:4px;min-width:74px;width:84px;font-variant-numeric:tabular-nums}
+.fields select{width:84px}
+.fields input:invalid{border-color:var(--gold)}
+#note{font-size:12px;color:#c2cbd9;margin-top:9px}
+.foot{margin:10px 0 0;gap:5px;font-size:12px}
+.foot button{border-color:var(--line);font-size:12px}
+.foot small{opacity:.8}
+#gallery{padding:2px 14px;background:var(--cut)}
+.band{padding:10px 0;display:grid;grid-template-columns:92px 1fr;align-items:center;gap:5px}
+.band+.band{border-top:1px solid #303846}
+.tiles{display:flex;gap:6px;flex-wrap:wrap}
+.app button.tile{flex:1 1 45px;max-width:85px;padding:5px 2px;border:1px solid #38404a;background:#19202a;display:grid;place-items:center;gap:2px;font:11px Consolas,monospace}
+.tile svg{width:100%;height:42px;max-width:66px}
+.app button.tile:hover,.app button.tile.sel{border-color:white;background:#2c3849}
+.tile.dim{opacity:.32}
+.tile.dim:hover{opacity:1}
+.app button.similar{color:var(--cy)}
+@media(max-width:610px){
+nav button{font-size:12px;gap:3px;white-space:normal}nav b,.sep,.brand svg{display:none}
+.top{gap:3px;padding:7px}.brand{font-size:12px}.app button.count{font-size:12px;padding:5px;gap:4px}
+.loupe{width:76px;align-self:flex-start;padding:6px 0}.loupe svg{width:68px;height:52px}
+.edit{padding:10px;gap:10px}.key{gap:8px;padding:7px 10px;font-size:11px}.key .grow{display:none}
+.fields{gap:6px}.fields input,.fields select{min-width:61px;width:68px;padding:5px}
+.band{display:block}.band>button{margin-bottom:5px}.app button.tile{flex-basis:44px}
+.foot small{width:100%}#guide{font-size:12px}
+}
+@media(max-width:460px){.top .brand{width:100%}.key .mono{display:none}.edit{display:block}.loupe{float:right;margin-left:4px}.loupe small{font-size:9px}.fields{clear:both}.scope{display:block}.scope small{display:block}.app button{padding:6px}.sheet text{font-size:16px}.foot small{flex-basis:100%}.work{overflow:auto}}
+</style></head>
+<body><main>
+<nav id="nav" aria-label="Interaction concepts"></nav>
+<div id="guide"></div>
+<section class="app" aria-label="Arrange interaction mockup">
+<div class="row top" id="top"></div>
+<div class="row" id="update"></div>
+<div class="row" id="brush"></div>
+<div class="work" id="drawing"></div>
+<div class="row key" id="key"></div>
+<div class="edit" id="edit"></div>
+</section>
+<div class="row foot"><small class="grow">Shared demo · Illustrative profiles, values in mm</small><button data-act="bare">Start bare</button><button data-act="sample">Reset sample</button><button id="sim" data-act="update">Simulate update</button></div>
+</main>
+<script>
+(()=>{
+'use strict';
+const $=id=>document.getElementById(id), copy=o=>JSON.parse(JSON.stringify(o));
+const names=['Feature map','Paint exceptions','Profile gallery'],kinds=['s','t','n'],noun={s:'Slot',t:'Tab',n:'Notch'},plural={s:'Slots',t:'Tabs',n:'Notches'},part={s:'Deck',t:'Rail',n:'Brace'};
+const labels={round:'Rounding',bump:'Bump',inner:'Inner bump',rib:'Crush rib',none:'Off'};
+const color={base:'#65e1da',local:'#c3a3ff',off:'#ffc17c',plain:'#909baa'};
+const normal={s:'round',t:'bump',n:'inner'};
+function preset(k,style=normal[k]){
+ if(style==='none')return {style};
+ if(style==='round')return {style,radius:.5};
+ if(style==='rib')return {style,radius:.15,distance:1.5,side:'Both'};
+ return {style,width:k==='n' ? .22 : .15,length:k==='n'?1.6:1.2,radius:.1,side:'Both'};
+}
+let state,mode=0,kind='s',sel=[],focus=false,brush='off',stack=[],stroke=null,ribTool;
+function reset(bare){
+ state={defaults:{},local:{},updated:false};
+ kinds.forEach(k=>state.defaults[k]=preset(k,bare?'none':normal[k]));
+ if(!bare)state.local={s4:preset('s','none'),s7:preset('s','none'),t5:preset('t','none'),n3:preset('n','rib')};
+ kind='s';sel=[];stack=[];focus=false;brush='off';ribTool=preset('n','rib');draw();
+}
+function ids(k){return Array.from({length:({s:8,t:6,n:state.updated?6:4})[k]},(_,i)=>k+(i+1))}
+function all(){return kinds.flatMap(ids)}
+function current(id){return state.local[id]||state.defaults[id[0]]}
+function status(id){return state.local[id]?(current(id).style==='none'?'off':'local'):current(id).style==='none'?'plain':'base'}
+function code(id){return state.updated&&id==='n3'?'N3a':state.updated&&id==='n6'?'N3b':id.toUpperCase()}
+function text(id){return noun[id[0]]+' '+code(id).slice(1)}
+function candidate(id){return state.pending&&(id==='n3'||id==='n6')}
+function info(id){let p=current(id);return part[id[0]]+' · '+text(id)+' · '+labels[p.style]+(p.style==='none'?'':' '+(p.width||p.radius).toFixed(2)+' mm')+(state.local[id]?' · Override':' · Default')}
+function btn(a,t,active=false,cl='',extra=''){return '<button data-act="'+a+'" class="'+cl+'" aria-pressed="'+active+'" '+extra+'>'+t+'</button>'}
+function checkpoint(){stack.push(copy(state))}
+function change(fn){checkpoint();fn();if(JSON.stringify(stack.at(-1))===JSON.stringify(state))stack.pop();draw()}
+function choose(k){kind=k;sel=[];focus=false;draw()}
+function pick(id,multi){
+ if(state.pending){if(candidate(id))act('resolve-'+id);return}
+ if(kind!==id[0]){kind=id[0];sel=[]}
+ if(multi)sel=sel.includes(id)?(sel.length===1?sel:sel.filter(i=>i!==id)):sel.concat(id);
+ else sel=[id];
+ if(focus&&!state.local[id])focus=false;
+ draw();
+}
+function applyToTargets(fn){
+ change(()=>{if(!sel.length)state.defaults[kind]=fn(state.defaults[kind]);else for(let id of sel)state.local[id]=fn(current(id))})
+}
+function applyStyle(style){applyToTargets(p=>p.style===style?copy(p):preset(kind,style))}
+function flag(id){return candidate(id)?'sel':sel.includes(id)?'sel':(focus&&!state.local[id]||mode===1&&brush!=='inspect'&&id[0]!==kind)?'dim':''}
+function shape(k,p,w,h){
+ const side=p.side||'Both',a=side==='Right'?0:1,b=side==='Left'?0:1;
+ const width=Math.min(w*.23,(p.width||0)*w*.62),len=Math.min(h*.94,(p.length||0)*h*.42),r=Math.min(h*.45,(p.radius||0)*h*.58);
+ if(k==='s')return 'M'+r+' 0 H'+(w-r)+' Q'+w+' 0 '+w+' '+r+' V'+(h-r)+' Q'+w+' '+h+' '+(w-r)+' '+h+' H'+r+' Q0 '+h+' 0 '+(h-r)+' V'+r+' Q0 0 '+r+' 0Z';
+ const inward=k==='n'?1:-1;
+ const wall=(x,sign,on)=>{
+  let v=sign*inward;
+  if(!on||p.style==='none')return [[x,0],[x,h]];
+  if(p.style==='rib'){
+   let cy=h-Math.min(.8,p.distance/3.5)*h,rr=Math.min(r,h*.18);
+   return [[x,0],[x,cy-rr],[x+v*rr*1.32,cy-rr,x+v*rr*1.32,cy+rr,x,cy+rr],[x,h]];
+  }
+  let dx=v*width,t=Math.min(r,width*.8);
+  return [[x+dx-v*t,0],[x+dx,0,x+dx*(1-t/len),t],[x,len],[x,h]];
+ };
+ const left=wall(0,1,a),right=wall(w,-1,b);
+ if(k==='n'){
+  let d='M'+left[0];
+  for(let u of left.slice(1))d+=(u.length===6?' C':u.length===4?' Q':' L')+u;
+  d+=' H'+w;
+  for(let i=right.length-1;i>0;i--){let u=right[i],q=right[i-1];d+=(u.length===6?' C'+u.slice(2,4)+' '+u.slice(0,2)+' ':u.length===4?' Q'+u.slice(0,2)+' ':' L')+q.slice(-2)}
+  return d;
+ }
+ let d='M0 '+h;
+ for(let i=left.length-1;i>0;i--){let u=left[i],q=left[i-1];d+=(u.length===6?' C'+u.slice(2,4)+' '+u.slice(0,2)+' ':u.length===4?' Q'+u.slice(0,2)+' ':' L')+q.slice(-2)}
+ d+=' L'+right[0];for(let u of right.slice(1))d+=(u.length===6?' C':u.length===4?' Q':' L')+u;
+ return d;
+}
+
+function profile(k,p,c,off=false){
+ const s=k==='s',w=s?68:42,h=s?30:41, x=(100-w)/2,y=s?15:9;
+ return '<svg viewBox="0 0 100 60" aria-hidden="true"><rect x="2" y="'+(s?3:k==='t'?50:9)+'" width="96" height="'+(s?54:k==='t'?9:50)+'" rx="2" fill="#303d4f"/>'+
+ '<path transform="translate('+x+' '+y+')" d="'+shape(k,p,w,h)+'" fill="'+(k==='t'?'#303d4f':'#10151d')+'" stroke="'+c+'" stroke-width="2.1" '+(off?'stroke-dasharray="6 3"':'')+'/>'+
+ (k==='n'?'<path d="M2 9 H29 M71 9 H98" stroke="'+c+'" stroke-width="2"/>':k==='t'?'<path d="M2 50 H29 M71 50 H98" stroke="'+c+'" stroke-width="2"/>':'')+'</svg>'
+}
+function feature(id,x,y,w,h,flip=false){
+ const k=id[0],st=status(id),c=color[st],p=current(id),s=k==='s',mid=w/2,Y=flip?h:0;
+ let mark=st==='off'?'<path d="M-5 5L5 -5" stroke="'+c+'" stroke-width="2.2"/>':st==='local'?'<path d="M0 -5L5 0 0 5 -5 0Z" fill="'+c+'"/>':'';
+ return '<g transform="translate('+x+' '+y+')" data-id="'+id+'" class="'+flag(id)+'" tabindex="0" role="button" aria-label="'+info(id)+'"><title>'+info(id)+'</title>'+
+ '<rect class="ring" x="-7" y="-7" width="'+(w+14)+'" height="'+(h+14)+'" rx="5" fill="none" stroke="#f4f8ff"/>'+
+ (k==='n'?'<path d="M0 0 H'+w+'" stroke="#0e1219" stroke-width="2.5"/><path d="M0 0 H'+(p.style==='inner'&&p.side!=='Right'?Math.min(w*.23,p.width*w*.62)*.75:0)+' M'+w+' 0 h-'+(p.style==='inner'&&p.side!=='Left'?Math.min(w*.23,p.width*w*.62)*.75:0)+'" stroke="'+c+'" stroke-width="2"/>':k==='t'?'<path d="M0 '+(flip?0:h)+' H'+w+'" stroke="#252e3b" stroke-width="2.5"/>':'')+
+ '<path d="'+shape(k,p,w,h)+'" transform="translate(0 '+Y+') scale(1 '+(flip?-1:1)+')" fill="'+(k==='t'?'#252e3b':'#0e1219')+'" stroke="'+c+'" stroke-width="2.1" stroke-linejoin="round" '+(st==='off'?'stroke-dasharray="5 3"':'')+'/>'+
+ '<g transform="translate('+mid+' '+(h/2)+')">'+mark+'</g>'+
+ (candidate(id)?'<text x="'+mid+'" y="-13" text-anchor="middle" style="fill:#ffda92;font-size:14px;font-weight:bold">'+(id==='n3'?'A':'B')+'</text>':id==='n5'?'<text x="'+mid+'" y="-9" text-anchor="middle" style="fill:#9ceeea;font-size:10px">NEW</text>':'')+
+ '<rect x="-9" y="-10" width="'+(w+18)+'" height="'+(h+20)+'" fill="transparent"/></g>';
+}
+function holes(x,y){return '<circle cx="'+x+'" cy="'+y+'" r="4.2" fill="#0e1219" stroke="#8491a4"/>'}
+function mapView(){
+ let a='<svg class="sheet" viewBox="0 0 680 305" aria-label="Deck, rail and brace in Arrange">'+
+ '<g fill="#252e3b" stroke="#96a4b8" stroke-width="1.3" stroke-linejoin="round">'+
+ '<path d="M29 49 L48 30 H295 L314 49 V256 L295 275 H48 L29 256 Z"/>'+
+ '<rect x="349" y="53" width="302" height="67" rx="6"/>'+
+ '<path d="M349 204 H651 V261 L637 275 H363 L349 261Z"/></g>'+
+ holes(51,52)+holes(292,52)+holes(51,253)+holes(292,253)+holes(365,86)+holes(635,86)+holes(365,257)+holes(635,257)+
+ '<text x="171" y="55" text-anchor="middle">A  /  DECK</text><text x="500" y="90" text-anchor="middle">B  /  RAIL</text><text x="500" y="262" text-anchor="middle">C  /  BRACE</text>';
+ for(let i=0;i<8;i++)a+=feature('s'+(i+1),69+(i%2)*126,76+Math.floor(i/2)*46,78,17);
+ for(let i=0;i<6;i++)a+=feature('t'+(i+1),389+(i%3)*91,i<3?25:120,40,28,i>=3);
+ for(let [i,x] of (state.updated?[364,414,465,564,612,515]:[370,430,490,550]).entries())a+=feature('n'+(i+1),x,204,26,32);
+ return a+'</svg>';
+}
+function gallery(){
+ return '<div id="gallery">'+kinds.map(k=>'<div class="band">'+btn('kind-'+k,plural[k]+' '+ids(k).length,k===kind&&!sel.length)+'<div class="tiles">'+
+ ids(k).sort((a,b)=>Number(!!state.local[a])-Number(!!state.local[b])).map(id=>'<button data-id="'+id+'" title="'+info(id)+'" aria-label="'+info(id)+'" class="tile '+flag(id)+'" style="color:'+color[status(id)]+'">'+
+ profile(k,current(id),color[status(id)],status(id)==='off')+'<span>'+code(id)+' · '+({base:'Std',local:current(id).style==='rib'?'Rib':'Edit',plain:'—',off:'Off'})[status(id)]+'</span></button>').join('')+'</div></div>').join('')+'</div>';
+}
+function drawWork(){
+ $('drawing').className='work'+(mode===1&&brush!=='inspect'?' paint':'');
+ $('drawing').innerHTML=mode===2?gallery():mapView();
+ let n=Object.keys(state.local).length;
+ $('key').innerHTML='<span><i></i>Default</span><span><i class="off"></i>Off</span><span><i class="local"></i>Custom</span>'+
+ (all().some(id=>status(id)==='plain')?'<span><i class="plain"></i>Untreated</span>':'')+
+ '<div class="grow"></div>'+btn('focus','Exceptions · '+n,focus,'outline')+'<span id="readout" class="mono">'+all().length+' features</span>';
+}
+function drawEdit(){
+ if(state.pending){
+  const p=state.pending;
+  $('edit').innerHTML='<div class="loupe">'+profile('n',p,p.style==='none'?color.off:color.local)+'<small>Previous</small></div><div class="grow"><div class="scope"><strong>Notch 3 split into two</strong><small>1 unresolved edit</small></div><div id="note">Where should the previous setting go? Click A or B on the brace, or discard the override.</div><div class="row actions">'+btn('resolve-n3','Keep on A')+btn('resolve-n6','Keep on B')+btn('resolve-drop','Discard override')+'</div></div>';
+  return
+ }
+ const painting=mode===1&&brush!=='inspect';
+ const paintValue=brush==='rib'?ribTool:brush==='off'?preset(kind,'none'):state.defaults[kind];
+ const targets=painting?[paintValue]:sel.length?sel.map(current):[state.defaults[kind]],p=targets[0],multi=sel.length>1,def=!sel.length;
+ const uniform=key=>targets.every(t=>t[key]===p[key]);
+ const styles=kind==='s'?['round']:kind==='t'?['bump']:['inner','rib'];
+ const inherits=ids(kind).filter(id=>!state.local[id]).length;
+ let scope=def?plural[kind]+' · Project default':multi?sel.length+' '+plural[kind].toLowerCase()+' selected':part[kind]+' / '+text(sel[0]);
+ let hint=def?inherits+' of '+ids(kind).length+' follow this':multi?'Selection only':state.local[sel[0]]?'Local override':'Follows default';
+ if(painting){scope=plural[kind]+' · '+({off:'Off',inherit:'Use default',rib:'Crush rib'})[brush]+' brush';hint='Only touched features change'}
+ let a='<div class="loupe">'+(uniform('style')?profile(kind,p,painting?color[brush==='rib'?'local':brush==='off'?'off':'base']:def?color[p.style==='none'?'plain':'base']:color[status(sel[0])]):'Mixed')+'<small>Detail</small></div>'+
+ '<div class="grow"><div class="scope"><strong>'+scope+'</strong><small>'+hint+'</small><div class="grow"></div>'+
+ (mode===2&&!def?btn('similar','Select matching',false,'similar'):'')+'</div><div class="row actions">'+
+ (painting?'':styles.concat('none').map(s=>btn('style-'+s,labels[s],uniform('style')&&p.style===s)).join(''))+
+ (def?'':btn('inherit','Use default',false,'',sel.some(id=>state.local[id])?'':'disabled'))+'</div>';
+ if(uniform('style')&&p.style!=='none'&&(!painting||brush==='rib')){
+ a+='<div class="fields">';
+ for(let key of ['width','length','radius','distance','side']){
+  if(!(key in p))continue;
+  const label=key==='radius'&&'length' in p?'Rounding':key[0].toUpperCase()+key.slice(1);
+  a+='<label>'+label+(key==='side'?'':' · mm');
+  if(key==='side')a+='<select data-field="side">'+(uniform(key)?'':'<option disabled selected>Mixed</option>')+['Both','Left','Right'].map(v=>'<option '+(p.side===v&&uniform(key)?'selected':'')+'>'+v+'</option>').join('')+'</select>';
+  else a+='<input data-field="'+key+'" type="number" required step="0.01" min="'+(key==='radius'&&p.style!=='rib'?0:0.01)+'" max="99" value="'+(uniform(key)?p[key].toFixed(2):'')+'" placeholder="Mixed">';
+  a+='</label>';
+ }
+ a+='</div>';
+ }
+ let note=def?'New '+plural[kind].toLowerCase()+' inherit this setting. Existing exceptions stay put.':'Changes apply only to '+(multi?'these features.':'this feature.');
+ if(mode===1&&brush!=='inspect')note='Drag over '+plural[kind].toLowerCase()+' to '+({off:'turn effects off',inherit:'restore the default',rib:'place crush ribs'})[brush]+'. One stroke = one undo.';
+ $('edit').innerHTML=a+'<div id="note">'+note+'</div></div>';
+}
+function draw(){
+ if(brush==='rib'&&kind!=='n')brush='off';
+ $('nav').innerHTML=names.map((n,i)=>btn('view-'+i,'<b>'+'ABC'[i]+'</b>'+n,mode===i)).join('');
+ $('guide').innerHTML=[
+ '<strong>Try a local edit.</strong> Click any feature. Shift-click to add more of its kind. Choose Slots, Tabs or Notches to edit defaults.',
+ '<strong>Try a sweep.</strong> Choose Slots, Tabs or Notches and a brush. Drag across the sheet. Inspect edits one feature.',
+ '<strong>Try a batch edit.</strong> Pick a profile, then choose Select matching. Switch to the map to see those locations on the parts.'
+ ][mode];
+ $('top').innerHTML='<span class="brand"><svg width="15" height="15" viewBox="0 0 16 16"><path fill="none" stroke="#65e1da" stroke-width="1.3" d="M1 1H7V7H1ZM10 1H15V7H10ZM1 10H15V15H1Z"/></svg>Arrange</span><span class="sep"></span>'+
+ kinds.map(k=>btn('kind-'+k,plural[k]+' <span>'+ids(k).length+'</span>',k===kind&&!sel.length,'count'+(k===kind&&!sel.length?' active':''))).join('')+
+ '<div class="grow"></div>'+btn('undo','↶ Undo',false,'',stack.length?'':'disabled');
+ $('brush').innerHTML=mode===1?'<small>Brush</small>'+['off','inherit',...(kind==='n'?['rib']:[]),'inspect'].map(v=>btn('brush-'+v,({off:'Off',inherit:'Use default',rib:'Crush rib',inspect:'Inspect'})[v],brush===v)).join(''):'';
+ $('sim').disabled=state.updated;
+ if(state.pending){
+  $('guide').innerHTML='<strong>Review the update.</strong> Only the brace changed. The deck and rail keep their saved features and edits.';
+  $('update').innerHTML='<strong>Update preview</strong> · N5 inherits the default. A and B are possible matches for N3.';
+  $('brush').innerHTML='';
+ }else
+ $('update').innerHTML=!state.updated?'':'<span>Brace updated · N3 split, N5 added. Deck and rail reused.</span><div class="grow"></div>'+btn('new','Find N5',false,'outline');
+ drawWork();drawEdit();
+ if(state.pending)document.querySelectorAll('nav button,#top .count,#key button').forEach(b=>b.disabled=true);
+}
+
+function undo(){
+ if(!stack.length)return;
+ state=stack.pop();if(state.pending){mode=0;kind='n';focus=false;sel=[]}sel=sel.filter(id=>all().includes(id));draw()
+}
+function act(a){
+ let [action,value]=a.split('-');
+ if(state.pending&&!['resolve','sample','bare','undo'].includes(action))return;
+ switch(action){
+ case 'view':mode=Number(value);if(mode===1)brush=sel.length?'inspect':'off';break;
+ case 'kind':if(value!=='n'&&brush==='rib')brush='off';return choose(value);
+ case 'style':return applyStyle(value);
+ case 'inherit':return change(()=>sel.forEach(id=>delete state.local[id]));
+ case 'brush':brush=value;if(value!=='inspect'){sel=[];focus=false}break;
+ case 'undo':return undo();
+ case 'focus':focus=!focus;break;
+ case 'similar':{const p=JSON.stringify(current(sel[0]));if(!state.local[sel[0]])focus=false;sel=ids(kind).filter(id=>JSON.stringify(current(id))===p&&(!focus||state.local[id]));break}
+ case 'bare':case 'sample':return reset(action==='bare');
+ case 'update':if(!state.updated)change(()=>{
+   mode=0;state.updated=true;kind='n';sel=[];focus=false;brush='inspect';
+   if(state.local.n3){state.pending=state.local.n3;delete state.local.n3}
+  });return;
+ case 'resolve':
+  if(!state.pending)return;
+  change(()=>{if(value!=='drop'){state.local[value]=state.pending;sel=[value]}delete state.pending});return;
+ case 'new':if(mode===1)brush='inspect';return pick('n5',false);
+ }
+ draw();
+}
+document.addEventListener('click',e=>{
+ const a=e.target.closest('[data-act]'),f=e.target.closest('[data-id]');
+ if(a)return act(a.dataset.act);
+ if(f&&(mode!==1||brush==='inspect'))pick(f.dataset.id,e.shiftKey);
+});
+document.addEventListener('change',e=>{
+ let el=e.target,key=el.dataset.field;
+ if(!key)return;
+ if(!el.checkValidity()){el.reportValidity();return}
+ const v=key==='side'?el.value:+el.value;
+ if(mode===1&&brush==='rib'){ribTool[key]=v;drawEdit();return}
+ applyToTargets(p=>({...p,[key]:v}));
+});
+function cancelStroke(){if(stroke){state=stroke.before;stroke=null;draw()}}
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){if(state.pending)return undo();if(stroke)return cancelStroke();if(e.target.dataset.field){draw();return}sel=[];focus=false;draw();return}
+ if(e.target.dataset.field){if(e.key==='Enter')e.target.blur();return}
+ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();undo();return}
+ let id=e.target.dataset.id;
+ if(id&&(e.key==='Enter'||e.key===' ')&&mode!==2){e.preventDefault();pick(id,e.shiftKey)}
+});
+function paint(id){
+ if(!stroke||!id||id[0]!==kind||stroke.hit.has(id))return;
+ stroke.hit.add(id);
+ if(brush==='inherit')delete state.local[id];
+ else state.local[id]=brush==='off'?preset(kind,'none'):copy(ribTool);
+ drawWork();
+}
+$('drawing').addEventListener('pointerdown',e=>{
+ if(mode!==1||brush==='inspect'||e.button!==0)return;
+ e.preventDefault();stroke={before:copy(state),hit:new Set(),x:e.clientX,y:e.clientY};
+ paint(e.target.closest('[data-id]')?.dataset.id);
+});
+document.addEventListener('pointermove',e=>{
+ if(stroke){
+  let dx=e.clientX-stroke.x,dy=e.clientY-stroke.y,steps=Math.max(1,Math.ceil(Math.hypot(dx,dy)/6));
+  for(let i=1;i<=steps;i++)paint(document.elementFromPoint(stroke.x+dx*i/steps,stroke.y+dy*i/steps)?.closest('[data-id]')?.dataset.id);
+  stroke.x=e.clientX;stroke.y=e.clientY;
+ }
+ let id=e.target.closest('[data-id]')?.dataset.id;
+ $('readout').textContent=id?text(id)+' · '+labels[current(id).style]:all().length+' features';
+});
+document.addEventListener('pointerup',()=>{
+ if(!stroke)return;
+ if(JSON.stringify(state)!==JSON.stringify(stroke.before))stack.push(stroke.before);
+ stroke=null;draw();
+});
+window.addEventListener('blur',cancelStroke);
+document.addEventListener('pointercancel',cancelStroke);
+reset(false);
+})();
+</script></body></html>

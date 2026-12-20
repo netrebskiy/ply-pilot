@@ -306,6 +306,34 @@ float eval_ui_icon_sdf(uint id, float2 p, float st) {
 		float pupil = id == 30u ? sd_seg(p,float2(-0.2,0),float2(0.2,0))-st : length(p)-0.19;
 		d = min(lens,pupil);
 		if (id == 29u) d = min(d,sd_seg(p,float2(-0.68,-0.68),float2(0.68,0.68))-st);
+	} else if (id == 31u) { // Close
+		d = sd_seg(abs(p),float2(0,0),float2(0.48,0.48))-st;
+	} else if (id == 32u || id == 33u) { // Maximize / Restore
+		float2 q = abs(p);
+		if (id == 33u) q = 0.96-q;
+		d = sd_seg(q.x > q.y ? q : q.yx,float2(0.72,0.20),float2(0.72,0.72))-st;
+	} else if (id == 34u) { // Save
+		float frame = abs(sd_box_2d(p,0.74));
+		float slots = abs(sd_box_2d(float2(p.x,abs(p.y)-0.51),float2(0.37,0.23)));
+		d = min(frame,slots)-st;
+	} else if (id == 35u || id == 38u) { // Layout / Table
+		float frame = abs(sd_box_2d(p,float2(0.80,0.70)));
+		float col = sd_seg(p,float2(-0.24,-0.70),float2(-0.24,0.70));
+		float row = id == 35u ? sd_seg(p,float2(-0.80,0),float2(-0.24,0))
+		                       : sd_seg(float2(p.x,abs(p.y)),float2(-0.80,0.23),float2(0.80,0.23));
+		d = min(frame,min(col,row))-st;
+	} else if (id == 36u) { // Tree
+		float trunk = sd_seg(p,float2(-0.69,-0.72),float2(-0.69,0.48));
+		float2 q = float2(p.x,abs(p.y)-0.48);
+		float nodes = abs(sd_box_2d(q-float2(0.34,0),float2(0.39,0.23)));
+		d = min(trunk,min(nodes,sd_seg(q,float2(-0.69,0),float2(-0.05,0))))-st;
+	} else if (id == 37u) { // Inspector
+		float2 q = float2(p.y < 0 ? p.x : -p.x,abs(p.y)-0.42);
+		float knob = length(q-float2(0.31,0));
+		d = min(abs(knob-0.24),max(sd_seg(q,float2(-0.77,0),float2(0.77,0)),0.24-knob))-st;
+	} else if (id == 39u) { // History
+		float hands = min(sd_seg(p,float2(0,-0.41),float2(0,0)),sd_seg(p,float2(0,0),float2(0.29,0.19)));
+		d = min(abs(length(p)-0.77),hands)-st;
 	}
 	return d;
 }
@@ -802,8 +830,8 @@ PS_Out ps_main(VS_Out i) {
 
 	// Studio dark-theme crisp CAD aluminum / matte graphite palette
 	float3 base_col = ((i.body_id & 1u) == 0u)
-		? float3(0.68, 0.70, 0.74)
-		: float3(0.58, 0.60, 0.64);
+		? float3(0.52, 0.56, 0.63)
+		: float3(0.45, 0.49, 0.56);
 
 	if ((bf & 4u) != 0u && (bf & (8u | 16u | 32u | 64u)) == 0u) {
 		// All view mode: subtle cool-slate tint for parts already laid flat

@@ -517,7 +517,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		for kind in draw_order {
 			match := 0
 			for &source, idx in vs.items {
-				if source.kind != kind { continue }
+				if source.kind != kind || arrange_hidden(vs,&source) { continue }
 				it := vector_view_item(vs,idx)
 				if it.kind == .Part && app.diff.active && app.diff.mode == .Changes_Only && it.diff_kind == .Unchanged { continue }
 
@@ -860,7 +860,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	}
 
 	// Minimalist midpoint origin crosshair + dashed lever line (or R+A edge-align highlight/guide)
-	if app.vec_transform_active && app.vec_transform_rotating {
+	if app.vec_transform_active && app.vec_transform_mode == .Rotate {
 		piv_px := vector_mm_to_screen(vs, vr, app.vec_rot_pivot_mm)
 		guide_col := pack_rgba8(240, 240, 248, 220)
 		arm := f32(6.0)

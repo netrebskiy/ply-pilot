@@ -1619,6 +1619,12 @@ instr_panel :: proc(app: ^App_State, panel: u32) {
 	}
 }
 
+instr_canvas_active :: proc(app: ^App_State, node: ^Panel_Node, mouse: Vec2) -> bool {
+	if rect_contains(app.instr.board.rect,mouse) { return true }
+	if app.ui.has_design_rect && rect_contains(app.ui.design_rect,mouse) { return false }
+	return node != nil && node.tab_count > 0 && node.tabs[node.selected_tab].kind == .Instructions_Canvas
+}
+
 instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: Vec2) -> bool {
 	s := &app.instr
 	if ev.vk == VK_ESCAPE {
@@ -1629,9 +1635,7 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 		return true
 	}
 	cmd: Cmd_Instr
-	canvas := node != nil && node.tab_count > 0 && node.tabs[node.selected_tab].kind == .Instructions_Canvas
-	if rect_contains(s.board.rect,mouse) { canvas = true }
-	else if app.ui.has_design_rect && rect_contains(app.ui.design_rect,mouse) { canvas = false }
+	canvas := instr_canvas_active(app,node,mouse)
 	if ev.alt {
 		if !ev.ctrl && !ev.repeated {
 			switch ev.vk {

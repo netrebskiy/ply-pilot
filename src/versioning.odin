@@ -23,7 +23,7 @@ Version_Meta :: struct #align(8) {
 	zoom:               f32,
 	diff_active:        u8,
 	diff_mode:          u8,
-	has_hidden:         u8,
+	flags:              bit_set[enum { Has_Hidden, Show_All_Joints }; u8], // Bit 0 was has_hidden.
 	external_masks:     u8,
 	selected_bits:      [INLINE_BODY_FLAGS / 8]u8,
 	hidden_bits:        [INLINE_BODY_FLAGS / 8]u8,
@@ -798,6 +798,7 @@ scene_deserialize_v1_v3 :: proc(
 			return false
 		}
 
+		// Legacy derived glyph text is consumed for alignment and rebuilt from the label or parent.
 		gtext: [64]u8
 		if glen > 0 && !bin_read_bytes(&r, &gtext[0], int(glen)) {
 			delete(new_items)
@@ -884,8 +885,6 @@ scene_deserialize_v1_v3 :: proc(
 			delta_h_mm      = dh,
 			label_anchor    = Label_Anchor(la_u8),
 			text_height_mm  = th,
-			geom_text       = gtext,
-			geom_text_len   = glen,
 			geom_height_mm  = gh,
 			detached        = detached_u8 != 0,
 			arrival_t       = 1.0,
@@ -1313,8 +1312,8 @@ plyp_parse_and_unpack :: proc(
 			zoom               = vs.zoom,
 			diff_active        = legacy_meta.diff_active ? 1 : 0,
 			diff_mode          = u8(legacy_meta.diff_mode),
-			has_hidden         = legacy_meta.has_hidden ? 1 : 0,
 		}
+		if legacy_meta.has_hidden { res.meta.flags += {.Has_Hidden} }
 		for i in 0 ..< INLINE_BODY_FLAGS {
 			if legacy_meta.selected_parts[i] { res.meta.selected_bits[i >> 3] |= u8(1) << u8(i & 7) }
 			if legacy_meta.hidden_parts[i] { res.meta.hidden_bits[i >> 3] |= u8(1) << u8(i & 7) }

@@ -92,6 +92,10 @@ Model_Diff :: struct {
 	relink_active:     bool,
 	relink_pick_3d:    bool,
 	relink_change_idx: int,
+	candidates: [10]Relink_Cand,
+	candidate_count,candidate_change: int,
+	candidate_generation: u64,
+	candidates_valid: bool,
 	relink_hover_comp: u32,
 	relink_hover_body: u32,
 	bar_collapsed:     bool,
@@ -167,6 +171,7 @@ diff_destroy :: proc(d: ^Model_Diff) {
 }
 
 diff_recompute_counts :: proc(d: ^Model_Diff) {
+	d.candidates_valid = false
 	d.added_count = 0
 	d.modified_count = 0
 	d.removed_count = 0
@@ -726,14 +731,15 @@ brep_body_local_dims :: proc(model: ^BRP0_Model, body_idx: int, sig: Body_Invari
 	return
 }
 
-brep_component_local_dims :: proc(snap: ^Render_Snapshot, comp_idx: int, body_idx: int, sig: Body_Invariant_Sig) -> (w, h, t: f64) {
+brep_component_local_dims :: proc(snap: ^Render_Snapshot, comp_idx: int, body_idx: int, sig: ^Body_Invariant_Sig = nil) -> (w, h, t: f64) {
 	if snap != nil && comp_idx >= 0 && comp_idx < len(snap.comp_analysis) && snap.comp_analysis[comp_idx].lay_flattable {
 		ca := snap.comp_analysis[comp_idx]
 		if proj, perr := project_component_flat(&snap.model, comp_idx, ca, false, context.temp_allocator); perr == .None {
 			return proj.bbox.max.x - proj.bbox.min.x, proj.bbox.max.y - proj.bbox.min.y, ca.thickness_mm
 		}
 	}
-	return brep_body_local_dims(&snap.model, body_idx, sig)
+	fallback := sig != nil ? sig^ : brep_body_extract_invariants(&snap.model,body_idx,context.temp_allocator)
+	return brep_body_local_dims(&snap.model, body_idx, fallback)
 }
 
 Score_Ribbon_Inv :: struct {
@@ -837,8 +843,8 @@ brep_components_geometrically_equal :: proc(
 	body_eq, body_reasons := brep_bodies_geometrically_equal(psig, csig)
 	reasons |= body_reasons
 
-	pw, ph, pt := brep_component_local_dims(prev_snap, prev_ci, p_bi, psig)
-	cw, ch, ct := brep_component_local_dims(curr_snap, curr_ci, c_bi, csig)
+	pw, ph, pt := brep_component_local_dims(prev_snap, prev_ci, p_bi, &psig)
+	cw, ch, ct := brep_component_local_dims(curr_snap, curr_ci, c_bi, &csig)
 	// Align canonical 2D extents when aspect rotated 90 deg in plane
 	if math.abs(cw - ph) + math.abs(ch - pw) + 1.0 < math.abs(cw - pw) + math.abs(ch - ph) {
 		cw, ch = ch, cw
@@ -1030,7 +1036,7 @@ diff_compute :: proc(prev_snap, curr_snap: ^Render_Snapshot, vs: ^Vector_Space_S
 				c_pri := brep_component_primary_body(cm, ci)
 				csig := (c_pri >= 0) ? brep_body_extract_invariants(cm, c_pri, context.temp_allocator) : Body_Invariant_Sig{}
 				cw, ch_dim, ct_dim := f64(0), f64(0), f64(0)
-				if c_pri >= 0 { cw, ch_dim, ct_dim = brep_component_local_dims(curr_snap, ci, c_pri, csig) }
+				if c_pri >= 0 { cw, ch_dim, ct_dim = brep_component_local_dims(curr_snap, ci, c_pri, &csig) }
 				append(&d.changes, Diff_Change_Item{
 					kind              = .Added,
 					conflict          = .Added_Part,
@@ -1172,7 +1178,7 @@ diff_compute :: proc(prev_snap, curr_snap: ^Render_Snapshot, vs: ^Vector_Space_S
 			p_pri := brep_component_primary_body(pm, pi)
 			psig := (p_pri >= 0) ? brep_body_extract_invariants(pm, p_pri, context.temp_allocator) : Body_Invariant_Sig{}
 			pw, ph_dim, pt_dim := f64(0), f64(0), f64(0)
-			if p_pri >= 0 { pw, ph_dim, pt_dim = brep_component_local_dims(prev_snap, pi, p_pri, psig) }
+			if p_pri >= 0 { pw, ph_dim, pt_dim = brep_component_local_dims(prev_snap, pi, p_pri, &psig) }
 			append(&d.changes, Diff_Change_Item{
 				kind              = .Removed,
 				conflict          = is_laid ? .Missing_Part : .Removed_Unlaid,
@@ -1378,4 +1384,59 @@ diff_compute :: proc(prev_snap, curr_snap: ^Render_Snapshot, vs: ^Vector_Space_S
 		d.active_change = 0
 	}
 	return d
+}
+
+Relink_Cand :: struct {
+	comp_idx: u32,
+	body_id:  u32,
+	name:     string,
+	is_added: bool,
+	w, h, t:  f64,
+	score:    f64,
+}
+
+prepare_relink_candidates :: proc(app: ^App_State) {
+	d := &app.diff
+	snap := app_get_snapshot(app)
+	if snap == nil { d.candidate_count,d.candidates_valid = 0,false; return }
+	if d.candidates_valid && d.candidate_change == d.relink_change_idx && d.candidate_generation == snap.generation { return }
+	d.candidate_change,d.candidate_generation,d.candidates_valid = d.relink_change_idx,snap.generation,true
+	rch := &d.changes[d.relink_change_idx]
+	cands := make([dynamic]Relink_Cand, 0, 16, context.temp_allocator)
+	ref_w := math.abs(rch.delta_w_mm)
+	ref_h := math.abs(rch.delta_h_mm)
+	model := &snap.model
+	added := make(map[u32]bool,context.temp_allocator)
+	for ch in d.changes {
+		if ch.conflict == .Added_Part && ch.resolution == .Pending {
+			added[len(model.components)>0 ? ch.curr_comp_idx : ch.curr_body_id] = true
+		}
+	}
+	if len(model.components) > 0 {
+		for ci in 0 ..< len(model.components) {
+			if ci < len(snap.comp_analysis) && !snap.comp_analysis[ci].lay_flattable { continue }
+			dbi := brep_component_first_display_body(model, ci)
+			if dbi < 0 { continue }
+			p_bi := brep_component_primary_body(model, ci)
+			cw, ch_d, ct_d := f64(0), f64(0), f64(0)
+			if p_bi >= 0 { cw, ch_d, ct_d = brep_component_local_dims(snap, ci, p_bi) }
+			is_add := added[u32(ci)]
+			dim_diff := min(math.abs(cw - ref_w) + math.abs(ch_d - ref_h), math.abs(cw - ref_h) + math.abs(ch_d - ref_w))
+			sc := (is_add ? 0.0 : 1000.0) + dim_diff
+			append(&cands, Relink_Cand{u32(ci), u32(dbi), brep_component_name(model, ci), is_add, cw, ch_d, ct_d, sc})
+		}
+	} else {
+		for bi in 0 ..< len(model.bodies) {
+			if brep_body_is_flat_only(model, u32(bi)) { continue }
+			if _, ok_f := brep_best_planar_face_for_body(model, u32(bi)); !ok_f { continue }
+			bsig := brep_body_extract_invariants(model, bi, context.temp_allocator)
+			cw, ch_d, ct_d := brep_body_local_dims(model, bi, bsig)
+			is_add := added[u32(bi)]
+			dim_diff := min(math.abs(cw - ref_w) + math.abs(ch_d - ref_h), math.abs(cw - ref_h) + math.abs(ch_d - ref_w))
+			sc := (is_add ? 0.0 : 1000.0) + dim_diff
+			append(&cands, Relink_Cand{max(u32), u32(bi), brep_body_name(model, bi), is_add, cw, ch_d, ct_d, sc})
+		}
+	}
+	slice.sort_by(cands[:], proc(a, b: Relink_Cand) -> bool { return a.score < b.score })
+	d.candidate_count = copy(d.candidates[:],cands[:])
 }

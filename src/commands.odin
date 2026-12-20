@@ -91,7 +91,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		     Cmd_Frame_Selection, Cmd_End_Eagle, Cmd_Pan_Zoom_Vector, Cmd_Scroll_Mode,
 		     Cmd_Set_Font_Size, Cmd_Open_Palette, Cmd_Begin_KB_Insert, Cmd_Dismiss_Flat_Prompt,
 		     Cmd_Toggle_Outliner_Section, Cmd_Toggle_Vector_Branch, Cmd_Collapse_All_Child_Nodes,
-		     Cmd_Toggle_Hide_Selected, Cmd_Toggle_Markings, Cmd_Isolate_Selection, Cmd_Show_All,
+		     Cmd_Row_Visibility, Cmd_Toggle_Hide_Selected, Cmd_Toggle_Markings, Cmd_Isolate_Selection, Cmd_Show_All,
 		     Cmd_Isolate_Laid, Cmd_Isolate_Unlaid, Cmd_Resize_Split, Cmd_Resize_Part_List,
 		     Cmd_Select_Tab, Cmd_Move_Tab, Cmd_Dock_Tab_Split, Cmd_Close_Tab, Cmd_Split_Panel,
 		     Cmd_Close_Panel, Cmd_Focus_Panel, Cmd_Focus_Panel_Cycle, Cmd_Focus_Panel_Dir,
@@ -254,11 +254,22 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		#partial switch _ in cmd {
 		case Cmd_Pan_Zoom_Vector, Cmd_Profiler, Cmd_Diag_Dump, Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera,
 		     Cmd_Reset_Camera, Cmd_End_Eagle, Cmd_Set_Camera, Cmd_Focus_Panel, Cmd_Focus_Panel_Cycle, Cmd_Focus_Panel_Dir,
-		     Cmd_Resize_Split, Cmd_Resize_Part_List, Cmd_Open_Palette, Cmd_Select_Tab, Cmd_Toggle_Zoom_Panel, Cmd_Toggle_Markings:
+		     Cmd_Resize_Split, Cmd_Resize_Part_List, Cmd_Open_Palette, Cmd_Select_Tab, Cmd_Toggle_Zoom_Panel, Cmd_Toggle_Markings,
+		     Cmd_Open_View, Cmd_Split_Panel, Cmd_Close_Panel, Cmd_Move_Tab, Cmd_Dock_Tab_Split, Cmd_Close_Tab,
+		     Cmd_Toggle_Tab_Bar_Side, Cmd_Reset_Layout, Cmd_Toggle_Pane_Search, Cmd_Scroll_Mode, Cmd_Frame_Selection,
+		     Cmd_Begin_KB_Insert, Cmd_Open_Font_Menu, Cmd_Set_Font_Size,
+		     Cmd_Toggle_Outliner_Section, Cmd_Toggle_Vector_Branch, Cmd_Collapse_All_Child_Nodes:
 			// No edit to the vector layer. Its cache key covers viewport changes.
+		case Cmd_Row_Visibility:
+			app.outliner.selection_valid = false
 		case:
+			#partial switch _ in cmd {
+			case Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats, Cmd_Edit_Selected, Cmd_Select_Flat:
+			case Cmd_Set_Diff_Mode: app.outliner.valid,app.outliner.selection_valid = false,false
+			case: app.outliner.selection_valid = false
+			}
 			// Restore determines whether the new history cursor is exact.
-			if pose.y == 0 && !tracked_selection {
+			if pose.y == 0 && !tracked_selection && len(app.pending_undo_deltas) == 0 {
 				#partial switch _ in cmd {
 				case Cmd_Undo, Cmd_Redo:
 				case: app.undo_synced = false
@@ -269,11 +280,15 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			case Cmd_Select_Flat:
 				// The pick updated membership directly unless a slot edit restored it.
 				if frozen != nil { app.selection.valid = false }
-			case Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats, Cmd_Align_Selected_Flats, Cmd_Commit_Transform, Cmd_Snap_Transform:
+			case Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats, Cmd_Align_Selected_Flats, Cmd_Commit_Transform, Cmd_Snap_Transform, Cmd_Edit_Selected:
 				if app.selection.valid { selection_summarize(app) }
 			case: app.selection.valid = false
 			}
-			app.vector_cache.links_valid = false
+			#partial switch _ in cmd {
+			case Cmd_Translate_Selected_Flats, Cmd_Rotate_Selected_Flats, Cmd_Align_Selected_Flats, Cmd_Commit_Transform, Cmd_Snap_Transform, Cmd_Edit_Selected:
+				if frozen != nil || app.vector_cache.links_revision != app.vector_space.revision { app.vector_cache.links_valid = false }
+			case: app.vector_cache.links_valid = false
+			}
 		}
 	}
 	if vs := &app.vector_space; ok && vs.revision != old_revision {
@@ -470,6 +485,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_clear_vector_selection(app)
 		app.inspector_edit.field = .None
 		app_set_status(app, "Selection cleared")
+		app.notice = .Hidden
 		return true
 
 	case Cmd_Select_All_Parts:
@@ -565,6 +581,8 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_set_status(app, app.hide_markings ? "3D scores and engravings hidden" : "3D scores and engravings visible")
 		return true
 
+	case Cmd_Row_Visibility:
+		return outliner_toggle_visibility(app,c)
 	case Cmd_Toggle_Hide_Selected:
 		snap := app_get_snapshot(app)
 		if snap == nil { return false }
@@ -626,6 +644,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Show_All:
+		clear(&app.vector_space.hidden)
 		for i in 0 ..< len(app.selected_parts) {
 			app.hidden_parts[i] = false
 		}
@@ -675,6 +694,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			}
 			app.w_select.radius_mode = true
 			cnt := app_apply_vector_radius_selection(app, app.w_select.vec_origin_mm, app.w_select.radius_mm)
+			app.selection.valid = false
 			app_frame_linked_parts(app)
 			app_set_status(app, "Radius select (%.1f mm): %d flat item(s)", app.w_select.radius_mm, cnt)
 			return true
@@ -703,6 +723,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app.w_select.vec_origin_mm = c.origin_2d_mm
 			app.w_select.radius_mm = r
 			cnt := app_apply_vector_radius_selection(app, c.origin_2d_mm, r)
+			app.selection.valid = false
 			app_frame_linked_parts(app)
 			app_set_status(app, "Radius select (%.1f mm): %d flat item(s)", r, cnt)
 			return true
@@ -721,16 +742,9 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if snap == nil { return false }
 		model := &snap.model
 		target_id := c.item_id
-		if target_id == FLAT_ITEM_NONE {
-			target_id = app.vector_space.selected_item
-		}
-		if target_id == FLAT_ITEM_NONE {
-			for &it in app.vector_space.items {
-				if it.kind == .Part && it.selected { target_id = it.id; break }
-			}
-		}
+		if target_id == FLAT_ITEM_NONE { target_id = app_selection(app).flip_target }
 		idx := vector_space_find_by_id(&app.vector_space, target_id)
-		if idx < 0 || app.vector_space.items[idx].kind != .Part { return false }
+		if idx < 0 || .Flippable not_in item_capabilities(&app.vector_space.items[idx]) { return false }
 		src := app.vector_space.items[idx]
 		src_tok := flat_item_token(&app.vector_space, &src)
 		src_name := flat_item_name(&app.vector_space, &src)
@@ -826,7 +840,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if b, ok := snapshot_selected_bounds(snap, sel_bodies); ok {
 			camera_fit_bbox(&app.camera, b, app.ui.design_rect)
 		}
-		app_set_status(app, "Pick the face to lay down · Scores go on the opposite side · Enter to finish · Esc to cancel")
+		app_set_status(app, "Scores go on the opposite side")
 		return true
 
 	case Cmd_Stop_Flat_Face_Select:
@@ -897,6 +911,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			return ok
 		}
 		it := &vs.items[idx]
+		if .Selectable not_in item_capabilities(it) { return false }
 		if app.draw.parts_only && (it.kind == .Group && it.token_str_id != 0) { return false }
 		if it.kind == .Group && it.token_str_id != 0 && app.draw.tool == .Off {
 			m: Warp_Mesh
@@ -1168,6 +1183,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Duplicate_Selected_Flats:
+		if .Duplicable not_in app_selection(app).all_capabilities { return false }
 		cnt, ok := vector_space_duplicate_selected(&app.vector_space, c.ephemeral)
 		if !ok {
 			app_set_status(app, "Duplicate failed (select item(s) or sheet limit reached)")
@@ -1200,6 +1216,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Pattern_Selected_Flats:
+		if .Duplicable not_in app_selection(app).all_capabilities { return false }
 		created, ok := vector_space_pattern_selected(&app.vector_space, c.count_1, c.step_1_mm, c.count_2, c.step_2_mm, c.alternate_flip)
 		if !ok {
 			app_set_status(app, "Pattern failed (select item(s), check count <= %d, or sheet limit)", PATTERN_MAX_TOTAL_CELLS)
@@ -1540,11 +1557,12 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app.diff.relink_active = true
 		app.diff.relink_pick_3d = c.pick_3d
 		app.diff.relink_change_idx = idx
+		if !c.pick_3d { prepare_relink_candidates(app) }
 		app.diff.relink_hover_comp = max(u32)
 		app.diff.relink_hover_body = max(u32)
 		app_focus_diff_change(app, idx)
 		if c.pick_3d {
-			app_set_status(app, "Click a part in 3D to re-link '%s' (Esc to cancel)", app.diff.changes[idx].name)
+			app_set_status(app, "Relinking '%s'", app.diff.changes[idx].name)
 		}
 		return true
 
@@ -1814,6 +1832,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		} else {
 			app.kb_insert.active = false
 			app.palette.kind = c.kind
+			app.palette.anchor = c.anchor
 			app.palette.target_panel = (c.target_panel == PANEL_NULL) ? app.panels.focused : c.target_panel
 			ui_text_input_clear(&app.palette.input)
 			app.palette.sel_idx = 0
@@ -1829,7 +1848,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			view_kind    = c.view_kind,
 			target_panel = target,
 		}
-		app_set_status(app, "Insert %s: h/Left j/Down k/Up l/Right | Enter: Tab | Esc: Cancel", view_kind_title(c.view_kind))
+		app.notice = .Hidden
 		return true
 
 	case Cmd_Profiler:
@@ -1945,17 +1964,12 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app.selected_face = max(u32)
 		app.hovered_face = max(u32)
 		app.hovered_body = max(u32)
-		app.outliner_vec_collapsed_len = 0
+		clear(&app.outliner_vec_collapsed)
+		outliner_destroy(&app.outliner)
 		app.draw = {layer = .Score, mode = 1, join = .Round}
 		app.inspector_edit = {}
 		app.font_menu_item = 0
-		app.vec_transform_active = false
-		app.vec_transform_rotating = false
-		app.vec_transform_standalone_rot = false
-		app.vec_transform_ephemeral = false
-		app.vec_transform_mode = .Move
-		app.vec_axis_lock = .None
-		app.vec_snap = {}
+		app_reset_transform(app)
 		app.vec_align = {}
 		app.vec_rot_align = {}
 		app.vec_pattern = {}
@@ -2128,6 +2142,14 @@ app_dispatch_projection :: proc(app: ^App_State, snap: ^Render_Snapshot, tasks: 
 	return app_commit_flat_job(app)
 }
 
+push_hierarchy_selection :: proc(app: ^App_State) {
+	vs := &app.vector_space
+	append(&app.hierarchy_steps,Vec_Hier_Sel_Step{
+		first=len(app.hierarchy_ids),primary=vs.selected_item,cur_parent_id=app.w_select.vec_cur_parent_id,
+	})
+	for i in app_selection(app).item_slots { append(&app.hierarchy_ids,vs.items[i].id) }
+}
+
 app_hierarchy_select_step :: proc(app: ^App_State, c: Cmd_Hierarchy_Select_Step) -> bool {
 	if c.in_vector || (app.w_select.active && app.w_select.in_vector) {
 		vs := &app.vector_space
@@ -2136,22 +2158,11 @@ app_hierarchy_select_step :: proc(app: ^App_State, c: Cmd_Hierarchy_Select_Step)
 		}
 		if c.expand {
 			if app_selection(app).sel_cnt == 0 { return false }
-			cur_step := Vec_Hier_Sel_Step{cur_parent_id = app.w_select.vec_cur_parent_id}
-			for &it in vs.items {
-				if it.selected && cur_step.count < MAX_VEC_W_SEL_IDS {
-					cur_step.ids[cur_step.count] = it.id
-					cur_step.count += 1
-				}
-			}
-
 			expanded := false
 			cur_idx := (app.w_select.vec_cur_parent_id != FLAT_ITEM_NONE) ? vector_space_find_by_id(vs, app.w_select.vec_cur_parent_id) : -1
 			if cur_idx >= 0 && vs.items[cur_idx].parent_id != FLAT_ITEM_NONE {
 				par_id := vs.items[cur_idx].parent_id
-				if app.w_select.vec_stack_len < MAX_HIER_SEL_STACK {
-					app.w_select.vec_stack[app.w_select.vec_stack_len] = cur_step
-					app.w_select.vec_stack_len += 1
-				}
+				push_hierarchy_selection(app)
 				vector_space_clear_selection(vs)
 				if pidx := vector_space_find_by_id(vs, par_id); pidx >= 0 && vs.items[pidx].kind != .Group {
 					vs.items[pidx].selected = true
@@ -2192,10 +2203,7 @@ app_hierarchy_select_step :: proc(app: ^App_State, c: Cmd_Hierarchy_Select_Step)
 						}
 					}
 					if has_unselected_on_sheet {
-						if app.w_select.vec_stack_len < MAX_HIER_SEL_STACK {
-							app.w_select.vec_stack[app.w_select.vec_stack_len] = cur_step
-							app.w_select.vec_stack_len += 1
-						}
+						push_hierarchy_selection(app)
 						vector_space_clear_selection(vs)
 						for &it in vs.items {
 							if it.kind == .Part && it.host_sheet_id == shared_sheet {
@@ -2224,10 +2232,7 @@ app_hierarchy_select_step :: proc(app: ^App_State, c: Cmd_Hierarchy_Select_Step)
 					}
 				}
 				if !all_sel {
-					if app.w_select.vec_stack_len < MAX_HIER_SEL_STACK {
-						app.w_select.vec_stack[app.w_select.vec_stack_len] = cur_step
-						app.w_select.vec_stack_len += 1
-					}
+					push_hierarchy_selection(app)
 					vector_space_clear_selection(vs)
 					for &it in vs.items {
 						if it.kind == .Group { continue }
@@ -2239,16 +2244,17 @@ app_hierarchy_select_step :: proc(app: ^App_State, c: Cmd_Hierarchy_Select_Step)
 				}
 			}
 		} else {
-			if app.w_select.vec_stack_len > 0 {
-				app.w_select.vec_stack_len -= 1
-				step := app.w_select.vec_stack[app.w_select.vec_stack_len]
+			if len(app.hierarchy_steps) > 0 {
+				step := pop(&app.hierarchy_steps)
 				vector_space_clear_selection(vs)
-				for si in 0 ..< step.count {
-					if idx := vector_space_find_by_id(vs, step.ids[si]); idx >= 0 {
+				for id in app.hierarchy_ids[step.first:] {
+					if idx := vector_space_find_by_id(vs, id); idx >= 0 {
 						vs.items[idx].selected = true
 						if vs.selected_item == FLAT_ITEM_NONE { vs.selected_item = vs.items[idx].id }
 					}
 				}
+				resize(&app.hierarchy_ids,step.first)
+				if i := vector_space_find_by_id(vs,step.primary); i >= 0 && vs.items[i].selected { vs.selected_item = step.primary }
 				app.w_select.vec_cur_parent_id = step.cur_parent_id
 			}
 		}
@@ -2383,7 +2389,7 @@ app_set_flat_face :: proc(app: ^App_State, c: Cmd_Set_Flat_Face) -> bool {
 	}
 	app.selected_face = c.face_id
 	if app.flat_face_select_active { app.flat_face_select_dirty = true }
-	app_set_status(app,"Selected %s face down · Enter to finish · Esc to cancel",picked_back ? "back" : "front")
+	app_set_status(app,"Selected %s face down",picked_back ? "back" : "front")
 	return true
 }
 
@@ -2393,9 +2399,10 @@ app_frame_linked_parts :: proc(app: ^App_State) {
 	model := &snap.model
 	linked := make([]bool, len(model.bodies), context.temp_allocator)
 	components := make([]bool, len(model.components), context.temp_allocator)
-	for &it in app.vector_space.items {
+	items,_ := selection_members(&app.vector_space,app_selection(app),false)
+	for i in items {
+		it := &app.vector_space.items[i]
 		if it.kind != .Part || it.detached || it.diff_kind == .Removed { continue }
-		if !it.selected && !flat_item_has_selected_group_ancestor(&app.vector_space, &it) { continue }
 		if int(it.source_body_id) < len(linked) { linked[it.source_body_id] = true }
 		if int(it.source_comp_idx) < len(components) { components[it.source_comp_idx] = true }
 	}
@@ -2460,7 +2467,7 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 			warp_expand_hits(vs,&curve_hits)
 		}
 		for &it in app.vector_space.items {
-			if it.kind == .Group { continue }
+			if it.kind == .Group || arrange_hidden(vs,&it) { continue }
 			matched := false
 			if it.kind == .Part {
 				old, current := flat_visible_projections(&it, app.diff.active, app.diff.mode)
@@ -2525,6 +2532,7 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 			}
 		}
 		app_set_status(app, "Selected %d item(s)", vector_space_selected_count(&app.vector_space))
+		app.selection.valid = false
 		app_frame_linked_parts(app)
 	} else {
 		snap := app_get_snapshot(app)

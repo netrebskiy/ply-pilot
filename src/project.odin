@@ -246,8 +246,9 @@ app_capture_version_meta :: proc(app: ^App_State) -> Version_Meta {
 		zoom               = app.vector_space.zoom,
 		diff_active        = app.diff.active ? 1 : 0,
 		diff_mode          = u8(app.diff.mode),
-		has_hidden         = 1,
+		flags              = {.Has_Hidden},
 	}
+	if app.show_all_joints { meta.flags += {.Show_All_Joints} }
 	// PLYP2 keeps small masks inline. Large masks use the existing length-prefixed byte pool.
 	stride := (len(app.selected_parts) + 7) / 8
 	masks: []u8
@@ -283,6 +284,7 @@ app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_sn
 	meta := saved
 	instr_restore(app,&meta)
 	app.vector_space.effect_id = effect_meta_id(saved)
+	app.show_all_joints = .Show_All_Joints in meta.flags
 	app.fx = {}
 	app.selected_face = meta.selected_face
 	sel, hidden := meta.selected_bits[:], meta.hidden_bits[:]
@@ -294,7 +296,7 @@ app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_sn
 	}
 	for i in 0 ..< len(app.selected_parts) {
 		app.selected_parts[i] = i >> 3 < len(sel) && (sel[i >> 3] & (u8(1) << u8(i & 7))) != 0
-		if meta.has_hidden != 0 {
+		if .Has_Hidden in meta.flags {
 			app.hidden_parts[i] = i >> 3 < len(hidden) && (hidden[i >> 3] & (u8(1) << u8(i & 7))) != 0
 		}
 	}
@@ -315,7 +317,7 @@ app_apply_version_meta :: proc(app: ^App_State, saved: Version_Meta, has_prev_sn
 	app.vector_space.hovered_item = FLAT_ITEM_NONE
 	app.diff.mode = Diff_Mode(meta.diff_mode)
 	app.diff.active = has_prev_snap ? (meta.diff_active != 0) : false
-	if meta.has_hidden == 0 {
+	if .Has_Hidden not_in meta.flags {
 		app_sync_hidden_to_laid(app)
 	}
 }
@@ -378,7 +380,13 @@ apply_packed_item_in_place :: proc(vs: ^Vector_Space_State, slot: int, p: Packed
 		return true
 	}
 	if p.kind == PACKED_OVERLAY || slot < 0 || slot >= len(vs.items) { return false }
-	vs.items[slot] = unpack_flat_item(p)
+	// Local edits preserve topology, numbering and the current spatial host.
+	it := &vs.items[slot]
+	restored := unpack_flat_item(p)
+	restored.computed_id,restored.host_sheet_id = it.computed_id,it.host_sheet_id
+	restored.overhang_warn,restored.arrival_t = it.overhang_warn,it.arrival_t
+	restored.warp_first = it.warp_first
+	it^ = restored
 	return true
 }
 
@@ -437,6 +445,16 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 			if d.slot < 0 || d.slot >= n { use_deltas = false; break }
 		}
 	}
+	// A selection made since the previous edit has no undo entry of its own.
+	// Save just those slots plus the transaction, without scanning the gap.
+	vs := &app.vector_space
+	sparse := !use_deltas && len(app.pending_undo_deltas) > 0 && app.undo_synced &&
+	          !set_as_clean_baseline && baseline == nil && app.undo_cursor >= 0 &&
+	          app.undo_stack[app.undo_cursor].item_count == n && app.next_undo_gen % 16 != 0 &&
+	          len(vs.undo_slots) > 0 && vs.undo_selection.y <= n
+	if sparse {
+		for d in app.pending_undo_deltas { vector_note_selection(vs,d.slot) }
+	}
 	// Pose commands know their complete write range. The bounded history
 	// already folds deltas into the oldest checkpoint when it evicts one.
 	local := !use_deltas && pose.y > pose.x && app.undo_synced && app.undo_revision+1 == app.vector_space.revision &&
@@ -447,8 +465,7 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 		deltas = make([]Undo_Delta_Slot, len(app.pending_undo_deltas), app.allocator)
 		copy(deltas, app.pending_undo_deltas[:])
 		first, end = 0, 0
-	} else if local && node_edit && len(app.vector_space.undo_slots) != 0 {
-		vs := &app.vector_space
+	} else if sparse || local && node_edit && len(app.vector_space.undo_slots) != 0 {
 		// Node edits record each changed curve alongside pending selection changes.
 		changed := draw_unique_slots(vs.undo_slots[:])
 		if changed[len(changed)-1] < n {
@@ -485,7 +502,7 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 	gap := gap_end-gap_start
 	split := gap > 0 ? gap_start-first : end-first
 	art: Art_History
-	if len(slots) > 0 && app.draw.position_edit { art = art_history_capture(app,slots) }
+	if !sparse && len(slots) > 0 && app.draw.position_edit { art = art_history_capture(app,slots) }
 	packed_items := baseline
 	if baseline != nil {
 		assert(set_as_clean_baseline && app.undo_cursor == -1 && len(baseline) == n)
@@ -552,7 +569,7 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 	}
 	// A pose cannot orphan a projection or a model blob. Branching and
 	// eviction still need the ordinary resource liveness pass.
-	if (!local && !use_deltas) || prune { app_prune_unused_resources(app) }
+	if (!local && !use_deltas && !sparse) || prune { app_prune_unused_resources(app) }
 }
 
 app_record_undo_after_model_load :: proc(app: ^App_State) {
@@ -675,7 +692,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	   app.draw.tool == .Off && !app.slot_mode && !app.draw.parts_only && !app.vec_transform_active {
 		vs := &app.vector_space
 		valid_fast := true
-		touched_items := false
+		touched_items := make([dynamic]int,context.temp_allocator)
 		for d in delta_entry.deltas {
 			p := is_step_undo ? d.before : d.after
 			if p.kind == PACKED_ART {
@@ -683,7 +700,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 				if ci < 0 || ci >= len(vs.curves) { valid_fast = false; break }
 			} else {
 				if d.slot < 0 || d.slot >= len(vs.items) { valid_fast = false; break }
-				touched_items = true
+				append(&touched_items,d.slot)
 			}
 		}
 		if valid_fast {
@@ -700,11 +717,9 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 				vs.pose_range = pose_range
 				cur_layer := app.draw.layer
 				app_apply_version_meta(app, entry.meta, app.prev_snapshot != nil, false, &cur_layer)
-				if touched_items {
-					vs.revision += 1
-					vector_refresh_ids(vs)
-				} else {
-					vs.revision += 1
+				vs.revision += 1
+				if len(touched_items) > 0 && vector_update_hosts(vs,false,touched_items[:]) {
+					vector_update_part_ids(vs)
 				}
 				vs.undo_selection = {}
 				clear(&vs.undo_slots)
@@ -718,12 +733,7 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 				app.flat_prompt = Flat_Prompt_State{}
 				app.flat_face_select_active = false
 				app.flat_face_select_dirty = false
-				app.vec_transform_active = false
-				app.vec_transform_rotating = false
-				app.vec_transform_standalone_rot = false
-				app.vec_transform_mode = .Move
-				app.vec_axis_lock = .None
-				app.vec_transform_ephemeral = false
+				app_reset_transform(app)
 				app.vec_align = Vec_Align_State{}
 				app.vec_rot_align = Vec_Rot_Align_State{}
 				app.vec_pattern = Vec_Pattern_State{}
@@ -832,12 +842,7 @@ app_finish_undo :: proc(app: ^App_State,target_idx: int,was_diff_active,exact_ar
 	app.flat_prompt = Flat_Prompt_State{}
 	app.flat_face_select_active = false
 	app.flat_face_select_dirty = false
-	app.vec_transform_active = false
-	app.vec_transform_rotating = false
-	app.vec_transform_standalone_rot = false
-	app.vec_transform_mode = .Move
-	app.vec_axis_lock = .None
-	app.vec_transform_ephemeral = false
+	app_reset_transform(app)
 	app.vec_align = Vec_Align_State{}
 	app.vec_rot_align = Vec_Rot_Align_State{}
 	app.vec_pattern = Vec_Pattern_State{}
@@ -1155,6 +1160,8 @@ export_job_run :: proc(data: rawptr) {
 	defer intrinsics.atomic_store_explicit(&job.done, true, .Release)
 	result: string
 	if job.face_id == max(u32) {
+		// Generate snapshot-owned IDs before reading any borrowed label data.
+		vector_update_part_ids(&job.vs)
 		// Resolve world poses before dropping unselected parents from the snapshot.
 		all := job.vs.items
 		all_curves := job.vs.curves
@@ -1179,12 +1186,16 @@ export_job_run :: proc(data: rawptr) {
 				// Export in path order, preserving each analytic stroke's direction.
 				append(&selected_curves,e^)
 			}
-			for piece in path_project(&job.vs,selection_export=job.selection_only,include_originals=false) {
+			for piece in path_project(&job.vs,selection_export=job.selection_only,include_originals=false,svg=job.svg) {
 				if job.selection_only && !art_selected(&all_curves[piece.source]) && (piece.target < 0 || !all[piece.target].selected) { continue }
-				append(&selected_curves, art_from_draw(&job.vs,piece.curve, all_curves[piece.source].id))
+				curve := piece.curve
+				// Never weld neighboring placements that touch at a sheet edge.
+				curve.island = u32(piece.target+1)
+				append(&selected_curves, art_from_draw(&job.vs,curve, all_curves[piece.source].id))
 			}
 			job.vs.items = selected
 			job.vs.curves = selected_curves
+			job.vs.contours.valid = false
 		}
 		ok: bool
 		if job.svg {
@@ -1234,11 +1245,13 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 	delete(job.vs.art_nodes)
 	if job.vs.curves != nil { delete(job.vs.curves) }
 	delete(job.vs.item_slots)
+	members_destroy(&job.vs.members)
+	numbering_destroy(&job.vs)
 	delete(job.vs.sheet_slots)
 	delete(job.vs.curve_slots)
 	delete(job.vs.warp_groups)
 	contour_table_destroy(&job.vs.contours)
-	for &e in job.vs.label_cache { proj_face_destroy(&e.proj, app.allocator) }
+	label_cache_clear(&job.vs)
 	if job.vs.label_cache != nil { delete(job.vs.label_cache) }
 	if job.vs.str_pool.allocator.procedure != nil { str_pool_destroy(&job.vs.str_pool) }
 	delete(job.path, app.allocator)
@@ -1272,6 +1285,10 @@ app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, s
 	if face_id == max(u32) {
 		job.vs = app.vector_space
 		job.vs.item_slots = nil
+		job.vs.members = {}
+		job.vs.hidden = nil
+		job.vs.numbering = nil
+		job.vs.preview_items,job.vs.preview_label = nil,nil
 		job.vs.sheet_slots = nil
 		job.vs.curve_slots = nil
 		job.vs.warp_groups = nil
@@ -1550,6 +1567,7 @@ app_dispatch_async_load :: proc(app: ^App_State, kind: Async_Load_Kind, label: s
 		st.operands = make([]Draw_Curve,len(operands),app.allocator)
 		copy(st.operands,operands)
 		st.operation,st.art_tag = operation,app.vector_space.next_item_id+1
+		st.art_revision = app.vector_space.revision
 	}
 	if kind == .Project {
 		st.remember_path = app.dialog_ctx != nil
@@ -1621,6 +1639,8 @@ app_commit_loaded_project :: proc(
 	app.prev_blob_id = prev_blob_id
 
 	app.vector_space,vs^ = vs^,app.vector_space
+	clear(&app.outliner_vec_collapsed)
+	outliner_destroy(&app.outliner)
 	app.k3.temporary = true
 	app.versions,vstore^ = vstore^,app.versions
 	if use_prepared {
@@ -1670,12 +1690,7 @@ app_commit_loaded_project :: proc(
 	}
 
 	app.flat_prompt = Flat_Prompt_State{}
-	app.vec_transform_active = false
-	app.vec_transform_rotating = false
-	app.vec_transform_standalone_rot = false
-	app.vec_transform_mode = .Move
-	app.vec_axis_lock = .None
-	app.vec_transform_ephemeral = false
+	app_reset_transform(app)
 	app.vec_align = Vec_Align_State{}
 	app.vec_rot_align = Vec_Rot_Align_State{}
 	app.vec_pattern = Vec_Pattern_State{}
@@ -1709,8 +1724,19 @@ app_consume_async_load :: proc(app: ^App_State) {
 	kind := st.kind
 
 	if kind == .Artwork {
-		replace := st.operands != nil
-		if replace {
+		clip := st.operation == .Clip
+		replace := st.operands != nil && !clip
+		if clip {
+			vs := &app.vector_space
+			sel := app_selection(app)
+			ok = ok && st.art_revision == vs.revision && st.art_tag == vs.next_item_id+1 &&
+			     len(sel.item_slots) == 0 && len(sel.curve_slots) < len(st.operands) && !st.operands[len(sel.curve_slots)].selected
+			if ok {
+				for slot,i in sel.curve_slots {
+					if art_to_draw(vs,&vs.curves[slot]) != st.operands[i] { ok = false; break }
+				}
+			}
+		} else if replace {
 			n := 0
 			for c in draw_collect(&app.vector_space) {
 				if !c.selected { continue }
@@ -1726,7 +1752,8 @@ app_consume_async_load :: proc(app: ^App_State) {
 			draw_adopt_strokes(app)
 			app_push_undo_snapshot(app)
 			app_set_status(app,"%s  /  %d segments",label,len(st.artwork))
-		} else if replace { app_set_status(app,"Could not combine the selected paths. Check the selection and open ends.") }
+		} else if clip { app_set_status(app,"No clipped artwork or selection changed") }
+		else if replace { app_set_status(app,"Could not combine the selected paths. Check the selection and open ends.") }
 		else { app_set_status(app,"Could not read SVG or DXF artwork from %s",label) }
 		async_load_cleanup_unconsumed(st,app.allocator)
 		return
@@ -1734,6 +1761,7 @@ app_consume_async_load :: proc(app: ^App_State) {
 	if kind == .None {
 		async_load_cleanup_unconsumed(st, app.allocator)
 		app_set_status(app, "Ready")
+		app.notice = .Hidden
 		return
 	}
 	if kind == .Project {
@@ -2003,18 +2031,19 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 	return true
 }
 
-// Older effect projects have no tip flags. Classify the unmodified sources,
-// then rebuild the links only when a source actually changed.
+// Only legacy effects lack tip flags. Current projections already carry
+// detected joints and overrides, including the values restored by Reset.
 project_refresh_targets :: proc(vs: ^Vector_Space_State,snap: ^Render_Snapshot,meta: ^Version_Meta) {
 	vs.effect_id = effect_meta_id(meta^)
 	saved := make([]u32,len(vs.items),context.temp_allocator)
 	for it,i in vs.items { saved[i] = it.proj_id }
 	effect_restore_sources(vs)
-	changed := false
+	legacy := false
 	if vs.effect_id!=0 {
 		data := str_pool_get(&vs.str_pool,vs.effect_id)
-		changed = !strings.has_prefix(data,"PFX3")
+		legacy = !strings.has_prefix(data,"PFX3")
 	}
+	changed := legacy
 	// Merge compatible manual overrides on older copies before evaluating
 	// the component. A conflict is resolved in favor of the earlier copy.
 	shared := make(map[u32]u32,context.temp_allocator)
@@ -2032,7 +2061,7 @@ project_refresh_targets :: proc(vs: ^Vector_Space_State,snap: ^Render_Snapshot,m
 	if changed {
 		for &it in vs.items { if it.kind==.Part { it.proj_id = shared[component_key(&it)] } }
 	}
-	vector_refresh_holes(vs,snap,changed=&changed)
+	if legacy { vector_refresh_holes(vs,snap) }
 	if vs.effect_id==0 { return }
 	if changed {
 		d := effect_read(vs,vs.effect_id)
