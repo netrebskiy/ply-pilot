@@ -1,6 +1,7 @@
 #include "brp0_format.h"
 #include "hierarchy_select.h"
 #include "make_flat.h"
+#include "export_layout.h"
 
 #include <Core/Application/Application.h>
 #include <Core/Application/Camera.h>
@@ -41,6 +42,7 @@
 #include <Core/UserInterface/CommandEventArgs.h>
 #include <Core/UserInterface/CommandEventHandler.h>
 #include <Core/UserInterface/CommandInputs.h>
+#include <Core/UserInterface/BoolValueCommandInput.h>
 #include <Core/UserInterface/FileDialog.h>
 #include <Core/UserInterface/InputChangedEvent.h>
 #include <Core/UserInterface/InputChangedEventArgs.h>
@@ -875,23 +877,20 @@ void find_occ_proxy_bodies(
     out_flat = reg_solid;
 }
 
-void validate_and_collect_tree(
+void collect_tree(
     const Ptr<Component>& root_comp,
     std::vector<CollectedComponent>& out_comps,
     std::vector<CollectedNode>& out_nodes,
-    std::vector<std::string>& out_errors
+    std::vector<std::string>& warnings
 ) {
     out_comps.clear();
     out_nodes.clear();
-    out_errors.clear();
+    warnings.clear();
 
     Ptr<BRepBodies> root_bodies = root_comp ? root_comp->bRepBodies() : nullptr;
     const size_t root_body_cnt = root_bodies ? root_bodies->count() : 0;
-    if (root_body_cnt > 0) {
-        out_errors.push_back(
-            "Root component contains " + std::to_string(root_body_cnt) +
-            " body/bodies. Move all bodies into components."
-        );
+    if (root_body_cnt) {
+        warnings.push_back("The root contains bodies. Check whether they belong in separate components.");
     }
 
     struct InspectedComponent {
@@ -900,8 +899,7 @@ void validate_and_collect_tree(
         Ptr<Component> comp_obj;
         bool has_children = false;
         bool is_sheet_metal = false;
-        bool is_empty_leaf = false;
-        bool has_error = false;
+        ply::Layout layout = ply::Layout::Empty;
         size_t body_cnt = 0;
         size_t sheet_solid_cnt = 0;
         size_t reg_solid_cnt = 0;
@@ -936,10 +934,9 @@ void validate_and_collect_tree(
         Ptr<BRepBodies> native_bodies = comp_obj->bRepBodies();
         ic.body_cnt = native_bodies ? native_bodies->count() : 0;
 
+        Ptr<BRepBody> sheet_solid, reg_solid;
         if (!ic.has_children) {
             const bool bodies_folder_on = comp_obj->isBodiesFolderLightBulbOn();
-            Ptr<BRepBody> sheet_solid;
-            Ptr<BRepBody> reg_solid;
             for (size_t bi = 0; bi < ic.body_cnt; ++bi) {
                 Ptr<BRepBody> b = native_bodies->item(bi);
                 if (!b) continue;
@@ -955,18 +952,12 @@ void validate_and_collect_tree(
                     ic.nat_surfaces.push_back(b);
                 }
             }
-            if (ic.sheet_solid_cnt > 1 || ic.reg_solid_cnt > 1 ||
-                (ic.sheet_solid_cnt == 1 && ic.reg_solid_cnt == 0)) {
-                ic.has_error = true;
-            } else if (ic.sheet_solid_cnt == 0 && ic.reg_solid_cnt == 0) {
-                ic.is_empty_leaf = true;
-            } else {
-                ic.is_sheet_metal = (ic.sheet_solid_cnt == 1);
-                ic.nat_disp = ic.is_sheet_metal ? sheet_solid : reg_solid;
-                ic.nat_flat = reg_solid;
-            }
-        } else if (ic.body_cnt > 0) {
-            ic.has_error = true;
+        }
+        ic.layout = ply::export_layout(ic.has_children, ic.sheet_solid_cnt, ic.reg_solid_cnt);
+        if (ic.layout == ply::Layout::Leaf) {
+            ic.is_sheet_metal = ic.sheet_solid_cnt == 1;
+            ic.nat_disp = ic.is_sheet_metal ? sheet_solid : reg_solid;
+            ic.nat_flat = reg_solid;
         }
 
         auto res = inspected.emplace(std::move(tok), std::move(ic));
@@ -1002,6 +993,43 @@ void validate_and_collect_tree(
         return ci;
     };
 
+    // BRP0 assigns one display body per leaf. Give additional solids their
+    // own leaves, sharing the native body between repeated occurrences.
+    auto add_body_leaves = [&](const Ptr<Component>& owner, const Ptr<Occurrence>& occ,
+                               uint32_t parent, uint32_t depth) {
+        auto bodies = owner->bRepBodies();
+        const auto xf = occ ? read_occ_transform(occ) : brp0::RigidTransform::identity();
+        const auto start = out_nodes.size();
+        for (size_t i = 0, n = bodies ? bodies->count() : 0; i < n; ++i) {
+            auto body = bodies->item(i);
+            if (!body || !body->isSolid()) continue;
+            auto display = occ ? body->createForAssemblyContext(occ) : body;
+            if (!display) throw std::runtime_error("Cannot resolve display body for " + owner->name());
+            if (!display->isVisible()) continue;
+            std::string token = body->entityToken();
+            if (token.empty()) token = owner->entityToken() + "/" + std::to_string(i);
+            auto& leaf = inspected["body:" + token];
+            if (!leaf.nat_disp) {
+                leaf.token = "body:" + token;
+                leaf.name = body->name();
+                if (leaf.name.empty()) leaf.name = "Body " + std::to_string(i + 1);
+                leaf.comp_obj = owner;
+                leaf.is_sheet_metal = body->isSheetMetal();
+                leaf.nat_disp = body;
+            }
+            CollectedNode node;
+            node.parent_idx = parent;
+            node.comp_idx = ensure_out_comp(leaf, true, occ, xf);
+            node.occ_name = leaf.name;
+            node.depth = depth;
+            node.is_leaf = true;
+            node.occ_obj = occ;
+            node.xf = xf;
+            out_nodes.push_back(std::move(node));
+        }
+        return out_nodes.size() != start;
+    };
+
     auto visit_occ = [&](
         auto& self,
         const Ptr<Occurrence>& occ,
@@ -1014,25 +1042,32 @@ void validate_and_collect_tree(
         if (!comp_obj) return false;
 
         InspectedComponent& ic = inspect_component(comp_obj);
-        if (ic.is_empty_leaf) return false;
+        if (ic.layout == ply::Layout::Empty) return false;
 
         std::string occ_name = occ->name();
         if (occ_name.empty()) occ_name = ic.name;
         if (occ_name.empty()) occ_name = "Occurrence";
 
-        if (ic.has_children) {
-            const std::string full_path = path_prefix.empty() ? occ_name : (path_prefix + "/" + occ_name);
-            if (ic.has_error) {
-                out_errors.push_back(
-                    "Hybrid component '" + full_path + "' contains both " +
-                    std::to_string(ic.body_cnt) + " body/bodies and child components."
-                );
-                return false;
-            }
+        if (ic.layout == ply::Layout::Leaf) {
+            // A hidden flat companion still belongs to its visible folded body.
+            auto display = ic.nat_disp->createForAssemblyContext(occ);
+            if (!display) throw std::runtime_error("Cannot resolve display body for " + occ_name);
+            if (!display->isVisible()) return false;
+        }
 
+        if (ic.out_comp_idx == brp0::U32_MAX_VAL) {
+            if (const char* warning = ply::flat_part_warning(ic.has_children, ic.body_cnt,
+                                                             ic.sheet_solid_cnt, ic.reg_solid_cnt)) {
+                const std::string path = path_prefix.empty() ? occ_name : path_prefix + "/" + occ_name;
+                warnings.push_back("'" + path + "' " + warning);
+            }
+        }
+
+        if (ic.layout == ply::Layout::Assembly) {
+            const std::string full_path = path_prefix.empty() ? occ_name : (path_prefix + "/" + occ_name);
             Ptr<OccurrenceList> child_occs = occ->childOccurrences();
             const size_t child_cnt = child_occs ? child_occs->count() : 0;
-            if (child_cnt == 0) return false;
+            if (child_cnt == 0 && !ic.body_cnt) return false;
 
             const uint32_t asm_ci = ensure_out_comp(ic, false, occ, brp0::RigidTransform::identity());
             const uint32_t asm_node_idx = static_cast<uint32_t>(out_nodes.size());
@@ -1045,7 +1080,8 @@ void validate_and_collect_tree(
             asm_node.occ_obj = occ;
             out_nodes.push_back(std::move(asm_node));
 
-            bool kept_any = false;
+            bool kept_any = ic.body_cnt &&
+                add_body_leaves(comp_obj, occ, asm_node_idx, depth + 1);
             for (size_t i = 0; i < child_cnt; ++i) {
                 Ptr<Occurrence> ch = child_occs->item(i);
                 if (self(self, ch, asm_node_idx, depth + 1, full_path)) {
@@ -1064,26 +1100,6 @@ void validate_and_collect_tree(
             return true;
         }
 
-        if (ic.has_error) {
-            const std::string full_path = path_prefix.empty() ? occ_name : (path_prefix + "/" + occ_name);
-            if (ic.sheet_solid_cnt > 1) {
-                out_errors.push_back(
-                    "Leaf component '" + full_path + "' has " +
-                    std::to_string(ic.sheet_solid_cnt) + " sheet-metal solid bodies (max 1)."
-                );
-            } else if (ic.reg_solid_cnt > 1) {
-                out_errors.push_back(
-                    "Leaf component '" + full_path + "' has " +
-                    std::to_string(ic.reg_solid_cnt) + " regular solid bodies (max 1)."
-                );
-            } else if (ic.sheet_solid_cnt == 1 && ic.reg_solid_cnt == 0) {
-                out_errors.push_back(
-                    "Sheet-metal component '" + full_path + "' has no companion flat solid body."
-                );
-            }
-            return false;
-        }
-
         const brp0::RigidTransform xf = read_occ_transform(occ);
         const uint32_t ci = ensure_out_comp(ic, true, occ, xf);
         CollectedNode leaf_node;
@@ -1098,6 +1114,8 @@ void validate_and_collect_tree(
         return true;
     };
 
+    if (root_body_cnt)
+        add_body_leaves(root_comp, nullptr, brp0::U32_MAX_VAL, 0);
     Ptr<Occurrences> top_occs = root_comp ? root_comp->occurrences() : nullptr;
     const size_t top_cnt = top_occs ? top_occs->count() : 0;
     for (size_t i = 0; i < top_cnt; ++i) {
@@ -1171,7 +1189,7 @@ const brp0::CachedComponentData* ensure_component_cached(
     return &inserted.first->second;
 }
 
-std::vector<uint8_t> serialize_design_to_brp0(const Ptr<Design>& design, ExportTimings& timings) {
+std::vector<uint8_t> serialize_design_to_brp0(const Ptr<Design>& design, ExportTimings& timings, bool validate_flat) {
     using clock = std::chrono::steady_clock;
     g_xprof = ExtractProfile{};
     ensure_runtime_initialized();
@@ -1182,19 +1200,24 @@ std::vector<uint8_t> serialize_design_to_brp0(const Ptr<Design>& design, ExportT
     Ptr<Component> root = design->rootComponent();
     std::vector<CollectedComponent> comps;
     std::vector<CollectedNode> nodes;
-    std::vector<std::string> errors;
-    validate_and_collect_tree(root, comps, nodes, errors);
+    std::vector<std::string> warnings;
+    collect_tree(root, comps, nodes, warnings);
+    if (nodes.empty()) throw std::runtime_error("No visible solid bodies to export.");
 
     const auto t1 = clock::now();
     timings.tree_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    if (!errors.empty()) {
+    if (validate_flat && !warnings.empty()) {
         std::ostringstream oss;
-        oss << "Fusion design tree validation failed:\n\n";
-        for (const std::string& e : errors) {
-            oss << "• " << e << "\n";
+        oss << "Check these parts before exporting:\n\n";
+        constexpr size_t max_shown = 12;
+        for (size_t i = 0; i < warnings.size() && i < max_shown; ++i) {
+            oss << "- " << warnings[i] << "\n";
         }
-        throw std::runtime_error(oss.str());
+        if (warnings.size() > max_shown) oss << "And " << warnings.size() - max_shown << " more.\n";
+        oss << "\nContinue anyway?";
+        if (g_ui->messageBox(oss.str(), "Validate flat parts", YesNoButtonType, WarningIconType) != DialogYes)
+            return {};
     }
 
     std::vector<const brp0::CachedComponentData*> comp_entries(comps.size(), nullptr);
@@ -1236,10 +1259,8 @@ std::vector<uint8_t> serialize_design_to_brp0(const Ptr<Design>& design, ExportT
             // Non-uniformly scaled or sheared occurrence fallback (lazy proxy resolution)
             ++timings.proxy_fallbacks;
             const auto tp0 = clock::now();
-            Ptr<BRepBody> pdisp, pflat;
-            std::vector<Ptr<BRepBody>> psurfs;
-            find_occ_proxy_bodies(node.occ_obj, pdisp, pflat, psurfs);
-            if (!pdisp) continue;
+            auto pdisp = node.occ_obj ? comp.nat_disp->createForAssemblyContext(node.occ_obj) : comp.nat_disp;
+            if (!pdisp) throw std::runtime_error("Cannot resolve display body for " + node.occ_name);
             proxy_storage.push_back(extract_brep_body_cached(pdisp, MeshExtractPolicy::DisplaySmartLOD, true));
             timings.cold_ext_ms += std::chrono::duration<double, std::milli>(clock::now() - tp0).count();
             const brp0::CachedBodyData& pdata = proxy_storage.back();
@@ -1420,11 +1441,25 @@ std::string format_extract_profile() {
     return std::string(buf);
 }
 
+// Keep the choice across Send and Export within the current Fusion session.
+bool g_validate_flat = true;
+
+void add_validation_option(const Ptr<Command>& command) {
+    auto option = command->commandInputs()->addBoolValueInput(
+        "validateFlat", "Validate flat parts", true, "", g_validate_flat);
+    if (option) option->tooltip("Show possible flat part issues before sending or exporting. This setting only controls warnings.");
+}
+
+bool validation_option(const Ptr<CommandEventArgs>& args) {
+    Ptr<BoolValueCommandInput> option = args->command()->commandInputs()->itemById("validateFlat");
+    g_validate_flat = !option || option->value();
+    return g_validate_flat;
+}
+
 class SendExecuteHandler : public CommandEventHandler {
   public:
     void notify(const Ptr<CommandEventArgs>& eventArgs) override {
-        (void)eventArgs;
-        if (!g_app || !g_ui) return;
+        if (!eventArgs || !g_app || !g_ui) return;
         try {
             Ptr<Design> design = g_app->activeProduct();
             if (!design) {
@@ -1438,7 +1473,8 @@ class SendExecuteHandler : public CommandEventHandler {
 
             ExportTimings timings;
             const auto t_start = std::chrono::steady_clock::now();
-            const std::vector<uint8_t> payload = serialize_design_to_brp0(design, timings);
+            const std::vector<uint8_t> payload = serialize_design_to_brp0(design, timings, validation_option(eventArgs));
+            if (payload.empty()) return;
 
             const auto t_post0 = std::chrono::steady_clock::now();
             const brp0::HttpPostResult post = brp0::http_post_brp0_win32(
@@ -1495,6 +1531,7 @@ class SendCommandCreatedHandler : public CommandCreatedEventHandler {
         if (!eventArgs) return;
         Ptr<Command> cmd = eventArgs->command();
         if (!cmd) return;
+        add_validation_option(cmd);
         Ptr<CommandEvent> exec = cmd->execute();
         if (exec) exec->add(&on_exec_);
     }
@@ -1506,8 +1543,7 @@ class SendCommandCreatedHandler : public CommandCreatedEventHandler {
 class ExportFileExecuteHandler : public CommandEventHandler {
   public:
     void notify(const Ptr<CommandEventArgs>& eventArgs) override {
-        (void)eventArgs;
-        if (!g_app || !g_ui) return;
+        if (!eventArgs || !g_app || !g_ui) return;
         try {
             Ptr<Design> design = g_app->activeProduct();
             if (!design) {
@@ -1520,7 +1556,8 @@ class ExportFileExecuteHandler : public CommandEventHandler {
 
             ExportTimings timings;
             const auto t_start = std::chrono::steady_clock::now();
-            const std::vector<uint8_t> payload = serialize_design_to_brp0(design, timings);
+            const std::vector<uint8_t> payload = serialize_design_to_brp0(design, timings, validation_option(eventArgs));
+            if (payload.empty()) return;
             const auto t_ser = std::chrono::steady_clock::now();
             timings.total_ms = std::chrono::duration<double, std::milli>(t_ser - t_start).count();
 
@@ -1586,6 +1623,7 @@ class ExportFileCommandCreatedHandler : public CommandCreatedEventHandler {
         if (!eventArgs) return;
         Ptr<Command> cmd = eventArgs->command();
         if (!cmd) return;
+        add_validation_option(cmd);
         Ptr<CommandEvent> exec = cmd->execute();
         if (exec) exec->add(&on_exec_);
     }

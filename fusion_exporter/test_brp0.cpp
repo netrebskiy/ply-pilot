@@ -1,6 +1,7 @@
 #include "brp0_format.h"
 #include "hierarchy_select.h"
 #include "make_flat.h"
+#include "export_layout.h"
 
 #include <cassert>
 #include <chrono>
@@ -794,7 +795,37 @@ static void test_hierarchy_shortcut() {
 }
 #endif
 
+static void test_export_layout() {
+    using ply::Layout;
+    using ply::export_layout;
+    using ply::flat_part_warning;
+
+    assert(export_layout(false, 0, 0) == Layout::Empty);
+    assert(export_layout(false, 0, 1) == Layout::Leaf);
+    assert(!flat_part_warning(false, 1, 0, 1));
+
+    // A folded part with a flat solid and optional score surfaces stays paired.
+    assert(export_layout(false, 1, 1) == Layout::Leaf);
+    assert(!flat_part_warning(false, 2, 1, 1));
+    assert(!flat_part_warning(false, 4, 1, 1));
+
+    // An incomplete part can still be sent for display.
+    assert(export_layout(false, 1, 0) == Layout::Leaf);
+    assert(flat_part_warning(false, 1, 1, 0));
+    assert(export_layout(false, 0, 2) == Layout::Assembly);
+    assert(flat_part_warning(false, 2, 0, 2));
+    assert(export_layout(false, 2, 0) == Layout::Assembly);
+    assert(flat_part_warning(false, 2, 2, 0));
+    assert(export_layout(false, 1, 2) == Layout::Assembly);
+    assert(flat_part_warning(false, 3, 1, 2));
+    assert(export_layout(true, 0, 0) == Layout::Assembly);
+    assert(!flat_part_warning(true, 0, 0, 0));
+    assert(flat_part_warning(true, 1, 0, 0));
+    std::puts("Export layout and flat part warning tests OK");
+}
+
 int main() {
+    test_export_layout();
     test_hierarchy_selection();
     test_make_flat();
     test_visual_history();
