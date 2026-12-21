@@ -21,8 +21,8 @@ Version_Meta :: struct #align(8) {
 	selected_item:      u32,
 	last_file_str_id:   u32,
 	zoom:               f32,
-	diff_active:        u8,
-	diff_mode:          u8,
+	reserved_review:    u8,
+	reserved_mode:      u8,
 	flags:              bit_set[enum { Has_Hidden, Show_All_Joints }; u8], // Bit 0 was has_hidden.
 	external_masks:     u8,
 	selected_bits:      [INLINE_BODY_FLAGS / 8]u8,
@@ -253,7 +253,6 @@ version_store_append :: proc(
 	vs: ^Vector_Space_State,
 	meta: Version_Meta,
 	curr_blob_id: u32,
-	prev_blob_id: u32,
 	trigger: Version_Trigger,
 	label: string,
 	timestamp_unix: i64,
@@ -266,7 +265,7 @@ version_store_append :: proc(
 
 	m_copy := meta
 	h := hash_bytes_simd((^[size_of(Version_Meta)]u8)(&m_copy)[:])
-	pair := [2]u32{curr_blob_id, prev_blob_id}
+	pair := [2]u32{curr_blob_id, 0}
 	h = hash_bytes_simd((^[8]u8)(&pair)[:], h)
 
 	for i in 0 ..< int(count) {
@@ -306,7 +305,7 @@ version_store_append :: proc(
 	append(&vstore.label_str_ids, label_id)
 	append(&vstore.content_hashes, h)
 	append(&vstore.curr_blob_ids, curr_blob_id)
-	append(&vstore.prev_blob_ids, prev_blob_id)
+	append(&vstore.prev_blob_ids, 0)
 	append(&vstore.metas, meta)
 	append(&vstore.item_starts, start)
 	append(&vstore.item_counts, count)
@@ -517,28 +516,12 @@ PLYP2_Blob_Desc :: struct #align(8) {
 }
 #assert(size_of(PLYP2_Blob_Desc) == 40)
 
-PLYP2_Blob_Input :: struct {
-	id:    u32,
-	hash:  u64,
-	label: string,
-	bytes: []u8,
-}
-
-PLYP2_Parsed_Blob :: struct {
-	id:    u32,
-	hash:  u64,
-	label: string,
-	bytes: []u8,
-}
-
 Scene_Meta :: struct {
 	selected_face:  u32,
 	selected_parts: [INLINE_BODY_FLAGS]bool,
 	hidden_parts:   [INLINE_BODY_FLAGS]bool,
 	has_hidden:     bool,
 	camera:         Packed_Orbit_Camera,
-	diff_active:    bool,
-	diff_mode:      Diff_Mode,
 	last_file_path: string,
 }
 
@@ -724,7 +707,7 @@ scene_deserialize_v1_v3 :: proc(
 	ok_sb := bin_read_bytes(&r, &sel_bits[0], len(sel_bits))
 	ok_cam: bool
 	meta.camera, ok_cam = bin_read_val(&r, Packed_Orbit_Camera)
-	diff_active_u8, ok_da := bin_read_val(&r, u8)
+	_, ok_da := bin_read_val(&r, u8)
 	diff_mode_u8, ok_dm := bin_read_val(&r, u8)
 	ok_dvm := true
 	if version >= 2 {
@@ -738,7 +721,7 @@ scene_deserialize_v1_v3 :: proc(
 	}
 	last_file, ok_lf := bin_read_string(&r, str_allocator, 4096)
 	if !ok_sf || !ok_sb || !ok_cam || !ok_da || !ok_dm || !ok_dvm || !ok_hb || !ok_lf ||
-	   diff_mode_u8 > u8(max(Diff_Mode)) {
+	   diff_mode_u8 > 3 {
 		return false
 	}
 	for i in 0 ..< INLINE_BODY_FLAGS {
@@ -747,8 +730,6 @@ scene_deserialize_v1_v3 :: proc(
 			meta.hidden_parts[i] = (hidden_bits[i >> 3] & (u8(1) << u8(i & 7))) != 0
 		}
 	}
-	meta.diff_active = diff_active_u8 != 0
-	meta.diff_mode = Diff_Mode(diff_mode_u8)
 	meta.last_file_path = last_file
 
 	next_item_id, ok1 := bin_read_val(&r, u32)
@@ -787,13 +768,13 @@ scene_deserialize_v1_v3 :: proc(
 		part_name, o_pn := bin_read_string(&r, context.temp_allocator)
 		dk_u8, o_dk := bin_read_val(&r, u8)
 		stale_u8, o_st := bin_read_val(&r, u8)
-		dw, o_dw := bin_read_val(&r, f64)
-		dh, o_dh := bin_read_val(&r, f64)
+		_, o_dw := bin_read_val(&r, f64)
+		_, o_dh := bin_read_val(&r, f64)
 		la_u8, o_la := bin_read_val(&r, u8)
 		th, o_th := bin_read_val(&r, f64)
 		glen, o_gl := bin_read_val(&r, u8)
 		if !o_tok || !o_pn || !o_dk || !o_st || !o_dw || !o_dh || !o_la || !o_th || !o_gl ||
-		   dk_u8 > u8(Diff_Kind.Moved) || la_u8 > u8(Label_Anchor.Bottom_Right) || int(glen) > 64 {
+		   dk_u8 > 4 || la_u8 > u8(Label_Anchor.Bottom_Right) || int(glen) > 64 {
 			delete(new_items)
 			return false
 		}
@@ -816,10 +797,9 @@ scene_deserialize_v1_v3 :: proc(
 			delete(new_items)
 			return false
 		}
-		prev_proj: Proj_Face_2D
 		if has_prev_u8 != 0 {
 			o_pp: bool
-			prev_proj, o_pp = proj_face_read(&r, context.temp_allocator)
+			_, o_pp = proj_face_read(&r, context.temp_allocator)
 			if !o_pp {
 				delete(new_items)
 				return false
@@ -849,11 +829,9 @@ scene_deserialize_v1_v3 :: proc(
 
 		kind := Flat_Item_Kind(kind_u8)
 		proj_id := PROJ_ID_NONE
-		prev_id := PROJ_ID_NONE
 		pend_id := PROJ_ID_NONE
 		if kind == .Part {
 			proj_id = proj_pool_intern(&vs.proj_pool, proj)
-			if has_prev_u8 != 0 { prev_id = proj_pool_intern(&vs.proj_pool, prev_proj) }
 			if has_pend_u8 != 0 { pend_id = proj_pool_intern(&vs.proj_pool, pending_proj) }
 		}
 		tok_id := str_pool_intern(&vs.str_pool, comp_tok)
@@ -876,13 +854,9 @@ scene_deserialize_v1_v3 :: proc(
 			part_group_id   = pg_id,
 			token_str_id    = tok_id,
 			name_str_id     = name_id,
-			proj_id         = proj_id,
-			prev_proj_id    = prev_id,
-			pending_proj_id = pend_id,
-			diff_kind       = Diff_Kind(dk_u8),
-			stale           = stale_u8 != 0,
-			delta_w_mm      = dw,
-			delta_h_mm      = dh,
+			proj_id         = pend_id != PROJ_ID_NONE ? pend_id : proj_id,
+			missing         = dk_u8 == PACKED_MISSING,
+			stale           = stale_u8 != 0 && pend_id == PROJ_ID_NONE,
 			label_anchor    = Label_Anchor(la_u8),
 			text_height_mm  = th,
 			geom_height_mm  = gh,
@@ -1012,11 +986,21 @@ plyp_restore_layout :: proc(layout: ^PLYP_Layout, dest: ^Panel_Tree) -> bool {
 		n^ = Panel_Node{alive = true, first = PANEL_NULL, last = PANEL_NULL, prev = PANEL_NULL,
 			next = PANEL_NULL, parent = PANEL_NULL, split_axis = UI_Axis(rec.axis),
 			pct_of_parent = rec.weight, tab_side = Panel_Tab_Side(rec.side),
-			tab_count = int(rec.count), selected_tab = int(rec.selected)}
-		for k in 0 ..< n.tab_count {
-			if rec.kinds[k] > u8(max(View_Kind)) { return false }
-			// Old Overlay tabs open in Arrange. Keep BOM at its original ID.
-			n.tabs[k] = {panel_next_view_id(&pt), rec.kinds[k] == 8 ? .Vector_Space : View_Kind(rec.kinds[k])}
+			selected_tab = int(rec.selected)}
+		for k in 0 ..< int(rec.count) {
+			kind := rec.kinds[k]
+			if kind > u8(max(View_Kind)) { return false }
+			// Drop retired review tabs, keeping the other tabs and their selection.
+			if kind == 4 {
+				if k <= int(rec.selected) { n.selected_tab = max(0,n.selected_tab-1) }
+				continue
+			}
+			n.tabs[n.tab_count] = {panel_next_view_id(&pt), kind == 8 ? .Vector_Space : View_Kind(kind)}
+			n.tab_count += 1
+		}
+		if rec.count > 0 && n.tab_count == 0 {
+			n.tabs[0] = {panel_next_view_id(&pt), .Inspector}
+			n.tab_count = 1
 		}
 		if i > 0 { panel_link_child_back(&pt, rec.parent, rec.id) }
 	}
@@ -1035,8 +1019,7 @@ PLYP2_Serialize_Input :: struct {
 	items:        []Packed_Flat_Item,
 	artwork:      Packed_Artwork,
 	curr_blob_id: u32,
-	prev_blob_id: u32,
-	blobs:        []PLYP2_Blob_Input,
+	blobs:        []BRep_Blob_Entry,
 }
 
 PLYP2_Copy_Task :: struct {
@@ -1180,7 +1163,7 @@ plyp2_build_copy_plan :: proc(
 	plyp2_plan_slice(&task_list, &cursor, vs.items.text_height_mm[:])
 	ver_size := cursor - ver_off
 
-	// 5. Deduplicated B-Rep Blobs section (bounded reads from the original project)
+	// 5. Deduplicated B-Rep blobs
 	blobs_off := cursor
 	n_blobs := len(inp.blobs)
 	descs: []PLYP2_Blob_Desc
@@ -1190,7 +1173,6 @@ plyp2_build_copy_plan :: proc(
 		append(&task_list, PLYP2_Copy_Task{dst_offset = cursor, src = raw_data(descs), size = desc_bytes})
 		cursor += align_up_int(desc_bytes, 8)
 
-		CHUNK_BYTES :: 4 * 1024 * 1024
 		for b, bi in inp.blobs {
 			lbl_rel := u64(cursor - blobs_off)
 			if len(b.label) > 0 {
@@ -1199,16 +1181,7 @@ plyp2_build_copy_plan :: proc(
 			}
 			dat_rel := u64(cursor - blobs_off)
 			if len(b.bytes) > 0 {
-				off := 0
-				for off < len(b.bytes) {
-					sz := min(CHUNK_BYTES, len(b.bytes) - off)
-					append(&task_list, PLYP2_Copy_Task{
-						dst_offset = cursor + off,
-						src        = &b.bytes[off],
-						size       = sz,
-					})
-					off += sz
-				}
+				append(&task_list, PLYP2_Copy_Task{dst_offset=cursor, src=raw_data(b.bytes), size=len(b.bytes)})
 				cursor = align_up_int(cursor + len(b.bytes), 8)
 			}
 			descs[bi] = PLYP2_Blob_Desc{
@@ -1236,7 +1209,6 @@ plyp2_build_copy_plan :: proc(
 		cursor += size_of(PLYP_Studios)
 	}
 	if inp.curr_blob_id != 0 { flags |= PLYP_FLAG_HAS_CURR_BRP0 }
-	if inp.prev_blob_id != 0 { flags |= PLYP_FLAG_HAS_PREV_BRP0 }
 
 	hdr = PLYP2_Header{
 		magic              = PLYP_MAGIC,
@@ -1244,7 +1216,6 @@ plyp2_build_copy_plan :: proc(
 		flags              = flags,
 		active_version_id  = vs.active_id,
 		curr_blob_id       = inp.curr_blob_id,
-		prev_blob_id       = inp.prev_blob_id,
 		blob_count         = u32(n_blobs),
 		version_count      = u32(len(vs.ids)),
 		string_pool_offset = u64(sp_off),
@@ -1268,8 +1239,26 @@ PLYP_Unpack_Result :: struct {
 	meta:            Version_Meta,
 	legacy_last_dir: string,
 	curr_blob_id:    u32,
-	prev_blob_id:    u32,
-	blobs:           [dynamic]PLYP2_Parsed_Blob,
+	blobs:           [dynamic]BRep_Blob_Entry,
+}
+
+// The views borrow raw only while opening or verifying a project. Bound
+// the total payload too, since each model gets its own storage on load.
+plyp2_blob_views :: proc(raw: []u8, hdr: PLYP2_Header, out: ^[dynamic]BRep_Blob_Entry) -> bool {
+	if hdr.blob_count > 4096 || hdr.blobs_offset > u64(len(raw)) || hdr.blobs_size > u64(len(raw))-hdr.blobs_offset { return false }
+	bsec := raw[hdr.blobs_offset:][:hdr.blobs_size]
+	desc_bytes := int(hdr.blob_count)*size_of(PLYP2_Blob_Desc)
+	if len(bsec) < desc_bytes { return false }
+	remaining := u64(len(bsec)-desc_bytes)
+	for i in 0 ..< int(hdr.blob_count) {
+		d: PLYP2_Blob_Desc
+		mem.copy(&d,&bsec[i*size_of(d)],size_of(d))
+		if d.label_len > 4096 || d.label_offset > hdr.blobs_size || u64(d.label_len) > hdr.blobs_size-d.label_offset ||
+		   d.data_size == 0 || d.data_offset > hdr.blobs_size || d.data_size > hdr.blobs_size-d.data_offset || d.data_size > remaining { return false }
+		remaining -= d.data_size
+		append(out,BRep_Blob_Entry{id=d.id,hash=d.hash,label=string(bsec[d.label_offset:][:d.label_len]),bytes=bsec[d.data_offset:][:d.data_size]})
+	}
+	return true
 }
 
 plyp_parse_and_unpack :: proc(
@@ -1287,7 +1276,7 @@ plyp_parse_and_unpack :: proc(
 		return {}, false
 	}
 
-	res.blobs = make([dynamic]PLYP2_Parsed_Blob, 0, 4, allocator)
+	res.blobs = make([dynamic]BRep_Blob_Entry, 0, 4, allocator)
 
 	if ver == PLYP_VERSION_V1 {
 		v1, ok1 := plyp_parse_project_v1(raw)
@@ -1310,8 +1299,6 @@ plyp_parse_and_unpack :: proc(
 			selected_item      = vs.selected_item,
 			last_file_str_id   = str_pool_intern(&vs.str_pool, legacy_meta.last_file_path),
 			zoom               = vs.zoom,
-			diff_active        = legacy_meta.diff_active ? 1 : 0,
-			diff_mode          = u8(legacy_meta.diff_mode),
 		}
 		if legacy_meta.has_hidden { res.meta.flags += {.Has_Hidden} }
 		for i in 0 ..< INLINE_BODY_FLAGS {
@@ -1322,21 +1309,11 @@ plyp_parse_and_unpack :: proc(
 		if v1.has_curr {
 			next_bid += 1
 			res.curr_blob_id = next_bid
-			append(&res.blobs, PLYP2_Parsed_Blob{
+			append(&res.blobs, BRep_Blob_Entry{
 				id    = next_bid,
 				hash  = hash_bytes_simd(v1.curr_brp0),
 				label = v1.curr_label,
 				bytes = v1.curr_brp0,
-			})
-		}
-		if v1.has_prev {
-			next_bid += 1
-			res.prev_blob_id = next_bid
-			append(&res.blobs, PLYP2_Parsed_Blob{
-				id    = next_bid,
-				hash  = hash_bytes_simd(v1.prev_brp0),
-				label = v1.prev_label,
-				bytes = v1.prev_brp0,
 			})
 		}
 		version_store_clear(vstore)
@@ -1439,7 +1416,7 @@ plyp_parse_and_unpack :: proc(
 	{
 		scr := Bin_Reader{data = raw[hdr.scene_offset : hdr.scene_offset + hdr.scene_size]}
 		shdr, ok_sc := bin_read_val(&scr, PLYP2_Scene_Hdr)
-		if !ok_sc || shdr.item_count > 4_000_000 || int(shdr.meta.diff_mode) > int(max(Diff_Mode)) {
+		if !ok_sc || shdr.item_count > 4_000_000 || int(shdr.meta.reserved_mode) > 3 {
 			delete(res.blobs)
 			return {}, false
 		}
@@ -1458,8 +1435,9 @@ plyp_parse_and_unpack :: proc(
 		for _ in 0 ..< count {
 			p,ok_item := bin_read_val(&scr,Packed_Flat_Item)
 			alignment := p.label_anchor & TEXT_ALIGN_MASK
-			if !ok_item || (ver == 3 && p.kind == PACKED_ART) || !draw_record_valid(p) || p.diff_kind > u8(Diff_Kind.Moved) ||
-			   (p.label_anchor &~ TEXT_ALIGN_MASK) > u8(Label_Anchor.Bottom_Right) ||
+			if !ok_item || (ver == 3 && p.kind == PACKED_ART) || !draw_record_valid(p) || p.diff_kind > 4 ||
+			   (p.label_anchor & LABEL_OPERATION_MASK != 0 && p.kind != u8(Flat_Item_Kind.Label)) ||
+			   (p.label_anchor &~ (TEXT_ALIGN_MASK | LABEL_OPERATION_MASK)) > u8(Label_Anchor.Bottom_Right) ||
 			   alignment > TEXT_RIGHT || (alignment != 0 && p.kind != u8(Flat_Item_Kind.Label)) {
 				delete(res.blobs)
 				return {}, false
@@ -1536,40 +1514,12 @@ plyp_parse_and_unpack :: proc(
 		}
 	}
 
-	// 5. B-Rep Blobs (zero-copy slice descriptors into raw)
-	if hdr.blob_count > 0 {
-		if hdr.blob_count > 4096 {
-			delete(res.blobs)
-			return {}, false
-		}
-		bsec := raw[hdr.blobs_offset : hdr.blobs_offset + hdr.blobs_size]
-		desc_bytes := int(hdr.blob_count) * size_of(PLYP2_Blob_Desc)
-		if len(bsec) < desc_bytes {
-			delete(res.blobs)
-			return {}, false
-		}
-		descs := make([]PLYP2_Blob_Desc, int(hdr.blob_count), context.temp_allocator)
-		mem.copy(raw_data(descs), raw_data(bsec), desc_bytes)
-		for d in descs {
-			if d.label_len > 4096 ||
-			   d.label_offset > u64(len(bsec)) || u64(d.label_len) > u64(len(bsec)) - d.label_offset ||
-			   d.data_offset > u64(len(bsec)) || d.data_size > u64(len(bsec)) - d.data_offset {
-				delete(res.blobs)
-				return {}, false
-			}
-			lbl := (d.label_len > 0) ? string(bsec[d.label_offset : d.label_offset + u64(d.label_len)]) : ""
-			dat := (d.data_size > 0) ? bsec[d.data_offset : d.data_offset + d.data_size] : nil
-			append(&res.blobs, PLYP2_Parsed_Blob{
-				id    = d.id,
-				hash  = d.hash,
-				label = lbl,
-				bytes = dat,
-			})
-		}
+	if !plyp2_blob_views(raw, hdr, &res.blobs) {
+		delete(res.blobs)
+		return {}, false
 	}
 
 	res.curr_blob_id = hdr.curr_blob_id
-	res.prev_blob_id = hdr.prev_blob_id
 	vector_space_recompute_ids(vs)
 	return res, true
 }

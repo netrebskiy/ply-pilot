@@ -24,7 +24,8 @@ Outliner_State :: struct {
 	x: [6]f32,
 	generation,revision: u64,
 	items: rawptr,
-	count: int,
+	count,rope_count: int,
+	instructions: bool,
 	query: string,
 }
 
@@ -38,7 +39,7 @@ outliner_destroy :: proc(o: ^Outliner_State) {
 }
 
 outliner_searching :: proc(o: ^Outliner_State) -> bool {
-	for &field in o.inputs { if field.len != 0 { return true } }
+	for &field,i in o.inputs { if field.len != 0 && !(o.instructions && i == 2) { return true } }
 	return false
 }
 
@@ -46,7 +47,7 @@ outliner_editing :: proc(app: ^App_State) -> bool {
 	o := &app.outliner
 	if o.active == 0 || app.panels.focused != o.panel || !panel_is_leaf(app.panels,o.panel) { return false }
 	n := &app.panels.nodes[o.panel]
-	return app.studio == .Arrange && n.tab_count > 0 && n.tabs[n.selected_tab].kind == .Outliner
+	return n.tab_count > 0 && n.tabs[n.selected_tab].kind == .Outliner
 }
 
 Outline_Cells :: struct { name,kind,id: string, instances: int }
@@ -64,6 +65,8 @@ outline_cells :: proc(app: ^App_State,vector: bool,i: int) -> Outline_Cells {
 		}
 	}
 	model := &app_get_snapshot(app).model
+	count := len(model.nodes) > 0 ? len(model.nodes) : len(model.bodies)
+	if i >= count { return {fmt.tprintf("Rope %d",i-count+1),"Rope","",1} }
 	if len(model.nodes) == 0 { return {brep_body_name(model,i),"Body","",1} }
 	n := model.nodes[i]
 	qty := int(n.component_idx) < len(model.components) ? int(model.components[n.component_idx].visible_qty) : 1
@@ -93,10 +96,11 @@ outline_flatten :: proc(links: []Outline_Link,root: int,out: ^[dynamic]Outliner_
 	}
 }
 
-outliner_project :: proc(app: ^App_State,query: string) -> ^Outliner_State {
+outliner_project :: proc(app: ^App_State,query: string,rope_count := 0) -> ^Outliner_State {
 	o,vs,snap := &app.outliner,&app.vector_space,app_get_snapshot(app)
 	gen := snap != nil ? snap.generation : 0
-	if o.valid && o.revision == vs.parts_revision && o.items == raw_data(vs.items) &&
+	instructions := app.studio == .Instructions
+	if o.valid && o.instructions == instructions && o.rope_count == rope_count && o.revision == vs.parts_revision && o.items == raw_data(vs.items) &&
 	   o.count == len(vs.items) && o.generation == gen && o.query == query { return o }
 	if o.design.allocator.procedure == nil {
 		o.design = make([dynamic]Outliner_Row,app.allocator)
@@ -108,18 +112,23 @@ outliner_project :: proc(app: ^App_State,query: string) -> ^Outliner_State {
 		if o.query != "" { delete(o.query,app.allocator) }
 		o.query = strings.clone(query,app.allocator)
 	}
-	if o.generation != gen { o.selection_valid = false }
+	if o.generation != gen || o.instructions != instructions { o.selection_valid = false }
+	o.instructions,o.rope_count = instructions,rope_count
 	o.items,o.count,o.revision,o.generation,o.valid = raw_data(vs.items),len(vs.items),vs.parts_revision,gen,true
 	clear(&o.design)
 	clear(&o.arranged)
 	clear(&o.loose)
 	cols: [4][]Search_Letter
-	for &input,i in o.inputs { cols[i] = search_pattern(ui_text_input_str(&input)) }
+	for &input,i in o.inputs {
+		if instructions && i == 2 { continue }
+		cols[i] = search_pattern(ui_text_input_str(&input))
+	}
 	filter := outliner_searching(o)
 	search := filter || query != ""
 	global := search_pattern(query)
 	for pass in 0..<2 {
 		vector := pass == 1
+		if vector && instructions { break }
 		if !vector && snap == nil { continue }
 		n := len(vs.items)
 		tree: []Vector_Tree_Row
@@ -129,6 +138,7 @@ outliner_project :: proc(app: ^App_State,query: string) -> ^Outliner_State {
 		} else {
 			n = len(snap.model.nodes)
 			if n == 0 { n = len(snap.model.bodies) }
+			n += rope_count
 		}
 		links := make([]Outline_Link,n+2,context.temp_allocator)
 		for &link in links { link = {first= -1,next= -1,parent=n} }
@@ -138,10 +148,10 @@ outliner_project :: proc(app: ^App_State,query: string) -> ^Outliner_State {
 			if vector {
 				l.parent = tree[i].parent
 				l.closed = !search && app_vec_outliner_is_collapsed(app,vs.items[i].id)
-			} else if len(snap.model.nodes) > 0 {
+			} else if i < len(snap.model.nodes) {
 				p := int(snap.model.nodes[i].parent_node)
 				if p < i { l.parent = p }
-				l.closed = !search && !(app.diff.active && app.diff.mode == .Changes_Only) &&
+				l.closed = !search &&
 				           i < len(app.outliner_collapsed) && app.outliner_collapsed[i]
 			}
 			if o.sort == 0 && !search { l.visible = true; continue }
@@ -202,17 +212,22 @@ outliner_header :: proc(app: ^App_State,panel: u32,width: f32) {
 	o.x[5] = w
 	o.x[4] = max(0,w-math.round(unit*1.7))
 	weights,limits := [4]f32{0,0.19,0.12,0.2},[4]f32{0,6,4,6}
+	steps := app.studio == .Instructions
+	if steps { limits[3] = 2.4 }
 	for i := 3; i > 0; i -= 1 {
+		if steps && i == 2 { o.x[i] = o.x[i+1]; continue }
 		preferred := o.widths[i] > 0 ? o.widths[i]*unit : min(w*weights[i],unit*limits[i])
 		o.x[i] = math.round(max(o.x[i+1]-preferred,w*(0.24+0.08*f32(i))))
 	}
 	labels := [4]string{"Name","Type","ID","Instances"}
+	if steps { labels[3] = "Qty" }
 	for j in 0..<2 {
 		line := ui_make_box(ui,"",{.Clip})
 		line.child_layout_axis = .X
 		line.pref_size = {ui_pct(1,1),ui_em(ui,OUTLINE_EM,1)}
 		ui_push_parent(ui,line)
 		for label,i in labels {
+			if steps && i == 2 { continue }
 			size := ui_px(max(1,o.x[i+1]-o.x[i]),1)
 			if j == 0 {
 				suffix := o.sort == i+1 ? (o.descending ? " v" : " ^") : ""
@@ -237,6 +252,7 @@ outliner_header :: proc(app: ^App_State,panel: u32,width: f32) {
 		if j == 0 {
 			_ = ui_icon_box(ui,"",.Eye,ui_theme_color(ui,.Text_Muted),o.x[5]-o.x[4])
 			for i in 1..<4 {
+				if steps && i == 2 { continue }
 				handle := ui_make_box(ui,fmt.tprintf("###out_resize_%d_%d",panel,i),{.Floating_X,.Clickable,.Draw_Background})
 				handle.fixed_pos.x = o.x[i]-2
 				handle.pref_size = {ui_px(4,1),ui_pct(1,1)}
@@ -260,6 +276,7 @@ outliner_cells :: proc(app: ^App_State,row,label: ^UI_Box,c: Outline_Cells,eye: 
 	values := [3]string{c.kind,c.id,c.instances > 0 ? fmt.tprintf("%d",c.instances) : ""}
 	for value,k in values {
 		i := k+1
+		if o.x[i] == o.x[i+1] { continue }
 		rule := ui_make_box(ui,"",{.Floating_X,.Draw_Background})
 		rule.fixed_pos.x = o.x[i]
 		rule.pref_size = {ui_px(1,1),ui_pct(1,1)}
@@ -341,4 +358,22 @@ arrange_hidden :: proc(vs: ^Vector_Space_State,it: ^Flat_Item) -> bool {
 		}
 	}
 	return false
+}
+
+// Combine selected, visible, ghosted and hidden states up the tree once.
+outliner_step_leaves :: proc(app: ^App_State,m: ^BRP0_Model,view: u32,count: int) {
+	o,s := &app.outliner,&app.instr
+	resize(&o.leaves,count)
+	for &state in o.leaves { state = 0 }
+	for key,i in s.keys {
+		if brep_body_is_flat_only(m,u32(i)) { continue }
+		n := len(m.nodes) > 0 ? int(m.bodies[i].node_idx) : i
+		if n >= count { continue }
+		override,_ := instr_override(s,view,key)
+		if app.selected_parts[i] { o.leaves[n] |= 1 }
+		o.leaves[n] |= override.visibility == BODY_FLAG_HIDDEN ? 8 : override.visibility == 1024 ? 4 : 2
+	}
+	for i := len(m.nodes)-1; i >= 0; i -= 1 {
+		if p := int(m.nodes[i].parent_node); p < i { o.leaves[p] |= o.leaves[i] }
+	}
 }

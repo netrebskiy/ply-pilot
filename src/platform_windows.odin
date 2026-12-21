@@ -342,8 +342,12 @@ win32_wndproc :: proc "system" (
 		return HTCLIENT
 
 	case windows.WM_CLOSE:
-		win.running = false
-		windows.DestroyWindow(hwnd)
+		if win.app == nil {
+			windows.DestroyWindow(hwnd)
+		} else {
+			win.app.close_state = .Requested
+			win.needs_redraw = true
+		}
 		return 0
 
 	case windows.WM_DESTROY:
@@ -715,6 +719,7 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 		focus_lost      = win.focus_lost,
 		a_held          = win32_transform_held(win,'A',30),
 		e_held          = (u16(windows.GetKeyState('E')) & 0x8000) != 0,
+		d_held          = win32_transform_held(win,'D',32),
 		g_held          = win32_transform_held(win,'G',34),
 		s_held          = win32_transform_held(win,'S',31),
 		r_held          = win32_transform_held(win,'R',19),
@@ -1184,6 +1189,15 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		}
 		had_input := input_pending && (win.key_count > 0 || win.mouse_left_dn || win.mouse_right_dn || win.mouse_middle_dn)
 		win32_pump_frame(&win)
+		if app.close_state == .Requested && app_ready_to_close(&app) {
+			windows.DestroyWindow(hwnd)
+			break
+		}
+		if app.close_state == .Save_Failed {
+			app.close_state = .None
+			windows.MessageBoxW(hwnd, windows.utf8_to_wstring(app_get_status(&app), context.temp_allocator),
+				windows.L("Could not save project"), windows.MB_OK | windows.MB_ICONERROR)
+		}
 		if had_input {
 			startup_mark("input_frame")
 			input_pending = false

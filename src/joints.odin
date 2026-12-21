@@ -14,6 +14,8 @@ JOINT_COS :: 0.9999984769132877 // cos(0.1 degrees)
 Joint_Contact :: struct {
 	tab, slot: u32,
 	gap, area: f64,
+	origin, across: Vec3_f64,
+	width, depth: f64,
 }
 
 Joint :: struct {
@@ -44,6 +46,7 @@ joint_clear :: proc(r: ^Joint_Results) {
 
 Joint_Pair :: struct { tab, slot: u32 }
 Joint_Job :: struct {
+	fill: u32, // Global feature set to populate when detection completes.
 	snap: ^Render_Snapshot,
 	view: BRP0_Model,
 	receivers, mates: []bool,
@@ -308,6 +311,7 @@ joint_match :: proc(job: ^Joint_Job, pair: Joint_Pair, t: Joint_Tip, lid: u32) -
 	bounded: [4]bool
 	offsets := [4]f64{max(f64),max(f64),max(f64),max(f64)}
 	gaps: [4]f64
+	patches: [4]Joint_Contact
 	areas: [4]f64
 	ids: [4]u32
 	blind_count := 0
@@ -343,6 +347,7 @@ joint_match :: proc(job: ^Joint_Job, pair: Joint_Pair, t: Joint_Tip, lid: u32) -
 			if hit[i] {
 				if abs(gaps[i]-gap) > JOINT_EPS { uncertain = true; continue }
 			} else {
+				patches[i] = {origin=origin,across=u,width=right-left,depth=engaged}
 				hit[i], gaps[i], ids[i] = true, gap, side
 				if blind { blind_count += 1 }
 			}
@@ -353,7 +358,9 @@ joint_match :: proc(job: ^Joint_Job, pair: Joint_Pair, t: Joint_Tip, lid: u32) -
 	for matched, i in hit {
 		if bounded[i] { j.opening[i/2] += offsets[i] }
 		if !matched { continue }
-		j.contacts[j.count] = {t.wall[i],ids[i],gaps[i],areas[i]}
+		ct := patches[i]
+		ct.tab,ct.slot,ct.gap,ct.area = t.wall[i],ids[i],gaps[i],areas[i]
+		j.contacts[j.count] = ct
 		j.count += 1
 	}
 	if j.count < 2 { return }
@@ -515,11 +522,11 @@ joint_prepare :: proc(job: ^Joint_Job) {
 			other := m.bodies[b.id]
 			if other.bbox_min.y > box.bbox_max.y+JOINT_EPS || other.bbox_max.y < box.bbox_min.y-JOINT_EPS ||
 			   other.bbox_min.z > box.bbox_max.z+JOINT_EPS || other.bbox_max.z < box.bbox_min.z-JOINT_EPS { continue }
-			if job.receivers == nil || job.receivers[b.id] {
+			if job.receivers==nil || job.receivers[b.id] {
 				append(&job.pairs,Joint_Pair{a.id,b.id})
 				if job.mates != nil { job.mates[a.id] = true }
 			}
-			if job.receivers == nil || job.receivers[a.id] {
+			if job.receivers==nil || job.receivers[a.id] {
 				append(&job.pairs,Joint_Pair{b.id,a.id})
 				if job.mates != nil { job.mates[b.id] = true }
 			}
@@ -1108,15 +1115,28 @@ joint_consume :: proc(app: ^App_State) {
 	for j in r.items {
 		if j.status == .confirmed { tab_tips[tip_count] = j.tip; tip_count += 1 }
 	}
-	effect_restore_sources(&app.vector_space)
+	vs := &app.vector_space
+	original: []u32
+	if job.fill!=0 {
+		original = make([]u32,len(vs.items),context.temp_allocator)
+		for it,i in vs.items { original[i] = it.proj_id }
+	}
+	effect_restore_sources(vs)
 	vector_refresh_holes(&app.vector_space,snap,job.has_flat_scope,job.flat_ids,job.model,&changed,tab_tips[:tip_count])
-	changed = effect_refresh(app) || changed
+	if job.fill!=0 {
+		if !effect_fill(app,job.fill) {
+			for &it,i in vs.items { it.proj_id = original[i] }
+			return
+		}
+		changed = true
+	} else { changed = effect_refresh(app) || changed }
 	if changed {
 		app.vector_space.revision += 1
 		app.renderer.vectors_valid = false
 		app.undo_synced = false
 		app_push_undo_snapshot(app)
 	}
+	if job.fill!=0 { return }
 	counts := r.counts
 	app_set_status(app,"Tabs and slots | %d confirmed, %d ambiguous, %d interferences, %d slot contours",counts[0],counts[1],counts[2],job.slot_count)
 }
@@ -1375,8 +1395,7 @@ slot_design_selected :: proc(app: ^App_State, it: ^Flat_Item, components: []bool
 }
 
 slot_receiver :: proc(app: ^App_State, it: ^Flat_Item, scope: Slot_Scope) -> bool {
-	if it.kind != .Part || it.stale || it.diff_kind == .Removed || flat_item_has_pending_proj(it) { return false }
-	if app.diff.active && app.diff.mode == .Changes_Only && it.diff_kind == .Unchanged { return false }
+	if it.kind != .Part || it.stale || it.missing { return false }
 	if scope == .Arrange { return it.selected }
 	if scope == .Design { return slot_design_selected(app,it) }
 	return scope == .All && !it.detached
@@ -1542,7 +1561,7 @@ slot_edit :: proc(app: ^App_State, c: Cmd_Edit_Slots) -> bool {
 	return true
 }
 
-joint_detect :: proc(app: ^App_State, clearance: f64, instructions := false) -> bool {
+joint_detect :: proc(app: ^App_State, clearance: f64, instructions := false, fill: u32 = 0) -> bool {
 	snap := app_get_snapshot(app)
 	if snap == nil { app_set_status(app,"Load a model to detect tabs and slots"); return false }
 	if app_is_loading(app) { app_set_status(app,"Background operation in progress"); return false }
@@ -1553,12 +1572,12 @@ joint_detect :: proc(app: ^App_State, clearance: f64, instructions := false) -> 
 	if arena_init(&r.arena,mem.Megabyte) != .None { return false }
 	r.valid, r.generation, r.clearance = true, snap.generation, clearance
 	job := &app.joint_job
-	job^ = Joint_Job{view=snap.model, snap=snap, result=r}
+	job^ = Joint_Job{fill=fill,view=snap.model, snap=snap, result=r}
 	if instructions { job.snap = nil } // Detection only. Leave Arrange slot layers untouched.
 	job.model = &job.view
 	// Freeze the selected components on dispatch, including all their copies.
 	flat := app_selection(app).parts > 0
-	if !instructions && (flat || app_selected_part_count(app) > 0) {
+	if !instructions && fill==0 && (flat || app_selected_part_count(app) > 0) {
 		r.scoped = true
 		job.has_flat_scope = true
 		alloc := arena_allocator(&r.arena)
@@ -1697,7 +1716,7 @@ joint_sample_cap :: proc(b: ^BRP0_Builder, points: []Vec3_f64, delta, normal: Ve
 	joint_sample_loop(b,p,normal,inner)
 }
 
-joint_sample :: proc(allocator: mem.Allocator, gap := 0.2, blind := false, open := false, split := false, extra := 0.0, bevel := false) -> []u8 {
+joint_sample :: proc(allocator: mem.Allocator, gap := 0.2, blind := false, open := false, split := false, extra := 0.0, bevel := false, illustrated := false) -> []u8 {
 	b: BRP0_Builder
 	brep_builder_init(&b)
 	append(&b.bodies,BRP0_Body{flags=BRP0_BODY_FLAG_SOLID,bbox_min={-30,-9,-12},bbox_max={30,9,10},component_idx=max(u32),node_idx=max(u32)})
@@ -1709,7 +1728,7 @@ joint_sample :: proc(allocator: mem.Allocator, gap := 0.2, blind := false, open 
 	joint_sample_cap(&b,tab,dy,{0,-1,0},false,false)
 	b.bodies[0].face_count = u32(len(b.faces))
 	append(&b.bodies,BRP0_Body{body_id=1,face_start=u32(len(b.faces)),flags=BRP0_BODY_FLAG_SOLID,
-		bbox_min={-40,-25,0},bbox_max={40,25,14},component_idx=max(u32),node_idx=max(u32)})
+		bbox_min={-40,-25,0},bbox_max={40,25,illustrated ? 3 : 14},component_idx=max(u32),node_idx=max(u32)})
 	x,y := 20+gap,9+gap+extra
 	outer := []Vec3_f64{{-40,-25,0},{40,-25,0},{40,25,0},{-40,25,0}}
 	hole := []Vec3_f64{{-x,-y,0},{-x,y,0},{x,y,0},{x,-y,0}}
@@ -1719,7 +1738,7 @@ joint_sample :: proc(allocator: mem.Allocator, gap := 0.2, blind := false, open 
 		outer = []Vec3_f64{{-40,-25,0},{40,-25,0},{40,25,0},{x,25,0},{x,1.5-y,0},{x,-y,0},
 		                   {-x,-y,0},{-x,1.5-y,0},{-x,25,0},{-40,25,0}}
 	}
-	dz := Vec3_f64{0,0,14}
+	dz := Vec3_f64{0,0,illustrated ? 3 : 14}
 	floor := blind ? Vec3_f64{0,0,11} : dz
 	joint_sample_sides(&b,outer,dz)
 	if !open { joint_sample_sides(&b,hole,floor) }
@@ -1728,6 +1747,36 @@ joint_sample :: proc(allocator: mem.Allocator, gap := 0.2, blind := false, open 
 	joint_sample_cap(&b,outer,dz,{0,0,1},false,false)
 	if !open { joint_sample_cap(&b,hole,floor,{0,0,-1},false,!blind) }
 	b.bodies[1].face_count = u32(len(b.faces))-b.bodies[1].face_start
+	if illustrated {
+		// The two end caps are a stepped profile and a rectangle with a hole.
+		// Tessellate each into non-overlapping rectangles retaining the analytic face ID.
+		for &f,id in b.faces {
+			f.mesh_index_start = u32(len(b.mesh_indices))
+			loop := b.loops[f.loop_start]
+			if loop.coedge_count == 4 && f.loop_count == 1 {
+				p: [4]Vec3_f64
+				for &pt,i in p {
+					co := b.coedges[int(loop.coedge_start)+i]
+					e := b.edges[co.edge_id]
+					pt = co.is_opposed_to_edge != 0 ? e.p1 : e.p0
+				}
+				brep_add_quad_mesh(&b,p[0],p[1],p[2],p[3],f.normal,u32(id),f.body_id)
+			} else if f.body_id == 0 {
+				for box in ([][4]f64{{-30,-12,30,0},{-20,0,20,10}}) {
+					a,c := box[0]*(-f.normal.y),box[2]*(-f.normal.y)
+					v := f.origin.y
+					brep_add_quad_mesh(&b,{a,v,box[1]},{c,v,box[1]},{c,v,box[3]},{a,v,box[3]},f.normal,u32(id),0)
+				}
+			} else {
+				for box in ([][4]f64{{-40,-25,-x,25},{x,-25,40,25},{-x,-25,x,-y},{-x,y,x,25}}) {
+					a,c := box[0]*f.normal.z,box[2]*f.normal.z
+					z := f.origin.z
+					brep_add_quad_mesh(&b,{a,box[1],z},{c,box[1],z},{c,box[3],z},{a,box[3],z},f.normal,u32(id),1)
+				}
+			}
+			f.mesh_index_count = u32(len(b.mesh_indices))-f.mesh_index_start
+		}
+	}
 	return brep_builder_serialize(&b,allocator)
 }
 

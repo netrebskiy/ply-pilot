@@ -305,7 +305,8 @@ fusion_update_target :: proc(base, incoming: ^Render_Snapshot) -> int {
 		if n.parent_node == max(u32) { new_roots += 1 }
 	}
 	if new_roots > 1 {
-		if new_roots < old_roots || (len(incoming.model.nodes) < len(base.model.nodes) && base.source_label != incoming.source_label) {
+		// A full revision of this design can have fewer top-level parts.
+		if base.source_label != incoming.source_label && (new_roots < old_roots || len(incoming.model.nodes) < len(base.model.nodes)) {
 			return FUSION_CHOOSE_TARGET
 		}
 		return FUSION_WHOLE_DESIGN
@@ -352,7 +353,7 @@ app_ingest_snapshot :: proc(app: ^App_State, incoming: ^Render_Snapshot, target:
 	app_clear_part_selection(app)
 	app.hovered_face = max(u32)
 	app.hovered_body = max(u32)
-	app_set_status(app, "Ingested '%s' (%d parts)", label, len(snap.model.bodies))
+	app_set_status(app, "Ingested '%s' (%d parts)", snap.source_label, len(snap.model.bodies))
 	return true
 }
 

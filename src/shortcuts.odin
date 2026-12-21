@@ -21,9 +21,15 @@ VISUAL_KEYS := [?]struct { hint: Shortcut, cmd: Command }{
 	{{"F","Unlaid"},Cmd_Isolate_Unlaid{}}, {{"D","Laid"},Cmd_Isolate_Laid{}},
 	{{"S","Markings"},Cmd_Toggle_Markings{}},
 }
-AUTO_KEYS := [?]struct { hint: Shortcut, filter: Auto_Select }{
+Auto_Key :: struct { hint: Shortcut, filter: Auto_Select }
+AUTO_KEYS := [?]Auto_Key{
 	{{"C","Components"},.Components}, {{"S","Sheets"},.Sheets}, {{"T","Text"},.Text},
 	{{"V","Nodes"},.Nodes}, {{"A","Everything"},.Everything},
+}
+
+canvas_auto_keys :: proc(app: ^App_State) -> []Auto_Key {
+	// The instruction artwork projection contains only curves.
+	return app.studio == .Instructions ? AUTO_KEYS[3:] : AUTO_KEYS[:]
 }
 
 // Shortcuts are ordered by priority. Only live values need formatting.
@@ -40,16 +46,31 @@ hints :: proc(h: ^Shortcut_Bar, items: ..Shortcut) {
 	}
 }
 
+align_hints :: proc(h: ^Shortcut_Bar,mode: Align_Mode) {
+	h.title = fmt.tprintf("Align  %s",align_mode_label(mode))
+	hints(h,{"Move mouse","Choose side"},{"E","Center"},{"Enter","Apply"},{"Esc","Cancel"})
+}
+
 transform_hints :: proc(app: ^App_State, h: ^Shortcut_Bar) {
-	rot := app.vec_transform_mode == .Rotate
+	mode,preview := app.vec_transform_mode,app.preview
+	e := &app.instr.edit
+	if e.canvas {
+		preview = e.placement.delta
+		preview.delta_mm = e.offset
+		if e.turning || e.mode == .Rotate { mode = .Rotate }
+		else if e.mode == .Move { mode = .Move }
+		else { mode = .Spacing }
+	}
+	rot := mode == .Rotate
 	switch app.vec_snap.stage {
 	case .Origin:
 		h.title = "Snap origin"
 		hints(h,{"LMB","Vertex or midpoint"},{"Esc","Cancel"})
 		return
 	case .Pivot:
-		h.title = fmt.tprintf("Pivot  %.1f deg",app.preview.angle_deg)
-		hints(h,{"A","Pick reference"},{"LMB","Apply"},{"Esc","Cancel"})
+		h.title = fmt.tprintf("Pivot  %.1f deg",preview.angle_deg)
+		if !e.canvas { hints(h,{"A","Pick reference"}) }
+		hints(h,{"LMB","Apply"},{"Esc","Cancel"})
 		return
 	case .Reference:
 		h.title = "Reference"
@@ -63,10 +84,13 @@ transform_hints :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 	}
 	axis := app.vec_axis_lock == .X ? " X" : app.vec_axis_lock == .Y ? " Y" : ""
 	hints(h,{app.draw.dragging ? "Release" : "LMB/Enter","Apply"},{"Esc","Cancel"})
-	switch app.vec_transform_mode {
+	switch mode {
 	case .Move:
-		h.title = fmt.tprintf("Move%s  %.2f, %.2f mm",axis,app.preview.delta_mm.x,app.preview.delta_mm.y)
-		hints(h,{"X/V","Axis"},{"Hold R","Rotate"},{"C","Snap"},{"Q","Midpoint"},{"F","Flip"},{"Ctrl","Free"},{"Hold A","Align edge"})
+		h.title = fmt.tprintf("Move%s  %.2f, %.2f mm",axis,preview.delta_mm.x,preview.delta_mm.y)
+		hints(h,{"X/V","Axis"},{"C","Snap"},{"Q","Midpoint"})
+		if !e.page_selected { hints(h,{"Hold R","Rotate"},{"F","Flip"},{"Hold A","Align edge"}) }
+		if e.canvas { hints(h,{"Shift","Lock direction"},{"Hold D","Reorder steps"}) }
+		else { hints(h,{"Ctrl","Free"}) }
 	case .Rotate:
 		if app.vec_rot_align.active {
 			h.title = "Align edge"
@@ -74,15 +98,16 @@ transform_hints :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 			return
 		}
 		free := app.ui.input.shift != (app.draw.tool == .Nodes)
-		h.title = fmt.tprintf("Rotate  %.1f deg  %s",app.preview.angle_deg,free ? "Free" : "15 deg steps")
-		hints(h,{"C","Pick pivot"},{"A","Align edge"},{"F","Flip"},{"Shift",free ? "Snap" : "Free"})
+		h.title = fmt.tprintf("Rotate  %.1f deg  %s",preview.angle_deg,free ? "Free" : "15 deg steps")
+		if !e.turning { hints(h,{"C","Pick pivot"}) }
+		hints(h,{"A","Align edge"},{"F","Flip"},{"Shift",free ? "Snap" : "Free"})
 	case .Spacing:
-		scale := app.draw.tool == .Nodes || (selection_current(app) && path_scale_active(app))
+		scale := e.canvas ? e.mode == .Scale : app.draw.tool == .Nodes || (selection_current(app) && path_scale_active(app))
 		name := app.scaling_text ? "Scale text" : scale ? "Scale" : app.spacing_equal ? "Equal gaps" : "Spacing"
-		h.title = fmt.tprintf("%s%s  %.2fx",name,axis,app.preview.scale)
+		h.title = fmt.tprintf("%s%s  %.2fx",name,axis,preview.scale)
 		if !app.scaling_text {
 			hints(h,{"X/V","Axis"})
-			if !scale {
+			if !scale && !e.canvas {
 				hints(h,{"E",app.spacing_equal ? "Scale gaps" : "Equal gaps"},{"G",app.spacing_group ? "Ungroup" : "Group"})
 			}
 		}
@@ -124,21 +149,43 @@ instruction_edit_hints :: proc(app: ^App_State,h: ^Shortcut_Bar) {
 	if e.plane { axis = fmt.tprintf("Exclude %s",axis) }
 	if e.trackball { axis = "Trackball" }
 	value := ui_text_input_str(&e.input)
+	if e.canvas {
+		if !e.valid { h.title = "Invalid value or direction"; hints(h,{"Esc","Cancel"}); return }
+		if e.mode == .Align { align_hints(h,e.placement.align); return }
+		transform_hints(app,h)
+		return
+	}
+	if e.dissolving { h.title = "Dissolve knot"; hints(h,{"Enter","Apply"},{"Esc","Cancel"}); return }
+	if e.drawing { h.title = "Place rope"; hints(h,{"E","Extend"},{"LMB","Anchor"},{"Esc","Cancel"}); return }
 	if !e.valid { value = "Invalid value or direction" }
-	else if value == "" && !e.canvas && e.mode == .Move { value = fmt.tprintf("%.2f mm",e.preview_mm) }
+	else if value == "" && e.mode == .Move { value = fmt.tprintf("%.2f mm",e.preview_mm) }
 	h.title = fmt.tprintf("%v  %s  %s",e.mode,axis,value)
 	hints(h,{"Space","Apply"},{"Esc","Cancel"})
-	if !e.canvas && e.mode == .Move { hints(h,{"F","Cycle normal/joints"},{"Shift+F","Individual"}) }
-	if e.input.len == 0 {
-		hints(h,{e.canvas ? "X/V" : "X/V/Z","Axis"})
-		if !e.canvas {
-			hints(h,{"Repeat","Local axis"})
-			if e.mode == .Rotate { hints(h,{"R","Trackball"}) }
-			if e.mode == .Move { hints(h,{"N","Face normal"}) }
-			if e.mode == .Move || e.mode == .Scale { hints(h,{"Shift+axis","Plane"}) }
-		}
+	if e.rope && app.vec_snap.stage != .Off {
+		h.title = app.vec_snap.stage == .Origin ? "Snap from" : app.vec_snap.stage == .Target ? "Snap to" : "Rotate around pivot"
+		hints(h,{"LMB","Pick"})
+		return
 	}
+	if e.rope && app.instr.rope_nodes {
+		if e.mode == .Move { hints(h,{"C","Snap"},{"Shift","Lock direction"}) }
+		if e.mode == .Rotate { hints(h,{"C","Pivot"},{"Shift","15° steps"}) }
+		if e.mode == .Align { hints(h,{"E","Center"}) }
+	}
+	if !e.rope && e.mode == .Move { hints(h,{"F","Cycle normal/joints"},{"Shift+F","Individual"}) }
+	if e.input.len == 0 {
+		hints(h,{"X/V/Z","Axis"})
+		if !e.rope { hints(h,{"Repeat","Local axis"}) }
+		if e.mode == .Rotate { hints(h,{"R","Trackball"}) }
+		if e.mode == .Move { hints(h,{"N","Face normal"}) }
+		if e.mode == .Move || e.mode == .Scale { hints(h,{"Shift+axis","Plane"}) }
+	}
+	if e.rope && app.instr.rope_nodes && e.axis == 0 && (e.mode == .Move || e.mode == .Rotate || e.mode == .Align) { return }
 	hints(h,{"Shift","Snap"})
+}
+
+edit_mode_hints :: proc(app: ^App_State,h: ^Shortcut_Bar) {
+	h.title = fmt.tprintf("Edit  %s",EDIT_NAMES[clamp(app.draw.mode,1,5)])
+	hints(h,{"1","Auto"},{"2","Anchors"},{"3","Handles"},{"4","Segments"},{"5","Paths"})
 }
 
 draw_hints :: proc(app: ^App_State,h: ^Shortcut_Bar) {
@@ -149,9 +196,9 @@ draw_hints :: proc(app: ^App_State,h: ^Shortcut_Bar) {
 	case .Off: return
 	case .Prefix: h.title = "Draw"
 	case .Nodes:
-		h.title = fmt.tprintf("Edit  %s",EDIT_NAMES[clamp(s.mode,1,5)])
-		hints(h,{"1","Auto"},{"2","Anchors"},{"3","Handles"},{"4","Segments"},{"5","Paths"},
-		      {"Q","Draw"},{"Tab","Exit edit"},{"G","Move"},{"R","Rotate"},{"S","Scale"},{"A","Align"},{"X","Delete"})
+		edit_mode_hints(app,h)
+		if app.studio != .Instructions { hints(h,{"Q","Draw"}) }
+		hints(h,{"Tab","Exit edit"},{"G","Move"},{"R","Rotate"},{"S","Scale"},{"A","Align"},{"X","Delete"})
 		return
 	case .Line: pick = s.count > 0 ? "End" : s.mode == 2 ? "Center" : "Start"
 	case .Pen: pick = s.count > 0 ? "Next anchor" : "First anchor"
@@ -183,23 +230,33 @@ draw_hints :: proc(app: ^App_State,h: ^Shortcut_Bar) {
 instruction_hints :: proc(app: ^App_State,h: ^Shortcut_Bar,canvas: bool) {
 	s := &app.instr
 	switch s.prefix {
+	case 'H':
+		h.title = "Handle type"
+		hints(h,{"A","Auto"},{"L","Aligned"},{"F","Free"},{"V","Vector"},{"Esc","Cancel"})
 	case 'G':
 		h.title = "Select"
 		hints(h,{"C","Same component"},{"T","Same thickness"},{"S","Same sheet"},{"V","Invert"},{"A","All visible"},{"Esc","Cancel"})
 	case 'V':
 		h.title = "Visibility"
-		hints(h,{"E","Isolate"},{"A","Show all"},{"D","Hide"},{"S","Show"},{"G","Ghost"},{"R","Reset"},{"T","Assembly"},{"Esc","Cancel"})
+		hints(h,{"E","Isolate"},{"A","Show all"},{"D","Hide"},{"S","Show"},{"G","Ghost"},{"R","Reset"},{"Esc","Cancel"})
 	case 'C':
 		h.title = "Camera"
-		if !instr_draft(s) { hints(h,{"A","Orientation"},{"S","Framing"},{"D","Camera"}) }
-		hints(h,{"F","Fit"},{"R","Reset roll"},{"1","Front"},{"2","Right"},{"3","Top"},{"4","Iso"},{"5","Reverse"},{"Esc","Cancel"})
+		if app.studio == .Instructions && !instr_draft(s) { hints(h,{"C","Commit"},{"S","Framing"},{"D","Camera"}) }
+		hints(h,{"F","Fit"},{"R","Reset"},{"A","Align face"},{"1","Front"},{"2","Right"},{"3","Top"},{"4","Iso"},{"5","Reverse"},{"Esc","Cancel"})
 	case:
-		if s.dragging || s.board.moving != .None {
+		if s.dragging {
 			hints(h,{"Release","Place"},{"Esc","Cancel"})
 			return
 		}
+		if !canvas && instr_has_rope(s) && s.rope_nodes {
+			edit_mode_hints(app,h)
+			hints(h,{"Tab","Object"},{"G","Move"},{"R","Rotate"},{"S","Scale"},{"A","Align"},{"E","Extend"},{"V","Handles"},{"Ctrl+click","Insert"},{"Ctrl+drag","Depth"},{"X","Delete"},{"Ctrl+X","Dissolve"},{"F","Join"},{"Alt+C","Toggle closed"})
+			return
+		}
 		hints(h,{"G","Move"},{"R","Rotate"},{"A","Align"},{"S","Scale"},{"Shift+S","Spacing"},{"C","Camera"},{"V","Visibility"},{"Shift+G","Select"})
-		if canvas { hints(h,{"Q","Add page"},{"Shift+Q","Paginate"},{"T","Duplicate"}) }
+		if !canvas && instr_has_rope(s) { hints(h,{"Tab","Edit spline"}) }
+		if canvas { hints(h,{"Tab","Edit"},{"Shift+1/2/3","Modes"}) }
+		if canvas { hints(h,{"X","Delete"},{"Shift+Q","Paginate"},{"T","Duplicate"}) }
 		hints(h,{"Shift+F","Fit"},{"Space","Commands"})
 	}
 }
@@ -216,6 +273,9 @@ resolve_shortcuts :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 	}
 	h.title,h.count = view_kind_title(kind),0
 	switch app_active_modal(app) {
+	case .Text_Export_Name:
+		h.title = "Configuration name"
+		hints(h,{"Enter","Save"},{"Esc","Cancel"})
 	case .Text_Instr_Note:
 		h.title = app.instr.editing_color ? "Color" : "Note"
 		hints(h,{"Enter/Tab","Apply"},{"Esc","Cancel"})
@@ -223,7 +283,7 @@ resolve_shortcuts :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 		h.title = "Offset"
 		hints(h,{app.offset_edit.scrubbing ? "Release" : "Enter","Apply"},{"Esc","Cancel"})
 	case .Text_Effect_Field:
-		h.title = "Effect"
+		h.title = "Joint feature"
 		hints(h,{"Enter","Apply"},{"Esc","Cancel"})
 	case .Text_Palette:
 		h.title = app.palette.kind == .Studio ? "Studio" : app.palette.kind == .Add_Tab ? "Add tab" : "Commands"
@@ -257,18 +317,13 @@ resolve_shortcuts :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 		h.title = app.notch_mode ? "Notches" : app.tab_mode ? "Tabs" : "Slots"
 		hints(h,{"LMB","Toggle"},{"Shift","Add"},{"Ctrl","Remove"},{"R","Reset"},{"Esc","Exit"},{"Drag","Box select"},{"Ctrl+Z","Undo"},{"Ctrl+Y","Redo"})
 	case .Modal_Effect_Pick:
-		h.title = "Effect targets"
-		hints(h,{"LMB",app.fx.remove ? "Exclude" : "Include"},{"Drag","Box select"},{"Ctrl","Remove"},{"Esc","Finish"})
-	case .Modal_Relink:
-		h.title = "Relink"
-		hints(h,{"LMB","Choose replacement"},{"Esc","Cancel"})
+		h.title = "Joints"
+		hints(h,{"LMB","Toggle"},{"Drag","Box select"},{"Ctrl","Remove"},{"Esc","Finish"})
 	case .Modal_Drag_Tab:
 		h.title = "Dock"
 		hints(h,{"Release","Place tab"},{"Esc","Cancel"})
 	case .Modal_Transform: transform_hints(app,h)
-	case .Modal_Align:
-		h.title = fmt.tprintf("Align  %s",align_mode_label(app.vec_align.mode))
-		hints(h,{"Move mouse","Choose side"},{"E","Center"},{"Enter","Apply"},{"Esc","Cancel"})
+	case .Modal_Align: align_hints(h,app.vec_align.mode)
 	case .Modal_Pattern: pattern_hints(app,h)
 	case .Modal_Visual_Chord:
 		h.title = "Visibility"
@@ -280,18 +335,16 @@ resolve_shortcuts :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 		hints(h,{"Shift+C","Contours"},{"D","Make Clipped Shape"},{"Esc","Cancel"})
 	case .Modal_Auto_Select_Chord:
 		h.title = "Select"
-		for b in AUTO_KEYS { hints(h,b.hint) }
+		for b in canvas_auto_keys(app) { hints(h,b.hint) }
 		hints(h,{"Esc","Cancel"})
 	case .None:
 		mouse := ui.input.mouse_pos
 		in_3d := ui.has_design_rect && rect_contains(ui.design_rect,mouse)
 		if app.studio == .Instructions {
 			canvas := instr_canvas_active(app,node,mouse)
-			if canvas || in_3d { h.title = canvas ? "Canvas" : "Step 3D" }
-			instruction_hints(app,h,canvas)
-		} else if app.diff.relink_active {
-			h.title = "Relink"
-			hints(h,{"LMB","Pick 3D part"},{"Esc","Cancel"})
+			if canvas { h.title = app.draw.parts_only ? "Canvas layout" : "Canvas" }
+			else if in_3d { h.title = app.draw.parts_only ? "Step 3D parts" : "Step 3D" }
+			if canvas && app.draw.tool == .Nodes { draw_hints(app,h) } else { instruction_hints(app,h,canvas) }
 		} else if app.flat_face_select_active {
 			h.title = "Flat face"
 			hints(h,{"LMB","Pick face"},{"Enter","Apply"},{"Esc","Cancel"})
@@ -317,8 +370,9 @@ resolve_shortcuts :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 		} else if app.draw.tool != .Off {
 			draw_hints(app,h)
 		} else if in_3d || kind == .Design_Space && !app_vector_pane_active(app,mouse) {
+			if app.instr.prefix == 'C' { instruction_hints(app,h,false); return }
 			h.title = "3D"
-			hints(h,{"RMB","Orbit"},{"MMB","Pan"},{"Wheel","Zoom"},{"F","Send flat"},{"V","Visibility"},{"W","Hierarchy"},{"Shift+F","Frame"},{"Space","Commands"})
+			hints(h,{"C","Camera"},{"RMB","Orbit"},{"MMB","Pan"},{"Wheel","Zoom"},{"F","Send flat"},{"V","Visibility"},{"W","Hierarchy"},{"Shift+F","Frame"},{"Space","Commands"})
 		} else if app_vector_pane_active(app,mouse) {
 			h.title = app.draw.parts_only ? "Arrange parts" : "Arrange"
 			if selection_current(app) && app.selection.sel_cnt > 0 {

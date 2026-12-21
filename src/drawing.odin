@@ -173,7 +173,7 @@ draw_pose :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, c: Draw_Curve, invers
 }
 
 draw_match :: proc(it: ^Flat_Item, group: u32) -> bool {
-	return it.kind == .Part && it.part_group_id == group && it.diff_kind != .Removed && !it.detached
+	return it.kind == .Part && it.part_group_id == group && !it.missing && !it.detached
 }
 
 // Curves live contiguously in vs.curves. Tools operate on a command-local list in drawing order.
@@ -183,7 +183,7 @@ draw_view_curve :: proc(c: ^Art_Curve, poses: ^App_State) -> Draw_Curve {
 	return view
 }
 
-draw_collect :: proc(vs: ^Vector_Space_State) -> [dynamic]Draw_Curve {
+draw_collect :: proc(vs: ^Art_Geometry) -> [dynamic]Draw_Curve {
 	out := make([dynamic]Draw_Curve, 0, len(vs.curves), context.temp_allocator)
 	for &c in vs.curves { append(&out,art_to_draw(vs,&c)) }
 	return out
@@ -234,13 +234,13 @@ draw_selected :: proc(vs: ^Vector_Space_State) -> bool {
 
 arrange_pick_artwork :: proc(app: ^App_State,p: Vec2_f64) -> (idx,part: int) {
 	if app.draw.parts_only { return -1,-1 }
-	return draw_pick(&app.vector_space,p)
+	return draw_pick(&app.vector_space,p,true)
 }
 
-draw_pick :: proc(vs: ^Vector_Space_State,p: Vec2_f64) -> (idx,part: int) {
+draw_pick :: proc(vs: ^Vector_Space_State,p: Vec2_f64,include_generated := false) -> (idx,part: int) {
 	idx,part = -1,-1
 	best := 7.0/f64(max(vs.zoom,0.01))
-	for piece in path_near(vs,p,best) {
+	for piece in path_near(vs,p,best,include_generated=include_generated) {
 		d := draw_len(draw_eval(piece.curve,draw_near(piece.curve,p))-p)
 		if d <= best { idx,part,best = piece.source,piece.target,d }
 	}
@@ -308,8 +308,7 @@ draw_pick_contours :: proc(app: ^App_State,p: Vec2_f64) -> []Draw_Curve {
 	edges := make([dynamic]Draw_Curve,context.temp_allocator)
 	for i := len(vs.items)-1; i >= 0; i -= 1 {
 		it := vs.items[i]
-		if it.kind != .Part { continue }
-		_,it.proj_id = flat_visible_projections(&it,app.diff.active,app.diff.mode)
+		if it.kind != .Part || it.missing { continue }
 		if it.proj_id == PROJ_ID_NONE { continue }
 		pos,_ := flat_item_world_pose(vs,&it)
 		half := flat_item_local_size_mm(vs,&it)*0.5
@@ -345,7 +344,7 @@ draw_snap :: proc(vs: ^Vector_Space_State,p: Vec2_f64,editing := false) -> Vec2_
 	curves := make([dynamic]Draw_Curve,0,32,context.temp_allocator)
 	if vs.warp.owner == 0 || editing {
 		for piece in path_near(vs,p,best,editing) {
-			if editing && vs.curves[piece.source].nodes != 0 {
+			if editing && piece.curve.nodes != 0 {
 				if piece.target < 0 {
 					c := piece.curve
 					for pt,j in draw_points(c) {
@@ -1543,11 +1542,8 @@ draw_profile_source :: proc(app: ^App_State) -> []Draw_Curve {
 	vs := &app.vector_space
 	src := make([dynamic]Draw_Curve,context.temp_allocator)
 	for piece in path_display(vs) { append(&src,piece.curve) }
-	for it in vs.items {
-		if it.kind != .Part { continue }
-		view := it
-		_,view.proj_id = flat_visible_projections(&view,app.diff.active,app.diff.mode)
-		if view.proj_id != PROJ_ID_NONE { draw_contours(vs,&view,&src) }
+	for &it in vs.items {
+		if it.kind == .Part && !it.missing && it.proj_id != PROJ_ID_NONE { draw_contours(vs,&it,&src) }
 	}
 	return src[:]
 }
@@ -1783,14 +1779,28 @@ draw_edit_hit :: proc(vs: ^Vector_Space_State,p: Vec2_f64,mode: int) -> (idx,nod
 			}
 		}
 	}
-	if idx >= 0 || mode == 2 || mode == 3 { return }
-	for i in slots {
-		c := art_to_draw(vs,&vs.curves[i])
-		if c.group != 0 || c.warp_output { continue }
-		b := draw_bounds(c)
-		if p.x < b.min.x-r || p.x > b.max.x+r || p.y < b.min.y-r || p.y > b.max.y+r { continue }
-		d := draw_eval(c,draw_near(c,p))-p
-		if ds := draw_dot(d,d); ds < best { idx,best = i,ds }
+	if idx >= 0 || mode == 2 { return }
+	if mode != 3 {
+		for i in slots {
+			c := art_to_draw(vs,&vs.curves[i])
+			if c.group != 0 || c.warp_output { continue }
+			b := draw_bounds(c)
+			if p.x < b.min.x-r || p.x > b.max.x+r || p.y < b.min.y-r || p.y > b.max.y+r { continue }
+			d := draw_eval(c,draw_near(c,p))-p
+			if ds := draw_dot(d,d); ds < best { idx,best = i,ds }
+		}
+	}
+	// Direct points and strokes take precedence over the thin tangent lines.
+	if idx < 0 && (mode == 1 || mode == 3) {
+		best = r*0.5
+		for i in slots {
+			c := art_to_draw(vs,&vs.curves[i])
+			if c.kind != .Cubic || !draw_node_allowed(c,2,mode) { continue }
+			pts := draw_points(c)
+			for j in 2 ..= 3 {
+				if d := point_to_segment_dist2d(p,pts[j-2],pts[j]); d < best { idx,node,best = i,j,d }
+			}
+		}
 	}
 	return
 }
@@ -2291,9 +2301,9 @@ draw_selected_source :: proc(vs: ^Vector_Space_State) -> []Draw_Curve {
 	return src[:]
 }
 
-draw_auto_select :: proc(app: ^App_State, filter: Auto_Select) {
-	defer art_selection(&app.vector_space)
-	vs := &app.vector_space
+draw_auto_select :: proc(app: ^App_State, filter: Auto_Select, projection: ^Vector_Space_State = nil) {
+	vs := projection
+	if vs == nil { vs = canvas_space(app) }
 	scoped := false
 	for &it in vs.items {
 		if it.selected {
@@ -2362,7 +2372,8 @@ draw_auto_select :: proc(app: ^App_State, filter: Auto_Select) {
 	}
 	art_selection(vs)
 	s := &app.draw
-	s^ = {layer=s.layer,join=s.join,tool=nodes ? .Nodes : .Off,mode=nodes ? 2 : 1,parts_only=s.parts_only}
+	if projection != nil { s.mode = nodes ? 2 : 1 }
+	else { s^ = {layer=s.layer,join=s.join,tool=nodes ? .Nodes : .Off,mode=nodes ? 2 : 1,parts_only=s.parts_only} }
 	app_set_status(app,"Auto select %v  /  %d items",filter,count)
 }
 
@@ -2398,7 +2409,7 @@ draw_filter_nodes :: proc(vs: ^Vector_Space_State,art: []Edit_Mask,mode: int) {
 
 // Validate the entire gesture before writing any of its curves.
 draw_transform_nodes :: proc(app: ^App_State,cmd: Cmd_Draw,picked: []Edit_Mask = nil) -> bool {
-	vs := &app.vector_space
+	vs := canvas_space(app)
 	defer { app.draw.preview = {} }
 	slots := app.vec_edit_slots[:]
 	if picked != nil || len(slots) == 0 || app.vec_edit_revision != vs.revision {
@@ -2566,7 +2577,13 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 	}
 	if s.tool != .Nodes && (cmd.action == .Select || cmd.action == .Connected) {
 		i := cmd.index
-		if i < -1 || i >= len(vs.curves) || i < 0 && cmd.action == .Connected { return false }
+		if i>=len(vs.curves) {
+			src := artwork_sources(vs)[1]
+			j := i-len(vs.curves)
+			if src==nil || j>=len(src.curves) { return false }
+			return app_execute_command_inner(app,Cmd_Select_Flat{src.curves[j].id,cmd.additive})
+		}
+		if i < -1 || i < 0 && cmd.action == .Connected { return false }
 		if !cmd.additive { app_clear_vector_selection(app) }
 		if i < 0 { return true }
 		e := &vs.curves[i]
@@ -2580,7 +2597,17 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 	}
 	if cmd.action == .Layer {
 		s.layer = cmd.layer
-		for i in app_selection(app).curve_slots {
+		selection := app_selection(app)
+		record := len(selection.curve_slots)==0 && len(selection.item_slots)<=app_undo_delta_limit(vector_space_total_count(vs))
+		for i in selection.item_slots {
+			it := &vs.items[i]
+			if it.kind != .Label || it.label_operation == u8(cmd.layer)+1 { continue }
+			before := pack_flat_item(it^)
+			it.label_operation = u8(cmd.layer)+1
+			if record { append(&app.pending_undo_deltas,Undo_Delta_Slot{slot=i,before=before,after=pack_flat_item(it^)}) }
+			s.changed = true
+		}
+		for i in selection.curve_slots {
 			e := &vs.curves[i]
 			if e.layer == cmd.layer { continue }
 			e.layer = cmd.layer
@@ -2599,36 +2626,7 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 		return draw_transform_nodes(app,cmd)
 	}
 	if s.tool == .Nodes && (cmd.action in bit_set[Draw_Action]{.Point,.Box,.All,.Connected,.Select}) {
-		i,j := cmd.index,-1
-		mode := s.mode
-		pick := cmd
-		if cmd.action == .Point {
-			i,j = draw_edit_hit(vs,cmd.p,mode)
-			if i < 0 && cmd.mode == 1 { return false }
-			if i >= 0 && vs.warp.owner != 0 { vs.warp = {} }
-			if cmd.drag == {} && !cmd.additive && !cmd.subtract && j >= 0 &&
-			   !(j == 2 && vs.curves[i].kind == .Arc) { return art_pick_node(app,cmd,i,j) }
-		} else if cmd.action == .Select || cmd.action == .Connected {
-			if cmd.action == .Connected && i < 0 { i,_ = draw_edit_hit(vs,cmd.p,mode) }
-			if i < -1 || i >= len(vs.curves) || i < 0 && cmd.action == .Connected { return false }
-			if i >= 0 && vs.curves[i].group != 0 {
-				app_set_status(app,"Unbind artwork in Arrange before editing")
-				return false
-			}
-			mode,s.mode,pick.action = 1,1,.Connected
-		}
-		masks := edit_masks(vs)
-		draw_edit_select(vs,masks,mode,pick,i,j)
-		app_clear_vector_selection(app)
-		if cmd.action == .Point && i >= 0 && cmd.drag != {} {
-			to := cmd.p+cmd.drag
-			if !cmd.free { to = draw_snap(vs,to) }
-			delta := to-cmd.p
-			if j >= 0 { delta = to-draw_points(art_to_draw(vs,&vs.curves[i]))[j] }
-			return draw_transform_nodes(app,{action=.Transform,drag=delta,scale=1,join_endpoint=!cmd.free,snap_point=to},masks)
-		}
-		commit_edit_masks(vs,masks)
-		return true
+		return draw_pick_command(app,vs,cmd)
 	}
 	#partial switch cmd.action {
 	case .Begin:
@@ -2640,41 +2638,13 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 		s.down,s.pressed = cmd.p,true
 		return true
 	case .Tool:
-		art := edit_masks(vs)
-		for &c in art {
-			c.nodes = 0
-			if cmd.tool == .Off || s.tool == .Nodes && cmd.tool == .Nodes { c.targets = 0 }
-			if cmd.tool == .Nodes && s.tool != .Nodes && c.selected && c.group == 0 { c.targets = EDIT_STROKE }
-		}
-		if cmd.tool == .Nodes {
-			app_clear_vector_selection(app)
-			draw_resolve_edit(vs,art)
-		} else if cmd.tool == .Off {
-			path_expand(art,art_membership(vs))
-		}
-		commit_edit_masks(vs,art)
-		s^ = {layer=s.layer,tool=cmd.tool,mode=1,join=s.join}
-		if cmd.tool == .Trim && cmd.mode == 4 { s.mode = 4 }
-		if s.tool == .Off { app_set_status(app,"Arrange  /  Hybrid") }
-		else { app_set_status(app,"Edit  /  %v    Esc cancel    Tab normal",s.tool) }
-		app.notice = .Hidden
-		return true
+		return draw_switch_tool(app,vs,cmd)
 	case .Join_Style:
 		if cmd.mode < 0 || cmd.mode > 2 { return false }
 		s.join = Draw_Join(cmd.mode)
 		return true
 	case .Mode:
-		if cmd.mode < 1 || cmd.mode > (s.tool == .Nodes ? 5 : s.tool == .Trim ? 4 : 3) { return false }
-		if s.tool == .Nodes && cmd.mode != s.mode {
-			art := edit_masks(vs)
-			draw_filter_nodes(vs,art,cmd.mode)
-			commit_edit_masks(vs,art)
-		}
-		s.mode,s.count,s.pressed = cmd.mode,0,false
-		if s.tool == .Nodes { app_set_status(app,"Edit  /  %s",EDIT_NAMES[s.mode]) }
-		else { app_set_status(app,"%v  /  Mode %d",s.tool,s.mode) }
-		app.notice = .Hidden
-		return true
+		return draw_edit_mode(app,vs,cmd)
 	}
 	art := draw_collect(vs)
 	if cmd.action == .Delete_Nodes || cmd.action == .Delete && s.tool == .Nodes {
@@ -2779,7 +2749,7 @@ draw_execute :: proc(app: ^App_State,cmd: Cmd_Draw) -> bool {
 			vs.selected_item = vs.next_item_id
 			append(&vs.items, Flat_Item{
 				id=vs.selected_item, kind=.Label, parent_id=FLAT_ITEM_NONE, host_sheet_id=FLAT_ITEM_NONE,
-				pos_mm=p, text_height_mm=8, selected=true, name_str_id=str_pool_intern(&vs.str_pool,"Text"),
+				pos_mm=p, label_operation=u8(s.layer)+1, text_height_mm=8, selected=true, name_str_id=str_pool_intern(&vs.str_pool,"Text"),
 				token_str_id=str_pool_intern(&vs.str_pool,"Segoe UI"),
 			})
 			vector_space_recompute_ids(vs)
@@ -3140,9 +3110,9 @@ draw_script :: proc(app: ^App_State,args: []string) -> bool {
 
 // Expand bindings only in the immutable export snapshot. The same world
 // curves determine the document bounds and the output entities.
-draw_world :: proc(vs: ^Vector_Space_State) -> []Draw_Curve {
-	out := make([dynamic]Draw_Curve,0,len(vs.curves),context.temp_allocator)
-	for c in draw_collect(vs) {
+draw_world :: proc(vs: ^Vector_Space_State,src: ^Art_Geometry) -> []Draw_Curve {
+	out := make([dynamic]Draw_Curve,0,len(src.curves),context.temp_allocator)
+	for c in draw_collect(src) {
 		if c.group == 0 { append(&out,c); continue }
 		for &it in vs.items {
 			if draw_match(&it,c.group) { append(&out,draw_pose(vs,&it,c)) }
@@ -3182,17 +3152,17 @@ svg_clip_engraving :: proc(ink,mask: []Draw_Curve) -> []Draw_Curve {
 	return out[:n]
 }
 
-draw_export_svg :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,box: BBox2_f64) {
-	if len(vs.curves) == 0 { return }
-	contour_table_sync(vs)
-	ct := &vs.contours
+draw_export_svg :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,src: ^Art_Geometry,box: BBox2_f64,inks: SVG_Inks) {
+	if len(src.curves) == 0 { return }
+	contour_table_sync(src)
+	ct := &src.contours
 	for path in ct.paths {
 		order := ct.order[path.first:path.first+path.count]
-		emit :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,box: BBox2_f64,order: []int,closed: bool,it: ^Flat_Item) {
+		emit :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,src: ^Art_Geometry,box: BBox2_f64,order: []int,closed: bool,it: ^Flat_Item,inks: SVG_Inks) {
 			names := [Proj_Layer]string{.Cut="OUTER",.Score="SCORE",.Engrave="ENGRAVE"}
-			colors := [Proj_Layer]string{.Cut="#000000",.Score="#16A34A",.Engrave="#9333EA"}
+			if inks.configured { names[.Cut] = "ARTWORK_CUT" }
 			for end,i in order {
-				c := art_to_draw(vs,&vs.curves[end/2])
+				c := art_to_draw(src,&src.curves[end/2])
 				if end%2 != 0 { c = draw_reverse(c) }
 				if it != nil { c = draw_pose(vs,it,c) }
 				c.a -= box.min
@@ -3200,7 +3170,7 @@ draw_export_svg :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,box: BBox2_
 				c.u -= box.min
 				if c.kind == .Cubic { c.v -= box.min }
 				if i == 0 {
-					fmt.sbprintf(sb,"  <path data-layer=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.2f\" d=\"M %.6f %.6f ",names[c.layer],colors[c.layer],c.layer == .Engrave ? 0.15 : 0.2,c.a.x,c.a.y)
+					fmt.sbprintf(sb,"  <path data-layer=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.2f\" d=\"M %.6f %.6f ",names[c.layer],inks.colors[operation_role(c.layer)],c.layer == .Engrave ? 0.15 : 0.2,c.a.x,c.a.y)
 				}
 				switch c.kind {
 				case .Line: fmt.sbprintf(sb,"L %.6f %.6f ",c.b.x,c.b.y)
@@ -3217,17 +3187,18 @@ draw_export_svg :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,box: BBox2_
 			if closed { fmt.sbprint(sb,"Z") }
 			fmt.sbprint(sb,"\" />\n")
 		}
-		if path.group == 0 { emit(sb,vs,box,order,path.closed,nil); continue }
+		if path.group == 0 { emit(sb,vs,src,box,order,path.closed,nil,inks); continue }
 		for &it in vs.items {
-			if draw_match(&it,path.group) { emit(sb,vs,box,order,path.closed,&it) }
+			if draw_match(&it,path.group) { emit(sb,vs,src,box,order,path.closed,&it,inks) }
 		}
 	}
 }
 
-draw_export_dxf :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,box: BBox2_f64) {
-	names := [Proj_Layer]string{.Cut="OUTER",.Score="SCORE",.Engrave="ENGRAVE"}
+draw_export_dxf :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,src: ^Art_Geometry,box: BBox2_f64,guides := false) {
+	names := [Proj_Layer]string{.Cut="ARTWORK_CUT",.Score="SCORE",.Engrave="ENGRAVE"}
 	aci := [Proj_Layer]int{.Cut=7,.Score=3,.Engrave=6}
-	for curve in draw_world(vs) {
+	if guides { names[.Score],aci[.Score] = "LABEL",1 }
+	for curve in draw_world(vs,src) {
 		c := curve
 		for p in ([4]^Vec2_f64{&c.a,&c.b,&c.u,&c.v}) {
 			p.x -= box.min.x
@@ -3258,9 +3229,13 @@ draw_export_dxf :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,box: BBox2_
 
 draw_inspector :: proc(app: ^App_State,panel: u32) {
 	ui,vs,s := &app.ui,&app.vector_space,&app.draw
-	selected := draw_selected(vs)
+	sel := app_selection(app)
+	selected := len(sel.curve_slots)>0
 	if s.tool == .Off {
-		if !selected { return }
+		if !selected {
+			if .Editable_Text in sel.any_capabilities { draw_layer_buttons(app,panel) }
+			return
+		}
 		if idx := warp_selected(vs); idx >= 0 {
 			m: Warp_Mesh
 			if warp_read(vs,&vs.items[idx],&m) && m.suspended == 0 { return }
@@ -3271,22 +3246,17 @@ draw_inspector :: proc(app: ^App_State,panel: u32) {
 	if s.tool == .Offset {
 		ed := &app.offset_edit
 		if ed.active {
-			box := ui_text_input_box(ui,fmt.tprintf("offset_%d",panel),&ed.input,"Distance ","","mm",true,ui_em(ui,1.8,1))
-			ed.rect = box.rect
+			ed.rect = insp_input(ui,fmt.tprintf("offset_%d",panel),"Distance",&ed.input,1.8,unit="mm")
 		} else {
 			value := s.distance_mm == 0 ? "Auto" : fmt.tprintf("%g mm",s.distance_mm)
-			box := ui_make_box(ui,fmt.tprintf("Distance   %s###draw_distance_%d",value,panel),{.Clickable,.Draw_Text,.Draw_Background,.Draw_Hot_Effects,.Clip})
-			box.pref_size = {ui_pct(1,0),ui_em(ui,1.8,1)}
-			box.hover_cursor = .Size_WE
-			box.bg_color,box.hot_bg_color,box.text_color = 0,ui_theme_color(ui,.Button_Hot),ui_theme_color(ui,.Text)
-			sig := ui_signal_from_box(ui,box)
+			sig,_ := insp_value(ui,fmt.tprintf("###draw_distance_%d",panel),"Distance",value,1.8,numeric=true)
 			if sig.pressed { ed.original = s.distance_mm }
-			dx := ui.input.mouse_pos.x-ui.drag_start_pos.x
-			if (sig.dragging || sig.released) && (ed.scrubbing || math.abs(dx) >= 3) {
+			delta,scrub := insp_scrub(ui,sig,0.01,ed.scrubbing)
+			if scrub {
 				ed.scrubbing = !sig.released
-				app_push_command(app,Cmd_Draw{action=.Offset_Distance,p={max(0,ed.original+0.01*f64(math.round(dx))),0}})
+				app_push_command(app,Cmd_Draw{action=.Offset_Distance,p={max(0,ed.original+delta),0}})
 			} else if sig.clicked {
-				ed.active,ed.rect = true,box.rect
+				ed.active,ed.rect = true,sig.box.rect
 				ui_text_input_set(&ed.input,fmt.tprintf("%g",s.distance_mm))
 				ed.input.mark,ed.input.cursor = 0,ed.input.len
 			}
@@ -3297,27 +3267,28 @@ draw_inspector :: proc(app: ^App_State,panel: u32) {
 			}
 		}
 	}
-	layer := s.layer
-	if selected {
-		for &c in vs.curves {
-			if art_selected(&c) { layer = c.layer; break }
-		}
+	draw_layer_buttons(app,panel)
+}
+
+draw_layer_buttons :: proc(app: ^App_State,panel: u32) {
+	ui,vs,sel := &app.ui,&app.vector_space,app_selection(app)
+	layer := app.draw.layer
+	seen,mixed := false,false
+	for i in sel.curve_slots {
+		op := vs.curves[i].layer
+		mixed = mixed || seen && layer != op
+		layer,seen = op,true
+	}
+	for i in sel.item_slots {
+		if vs.items[i].kind != .Label { continue }
+		op := label_layer(&vs.items[i])
+		mixed = mixed || seen && layer != op
+		layer,seen = op,true
 	}
 	for op in ([3]Proj_Layer{.Cut,.Score,.Engrave}) {
-		if ui_icon_button(ui,fmt.tprintf("%v###draw_layer_%d_%d",op,panel,int(op)),.None,layer==op,false,true).clicked {
+		if ui_icon_button(ui,fmt.tprintf("%v###draw_layer_%d_%d",op,panel,int(op)),.None,!mixed && layer==op,false,true).clicked {
 			app_push_command(app,Cmd_Draw{action=.Layer,layer=op})
 		}
-	}
-}
-
-draw_segment_quad :: proc(ui: ^UI_State,clip: Rect,a,b: Vec2,color: u32) {
-	ui_push_quad(&ui.draw_list,draw_line_quad(clip,a,b,color))
-}
-
-draw_line_quad :: proc(clip: Rect,a,b: Vec2,color: u32) -> UI_Quad {
-	return UI_Quad{
-		rect={min(a.x,b.x)-2,min(a.y,b.y)-2,max(a.x,b.x)+2,max(a.y,b.y)+2},
-		clip_rect={clip.x0,clip.y0,clip.x1,clip.y1},uv_rect={a.x,a.y,b.x,b.y},flags_border=16,color=color,
 	}
 }
 
@@ -3365,57 +3336,35 @@ k3_pack_curve_gpu :: proc(c: Draw_Curve, base_mm: Vec2_f64, anchor_pad: [2]f32, 
 }
 
 
-draw_curve_quad :: proc(vr: Rect,c: Draw_Curve,a,b,u,v: Vec2,col: u32,zoom: f32) -> UI_Quad {
-	q := UI_Quad{clip_rect={vr.x0,vr.y0,vr.x1,vr.y1},color=col}
-	switch c.kind {
-	case .Line: return draw_line_quad(vr,a,b,col)
-	case .Cubic:
-		q.flags_border = 64
-		q.rect = {a.x,a.y,b.x,b.y}
-		q.uv_rect = {u.x,u.y,v.x,v.y}
-	case .Arc,.Circle:
-		r := f32(draw_len(c.a-c.u))*zoom
-		start := draw_angle(c.a-c.u)+min(c.v.x,0.0)
-		q.flags_border,q.corner_radius = 32,r
-		q.rect = {u.x-r-2,u.y-r-2,u.x+r+2,u.y+r+2}
-		q.uv_rect = {u.x,u.y,f32(start),f32(math.abs(c.v.x))}
-	}
-	return q
-}
-
-draw_curve_nodes_ui :: proc(app: ^App_State,vr: Rect,c: Draw_Curve,offset := Vec2_f64{}) {
-	if app.draw.tool == .Off || app.draw.tool == .Contours || app.draw.tool == .Profile || c.group != 0 || c.warp_output { return }
-	ui,vs := &app.ui,&app.vector_space
+draw_preview_curve :: proc(app: ^App_State,vr: Rect,c: Draw_Curve,preview := false,offset := Vec2_f64{},preview_color: u32 = 0, space: ^Vector_Space_State = nil) {
+	ui,vs := &app.ui,space
+	if vs == nil { vs = canvas_space(app) }
 	a,b := vector_mm_to_screen(vs,vr,c.a+offset),vector_mm_to_screen(vs,vr,c.b+offset)
-	u,v := vector_mm_to_screen(vs,vr,c.u+offset),vector_mm_to_screen(vs,vr,c.v+offset)
-	clip := [4]f32{vr.x0,vr.y0,vr.x1,vr.y1}
-	if c.kind == .Cubic && (app.draw.tool != .Nodes || app.draw.mode == 1 || app.draw.mode == 3) {
-		draw_segment_quad(ui,vr,a,u,pack_rgba8(130,155,185,180))
-		draw_segment_quad(ui,vr,b,v,pack_rgba8(130,155,185,180))
+	u,v: Vec2
+	if c.kind != .Line { u = vector_mm_to_screen(vs,vr,c.u+offset) }
+	if c.kind == .Cubic { v = vector_mm_to_screen(vs,vr,c.v+offset) }
+	// The control hull includes both the live stroke and its handles.
+	lo,hi := Vec2{min(a.x,b.x),min(a.y,b.y)},Vec2{max(a.x,b.x),max(a.y,b.y)}
+	if c.kind == .Cubic {
+		for i in 0..<2 { lo[i],hi[i] = min(lo[i],u[i],v[i]),max(hi[i],u[i],v[i]) }
+	} else if c.kind != .Line {
+		r := math.sqrt((a.x-u.x)*(a.x-u.x)+(a.y-u.y)*(a.y-u.y))
+		lo,hi = u-Vec2{r,r},u+Vec2{r,r}
 	}
-	for pt,j in ([4]Vec2{a,b,u,v}) {
-		if !draw_node_allowed(c,j,app.draw.tool == .Nodes ? app.draw.mode : 1) { continue }
-		selected := c.nodes & (u8(1)<<uint(j)) != 0
-		tint := selected ? pack_rgba8(255,180,64,255) : pack_rgba8(148,196,244,255)
-		x,y := math.round(pt.x),math.round(pt.y)
-		mark := UI_Quad{rect={x-3,y-3,x+3,y+3},uv_rect={pt.x,pt.y,0,0},clip_rect=clip,color=tint}
-		if j >= 2 { mark.corner_radius = 3 }
-		if !selected { mark.color,mark.border_color,mark.flags_border = pack_rgba8(22,27,35,255),tint,16<<16 }
-		ui_push_quad(&ui.draw_list,mark)
-	}
-}
-
-draw_curve_ui :: proc(app: ^App_State,vr: Rect,c: Draw_Curve,preview := false,offset := Vec2_f64{},preview_color: u32 = 0) {
-	ui,vs := &app.ui,&app.vector_space
-	a,b := vector_mm_to_screen(vs,vr,c.a+offset),vector_mm_to_screen(vs,vr,c.b+offset)
-	u,v := vector_mm_to_screen(vs,vr,c.u+offset),vector_mm_to_screen(vs,vr,c.v+offset)
+	if lo.x-4 > vr.x1 || lo.y-4 > vr.y1 || hi.x+4 < vr.x0 || hi.y+4 < vr.y0 { return }
 	col := arrange_layer_color(c.layer)
 	if c.selected { col = ui_theme_color(ui,.Selection_Outline) }
 	if preview { col = preview_color != 0 ? preview_color : pack_rgba8(244,244,250,220) }
-	q := draw_curve_quad(vr,c,a,b,u,v,col,vs.zoom)
-	ui_push_quad(&ui.draw_list,q)
-	if !preview {
-		draw_curve_nodes_ui(app,vr,c,offset)
+	o := vector_overlay(app,vr)
+	curve := c
+	curve.a,curve.b,curve.u = Vec2_f64(a),Vec2_f64(b),Vec2_f64(u)
+	if c.kind == .Cubic { curve.v = Vec2_f64(v) }
+	record := k3_pack_curve_gpu(curve,{},{0.75,0},col,0)
+	if c.kind == .Line { overlay_add(&o.lines,record) } else { overlay_add(&o.curves,record) }
+	if !preview && (space != nil || app.draw.tool != .Off && app.draw.tool != .Contours && app.draw.tool != .Profile) && c.group == 0 && !c.warp_output {
+		o.filter = space != nil || app.draw.tool == .Nodes ? u32(app.draw.mode) : 1
+		record.kind_flags |= 192 | (u32(c.nodes)<<8)
+		overlay_add(&o.handles,record)
 	}
 }
 
@@ -3472,18 +3421,18 @@ draw_edit_bounds :: proc(c: Draw_Curve) -> BBox2_f64 {
 	return b
 }
 
-draw_near_slots :: proc(vs: ^Vector_Space_State,p: Vec2_f64,r: f64,out: ^[dynamic]int) {
+draw_near_slots :: proc(vs: ^Art_Geometry,p: Vec2_f64,r: f64,out: ^[dynamic]int) {
 	d := Vec2_f64{r,r}
 	draw_query_slots(vs,{p-d,p+d},out)
 }
 
-draw_query_slots :: proc(vs: ^Vector_Space_State,box: BBox2_f64,out: ^[dynamic]int) {
+draw_query_slots :: proc(vs: ^Art_Geometry,box: BBox2_f64,out: ^[dynamic]int) {
 	if len(vs.curves) == 0 { return }
 	draw_prepare_spatial(vs)
 	draw_extent_query(vs.contours.spatial[:],box,out)
 }
 
-draw_prepare_spatial :: proc(vs: ^Vector_Space_State) {
+draw_prepare_spatial :: proc(vs: ^Art_Geometry) {
 	if len(vs.curves) == 0 { return }
 	contour_table_sync(vs)
 	ct := &vs.contours
@@ -3574,11 +3523,10 @@ draw_preview_pose :: proc(app: ^App_State,it: ^Flat_Item) {
 	vs := &app.vector_space
 	switch app.preview.kind {
 	case .None:
-	case .Move: it.pos_mm += app.preview.delta_mm
-	case .Rotate: flat_apply_rotation_around_pivot(vs,it,it.pos_mm,it.rot_deg,app.preview.pivot_mm,app.preview.angle_deg)
+	case .Move,.Rotate: apply_item_rigid_transform(vs,it,it.pos_mm,it.rot_deg,app.preview)
 	case .Spacing:
 		d := spacing_delta(app.preview,flat_item_world_center_mm(vs,it))
-		it.pos_mm += d
+		apply_item_delta(vs,it,it.pos_mm,d)
 	}
 }
 
@@ -3622,28 +3570,42 @@ draw_finish_solve :: proc(app: ^App_State) {
 	}
 }
 
-draw_direction_guides :: proc(app: ^App_State,vr: Rect,origin: Vec2_f64) {
-	center := vector_mm_to_screen(&app.vector_space,vr,origin)
+draw_direction_guides :: proc(app: ^App_State,vr: Rect,origin: Vec2_f64,projection: ^Vector_Space_State = nil) {
+	vs := projection
+	if vs == nil { vs = canvas_space(app) }
+	center := vector_mm_to_screen(vs,vr,origin)
 	col := ui_apply_alpha(ui_theme_color(&app.ui,.Selection_Outline),0.65)
-	draw_segment_quad(&app.ui,vr,{center.x,vr.y0},{center.x,vr.y1},col)
+	overlay_line(app,vr,{center.x,vr.y0},{center.x,vr.y1},col)
 	for slope in ([3]f32{-1,0,1}) {
-		draw_segment_quad(&app.ui,vr,{vr.x0,center.y+(vr.x0-center.x)*slope},{vr.x1,center.y+(vr.x1-center.x)*slope},col)
+		overlay_line(app,vr,{vr.x0,center.y+(vr.x0-center.x)*slope},{vr.x1,center.y+(vr.x1-center.x)*slope},col)
 	}
 }
 
 
+draw_canvas_markers :: proc(app: ^App_State,vr: Rect) {
+	s := &app.draw
+	e := &app.instr.edit
+	moving := e.canvas ? e.mode == .Move && !e.turning : app.vec_transform_active && app.vec_transform_mode == .Move
+	if moving && app.ui.input.shift && app.vec_axis_lock == .None && app.vec_snap.stage == .Off {
+		vs := e.canvas ? instr_board_space(app) : canvas_space(app)
+		draw_direction_guides(app,vr,app.vec_transform_start_mm,vs)
+	}
+	if s.tool != .Off && s.snapped {
+		draw_marker(&app.ui,vr,vector_mm_to_screen(canvas_space(app),vr,s.snap_point),pack_rgba8(60,255,186,255))
+	}
+}
+
 draw_canvas :: proc(app: ^App_State,vr: Rect) {
 	vs,s := &app.vector_space,&app.draw
-	if app.vec_transform_active && app.vec_transform_mode == .Move && app.ui.input.shift &&
-	   app.vec_axis_lock == .None && app.vec_snap.stage == .Off {
-		draw_direction_guides(app,vr,app.vec_transform_start_mm)
-	}
 	draw_finish_solve(app)
 	warp_moving := vs.warp.owner != 0 && (s.preview.action == .Transform || app.warp_job != nil && (!app.warp_job.preview || app.warp_job.pending))
 
 	if app.renderer.initialized {
+		viewport := app.k3.overlays[1]
 		k3_frame_begin(&app.k3, app.allocator)
-		app.k3.cb.dim_alpha = (app.slot_mode || app.draw.parts_only) ? 0.15 : 1.0
+		app.k3.overlays[1] = viewport
+		app.k3.overlays[0].dim = app.slot_mode || app.draw.parts_only
+		app.k3.cb.dim_alpha = (app.slot_mode || app.draw.parts_only) ? CANVAS_PARTS_ALPHA : 1.0
 	}
 	defer {
 		if app.renderer.initialized { k3_finalize_frame_hash(&app.k3, vr) }
@@ -3654,7 +3616,7 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 	if warp_moving { warp_canvas(app,vr); return }
 	if pat := &app.vec_pattern; pat.active && len(vs.curves) > 0 {
 		_, include_curves, _ := vector_space_collect_include_masks(vs)
-		color := vector_pattern_overlap(pat) ? ui_theme_color(&app.ui,.Diff_Modified) : pack_rgba8(80,224,240,210)
+		color := vector_pattern_overlap(pat) ? ui_theme_color(&app.ui,.Warning) : pack_rgba8(80,224,240,210)
 		for &ac, k in vs.curves {
 			if !include_curves[k] || ac.group != 0 { continue }
 			c := art_to_draw(vs,&ac)
@@ -3674,7 +3636,7 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 					if flip { mid = pat.base_center_mm*2-mid }
 					center := vector_mm_to_screen(vs,vr,mid+off)
 					if vector_offscreen(vr,center,b.max-b.min,vs.zoom) { continue }
-					draw_curve_ui(app,vr,flip ? flipped : c,true,off,color)
+					draw_preview_curve(app,vr,flip ? flipped : c,true,off,color)
 				}
 			}
 		}
@@ -3699,7 +3661,7 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 					if hover >= 0 {
 						c := art_to_draw(vs,&vs.curves[hover])
 						if node < 0 {
-							draw_curve_ui(app,vr,c,true,{},pack_rgba8(255,193,82,255))
+							draw_preview_curve(app,vr,c,true,{},pack_rgba8(255,193,82,255))
 						} else {
 							pixel := vector_mm_to_screen(vs,vr,draw_points(c)[node])
 							ui_push_quad(&app.ui.draw_list,UI_Quad{rect={pixel.x-6,pixel.y-6,pixel.x+6,pixel.y+6},clip_rect={vr.x0,vr.y0,vr.x1,vr.y1},border_color=pack_rgba8(255,193,82,255),flags_border=16<<16})
@@ -3709,42 +3671,12 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 			}
 			if live {
 				for idx in vs.contours.selected {
-					draw_curve_ui(app,vr,art_to_draw(vs,&vs.curves[idx]),true,{},pack_rgba8(142,155,175,100))
+					draw_preview_curve(app,vr,art_to_draw(vs,&vs.curves[idx]),true,{},pack_rgba8(142,155,175,100))
 				}
 			}
 		}
 	} else if s.tool == .Nodes {
-		box := app.ui.box_select
-		need_art := (box.active && box.in_vector) || (!live && rect_contains(vr,input.mouse_pos) && !app.ui.mouse_over_ui && app.palette.kind == .None)
-		if !need_art {
-			for &ac in vs.curves {
-				if ac.group != 0 { continue }
-				c := art_to_draw(vs,&ac)
-				if live && c.nodes != 0 { draw_curve_ui(app,vr,c,true,{},pack_rgba8(142,155,175,100)) }
-				draw_curve_ui(app,vr,path_preview(c,s.preview))
-			}
-		} else {
-			art := draw_collect(vs)
-			hover,node := -1,-1
-			if box.active && box.in_vector {
-				r := rect_from_points(box.start_pos,input.mouse_pos)
-				crossing := input.mouse_pos.x < box.start_pos.x
-				draw_edit_select(vs,art[:],s.mode,{action=.Box,p=vector_screen_to_mm(vs,vr,{r.x0,r.y0}),
-					drag=vector_screen_to_mm(vs,vr,{r.x1,r.y1}),crossing=crossing,additive=input.shift,subtract=input.ctrl})
-			} else {
-				hover,node = draw_edit_hit(vs,vector_screen_to_mm(vs,vr,input.mouse_pos),s.mode)
-			}
-			for c,i in art {
-				if c.group != 0 { continue }
-				if live && c.nodes != 0 { draw_curve_ui(app,vr,c,true,{},pack_rgba8(142,155,175,100)) }
-				draw_curve_ui(app,vr,path_preview(c,s.preview))
-				if i == hover && node < 0 { draw_curve_ui(app,vr,c,true,{},pack_rgba8(255,193,82,255)) }
-			}
-			if hover >= 0 && node >= 0 {
-				pixel := vector_mm_to_screen(vs,vr,draw_points(art[hover])[node])
-				ui_push_quad(&app.ui.draw_list,UI_Quad{rect={pixel.x-6,pixel.y-6,pixel.x+6,pixel.y+6},clip_rect={vr.x0,vr.y0,vr.x1,vr.y1},border_color=pack_rgba8(255,193,82,255),flags_border=16<<16})
-			}
-		}
+		draw_edit_overlay(app,vr)
 	} else {
 		j := 0
 		for &ac,i in vs.curves {
@@ -3754,12 +3686,10 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 				j += 1
 			}
 			if ac.group != 0 { continue }
-			draw_curve_ui(app,vr,path_preview(curve,s.preview))
+			draw_preview_curve(app,vr,path_preview(curve,s.preview))
 		}
 	}
-	if s.tool != .Off && s.snapped {
-		draw_marker(&app.ui,vr,vector_mm_to_screen(vs,vr,s.snap_point),pack_rgba8(60,255,186,255))
-	}
+	draw_canvas_markers(app,vr)
 	if s.tool == .Off || s.tool == .Nodes || s.tool == .Prefix || app.palette.kind != .None { return }
 	mouse := vector_screen_to_mm(vs,vr,input.mouse_pos)
 	if s.tool == .Trim {
@@ -3777,7 +3707,7 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 	p := s.pressed ? s.down : mouse
 	if s.tool == .Profile { return }
 	if s.tool == .Contours {
-		for c in draw_pick_contours(app,p) { draw_curve_ui(app,vr,c,true) }
+		for c in draw_pick_contours(app,p) { draw_preview_curve(app,vr,c,true) }
 		return
 	}
 	delta := s.pressed ? mouse-s.down : Vec2_f64{}
@@ -3786,14 +3716,14 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 	p = point
 	if guides { draw_direction_guides(app,vr,origin) }
 	pixel := vector_mm_to_screen(vs,vr,p)
-	accent := ui_theme_color(&app.ui,.Diff_Modified)
+	accent := ui_theme_color(&app.ui,.Warning)
 	if s.tool == .Arc && s.mode != 1 && s.count == 2 && draw_len(p-s.p) > 1e-8 {
 		pixel = vector_mm_to_screen(vs,vr,s.p+(p-s.p)*(draw_len(s.q-s.p)/draw_len(p-s.p)))
 	}
 	draw_marker(&app.ui,vr,pixel,accent)
 	if s.pressed && s.tool == .Pen && s.mode != 2 && drag != {} {
 		tip := vector_mm_to_screen(vs,vr,p+drag)
-		draw_segment_quad(&app.ui,vr,pixel,tip,accent)
+		overlay_line(app,vr,pixel,tip,accent)
 		draw_marker(&app.ui,vr,tip,accent)
 	}
 	if s.tool == .Mirror || s.tool == .Offset {
@@ -3801,18 +3731,136 @@ draw_canvas :: proc(app: ^App_State,vr: Rect) {
 			if src := draw_selected_source(vs); len(src)>0 {
 				if s.pending { return }
 				out,other,_ := draw_solve(app,p,src)
-				for c in out { draw_curve_ui(app,vr,c,true) }
-				for c in other { draw_curve_ui(app,vr,c,true) }
+				for c in out { draw_preview_curve(app,vr,c,true) }
+				for c in other { draw_preview_curve(app,vr,c,true) }
 				return
 			}
 		}
-		for c in draw_transform(vs,s^,p,1,true) { draw_curve_ui(app,vr,c,true) }
+		for c in draw_transform(vs,s^,p,1,true) { draw_preview_curve(app,vr,c,true) }
 		if s.tool == .Offset && s.mode == 2 {
-			for c in draw_transform(vs,s^,p,-1,true) { draw_curve_ui(app,vr,c,true) }
+			for c in draw_transform(vs,s^,p,-1,true) { draw_preview_curve(app,vr,c,true) }
 		}
 	}
 	if s.count == 0 { return }
 	curves,n := draw_construct(s^,p,drag)
-	for c in curves[:n] { draw_curve_ui(app,vr,c,true) }
-	if n == 0 { draw_segment_quad(&app.ui,vr,vector_mm_to_screen(vs,vr,s.p),pixel,accent) }
+	for c in curves[:n] { draw_preview_curve(app,vr,c,true) }
+	if n == 0 { overlay_line(app,vr,vector_mm_to_screen(vs,vr,s.p),pixel,accent) }
+}
+
+draw_edit_overlay :: proc(app: ^App_State,vr: Rect,projection: ^Vector_Space_State = nil) {
+	vs,s,input := projection,&app.draw,&app.ui.input
+	if vs == nil { vs = canvas_space(app) }
+	live := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active || app.inspector_edit.previewing
+	box := app.ui.box_select
+	boxing := box.active && box.in_vector == (projection == nil)
+	if projection != nil { live = app.instr.edit.rope }
+	need_art := boxing || (!live && rect_contains(vr,input.mouse_pos) && !app.ui.mouse_over_ui && app.palette.kind == .None)
+	if !need_art {
+		for &ac in vs.curves {
+			if ac.group != 0 { continue }
+			c := art_to_draw(vs,&ac)
+			if projection == nil && live && c.nodes != 0 { draw_preview_curve(app,vr,c,true,{},pack_rgba8(142,155,175,100)) }
+			draw_preview_curve(app,vr,path_preview(c,s.preview),space=vs)
+		}
+	} else {
+		art := draw_collect(vs)
+		hover,node := -1,-1
+		if boxing {
+			r := rect_from_points(box.start_pos,input.mouse_pos)
+			crossing := input.mouse_pos.x < box.start_pos.x
+			draw_edit_select(vs,art[:],s.mode,{action=.Box,p=vector_screen_to_mm(vs,vr,{r.x0,r.y0}),
+				drag=vector_screen_to_mm(vs,vr,{r.x1,r.y1}),crossing=crossing,additive=input.shift,subtract=input.ctrl})
+		} else {
+			hover,node = draw_edit_hit(vs,vector_screen_to_mm(vs,vr,input.mouse_pos),s.mode)
+		}
+		for c,i in art {
+			if c.group != 0 { continue }
+			if projection == nil && live && c.nodes != 0 { draw_preview_curve(app,vr,c,true,{},pack_rgba8(142,155,175,100)) }
+			draw_preview_curve(app,vr,path_preview(c,s.preview),space=vs)
+			if i == hover && node < 0 { draw_preview_curve(app,vr,c,true,{},pack_rgba8(255,193,82,255),vs) }
+		}
+		if hover >= 0 && node >= 0 {
+			pixel := vector_mm_to_screen(vs,vr,draw_points(art[hover])[node])
+			ui_push_quad(&app.ui.draw_list,UI_Quad{rect={pixel.x-6,pixel.y-6,pixel.x+6,pixel.y+6},clip_rect={vr.x0,vr.y0,vr.x1,vr.y1},border_color=pack_rgba8(255,193,82,255),flags_border=16<<16})
+		}
+	}
+}
+
+draw_pick_command :: proc(app: ^App_State,vs: ^Vector_Space_State,cmd: Cmd_Draw) -> bool {
+	i,j := cmd.index,-1
+	s := &app.draw
+	mode := s.mode
+	pick := cmd
+	if cmd.action == .Point {
+		i,j = draw_edit_hit(vs,cmd.p,mode)
+		if i < 0 && cmd.mode == 1 { return false }
+		if i >= 0 && vs.warp.owner != 0 { vs.warp = {} }
+		if cmd.drag == {} && !cmd.additive && !cmd.subtract && j >= 0 &&
+		   !(j == 2 && vs.curves[i].kind == .Arc) { return art_pick_node(vs,cmd,i,j) }
+	} else if cmd.action == .Select || cmd.action == .Connected {
+		if cmd.action == .Connected && i < 0 { i,_ = draw_edit_hit(vs,cmd.p,mode) }
+		if i < -1 || i >= len(vs.curves) || i < 0 && cmd.action == .Connected { return false }
+		if i >= 0 && vs.curves[i].group != 0 {
+			app_set_status(app,"Unbind artwork in Arrange before editing")
+			return false
+		}
+		mode,s.mode,pick.action = 1,1,.Connected
+	}
+	masks := edit_masks(vs)
+	draw_edit_select(vs,masks,mode,pick,i,j)
+	if app.studio != .Instructions { app_clear_vector_selection(app) }
+	if cmd.action == .Point && i >= 0 && cmd.drag != {} {
+		to := cmd.p+cmd.drag
+		if !cmd.free { to = draw_snap(vs,to) }
+		delta := to-cmd.p
+		if j >= 0 { delta = to-draw_points(art_to_draw(vs,&vs.curves[i]))[j] }
+		move := Cmd_Draw{action=.Transform,drag=delta,scale=1,join_endpoint=!cmd.free,snap_point=to}
+		if app.studio == .Instructions {
+			commit_edit_masks(vs,masks)
+			return instr_art_command(app,move)
+		}
+		return draw_transform_nodes(app,move,masks)
+	}
+	commit_edit_masks(vs,masks)
+	return true
+}
+
+draw_edit_mode :: proc(app: ^App_State,vs: ^Vector_Space_State,cmd: Cmd_Draw) -> bool {
+	s := &app.draw
+	nodes := s.tool == .Nodes || rope_editing(app)
+	if cmd.mode < 1 || cmd.mode > (nodes ? 5 : s.tool == .Trim ? 4 : 3) { return false }
+	if nodes && cmd.mode != s.mode {
+		art := edit_masks(vs)
+		draw_filter_nodes(vs,art,cmd.mode)
+		commit_edit_masks(vs,art)
+	}
+	s.mode,s.count,s.pressed = cmd.mode,0,false
+	if nodes { app_set_status(app,"Edit  /  %s",EDIT_NAMES[s.mode]) }
+	else { app_set_status(app,"%v  /  Mode %d",s.tool,s.mode) }
+	app.notice = .Hidden
+	return true
+}
+
+draw_switch_tool :: proc(app: ^App_State,vs: ^Vector_Space_State,cmd: Cmd_Draw) -> bool {
+	s := &app.draw
+	art := edit_masks(vs)
+	for &c in art {
+		c.nodes = 0
+		if cmd.tool == .Off || s.tool == .Nodes && cmd.tool == .Nodes { c.targets = 0 }
+		if cmd.tool == .Nodes && s.tool != .Nodes && c.selected && c.group == 0 { c.targets = EDIT_STROKE }
+	}
+	if cmd.tool == .Nodes {
+		if app.studio != .Instructions { app_clear_vector_selection(app) }
+		draw_resolve_edit(vs,art)
+	} else if cmd.tool == .Off {
+		path_expand(art,art_membership(vs))
+	}
+	commit_edit_masks(vs,art)
+	s^ = {layer=s.layer,tool=cmd.tool,mode=1,join=s.join}
+	if cmd.tool == .Trim && cmd.mode == 4 { s.mode = 4 }
+	if s.tool == .Off {
+		if app.studio != .Instructions { app_set_status(app,"Arrange  /  Hybrid") }
+	} else { app_set_status(app,"Edit  /  %v    Esc cancel    Tab normal",s.tool) }
+	app.notice = .Hidden
+	return true
 }

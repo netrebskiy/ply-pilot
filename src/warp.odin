@@ -38,7 +38,7 @@ Warp_Job :: struct {
 	edit: Warp_Edit,
 	input: []Packed_Flat_Item,
 	output: []Draw_Curve,
-	samples: []UI_Quad,
+	samples: []Warp_Line,
 	zoom: f64,
 	counts: [MAX_LANES]int,
 	failed: [MAX_LANES]bool,
@@ -203,13 +203,15 @@ warp_fit :: proc(e: ^Warp_Edit,c: Draw_Curve,lo,hi: f64,a,b: Vec2_f64,depth: int
 	return true
 }
 
+Warp_Line :: struct { ab: [4]f32, color: u32 }
+
 Warp_Constants :: struct #align(16) {
 	grid,origin,x,y: Vec2,
 	offsets: [256]Vec2,
 }
 
 Warp_Cache :: struct {
-	samples: []UI_Quad,
+	samples: []Warp_Line,
 	generation: u64,
 	source,cols,rows: u32,
 	bounds: BBox2_f64,
@@ -222,7 +224,7 @@ warp_samples :: proc(j: ^Warp_Job) {
 	lane := lane_idx()
 	start,end := lane_range(len(j.input))
 	span := m.bounds.max-m.bounds.min
-	quads := make([dynamic]UI_Quad,context.temp_allocator)
+	lines := make([dynamic]Warp_Line,context.temp_allocator)
 	for p in j.input[start:end] {
 		if !draw_record_valid(p) || p.kind != PACKED_ART { j.failed[lane] = true; break }
 		c := draw_unpack(p)
@@ -231,32 +233,32 @@ warp_samples :: proc(j: ^Warp_Job) {
 		extent := draw_len(b.max-b.min)*j.zoom
 		steps := max(1,int(math.ceil(max(cells.x,cells.y)*8)))
 		if c.kind != .Line { steps = max(steps,8,int(math.ceil(math.sqrt(extent)*4))) }
-		if steps > 4096 || len(quads)+steps > 1_000_000 { j.failed[lane] = true; break }
+		if steps > 4096 || len(lines)+steps > 1_000_000 { j.failed[lane] = true; break }
 		a := (c.a-m.bounds.min)/span
 		for k in 1 ..= steps {
 			point := k == steps ? c.b : draw_eval(c,f64(k)/f64(steps))
 			z := (point-m.bounds.min)/span
-			append(&quads,UI_Quad{uv_rect={f32(a.x),f32(a.y),f32(z.x),f32(z.y)},flags_border=16,color=arrange_layer_color(c.layer)})
+			append(&lines,Warp_Line{ab={f32(a.x),f32(a.y),f32(z.x),f32(z.y)},color=arrange_layer_color(c.layer)})
 			a = z
 		}
 	}
-	j.counts[lane] = len(quads)
+	j.counts[lane] = len(lines)
 	lane_sync()
 	if lane == 0 {
 		total := 0
 		for n in j.counts { total += n }
-		if total > 0 && total <= 1_000_000 && j.failed == {} { j.samples = make([]UI_Quad,total,j.allocator) }
+		if total > 0 && total <= 1_000_000 && j.failed == {} { j.samples = make([]Warp_Line,total,j.allocator) }
 	}
 	lane_sync()
 	if len(j.samples) > 0 {
 		offset := 0
 		for n in j.counts[:lane] { offset += n }
-		copy(j.samples[offset:],quads[:])
+		copy(j.samples[offset:],lines[:])
 	}
 }
 
 warp_bind :: proc(app: ^App_State,e: ^Warp_Edit,vr: Rect) -> bool {
-	cache,vs,dl := &app.warp_cache,&app.vector_space,&app.ui.draw_list
+	cache,vs,dl := &app.warp_cache,&app.vector_space,&app.k3.overlays[0]
 	m := &e.mesh
 	zoom := f64(vs.zoom)*e.scale
 	if cache.source != m.source || cache.bounds != m.bounds || cache.hash != vs.str_pool.hashes[m.source-1] ||
@@ -275,8 +277,8 @@ warp_bind :: proc(app: ^App_State,e: ^Warp_Edit,vr: Rect) -> bool {
 		v := rotate_vec2_cw_deg(d*zoom,e.angle)
 		cb.offsets[i] = {f32(v.x),f32(v.y)}
 	}
-	dl.warp,dl.strokes,dl.stroke_start = cb,cache.samples,dl.count
-	dl.stroke_generation,dl.projected_clip = cache.generation,vr
+	dl.warp,dl.samples = cb,cache.samples
+	dl.generation,dl.clip = cache.generation,vr
 	return true
 }
 
@@ -853,18 +855,15 @@ warp_collect :: proc(vs: ^Vector_Space_State,e: ^Warp_Edit,initial: bool,initial
 			p.pos_mm = warp_local(e,it.pos_mm+h)-h/e.scale
 			p.rot_deg -= e.angle
 			p.text_height_mm /= e.scale
-			for loop in proj.loops {
-				for seg in loop.segments {
-					c := Draw_Curve{layer=.Score,selected=true}
-					c.a = warp_local(e,flat_map_point_sheet_mm(it.pos_mm,it.rot_deg,proj.bbox,seg.p0))
-					c.b = warp_local(e,flat_map_point_sheet_mm(it.pos_mm,it.rot_deg,proj.bbox,seg.p1))
-					if seg.kind == .Cubic_Bezier {
-						c.kind = .Cubic
-						c.u = warp_local(e,flat_map_point_sheet_mm(it.pos_mm,it.rot_deg,proj.bbox,seg.c1))
-						c.v = warp_local(e,flat_map_point_sheet_mm(it.pos_mm,it.rot_deg,proj.bbox,seg.c2))
-					} else if seg.kind != .Line { return false }
-					if draw_valid(c,true) { append(&curves,c) }
-				}
+			src_art := art_geometry(context.temp_allocator)
+			text_curves(&src_art,vs,&it)
+			for &edge in src_art.curves {
+				c := art_to_draw(&src_art,&edge)
+				c.selected = true
+				c.a,c.b = warp_local(e,c.a),warp_local(e,c.b)
+				if c.kind != .Line { c.u = warp_local(e,c.u) }
+				if c.kind == .Cubic { c.v = warp_local(e,c.v) }
+				if draw_valid(c,true) { append(&curves,c) }
 			}
 		} else { return false }
 		append(&originals,p)
@@ -1274,7 +1273,7 @@ warp_canvas :: proc(app: ^App_State,vr: Rect) {
 			c := art_to_draw(vs,ac)
 			b := draw_bounds(c)
 			if b.max.x < vmin.x || b.min.x > vmax.x || b.max.y < vmin.y || b.min.y > vmax.y { continue }
-			draw_curve_ui(app,vr,c,true,{},arrange_layer_color(c.layer))
+			draw_preview_curve(app,vr,c,true,{},arrange_layer_color(c.layer))
 		}
 	}
 	if vs.warp_group_count > 1 {
@@ -1543,7 +1542,7 @@ warp_draw_lattice :: proc(app: ^App_State,vr: Rect,e: ^Warp_Edit,fold: bool) {
 		pixel := vector_mm_to_screen(vs,vr,warp_control(e,i))
 		for step in ([2]int{1,int(e.mesh.cols)}) {
 			if i+step >= warp_count(&e.mesh) || step == 1 && (i+1)%int(e.mesh.cols) == 0 { continue }
-			draw_curve_ui(app,vr,warp_edge(e,i,step),true,{},fold ? amber : pack_rgba8(240,180,80,155))
+			draw_preview_curve(app,vr,warp_edge(e,i,step),true,{},fold ? amber : pack_rgba8(240,180,80,155))
 		}
 		draw_marker(ui,vr,pixel,e.selected[i] ? pack_rgba8(80,230,250,255) : amber)
 	}

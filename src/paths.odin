@@ -370,14 +370,24 @@ path_preview_contours :: proc(app: ^App_State,slots: []int,edited: []Draw_Curve)
 path_project :: proc(vs: ^Vector_Space_State,selection_export := false,profile: ^Profile_Sample = nil,include_originals := true,svg := false) -> []Path_Piece {
 	begin := timer_start()
 	defer { if profile != nil { profile.projection += timer_elapsed_ms(begin) } }
-	if svg { contour_table_sync(vs) }
-	art := draw_collect(vs)
-	return path_project_curves(vs,art[:],selection_export,profile,include_originals,svg)
+	sources := artwork_sources(vs)
+	out := make([dynamic]Path_Piece,context.temp_allocator)
+	base := 0
+	for src in sources {
+		if src==nil || len(src.curves)==0 { continue }
+		art := draw_collect(src)
+		pieces := path_project_curves(vs,art[:],selection_export,profile,include_originals,svg,&src.contours)
+		if sources[1]==nil || len(sources[1].curves)==0 { return pieces }
+		for &piece in pieces { piece.source+=base }
+		append(&out,..pieces)
+		base+=len(src.curves)
+	}
+	return out[:]
 }
 
 // Inverse-map the pointer through eligible linked placements. Only nearby
 // candidates need exact interval endpoints for snapping and picking.
-path_near :: proc(vs: ^Vector_Space_State,p: Vec2_f64,radius: f64,editing := false) -> []Path_Piece {
+path_near :: proc(vs: ^Vector_Space_State,p: Vec2_f64,radius: f64,editing := false,include_generated := true) -> []Path_Piece {
 	warp := editing && vs.warp.owner != 0
 	Query :: struct { group: u32, p: Vec2_f64 }
 	queries := make([dynamic]Query,context.temp_allocator)
@@ -399,23 +409,29 @@ path_near :: proc(vs: ^Vector_Space_State,p: Vec2_f64,radius: f64,editing := fal
 	candidates := make([dynamic]Draw_Curve,context.temp_allocator)
 	originals := make([dynamic]Path_Piece,context.temp_allocator)
 	near := make([dynamic]int,context.temp_allocator)
-	draw_near_slots(vs,p,radius,&near)
-	for q in queries { draw_near_slots(vs,q.p,radius,&near) }
-	for i in draw_unique_slots(near[:]) {
-		ac := vs.curves[i]
-		if warp && (ac.parent_id == vs.warp.owner || i >= vs.warp.first && i < vs.warp.end) { continue }
-		b := draw_bounds(art_to_draw(vs,&ac))
-		// Selected control handles can lie beyond the curve's own bounds.
-		if ac.group == 0 && (editing && ac.nodes != 0 || !snap_line_outside(p,b.min,b.max,radius)) {
-			append(&originals,Path_Piece{art_to_draw(vs,&ac),i,-1,-1})
+	base := 0
+	for src in artwork_sources(vs) {
+		if src==nil || src!=vs && !include_generated { break }
+		clear(&near)
+		draw_near_slots(src,p,radius,&near)
+		for q in queries { draw_near_slots(src,q.p,radius,&near) }
+		for i in draw_unique_slots(near[:]) {
+			ac := src.curves[i]
+			if warp && (ac.parent_id == vs.warp.owner || i >= vs.warp.first && i < vs.warp.end) { continue }
+			b := draw_bounds(art_to_draw(src,&ac))
+			// Selected control handles can lie beyond the curve's own bounds.
+			if ac.group == 0 && (editing && ac.nodes != 0 || !snap_line_outside(p,b.min,b.max,radius)) {
+				append(&originals,Path_Piece{art_to_draw(src,&ac),base+i,-1,-1})
+			}
+			if editing && ac.nodes != 0 { continue }
+			for q in queries {
+				if ac.group != q.group || snap_line_outside(q.p,b.min,b.max,radius) { continue }
+				append(&candidates,art_to_draw(src,&ac))
+				append(&indices,base+i)
+				break
+			}
 		}
-		if editing && ac.nodes != 0 { continue }
-		for q in queries {
-			if ac.group != q.group || snap_line_outside(q.p,b.min,b.max,radius) { continue }
-			append(&candidates,art_to_draw(vs,&ac))
-			append(&indices,i)
-			break
-		}
+		base+=len(src.curves)
 	}
 	if len(indices) == 0 { return originals[:] }
 	out := make([dynamic]Path_Piece,context.temp_allocator)
@@ -429,7 +445,7 @@ path_near :: proc(vs: ^Vector_Space_State,p: Vec2_f64,radius: f64,editing := fal
 	return out[:]
 }
 
-path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_export: bool,profile: ^Profile_Sample,include_originals := true,svg := false) -> []Path_Piece {
+path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_export: bool,profile: ^Profile_Sample,include_originals := true,svg := false,ct: ^Contour_Table=nil) -> []Path_Piece {
 	if len(art) == 0 { return nil }
 	out := make([dynamic]Path_Piece,0,len(art),context.temp_allocator)
 	bounds := make([]BBox2_f64,len(art),context.temp_allocator)
@@ -440,8 +456,8 @@ path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_
 	filled: []bool
 	if svg {
 		filled = make([]bool,len(art),context.temp_allocator)
-		for path in vs.contours.paths {
-			order := vs.contours.order[path.first:path.first+path.count]
+		for path in ct.paths {
+			order := ct.order[path.first:path.first+path.count]
 			if !path.closed || art[order[0]/2].layer != .Engrave { continue }
 			box := bounds[order[0]/2]
 			valid,partial := true,false
@@ -486,22 +502,36 @@ path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_
 		}
 		if profile != nil { profile.replication += timer_elapsed_ms(t) }
 	}
+	// Query just the paths meeting this receiver. Bound paths use component
+	// coordinates and are looked up by group instead of world bounds.
+	tree := make([dynamic]Draw_Extent,0,len(art),context.temp_allocator)
+	bound := make(map[u32][dynamic]int,context.temp_allocator)
+	near := make([dynamic]int,context.temp_allocator)
+	for c,i in art {
+		if c.group==0 { append(&tree,Draw_Extent{box=bounds[i],slot=i}); continue }
+		if c.group not_in bound { bound[c.group]=make([dynamic]int,context.temp_allocator) }
+		append(&bound[c.group],i)
+	}
+	draw_extent_order(tree[:])
+	if len(tree)>0 { draw_extent_build(tree[:]) }
 	for &item,j in vs.items {
-		if item.kind != .Part || item.diff_kind == .Removed { continue }
+		if item.kind != .Part || item.missing { continue }
 		part := item
 		group := part.part_group_id
 		has_copies := group != 0 && !part.detached && (first[group] != j+1 || next[j] != 0)
 		export_part := selection_export && part.selected
+		if !has_copies && !export_part && group not_in bound { continue }
 		box,valid := flat_item_world_bbox_mm(vs,&part)
 		if !valid { continue }
+		clear(&near)
+		if has_copies || export_part { draw_extent_query(tree[:],box,&near) }
+		if group in bound && draw_match(&part,group) { append(&near,..bound[group][:]) }
+		slice.sort(near[:])
 		clear(&edges)
 		if svg { for &f in fills { clear(&f) } }
 		head := has_copies ? first[group] : 0
-		for c,i in art {
-			if c.group == 0 && !has_copies && !export_part { continue }
-			b := bounds[i]
-			if c.group == 0 && (b.min.x > box.max.x || b.min.y > box.max.y || b.max.x < box.min.x || b.max.y < box.min.y) { continue }
-			if c.group != 0 && !draw_match(&part,c.group) { continue }
+		for i in near {
+			c := art[i]
 			if svg && selection_export && c.group != 0 && !export_part && !c.selected { continue }
 			if len(edges) == 0 {
 				t := timer_start()

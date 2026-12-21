@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <g transform="translate(3 3)" fill="#e44352">
+    <path fill-rule="evenodd" d="M0 0H26V26H0Z M3 3H23V23H3Z"/>
+    <path style="fill:none;stroke:#158bc4;stroke-width:2;stroke-linecap:round" d="M8 13H18"/>
+  </g>
+</svg>

@@ -1,60 +1,71 @@
 package main
 
+import "core:math"
 import "core:slice"
 
 // A path is the unit of fill visibility. Its edges stay contiguous for
 // direct drawing. Linked placements use an independent stream of indices.
-k3_build_art :: proc(k: ^K3_Frame_List,vs: ^Vector_Space_State,ct: ^Contour_Table) {
+k3_build_art :: proc(k: ^K3_Frame_List,sources: [2]^Art_Geometry,ct: ^Contour_Table) {
+	vs := sources[0]
+	n := len(vs.curves)
+	if sources[1]!=nil { n += len(sources[1].curves) }
+	k.instructions_mode = false
+	k.svg_pool_len = 0
+	clear(&k.svg_shapes)
+	clear(&k.svg_entries)
 	clear(&k.records)
+	clear(&k.lettering)
 	clear(&k.paths)
 	clear(&k.bound_paths)
 	clear(&k.handles)
 	clear(&k.tree)
 	clear(&k.moving)
 	k.reindex = true
-	resize(&k.edges,len(vs.curves))
+	resize(&k.edges,n)
 	clear(&k.parts)
 	clear(&k.dirty)
 	clear(&k.preview_slots)
 	k.generation += 1
 	k.full_upload = true
 	k.source_ptr = raw_data(vs.curves)
+	k.source_count = len(vs.curves)
 	k.topology = ct.generation
-	n := len(vs.curves)
 	resize(&k.slots,n)
-	k.base = {}
-	if n == 0 { return }
-	k.base = vs.art_nodes[vs.curves[0].ends[0]].position
 	resize(&k.records,n)
-	for path,j in ct.paths {
-		order := ct.order[path.first:path.first+path.count]
-		b := K3_Path{group=path.group,filled=path.closed && vs.curves[order[0]/2].layer == .Engrave}
-		b.span.first = u32(path.first)
-		for end in order {
-			if vs.curves[end/2].kind == .Line { b.span.lines += 1 }
-			else { b.span.curves += 1 }
-		}
-		cursor := [2]int{path.first,path.first+int(b.span.lines)}
-		p := vs.art_nodes[vs.curves[order[0]/2].ends[order[0]%2]].position
-		if path.group == 0 { p -= k.base }
-		for end in order {
-			i := end/2
-			lane := vs.curves[i].kind == .Line ? 0 : 1
-			idx := cursor[lane]
-			cursor[lane] += 1
-			k.slots[i] = {path=j,record=idx}
-			k.records[idx] = {anchor_pad={f32(p.x),f32(p.y)},kind_flags=u32(b.filled)<<4 | u32(ct.markers[i])<<6}
-		}
-		append(&k.paths,b)
-		if b.group != 0 {
-			append(&k.bound_paths,j)
-		} else {
-			if len(k.handles) != 0 {
-				last := &k.handles[len(k.handles)-1]
-				if k3_extend(last,b.span) { continue }
+	k.base = {}
+	offset := 0
+	for src in sources {
+		if src==nil || len(src.curves)==0 { continue }
+		table := src==vs ? ct : &src.contours
+		if offset==0 { k.base = src.art_nodes[src.curves[0].ends[0]].position }
+		for path in table.paths {
+			order := table.order[path.first:][:path.count]
+			start := &src.curves[order[0]/2]
+			b := K3_Path{group=path.group,filled=path.closed && start.layer==.Engrave}
+			b.span.first = u32(offset+path.first)
+			for end in order {
+				if src.curves[end/2].kind==.Line { b.span.lines+=1 } else { b.span.curves+=1 }
 			}
-			append(&k.handles,b.span)
+			first := int(b.span.first)
+			cursor := [2]int{first,first+int(b.span.lines)}
+			p := src.art_nodes[start.ends[order[0]%2]].position
+			if path.group==0 { p-=k.base }
+			for end in order {
+				i := end/2
+				lane := int(src.curves[i].kind!=.Line)
+				idx := cursor[lane]
+				cursor[lane]+=1
+				k.slots[offset+i] = {path=len(k.paths),record=idx}
+				k.records[idx] = {anchor_pad={f32(p.x),f32(p.y)},kind_flags=u32(table.markers[i])<<6}
+			}
+			append(&k.paths,b)
+			if b.group!=0 { append(&k.bound_paths,len(k.paths)-1) }
+			else if src==vs {
+				if len(k.handles)>0 && k3_extend(&k.handles[len(k.handles)-1],b.span) { continue }
+				append(&k.handles,b.span)
+			}
 		}
+		offset += len(src.curves)
 	}
 }
 
@@ -90,7 +101,7 @@ k3_set_box :: proc(k: ^K3_Frame_List,i: int,box: BBox2_f64,building: bool) {
 k3_update_record :: proc(k: ^K3_Frame_List,vs: ^Vector_Space_State,i: int,c: Draw_Curve,rigid: bool,building := false) {
 	slot := k.slots[i]
 	g := &k.records[slot.record]
-	flags := g.kind_flags & (16|192)
+	flags := g.kind_flags & 192 | u32(k.paths[slot.path].filled)<<4
 	if c.selected { flags |= 8 }
 	if c.warp_output { flags |= 32 }
 	flags |= u32(c.nodes)<<8
@@ -118,7 +129,7 @@ k3_select :: proc(k: ^K3_Frame_List,i: int,selected: bool,nodes: u8) -> bool {
 
 k3_sync_art :: proc(app: ^App_State) {
 	k,vs := &app.k3,&app.vector_space
-	contour_table_sync(vs)
+	sources := artwork_sources(vs,app)
 	ct := &vs.contours
 	cmd := app.draw.preview
 	slots := app.vec_edit_slots[:]
@@ -134,9 +145,13 @@ k3_sync_art :: proc(app: ^App_State) {
 		edited = vs.preview_curves
 	}
 	temporary := ct != &vs.contours
-	rebuild := temporary || k.temporary || k.source_ptr != raw_data(vs.curves) ||
-	           len(k.slots) != len(vs.curves) || k.topology != ct.generation
-	if rebuild { k3_build_art(k,vs,ct) }
+	rebuild := k.instructions_mode || temporary || k.temporary || k.source_ptr != raw_data(vs.curves) ||
+	           k.source_count != len(vs.curves) || k.topology != ct.generation
+	g := sources[1]
+	gen := g==nil ? u64(0) : g.contours.generation
+	rebuild = rebuild || gen!=k.generated_generation
+	if rebuild { k3_build_art(k,sources,ct) }
+	k.generated_generation = gen
 	k.temporary = temporary
 
 	// Rigid moves keep the records fixed, including linked placements.
@@ -149,8 +164,23 @@ k3_sync_art :: proc(app: ^App_State) {
 		k.cb.preview_rot_cs = {f32(cs.x),f32(cs.y)}
 		k.cb.preview_delta = {f32(app.preview.delta_mm.x),f32(app.preview.delta_mm.y)}
 	}
+	if !rebuild && !slice.equal(k.preview_slots[:],slots) {
+		for i in k.preview_slots { art_note_change(vs,i) }
+	}
+	offset := 0
+	for src in sources {
+		if src==nil { continue }
+		table := src==&vs.art ? ct : &src.contours
+		if rebuild {
+			for &ac,i in src.curves { k3_update_record(k,vs,offset+i,art_to_draw(src,&ac),false,true) }
+		} else {
+			for i in table.changed { k3_update_record(k,vs,offset+i,art_to_draw(src,&src.curves[i]),rigid && src==&vs.art) }
+		}
+		for i in table.changed { table.queued[i] = false }
+		clear(&table.changed)
+		offset += len(src.curves)
+	}
 	if rebuild {
-		for &ac,i in vs.curves { k3_update_record(k,vs,i,art_to_draw(vs,&ac),false,true) }
 		resize(&k.tree,len(k.paths))
 		for path,i in k.paths {
 			k.tree[i] = {slot=i,box=draw_extent_build(k3_path_edges(k,path))}
@@ -159,14 +189,7 @@ k3_sync_art :: proc(app: ^App_State) {
 		if len(k.tree) != 0 { draw_extent_build(k.tree[:]) }
 		for e,i in k.tree { k.paths[e.slot].tree_slot = i }
 		k.reindex = true
-	} else {
-		if !slice.equal(k.preview_slots[:],slots) {
-			for i in k.preview_slots { art_note_change(vs,i) }
-		}
-		for i in ct.changed { k3_update_record(k,vs,i,art_to_draw(vs,&vs.curves[i]),rigid) }
 	}
-	for i in ct.changed { ct.queued[i] = false }
-	clear(&ct.changed)
 
 	// Only entering or leaving a gesture changes which records use the
 	// shader delta. Motion itself refits the affected bounds.
@@ -220,6 +243,7 @@ k3_part_geometry :: proc(k: ^K3_Frame_List,vs: ^Vector_Space_State,it: Flat_Item
 	styles := make([dynamic]u32,context.temp_allocator)
 	part: K3_Part
 	for span,i in ([3]^K3_Range{&part.material,&part.engraving,&part.open}) {
+		if i != 0 && k.instructions_mode { break } // Sheet maps only use the cut silhouette.
 		clear(&edges)
 		clear(&styles)
 		draw_contours(vs,&view,&edges,i != 2,Proj_Layer(i),styles=&styles)
@@ -404,7 +428,7 @@ k3_prepare :: proc(app: ^App_State,vr: Rect,parts_only := false) {
 	begin := timer_start()
 	defer { app.profiler.sample.fill += timer_elapsed_ms(begin) }
 	k.cb.zoom = vs.zoom
-	k.cb.copy_alpha = app.draw.tool != .Off ? 0.33333 : 1
+	k.cb.copy_alpha = app.draw.tool != .Off ? CANVAS_EDIT_ALPHA : 1
 	k.cb.selected_color = ui_theme_color(&app.ui,.Selection_Outline)
 	k3_sync_art(app)
 
@@ -423,8 +447,8 @@ k3_prepare :: proc(app: ^App_State,vr: Rect,parts_only := false) {
 	draw_extent_query(k.tree[:],camera,&free)
 	slice.sort(free[:])
 	for &it,slot in vs.items {
-		if it.kind != .Part || it.diff_kind == .Removed { continue }
-		_,proj := flat_visible_projections(&it,app.diff.active,app.diff.mode)
+		if it.kind != .Part || it.missing { continue }
+		proj := it.proj_id
 		if proj == PROJ_ID_NONE { continue }
 		view := vector_view_item(vs,slot)^
 		view.proj_id = proj
@@ -495,3 +519,97 @@ k3_prepare :: proc(app: ^App_State,vr: Rect,parts_only := false) {
 	}
 }
 
+
+sheet_guide :: proc(vs: ^Vector_Space_State,it: ^Flat_Item) -> bool {
+	if it.kind!=.Label || it.name_str_id!=0 || it.label_operation!=0 { return false }
+	// Flattened guides retain their sheet when their pose becomes absolute.
+	if it.parent_id==FLAT_ITEM_NONE { return it.host_sheet_id!=FLAT_ITEM_NONE }
+	i := vector_space_find_by_id(vs,it.parent_id)
+	return i>=0 && vs.items[i].kind==.Sheet
+}
+
+// Mapping from glyph coordinates to the sheet reverses the sweep.
+label_sheet_curve :: proc(seg: Proj_Segment,pos: Vec2_f64,angle: f64,box: BBox2_f64) -> Draw_Curve {
+	c := Draw_Curve{a=flat_map_point_sheet_mm(pos,angle,box,seg.p0),b=flat_map_point_sheet_mm(pos,angle,box,seg.p1)}
+	switch seg.kind {
+	case .Line:
+	case .Cubic_Bezier:
+		c.kind = .Cubic
+		c.u = flat_map_point_sheet_mm(pos,angle,box,seg.c1)
+		c.v = flat_map_point_sheet_mm(pos,angle,box,seg.c2)
+	case .Arc,.Circle:
+		c.u = flat_map_point_sheet_mm(pos,angle,box,seg.center)
+		if seg.kind == .Circle {
+			c.kind = .Circle
+			c.v.x = seg.is_ccw ? -2*math.PI : 2*math.PI
+		} else {
+			c.kind = .Arc
+			d := seg.end_angle-seg.start_angle
+			c.v.x = seg.is_ccw ? -normalize_angle_2pi(d) : normalize_angle_2pi(-d)
+		}
+	case .Polyline: unreachable()
+	}
+	return c
+}
+
+// Use explicit endpoint identities so a stroke that returns to its starting
+// coordinate stays open. Each closed glyph contour shares its first node.
+text_curves :: proc(dst: ^Art_Geometry,vs: ^Vector_Space_State,it: ^Flat_Item,preview: ^App_State=nil) {
+	pos,angle := flat_item_world_pose(vs,it,preview=preview)
+	proj := vector_space_get_label_proj(vs,it)
+	box,layer := proj.bbox,label_layer(it)
+	for loop in proj.loops {
+		first := u32(len(dst.art_nodes))
+		for seg,i in loop.segments {
+			curve := label_sheet_curve(seg,pos,angle,box)
+			a,b := first+u32(i),first+u32(i)+1
+			if i==0 {
+				dst.next_node_id+=1
+				append(&dst.art_nodes,Art_Node{curve.a,dst.next_node_id})
+			}
+			if !loop.is_open && i+1==len(loop.segments) { b=first }
+			else {
+				dst.next_node_id+=1
+				append(&dst.art_nodes,Art_Node{curve.b,dst.next_node_id})
+			}
+			c := Art_Curve{ends={a,b},kind=curve.kind,u=curve.u,v=curve.v,layer=layer,compound=it.id,island=it.id,id=it.id,parent_id=it.id}
+			art_set_selected(&c,it.selected)
+			append(&dst.curves,c)
+		}
+	}
+}
+
+sheet_guide_art :: proc(vs: ^Vector_Space_State) -> Art_Geometry {
+	g := art_geometry(context.temp_allocator)
+	append_text_art(&g,vs,guides=true)
+	return g
+}
+
+append_text_art :: proc(dst: ^Art_Geometry,vs: ^Vector_Space_State,preview: ^App_State=nil,guides:=false) {
+	for &item,i in vs.items {
+		if item.kind!=.Label || label_on_missing_part(vs,&item) { continue }
+		if sheet_guide(vs,&item)!=guides { continue }
+		if preview==nil ? item.ephemeral : arrange_hidden(vs,&item) { continue }
+		text_curves(dst,vs,vector_view_item(vs,i),preview)
+	}
+}
+
+// Keep generated contours separate from the editable node graph. Both
+// batches use the same curve indices, topology and projection routines.
+artwork_sources :: proc(vs: ^Vector_Space_State,app: ^App_State=nil) -> [2]^Art_Geometry {
+	contour_table_sync(vs)
+	if vs.label_count==0 { return {vs,nil} }
+	if vs.generated==nil {
+		vs.generated = new(Art_Geometry,vs.allocator)
+		vs.generated^ = art_geometry(vs.allocator)
+	}
+	g := vs.generated
+	live := app!=nil && (app.vec_transform_active || app.preview.gpu_active || vs.preview_items!=nil || vs.preview_label!=nil || len(vs.hidden)>0)
+	if live || !g.contours.valid || g.revision!=vs.revision {
+		next := art_geometry(context.temp_allocator,len(g.curves),len(g.art_nodes))
+		append_text_art(&next,vs,app)
+		art_sync_geometry(g,&next)
+		g.revision = live ? max(u64) : vs.revision
+	}
+	return {vs,g}
+}

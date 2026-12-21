@@ -10,6 +10,12 @@ import "core:testing"
 // The versioned byte pool owns the committed snapshot. Commands work on a
 // scratch copy, so the undo stack needs just one pool index per revision.
 Bump_Side :: enum u8 { Both, Left, Right }
+Joint_Filter :: enum u8 { All, Tabs, Slots, Notches }
+
+BUMP_WIDTH :: 0.7
+BUMP_LENGTH :: 1.5
+BUMP_RADIUS :: 1.0
+RIB_RADIUS :: 0.2
 
 Effect :: struct {
 	radius, width, length: f64,
@@ -17,16 +23,20 @@ Effect :: struct {
 	name: [48]u8,
 	n: u8,
 	bump, enabled, automatic: bool,
-	group: u32, // Persistent component key, independent of the arranged copies.
+	group: u32, // Legacy component key. Global sets have no owning component.
 	rib_radius,distance: f64,
 	notch,crush: bool,
 	side: Bump_Side,
-	_pad: [5]u8,
+	filter: Joint_Filter,
+	set_id: u32, // Zero keeps legacy effects and their target rules.
 }
 #assert(size_of(Effect) == 112)
 
 effect_kind :: proc(e: Effect) -> u32 { return e.notch ? 2 : u32(e.bump) }
-effect_default_name :: proc(e: Effect) -> string { return e.notch ? "Notch bumps" : e.bump ? "Tab bumps" : "Slot rounding" }
+effect_default_name :: proc(e: Effect) -> string {
+	if e.set_id!=0 { return fmt.tprintf("Joint feature set %d",e.set_id) }
+	return e.notch ? "Notch bumps" : e.bump ? "Tab bumps" : "Slot rounding"
+}
 effect_values :: proc(e: Effect) -> [3]f64 {
 	if e.crush { return {e.rib_radius,e.distance,0} }
 	return {e.radius,e.width,e.length}
@@ -43,7 +53,33 @@ Effect_Corner :: struct {
 	flank: i32, // -1 incoming, +1 outgoing, 0 slot, +/-2 notch
 	excluded: bool,
 	side: Bump_Side,
-	_pad: [2]u8,
+	manual, wrap: bool, // Pick-only candidate, last edge of the contour.
+}
+
+// Both ends of a tip share its outgoing vertex index, including the seam.
+// A slot is one target regardless of the number of corners in its loop.
+Joint_Target :: struct { group, loop, edge: u32 }
+
+effect_target :: proc(c: Effect_Corner) -> Joint_Target {
+	edge := u32(0)
+	if c.flank != 0 {
+		edge = c.segment
+		if c.flank < 0 { edge = c.wrap ? 0 : edge+1 }
+		edge |= abs(c.flank)==2 ? NOTCH_REF : TAB_REF
+	}
+	return {c.key.group,c.key.loop,edge}
+}
+
+effect_accepts :: proc(e: Effect,c: Effect_Corner) -> bool {
+	if e.set_id!=0 {
+		switch e.filter {
+		case .All: return !e.bump || c.flank!=0
+		case .Tabs: return abs(c.flank)==1
+		case .Slots: return !e.bump && c.flank==0
+		case .Notches: return abs(c.flank)==2
+		}
+	}
+	return !c.manual && effect_kind(e)==u32(abs(c.flank))
 }
 
 Effect_Link :: struct { result, source: u32 }
@@ -52,10 +88,11 @@ Effects :: struct {
 	corners: [dynamic]Effect_Corner,
 	links: [dynamic]Effect_Link,
 	skipped: int,
+	fit_issue: string,
 }
 
 Cmd_Effect :: struct {
-	action: enum {Round, Bumps, Notch_Bumps, Style, Sides, Edit, Toggle, Delete, All, Clear, Add_Selected, Remove_Selected, Pick, Box, Reset},
+	action: enum {New_Set, Filter, Type, Fill, Round, Bumps, Notch_Bumps, Style, Sides, Edit, Toggle, Delete, All, Clear, Add_Selected, Remove_Selected, Pick, Box, Reset},
 	id: u32,
 	value: Effect,
 	key: Effect_Key,
@@ -68,8 +105,9 @@ Cmd_Effect :: struct {
 
 Effect_Editor :: struct {
 	id: u32,
-	picking, remove: bool,
-	hover: Effect_Key,
+	picking, visible: bool,
+	pick_snapshot: u32,
+	hover: Joint_Target,
 	field: int,
 	scrub: int,
 	delta: f64,
@@ -117,7 +155,16 @@ effect_read :: proc(vs: ^Vector_Space_State, id: u32,links_only := false) -> (d:
 	}
 	read(&d.links,header[3],data,&offset)
 	for &e in d.sets { e.n = min(e.n,len(e.name)) }
-	if links_only || len(d.sets)==0 || header[0]!=0x31584650 { return }
+	if links_only || len(d.sets)==0 { return }
+	// Early joint sets stored a member per component. Merge identical members
+	// on read, keeping separate definitions where properties had diverged.
+	for e in d.sets {
+		if e.set_id!=0 && e.group!=0 {
+			effect_upgrade_sets(&d)
+			break
+		}
+	}
+	if header[0]!=0x31584650 { return }
 	if d.sets[0].group == 0 {
 		// Materialize legacy definitions per existing part without changing
 		// the saved snapshot or assigning effects to future imports.
@@ -174,6 +221,32 @@ effect_read :: proc(vs: ^Vector_Space_State, id: u32,links_only := false) -> (d:
 	}
 	resize(&d.corners,n)
 	return
+}
+
+effect_upgrade_sets :: proc(d: ^Effects) {
+	members := make(map[Effect]int,context.temp_allocator)
+	redirect := make(map[u32]u32,context.temp_allocator)
+	n := 0
+	for item in d.sets {
+		e := item
+		if e.set_id!=0 && e.group!=0 {
+			e.group = 0
+			if e.bump { e.filter = .Notches }
+			key := e
+			key.id,key.count = 0,0
+			if i,ok := members[key]; ok {
+				d.sets[i].count += e.count
+				redirect[e.id] = d.sets[i].id
+				continue
+			}
+			members[key] = n
+			e.set_id = e.id
+		}
+		d.sets[n] = e
+		n += 1
+	}
+	resize(&d.sets,n)
+	for &c in d.corners { if id := redirect[c.owner]; id!=0 { c.owner = id } }
 }
 
 effect_save :: proc(vs: ^Vector_Space_State,d: ^Effects) {
@@ -245,10 +318,10 @@ Effect_Group :: struct {
 	mixed: [8]bool,
 }
 
-// Only spatial operations need the transforms of every selected instance.
-effect_instances :: proc(app: ^App_State) -> (items: map[u32][dynamic]int) {
+// Manual picks are available on any arranged instance of a global set.
+effect_instances :: proc(app: ^App_State,global_set: bool) -> (items: map[u32][dynamic]int) {
 	items = make(map[u32][dynamic]int,context.temp_allocator)
-	scope := slot_scope(app)
+	scope := global_set ? Slot_Scope.All : slot_scope(app)
 	for &it,i in app.vector_space.items {
 		if !slot_receiver(app,&it,scope) { continue }
 		key := component_key(&it)
@@ -258,19 +331,22 @@ effect_instances :: proc(app: ^App_State) -> (items: map[u32][dynamic]int) {
 	return
 }
 
-// Match the nth effect of each type across selected components. Names and
-// property values are editable so neither participates in matching.
+// Members of a joint feature set share one stable ID across components.
+// Older projects match the nth effect of each type across the selection.
 effect_groups :: proc(app: ^App_State,d: ^Effects,selection: ^Arrange_Selection = nil) -> (groups: [dynamic]Effect_Group, parts: [dynamic]u32) {
 	groups = make([dynamic]Effect_Group,context.temp_allocator)
 	parts = make([dynamic]u32,context.temp_allocator)
 	ordinals := make(map[u32][3]int,context.temp_allocator)
+	legacy := selection==nil
+	for e in d.sets { if e.set_id==0 { legacy = true; break } }
 	flat := selection != nil ? selection.parts > 0 : app_selection(app).parts > 0
 	count := len(app.vector_space.items)
 	if flat && selection != nil { count = len(selection.item_slots) }
+	if !legacy { count = 0 }
 	for k in 0 ..< count {
 		i := flat && selection != nil ? selection.item_slots[k] : k
 		it := &app.vector_space.items[i]
-		if it.kind != .Part || it.diff_kind == .Removed || it.stale || flat_item_has_pending_proj(it) { continue }
+		if it.kind != .Part || it.missing || it.stale { continue }
 		if flat ? !it.selected : !slot_design_selected(app,it) { continue }
 		key := component_key(it)
 		if key in ordinals { continue }
@@ -279,6 +355,12 @@ effect_groups :: proc(app: ^App_State,d: ^Effects,selection: ^Arrange_Selection 
 	}
 	index := make(map[[2]int]int,context.temp_allocator)
 	for &e,i in d.sets {
+		if e.set_id!=0 {
+			members := make([dynamic]int,1,context.temp_allocator)
+			members[0] = i
+			append(&groups,Effect_Group{first=i,members=members,count=e.count})
+			continue
+		}
 		n,ok := ordinals[e.group]
 		if !ok { continue }
 		kind := int(effect_kind(e))
@@ -296,14 +378,14 @@ effect_groups :: proc(app: ^App_State,d: ^Effects,selection: ^Arrange_Selection 
 		append(&g.members,i)
 		g.count += e.count
 		x,y := effect_values(a^),effect_values(e)
-		diff := [8]bool{a.enabled!=e.enabled,effect_name(a)!=effect_name(&e),x[0]!=y[0],x[1]!=y[1],x[2]!=y[2],a.automatic!=e.automatic,a.crush!=e.crush,a.side!=e.side}
+		diff := [8]bool{a.enabled!=e.enabled,effect_name(a)!=effect_name(&e),x[0]!=y[0],x[1]!=y[1],x[2]!=y[2],a.automatic!=e.automatic,a.crush!=e.crush || a.bump!=e.bump,a.side!=e.side}
 		for different,k in diff { g.mixed[k] = g.mixed[k] || different }
 	}
 	return
 }
 
 effect_group :: proc(app: ^App_State,d: ^Effects,id: u32) -> Effect_Group {
-	groups,_ := effect_groups(app,d)
+	groups,_ := effect_groups(app,d,app_selection(app))
 	for g in groups {
 		for i in g.members { if d.sets[i].id == id { return g } }
 	}
@@ -317,27 +399,43 @@ effect_set_name :: proc(e: ^Effect,s: string) {
 	e.n = u8(copy(e.name[:],transmute([]u8)s))
 }
 
-// Match a confirmed cap edge on the actual cut plane. Never infer tabs from
-// arbitrary rectangular protrusions, or match a folded body's remote pattern.
-
-effect_collect :: proc(vs: ^Vector_Space_State,d: ^Effects) {
+effect_collect :: proc(vs: ^Vector_Space_State,d: ^Effects,sources: map[u32]u32 = nil,picking := false,fill := false) {
 	pp := &vs.proj_pool
+	// Passive refresh only needs components with assignments or legacy rules.
+	active := make(map[u32]bool,context.temp_allocator)
+	for e in d.sets { if e.set_id==0 { active[e.group] = true } }
 	old := make(map[Effect_Key]Effect_Corner,context.temp_allocator)
-	for c in d.corners { old[c.key] = c }
+	for c in d.corners {
+		if c.owner!=0 { active[c.key.group] = true }
+		old[c.key] = c
+	}
 	clear(&d.corners)
 	seen := make(map[u32]bool,context.temp_allocator)
 	for &it in vs.items {
 		if it.kind != .Part { continue }
 		key := component_key(&it)
-		if seen[key] { continue }
+		if seen[key] || !picking && !fill && len(d.sets)>0 && !active[key] { continue }
+		if (fill || picking) && !active[key] && (it.detached || it.stale || it.missing) { continue }
 		seen[key] = true
-		slot := proj_pool_slot(pp,it.proj_id)
+		base := sources[it.proj_id]
+		slot := proj_pool_slot(pp,base!=0 ? base : it.proj_id)
 		if slot < 0 { continue }
 		for lp,k in pp.loops[pp.loop_start[slot]:][:pp.loop_count[slot]] {
 			if lp.is_open != 0 || Proj_Layer(lp.layer) != .Cut || lp.seg_count < 3 { continue }
-			if lp.is_outer == 0 && lp.is_slot & 1 == 0 { continue }
+			if lp.is_outer == 0 && lp.is_slot & 1 == 0 && !picking && !active[key] { continue }
 			segs := pp.segs[lp.seg_start:][:lp.seg_count]
 			area := tab_winding(segs)
+			// Keep manual picks independent of the detected flags. Only Fill
+			// consults the assembly, and never includes these extra candidates.
+			candidates: []i32
+			if picking && tab_outer(lp) {
+				candidates = make([]i32,len(segs),context.temp_allocator)
+				for t,j in segs {
+					if t.is_tab & 1 != 0 || t.is_notch & 1 != 0 || t.kind!=0 { continue }
+					if _,ok := notch_profile(segs,j,area); ok { candidates[j] = 2 }
+					else if eligible,_ := tab_candidate(segs,j,area,0); eligible { candidates[j] = 1 }
+				}
+			}
 			for b,i in segs {
 				a := segs[(i+len(segs)-1)%len(segs)]
 				if draw_len(a.p1-b.p0) > 1e-6 { continue }
@@ -358,20 +456,30 @@ effect_collect :: proc(vs: ^Vector_Space_State,d: ^Effects) {
 				}
 				u,v := a.p0-b.p0,b.p1-b.p0
 				if min(draw_len(u),draw_len(v)) < 1e-6 || abs(draw_cross(u,v)) < 1e-7*draw_len(u)*draw_len(v) { continue }
-				c := Effect_Corner{key={b.p0,key,u32(k)},segment=u32(i)}
+				c := Effect_Corner{key={b.p0,key,u32(k)},segment=u32(i),wrap=i==len(segs)-1,manual=lp.is_outer==0 && lp.is_slot & 1==0}
 				if lp.is_outer != 0 {
 					if rounded==0 && abs(draw_dot(u,v)) > 0.001746*draw_len(u)*draw_len(v) { continue }
 					if a.is_tab & 1 != 0 { c.flank = 1 }
 					if b.is_tab & 1 != 0 { c.flank = -1 }
-					if (it.detached || it.stale) && a.is_tab==0 && b.is_tab==0 { c.flank = old[c.key].flank }
+					if (it.detached || it.stale) && a.is_tab==0 && b.is_tab==0 {
+						c.flank,c.manual = old[c.key].flank,old[c.key].manual
+					}
 					if a.is_notch & 1 != 0 { c.flank = 2 }
 					if b.is_notch & 1 != 0 { c.flank = -2 }
 					if rounded!=0 { c.flank = rounded }
+					if c.flank==0 && !picking && old[c.key].manual && old[c.key].owner!=0 {
+						c.flank,c.manual = old[c.key].flank,true
+					}
+					if c.flank == 0 && candidates!=nil {
+						c.flank = -candidates[i]
+						if c.flank==0 { c.flank = candidates[(i+len(segs)-1)%len(segs)] }
+						c.manual = true
+					}
 					if c.flank == 0 { continue }
 					c.side = (c.flank<0)==(area>0) ? .Left : .Right
 				}
 				if prev,ok := old[c.key]; ok && prev.flank == c.flank { c.owner,c.excluded = prev.owner,prev.excluded }
-				append(&d.corners,c)
+				if !c.manual || picking || c.owner!=0 { append(&d.corners,c) }
 			}
 		}
 	}
@@ -390,6 +498,13 @@ Effect_Span :: struct {
 	wall: bool,
 }
 
+// The tangent can use the full ramp, including the limiting case where
+// the arc ends exactly at the foot and no straight ramp remains.
+bump_radius :: proc(e: ^Effect) -> f64 {
+	diagonal := math.hypot(e.width,e.length)
+	return min(e.radius,e.length*diagonal/(diagonal+e.width))
+}
+
 effect_span :: proc(prev,p,next: Vec2_f64, flank: i32,e: ^Effect) -> (s: Effect_Span) {
 	a,b := prev,next
 	u,v := (a-p)/draw_len(a-p),(b-p)/draw_len(b-p)
@@ -397,12 +512,13 @@ effect_span :: proc(prev,p,next: Vec2_f64, flank: i32,e: ^Effect) -> (s: Effect_
 	// Extend the tip edge by width, then ramp back to the flank at length.
 	// Only the apex gets a fillet. The ramp meets the flank at a sharp join.
 	if flank < 0 { u,v = v,u; a,b = b,a }
-	if e.bump && (e.crush || e.notch) {
+	notch := abs(flank)==2
+	if e.bump && (e.crush || notch) {
 		wall := draw_len(b-p)
 		normal := Vec2_f64{-v.y,v.x}
-		if (draw_dot(normal,u)>0)!=e.notch { normal = -normal }
+		if (draw_dot(normal,u)>0)!=notch { normal = -normal }
 		size := e.crush ? e.rib_radius : e.width
-		if e.notch && size*2>=draw_len(a-p)-JOINT_EPS { return }
+		if notch && size*2>=draw_len(a-p)-JOINT_EPS { return }
 		if e.crush {
 			r = e.rib_radius
 			if e.distance<=r || e.distance+r>=wall { return }
@@ -417,16 +533,21 @@ effect_span :: proc(prev,p,next: Vec2_f64, flank: i32,e: ^Effect) -> (s: Effect_
 			s.n += 1
 		} else {
 			// The outside wedge is anchored at the mouth, tapering inward.
-			if wall<=e.length { return }
+			if wall<e.length { return }
 			tip := b+normal*e.width
 			foot := b-v*e.length
 			d := (foot-tip)/draw_len(foot-tip)
+			r = bump_radius(e)
 			t := r*(1+draw_dot(-normal,d))/abs(draw_cross(-normal,d))
 			if t>=e.width { return }
-			s.segs[0] = {p0=p,p1=foot}
-			s.n = 1
-			s.segs[s.n] = {p0=foot,p1=tip+d*t}
-			s.n += 1
+			if wall-e.length>1e-9 {
+				s.segs[0] = {p0=p,p1=foot}
+				s.n = 1
+			}
+			if draw_len(foot-tip-d*t)>1e-9 {
+				s.segs[s.n] = {p0=foot,p1=tip+d*t}
+				s.n += 1
+			}
 			if r>0 {
 				s.segs[s.n] = effect_arc(tip+d*t,tip-normal*t,tip-normal*t-v*r)
 				s.n += 1
@@ -440,6 +561,7 @@ effect_span :: proc(prev,p,next: Vec2_f64, flank: i32,e: ^Effect) -> (s: Effect_
 	}
 	apex,foot := p,p
 	if flank != 0 {
+		r = bump_radius(e)
 		apex = p-u*e.width
 		foot = p+v*e.length
 		v = (foot-apex)/draw_len(foot-apex)
@@ -447,12 +569,16 @@ effect_span :: proc(prev,p,next: Vec2_f64, flank: i32,e: ^Effect) -> (s: Effect_
 	start := apex
 	if r > 0 {
 		t := r*(1+draw_dot(u,v))/abs(draw_cross(u,v))
+		if flank!=0 && t>draw_len(foot-apex) {
+			r *= draw_len(foot-apex)/t
+			t = draw_len(foot-apex)
+		}
 		center := apex+(u+v)*(r/abs(draw_cross(u,v)))
 		start = apex+v*t
 		s.segs[0] = effect_arc(apex+u*t,start,center)
 		s.n = 1
 	}
-	if flank != 0 {
+	if flank != 0 && draw_len(start-foot)>1e-9 {
 		s.segs[s.n] = {p0=start,p1=foot}
 		s.n += 1
 	}
@@ -485,18 +611,22 @@ effect_project :: proc(pp: ^Proj_Pool,slot: int,corners: []Effect_Corner,d: ^Eff
 			first += 1
 			if c.excluded { continue }
 			e := effect_find(d,c.owner)
-			if e == nil || !e.enabled || (e.side!=.Both && e.side!=c.side) || effect_kind(e^) != u32(abs(c.flank)) { continue }
+			if e == nil || !e.enabled || (e.side!=.Both && e.side!=c.side) || !effect_accepts(e^,c) { continue }
 			i := int(c.segment)
 			if i >= len(segs) || segs[i].p0 != c.key.point { return 0,false }
 			// Outside bumps need a sharp apex. A crush rib only changes
 			// the straight flank and leaves the adjoining arc untouched.
-			if !e.crush && (segs[i].kind!=0 || segs[(i+len(segs)-1)%len(segs)].kind!=0) { continue }
+			if !e.crush && (segs[i].kind!=0 || segs[(i+len(segs)-1)%len(segs)].kind!=0) {
+				d.skipped += 1
+				d.fit_issue = "This feature requires a sharp corner"
+				continue
+			}
 			if spans == nil { spans = make([]Effect_Span,len(segs),context.temp_allocator) }
 			n := len(segs)
 			a,b := segs[(i+n-1)%n].p0,segs[i].p1
 			// Follow consecutive straight pieces as one usable wall, without
 			// changing indices in the source or the saved corner assignments.
-			if e.crush || e.notch {
+			if e.bump {
 				step := c.flank>0 ? 1 : -1
 				j := step>0 ? i : (i+n-1)%n
 				w := segs[j].p1-segs[j].p0
@@ -508,15 +638,53 @@ effect_project :: proc(pp: ^Proj_Pool,slot: int,corners: []Effect_Corner,d: ^Eff
 					if step>0 { b = next.p1 } else { a = next.p0 }
 					run += 1
 				}
-				spans[i] = effect_span(a,segs[i].p0,b,c.flank,e)
-				if spans[i].n==0 { d.skipped += 1; continue }
+				at := i
+				if !e.crush {
+					tip,wall := segs[i].p0,step>0 ? b : a
+					if e.length>draw_len(wall-tip)+1e-9 {
+						d.skipped += 1
+						d.fit_issue = "Bump length exceeds the wall"
+						continue
+					}
+					// Preserve a wall-only wedge when the tangent ends inside
+					// the added width. It also works at a stepped entrance.
+					if abs(c.flank)==2 && e.radius>=e.width*e.length/(math.hypot(e.width,e.length)+e.width) {
+						// At a notch the apex is at the mouth. Trim the shoulder
+						// there, so the tangent may extend past the added width.
+						at = (i+n+step*run)%n
+						shoulder := segs[step>0 ? at : (at+n-1)%n]
+						along := step>0 ? shoulder.p1 : shoulder.p0
+						base := step>0 ? a : b
+						if shoulder.kind!=0 || draw_len(along-wall)<1e-9 ||
+						   draw_dot(along-wall,base-tip)>=0 ||
+						   abs(draw_dot(along-wall,tip-wall))>0.001746*draw_len(along-wall)*draw_len(tip-wall) ||
+						   spans[at].n!=0 { d.skipped += 1; continue }
+						if e.width*2>=draw_len(base-tip)-JOINT_EPS {
+							d.skipped += 1
+							d.fit_issue = "Bump width must be less than half the notch width"
+							continue
+						}
+						if step>0 { a,b = tip,along } else { a,b = along,tip }
+					}
+				}
+				flank := at==i ? c.flank : -i32(step)
+				if spans[at].n!=0 { d.skipped += 1 }
+				spans[at] = effect_span(a,segs[at].p0,b,flank,e)
+				if spans[at].n==0 {
+					d.skipped += 1
+					if e.crush { d.fit_issue = "Rib exceeds the available wall or notch width" }
+					continue
+				}
+				changed = true
 				if run>1 {
 					if consumed==nil { consumed = make([]bool,n,context.temp_allocator) }
 					// Only interior seams disappear. Both ends still participate in fitting.
 					for h in 1..<run { consumed[(i+n+h*step)%n] = true }
 				}
-			} else { spans[i] = effect_span(a,segs[i].p0,b,c.flank,e) }
-			changed = changed || spans[i].n > 0
+			} else {
+				spans[i] = effect_span(a,segs[i].p0,b,0,e)
+				changed = changed || spans[i].n>0
+			}
 		}
 		// A tab and a notch may share the same short wall. Keep the original
 		// tip treatment and omit only the overlapping wall feature.
@@ -575,7 +743,21 @@ effect_project :: proc(pp: ^Proj_Pool,slot: int,corners: []Effect_Corner,d: ^Eff
 	return proj_pool_intern_packed(pp,pp.face_ids[slot],pp.bases[slot],bounds,loops[:],out[:],x[:],y[:]),true
 }
 
-effect_evaluate :: proc(vs: ^Vector_Space_State,d: ^Effects,preview := false,edits: []int = nil, recover_fit := false,app: ^App_State = nil) -> bool {
+effect_fit_status :: proc(app: ^App_State,d: ^Effects) {
+	reason := d.fit_issue!="" ? d.fit_issue : "Feature does not fit"
+	app_set_status(app,"%s. Skipped %d wall(s)",reason,d.skipped)
+}
+
+effect_count_target :: proc(e: ^Effect,c: Effect_Corner,counted: ^map[Joint_Target]bool) -> bool {
+	if c.excluded { return false }
+	if e.set_id==0 { return e.side==.Both || e.side==c.side }
+	target := effect_target(c)
+	if counted^[target] { return false }
+	counted^[target] = true
+	return true
+}
+
+effect_evaluate :: proc(vs: ^Vector_Space_State,d: ^Effects,preview := false,edits: []int = nil, recover_fit := false,app: ^App_State = nil,affected: map[u32]bool = nil) -> bool {
 	pp := &vs.proj_pool
 	sources := make(map[u32]u32,context.temp_allocator)
 	for l in d.links { sources[l.result] = l.source }
@@ -585,21 +767,30 @@ effect_evaluate :: proc(vs: ^Vector_Space_State,d: ^Effects,preview := false,edi
 		e.count = 0
 		if e.automatic { auto[{e.group,effect_kind(e)}] = i }
 	}
+	// Capture the old targets before a type change drops incompatible joints.
+	dirty := affected
+	if affected==nil && len(edits)>0 {
+		dirty = make(map[u32]bool,context.temp_allocator)
+		for i in edits {
+			e := &d.sets[i]
+			if e.set_id==0 { dirty[e.group] = true; continue }
+			for c in d.corners { if c.owner==e.id { dirty[c.key.group] = true } }
+		}
+	}
+	counted := make(map[Joint_Target]bool,context.temp_allocator)
 	for &c in d.corners {
 		e := effect_find(d,c.owner)
-		if e == nil || e.group != c.key.group || effect_kind(e^) != u32(abs(c.flank)) {
+		if e == nil || e.set_id==0 && e.group!=c.key.group || !effect_accepts(e^,c) {
 			c.owner,c.excluded = 0,false
 			e = nil
-			if i,ok := auto[{c.key.group,u32(abs(c.flank))}]; ok {
+			if i,ok := auto[{c.key.group,u32(abs(c.flank))}]; ok && !c.manual {
 				e = &d.sets[i]
 				c.owner = e.id
 			}
 		}
-		if e != nil && !c.excluded && (e.side==.Both || e.side==c.side) { e.count += 1 }
+		if e!=nil && effect_count_target(e,c,&counted) { e.count += 1 }
 	}
 	ranges := make(map[u32][2]int,context.temp_allocator)
-	dirty := make(map[u32]bool,context.temp_allocator)
-	for i in edits { dirty[d.sets[i].group] = true }
 	for c,i in d.corners {
 		r := ranges[c.key.group]
 		if r.y == 0 { r.x = i }
@@ -615,7 +806,7 @@ effect_evaluate :: proc(vs: ^Vector_Space_State,d: ^Effects,preview := false,edi
 		first[key] = i
 		base := sources[it.proj_id]
 		if base == 0 { base = it.proj_id }
-		if len(edits) > 0 && !dirty[key] {
+		if (len(edits)>0 || affected!=nil) && !dirty[key] {
 			ids[i] = it.proj_id
 			if it.proj_id != base { append(&links,Effect_Link{it.proj_id,base}) }
 			continue
@@ -644,7 +835,17 @@ effect_evaluate :: proc(vs: ^Vector_Space_State,d: ^Effects,preview := false,edi
 	d.links = links
 	for &it,i in vs.items { if it.kind == .Part { it.proj_id = ids[i] } }
 	vs.revision += 1
-	if !preview { effect_save(vs,d) }
+	if !preview {
+		// The picker's unassigned candidates are not part of the project.
+		n := 0
+		for c in d.corners {
+			if c.manual && c.owner==0 { continue }
+			d.corners[n] = c
+			n += 1
+		}
+		resize(&d.corners,n)
+		effect_save(vs,d)
+	}
 	return true
 }
 
@@ -654,12 +855,14 @@ effect_dump :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State) {
 	strings.write_string(sb,"  \"effects\": [")
 	for &e,i in d.sets {
 		if i != 0 { strings.write_string(sb,",") }
-		fmt.sbprintf(sb,`{{"id":%d,"part_group_id":%d,"name":%q,"bumps":%t,"enabled":%t,"all":%t,"count":%d,"radius":%.9f,"width":%.9f,"length":%.9f,"notch":%t,"crush":%t,"rib_radius":%.9f,"distance":%.9f,"side":"%v"}}`,e.id,e.group,effect_name(&e),e.bump,e.enabled,e.automatic,e.count,e.radius,e.width,e.length,e.notch,e.crush,e.rib_radius,e.distance,e.side)
+		fmt.sbprintf(sb,`{{"id":%d,"set_id":%d,"joint_filter":"%v","part_group_id":%d,"name":%q,"bumps":%t,"enabled":%t,"all":%t,"count":%d,"radius":%.9f,"width":%.9f,"length":%.9f,"notch":%t,"crush":%t,"rib_radius":%.9f,"distance":%.9f,"side":"%v"}}`,e.id,e.set_id,e.filter,e.group,effect_name(&e),e.bump,e.enabled,e.automatic,e.count,e.radius,e.width,e.length,e.notch,e.crush,e.rib_radius,e.distance,e.side)
 	}
 	strings.write_string(sb,"],\n")
 }
 
 effect_script :: proc(app: ^App_State,t: []string) -> bool {
+	if len(t)==0 { return false }
+	if t[0]=="add_joint_set" { return app_execute_command(app,Cmd_Effect{action=.New_Set}) }
 	if len(t) < 2 { return false }
 	if t[0] == "add_effect" {
 		if t[1] != "slot_rounding" && t[1] != "tab_bumps" && t[1]!="notch_bumps" { return false }
@@ -686,6 +889,26 @@ effect_script :: proc(app: ^App_State,t: []string) -> bool {
 		n,valid := strconv.parse_int(t[2])
 		if n != int(e.count) { log_msg(.Error,"Effect %d: expected %d targets, got %d",id,n,e.count) }
 		return valid && n == int(e.count)
+	case "fill_joints": c.action = .Fill
+	case "joint_filter":
+		if len(t)!=3 { return false }
+		c.action = .Filter
+		switch t[2] {
+		case "all": c.value.filter = .All
+		case "tabs": c.value.filter = .Tabs
+		case "slots": c.value.filter = .Slots
+		case "notches": c.value.filter = .Notches
+		case: return false
+		}
+	case "joint_type":
+		if len(t)!=3 { return false }
+		c.action = .Type
+		switch t[2] {
+		case "fillet": c.value.bump,c.value.crush = false,false
+		case "bump": c.value.bump,c.value.crush = true,false
+		case "crush_rib": c.value.bump,c.value.crush = true,true
+		case: return false
+		}
 	case "effect_style":
 		if len(t)!=3 || (t[2]!="crush" && t[2]!="outside") { return false }
 		c.action,c.value.crush = .Style,t[2]=="crush"
@@ -727,8 +950,9 @@ effect_script :: proc(app: ^App_State,t: []string) -> bool {
 		if len(t) != 3 { return false }
 		n,valid := strconv.parse_int(t[2])
 		if !valid || n < 1 { return false }
+		if e.set_id!=0 { effect_collect(vs,&d,effect_sources(vs),picking=true) }
 		for corner in d.corners {
-			if corner.key.group != e.group || u32(abs(corner.flank)) != effect_kind(e^) { continue }
+			if corner.key.group != e.group || !effect_accepts(e^,corner) { continue }
 			n -= 1
 			if n == 0 {
 				return app_execute_command(app,Cmd_Effect{id=e.id,action=.Pick,key=corner.key,remove=t[0]=="effect_exclude"})
@@ -813,7 +1037,7 @@ effect_refresh :: proc(app: ^App_State) -> bool {
 	for &it in vs.items { if it.kind == .Part { live[component_key(&it)] = true } }
 	n := 0
 	for e in d.sets {
-		if live[e.group] { d.sets[n] = e; n += 1 }
+		if e.set_id!=0 || live[e.group] { d.sets[n] = e; n += 1 }
 	}
 	resize(&d.sets,n)
 	effect_restore_sources(vs)
@@ -822,13 +1046,34 @@ effect_refresh :: proc(app: ^App_State) -> bool {
 	return before != vs.effect_id
 }
 
+// Fill runs across the project regardless of the current selection.
+effect_fill :: proc(app: ^App_State,id: u32) -> bool {
+	vs := &app.vector_space
+	d := effect_read(vs,vs.effect_id)
+	e := effect_find(&d,id)
+	if e==nil || e.set_id==0 { return false }
+	effect_collect(vs,&d,fill=true)
+	for &c in d.corners {
+		if !c.manual && effect_accepts(e^,c) { c.owner,c.excluded = id,false }
+		else if c.owner==id { c.owner,c.excluded = 0,false }
+	}
+	if !effect_evaluate(vs,&d) {
+		app_set_status(app,"Feature does not fit the joint edges. Previous assignments kept.")
+		return false
+	}
+	if e.count==0 { app_set_status(app,"No matching joints found") }
+	else if d.skipped>0 { effect_fit_status(app,&d) }
+	else { app_set_status(app,"Filled %d joints",e.count) }
+	return true
+}
+
 effect_valid :: proc(e: ^Effect) -> bool {
 	if !(e.radius >= 0 && e.radius < 1e6) { return false }
+	if e.set_id!=0 && (e.group!=0 || e.automatic || e.filter>.Notches || e.bump && e.filter==.Slots || !e.bump && e.side!=.Both) { return false }
 	if !e.bump { return !e.notch && !e.crush }
 	if e.crush { return e.rib_radius>0 && e.rib_radius<1e6 && e.distance>e.rib_radius && e.distance<1e6 }
 	if !(e.width > 0 && e.width < 1e6 && e.length > 0 && e.length < 1e6) { return false }
-	diagonal := math.sqrt(e.width*e.width+e.length*e.length)
-	return e.radius*(diagonal+e.width) < e.length*diagonal
+	return true
 }
 
 effect_world :: proc(vs: ^Vector_Space_State,c: Effect_Corner,i: int) -> Vec2_f64 {
@@ -842,7 +1087,7 @@ effect_apply_edit :: proc(d: ^Effects,g: Effect_Group,cmd: Cmd_Effect) -> bool {
 	for i in g.members {
 		e := &d.sets[i]
 		v := cmd.value
-		if effect_kind(e^) != effect_kind(v) { return false }
+		if cmd.field!=1 && effect_kind(e^) != effect_kind(v) { return false }
 		if cmd.field == 0 || cmd.field == 1 {
 			if v.n > 0 { effect_set_name(e,effect_name(&v)) }
 		}
@@ -869,12 +1114,21 @@ effect_apply_edit :: proc(d: ^Effects,g: Effect_Group,cmd: Cmd_Effect) -> bool {
 effect_execute :: proc(app: ^App_State,cmd: Cmd_Effect) -> bool {
 	vs := &app.vector_space
 	d := effect_read(vs,vs.effect_id)
+	if cmd.action==.New_Set {
+		id := u32(1)
+		if len(d.sets)>0 { id = d.sets[len(d.sets)-1].id+1 }
+		e := Effect{id=id,set_id=id,enabled=true,radius=0.5,width=BUMP_WIDTH,length=BUMP_LENGTH,rib_radius=RIB_RADIUS,distance=1.5}
+		effect_set_name(&e,effect_default_name(e))
+		append(&d.sets,e)
+		effect_save(vs,&d)
+		app.fx = {id=id}
+		return true
+	}
 	adding := cmd.action == .Round || cmd.action == .Bumps || cmd.action==.Notch_Bumps
 	if adding {
 		_,parts := effect_groups(app,&d)
 		if len(parts) == 0 { app_set_status(app,"Select arranged parts to add an effect"); return false }
-		if vs.effect_id == 0 { effect_collect(vs,&d) }
-		bump := cmd.action != .Round
+		bump := cmd.action == .Bumps || cmd.action == .Notch_Bumps
 		notch := cmd.action == .Notch_Bumps
 		auto := make(map[u32]bool,context.temp_allocator)
 		next := u32(1)
@@ -886,41 +1140,69 @@ effect_execute :: proc(app: ^App_State,cmd: Cmd_Effect) -> bool {
 		added := make([]int,len(parts),context.temp_allocator)
 		for key,i in parts {
 			added[i] = len(d.sets)
-			e := Effect{id=next,group=key,enabled=true,automatic=!auto[key],bump=bump,notch=notch,crush=notch,rib_radius=0.15,distance=1.5,radius=0.5}
+			e := Effect{id=next,group=key,enabled=true,automatic=!auto[key],bump=bump,notch=notch,crush=notch,rib_radius=RIB_RADIUS,distance=1.5,radius=0.5}
 			if bump {
-				e.width,e.length,e.radius = 0.15,1.2,0.1
-				effect_set_name(&e,effect_default_name(e))
-			} else { effect_set_name(&e,"Slot rounding") }
+				e.width,e.length,e.radius = BUMP_WIDTH,BUMP_LENGTH,BUMP_RADIUS
+			}
+			effect_set_name(&e,effect_default_name(e))
 			v := cmd.value
 			if v.n > 0 { effect_set_name(&e,effect_name(&v)) }
 			append(&d.sets,e)
 			next += 1
 		}
+		effect_collect(vs,&d,effect_sources(vs))
 		if !effect_evaluate(vs,&d,edits=added,recover_fit=true,app=app) { return false }
 		app.fx = {id=first}
 		if d.skipped>0 { app_set_status(app,"Skipped %d bumps that do not fit",d.skipped) }
 		return true
 	}
 	g := effect_group(app,&d,cmd.id)
-	if len(g.members) == 0 { app_set_status(app,"Select the part that owns this effect"); return false }
+	if len(g.members) == 0 { app_set_status(app,"No matching joint feature set"); return false }
+	affected: map[u32]bool
 	e := d.sets[g.first]
 	owners := make(map[u32]u32,context.temp_allocator)
 	for i in g.members { owners[d.sets[i].group] = d.sets[i].id }
 	switch cmd.action {
-	case .Round,.Bumps,.Notch_Bumps: unreachable()
+	case .New_Set,.Round,.Bumps,.Notch_Bumps: unreachable()
+	case .Fill:
+		if e.set_id==0 || g.mixed[6] { return false }
+		app.fx.picking = false
+		return joint_detect(app,JOINT_DEFAULT_CLEARANCE,fill=e.id)
+	case .Filter,.Type:
+		item := &d.sets[g.first]
+		if item.set_id==0 { return false }
+		bump,crush := cmd.value.bump,cmd.value.crush
+		if cmd.action==.Filter {
+			item.filter = cmd.value.filter
+			bump,crush = item.bump,item.crush
+			if item.filter==.Slots { bump,crush = false,false }
+		}
+		if bump!=item.bump {
+			item.radius = bump ? BUMP_RADIUS : 0.5
+			if item.width==0 { item.width,item.length = BUMP_WIDTH,BUMP_LENGTH }
+		}
+		item.bump,item.crush,item.notch,item.side = bump,crush,false,.Both
+		if !effect_valid(item) { return false }
+		app.fx.picking = false
 	case .Style,.Sides:
-		if !e.bump { return false }
+		if !e.bump || g.mixed[6] || e.set_id!=0 && cmd.action==.Sides { return false }
 		for i in g.members {
 			if cmd.action==.Style { d.sets[i].crush = cmd.value.crush } else { d.sets[i].side = cmd.value.side }
 		}
 	case .Edit:
-		if !effect_apply_edit(&d,g,cmd) {
-			app_set_status(app,"Check width, length and rounding radius")
+		if g.mixed[6] && cmd.field!=1 || !effect_apply_edit(&d,g,cmd) {
+			if e.crush { app_set_status(app,"Use a positive rib radius and a distance greater than the radius") }
+			else if e.bump { app_set_status(app,"Width and length must be positive. Rounding can be zero or greater.") }
+			else { app_set_status(app,"Use a nonnegative fillet radius") }
 			return false
 		}
 	case .Toggle:
 		for i in g.members { d.sets[i].enabled = g.mixed[0] || !e.enabled }
 	case .Delete:
+		affected = make(map[u32]bool,context.temp_allocator)
+		for c in d.corners {
+			if c.owner!=0 && c.owner==(e.set_id!=0 ? e.id : owners[c.key.group]) { affected[c.key.group] = true }
+		}
 		n := 0
 		for item in d.sets {
 			if owners[item.group] == item.id { continue }
@@ -929,8 +1211,29 @@ effect_execute :: proc(app: ^App_State,cmd: Cmd_Effect) -> bool {
 		}
 		resize(&d.sets,n)
 	case .All,.Clear,.Add_Selected,.Remove_Selected,.Pick,.Box,.Reset:
-		instances: map[u32][dynamic]int
-		if cmd.action==.Box { instances = effect_instances(app) }
+		if e.set_id!=0 && (g.mixed[6] && cmd.action!=.Clear || cmd.action==.All) { return false }
+		if e.set_id!=0 { affected = make(map[u32]bool,context.temp_allocator) }
+		hits := make(map[Joint_Target]bool,context.temp_allocator)
+		if cmd.action==.Pick || cmd.action==.Box {
+			if e.set_id!=0 { effect_collect(vs,&d,effect_sources(vs),picking=true) }
+			instances: map[u32][dynamic]int
+			if cmd.action==.Box { instances = effect_instances(app,e.set_id!=0) }
+			for c in d.corners {
+				if e.set_id==0 && owners[c.key.group]==0 || !effect_accepts(e,c) { continue }
+				if cmd.action==.Pick {
+					if cmd.key==c.key { hits[effect_target(c)] = true; break }
+					continue
+				}
+				for idx in instances[c.key.group] {
+					p := effect_world(vs,c,idx)
+					if p.x>=cmd.box.min.x && p.y>=cmd.box.min.y && p.x<=cmd.box.max.x && p.y<=cmd.box.max.y {
+						hits[effect_target(c)] = true
+						break
+					}
+				}
+			}
+			if len(hits)==0 { return false }
+		}
 		if cmd.action == .All {
 			for &item in d.sets {
 				if id := owners[item.group]; id != 0 && effect_kind(item) == effect_kind(e) { item.automatic = item.id == id }
@@ -938,27 +1241,24 @@ effect_execute :: proc(app: ^App_State,cmd: Cmd_Effect) -> bool {
 		}
 		if cmd.action == .Clear { for i in g.members { d.sets[i].automatic = false } }
 		for &c in d.corners {
-			id := owners[c.key.group]
-			if id == 0 || effect_kind(e) != u32(abs(c.flank)) { continue }
+			id := e.set_id!=0 ? e.id : owners[c.key.group]
+			if id == 0 || cmd.action!=.Clear && !effect_accepts(e,c) { continue }
 			remove := cmd.remove
 			#partial switch cmd.action {
 			case .Clear:
-				if c.owner == id { c.owner,c.excluded = 0,false }
+				if c.owner == id {
+					if e.set_id!=0 { affected[c.key.group] = true }
+					c.owner,c.excluded = 0,false
+				}
 				continue
 			case .Reset:
 				if c.owner == id { c.excluded = false }
 				continue
 			case .Add_Selected,.Remove_Selected: remove = cmd.action == .Remove_Selected
-			case .Pick:
-				if cmd.key != c.key { continue }
-			case .Box:
-				hit := false
-				for idx in instances[c.key.group] {
-					p := effect_world(vs,c,idx)
-					if p.x>=cmd.box.min.x && p.y>=cmd.box.min.y && p.x<=cmd.box.max.x && p.y<=cmd.box.max.y { hit = true; break }
-				}
-				if !hit { continue }
+			case .Pick,.Box:
+				if !hits[effect_target(c)] || (e.set_id==0 && cmd.action==.Pick && cmd.key!=c.key) { continue }
 			}
+			if e.set_id!=0 { affected[c.key.group] = true }
 			if remove {
 				if c.owner == id {
 					c.excluded = effect_find(&d,id).automatic
@@ -969,14 +1269,14 @@ effect_execute :: proc(app: ^App_State,cmd: Cmd_Effect) -> bool {
 	}
 	edits := g.members[:]
 	if cmd.action == .Delete { edits = nil }
-	if !effect_evaluate(vs,&d,edits=edits) {
+	if !effect_evaluate(vs,&d,edits=edits,affected=affected) {
 		app_set_status(app,"Effect does not fit the source edges")
 		return false
 	}
 	if cmd.action == .Delete { app.fx = {} }
-	if app.fx.id == cmd.id && (cmd.action == .All || cmd.action == .Clear) { app.fx.remove = cmd.action == .All }
-	if d.skipped>0 { app_set_status(app,"Skipped %d bumps that do not fit",d.skipped) }
-	else { app_set_status(app,"Effect updated on %d component(s)",len(g.members)) }
+	if d.skipped>0 { effect_fit_status(app,&d) }
+	else if e.set_id!=0 { app_set_status(app,"Updated joint feature set") }
+	else { app_set_status(app,"Updated joint features on %d component(s)",len(g.members)) }
 	return true
 }
 
@@ -1050,6 +1350,21 @@ effect_preview :: proc(app: ^App_State,vr: Rect,dl: ^Vector_2D_Draw_List) -> boo
 	return true
 }
 
+// Freeze candidate geometry for the duration of a pick. The command
+// resolves the key again against the authoritative source before committing.
+effect_pick_corners :: proc(app: ^App_State,d: ^Effects,e: ^Effect) -> []Effect_Corner {
+	if !app.fx.picking || e.set_id==0 { return d.corners[:] }
+	vs := &app.vector_space
+	if app.fx.pick_snapshot!=vs.effect_id {
+		effect_collect(vs,d,effect_sources(vs),picking=true)
+		if app.joint_picks.allocator.procedure==nil { app.joint_picks = make([dynamic]Effect_Corner,app.allocator) }
+		clear(&app.joint_picks)
+		append(&app.joint_picks,..d.corners[:])
+		app.fx.pick_snapshot = vs.effect_id
+	}
+	return app.joint_picks[:]
+}
+
 effect_pick :: proc(app: ^App_State,vr: Rect,a,b: Vec2,box,ctrl: bool) {
 	vs := &app.vector_space
 	d := effect_read(vs,vs.effect_id)
@@ -1058,7 +1373,7 @@ effect_pick :: proc(app: ^App_State,vr: Rect,a,b: Vec2,box,ctrl: bool) {
 	group := effect_group(app,&d,e.id)
 	owners := make(map[u32]u32,context.temp_allocator)
 	for i in group.members { owners[d.sets[i].group] = d.sets[i].id }
-	cmd := Cmd_Effect{id=e.id,remove=ctrl || app.fx.remove}
+	cmd := Cmd_Effect{id=e.id,remove=ctrl}
 	if box {
 		p,q := vector_screen_to_mm(vs,vr,a),vector_screen_to_mm(vs,vr,b)
 		cmd.action = .Box
@@ -1066,15 +1381,16 @@ effect_pick :: proc(app: ^App_State,vr: Rect,a,b: Vec2,box,ctrl: bool) {
 	} else {
 		cmd.action = .Pick
 		best := f32(10)
-		instances := effect_instances(app)
-		for c in d.corners {
-			if owners[c.key.group] == 0 || u32(abs(c.flank)) != effect_kind(e^) { continue }
+		instances := effect_instances(app,e.set_id!=0)
+		for c in effect_pick_corners(app,&d,e) {
+			id := e.set_id!=0 ? e.id : owners[c.key.group]
+			if id == 0 || !effect_accepts(e^,c) { continue }
 			for idx in instances[c.key.group] {
 				delta := vector_mm_to_screen(vs,vr,effect_world(vs,c,idx))-b
 				dist := math.sqrt(delta.x*delta.x+delta.y*delta.y)
 				if dist >= best { continue }
 				best,cmd.key = dist,c.key
-				cmd.remove = ctrl || (c.owner == owners[c.key.group] && !c.excluded)
+				cmd.remove = ctrl || (c.owner == id && !c.excluded)
 			}
 		}
 		if best == 10 { return }
@@ -1090,18 +1406,19 @@ effect_markers :: proc(app: ^App_State,vr: Rect,dl: ^Vector_2D_Draw_List) {
 	group := effect_group(app,&d,e.id)
 	owners := make(map[u32]u32,context.temp_allocator)
 	for i in group.members { owners[d.sets[i].group] = d.sets[i].id }
-	instances := effect_instances(app)
-	for c in d.corners {
-		if owners[c.key.group] == 0 { continue }
-		if u32(abs(c.flank)) != effect_kind(e^) || (!app.fx.picking && app.fx.hover != c.key) { continue }
+	instances := effect_instances(app,e.set_id!=0)
+	for c in effect_pick_corners(app,&d,e) {
+		id := e.set_id!=0 ? e.id : owners[c.key.group]
+		if id == 0 { continue }
+		if !effect_accepts(e^,c) || (!app.fx.picking && app.fx.hover != effect_target(c)) { continue }
 		for idx in instances[c.key.group] {
 			p := vector_mm_to_screen(vs,vr,effect_world(vs,c,idx))
 			if !rect_contains(vr,p) { continue }
 			col := pack_rgba8(80,216,238,255)
-			if c.excluded || c.owner != owners[c.key.group] { col = pack_rgba8(255,166,61,255) }
+			if c.excluded || c.owner != id { col = pack_rgba8(255,166,61,255) }
 			r := f32(4)
 			mouse := app.ui.input.mouse_pos-p
-			if app.fx.hover == c.key || mouse.x*mouse.x+mouse.y*mouse.y < 100 {
+			if app.fx.hover == effect_target(c) || mouse.x*mouse.x+mouse.y*mouse.y < 100 {
 				col,r = pack_rgba8(255,255,255,255),7
 			}
 			v := [4]Vec2{{-r,0},{0,-r},{r,0},{0,r}}
@@ -1110,13 +1427,17 @@ effect_markers :: proc(app: ^App_State,vr: Rect,dl: ^Vector_2D_Draw_List) {
 	}
 }
 
-effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
+joint_features_panel :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 	ui,fx,vs := &app.ui,&app.fx,&app.vector_space
-	selection := app_selection(app)
-	if selection.parts == 0 && app_selected_part_count(app)==0 { fx^ = {}; return false }
+	fx.visible = true
+	if app.draw.tool != .Off {
+		fx.picking = false
+		_ = ui_label(ui,"Finish drawing to edit joints",true)
+		return false
+	}
 	d := effect_read(vs,vs.effect_id)
-	groups,parts := effect_groups(app,&d,selection)
-	if len(groups)==0 { fx^ = {}; return false }
+	groups,_ := effect_groups(app,&d,app_selection(app))
+	ui_section_header(ui,fmt.tprintf("joints_hdr_%d",panel),"JOINT FEATURE SETS",fmt.tprintf("%d",len(groups)))
 	inside := rect_contains(sc.rect,ui.input.mouse_pos)
 	muted,fg := ui_theme_color(ui,.Text_Muted),ui_theme_color(ui,.Text)
 	row :: proc(ui: ^UI_State,panel,id: u32,tag: string) -> ^UI_Box {
@@ -1127,8 +1448,9 @@ effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 		ui_push_parent(ui,b)
 		return b
 	}
-	ui_divider(ui,fmt.tprintf("###insp_fx_div_%d",panel))
-	ui_section_header(ui,fmt.tprintf("insp_fx_hdr_%d",panel),"EFFECTS",fmt.tprintf("%d",len(groups)))
+	add := ui_button(ui,fmt.tprintf("Add new set###joints_add_%d",panel),0,true)
+	add.box.pref_size[0] = ui_pct(1,0)
+	if add.clicked && inside { app_push_command(app,Cmd_Effect{action=.New_Set}) }
 	// Resolve the previous selection before processing this frame's clicks.
 	if fx.id != 0 {
 		active: u32
@@ -1152,14 +1474,7 @@ effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 		header.gap = 2
 		header.padding = {3,math.round(ui.font_size*0.2)}
 		arrow := ui_mini_icon_button(ui,fmt.tprintf("###fx_fold_%d_%d",panel,id),open ? .Chevron_Down : .Chevron_Right,fg)
-		check := ui_make_box(ui,fmt.tprintf("###fx_enable_%d_%d",panel,id),{.Clickable,.Draw_Icon,.Draw_Background,.Draw_Border,.Draw_Hot_Effects})
-		check.pref_size = {ui_em(ui,1.2,1),ui_pct(1,1)}
-		check.icon = g.mixed[0] ? .Minus : e.enabled ? .Check : .None
-		check.icon_size = math.round(ui.font_size*0.87)
-		check.bg_color = e.enabled || g.mixed[0] ? ui_theme_color(ui,.Selected) : ui_theme_color(ui,.Button)
-		check.border_color,check.border_px = ui_theme_color(ui,.Border),1
-		check.hover_cursor = .Hand
-		if ui_signal_from_box(ui,check).clicked && inside { app_push_command(app,Cmd_Effect{action=.Toggle,id=id}) }
+		if insp_checkbox(ui,fmt.tprintf("###fx_enable_%d_%d",panel,id),e.enabled,g.mixed[0]) && inside { app_push_command(app,Cmd_Effect{action=.Toggle,id=id}) }
 		name := g.mixed[1] ? effect_default_name(e^) : effect_name(e)
 		title := ui_make_box(ui,fmt.tprintf("%s###fx_title_%d_%d",name,panel,id),{.Clickable,.Draw_Text,.Clip,.Draw_Hot_Effects})
 		title.pref_size = {ui_fill(),ui_pct(1,1)}
@@ -1167,10 +1482,14 @@ effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 		title.text_color = e.enabled || g.mixed[0] ? fg : muted
 		title.hover_cursor = .Hand
 		if (ui_signal_from_box(ui,title).clicked || arrow.clicked) && inside { fx^ = {id=open ? 0 : id} }
-		count := len(parts)>1 ? fmt.tprintf("%d/%d",len(g.members),len(parts)) : fmt.tprintf("%d",g.count)
+		count := g.mixed[6] ? "Mixed" : e.crush ? "Crush rib" : e.bump ? "Bump" : "Fillet"
+		if e.set_id==0 { count = "Legacy" }
 		badge := ui_make_box(ui,fmt.tprintf("%s###fx_count_%d_%d",count,panel,id),{.Draw_Text})
 		badge.pref_size = {ui_text_dim(0,1),ui_pct(1,1)}
-		badge.text_color = len(g.members)<len(parts) ? ui_theme_color(ui,.Diff_Modified) : muted
+		badge.text_color = muted
+		if ui_mini_icon_button(ui,fmt.tprintf("###fx_delete_%d_%d",panel,id),.Trash,muted,true).clicked && inside {
+			app_push_command(app,Cmd_Effect{action=.Delete,id=id})
+		}
 		ui_pop_parent(ui)
 		if !open { continue }
 		body := ui_make_box(ui,fmt.tprintf("###fx_body_%d_%d",panel,id),{})
@@ -1178,93 +1497,82 @@ effect_inspector :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 		body.child_layout_axis = .Y
 		body.padding,body.gap = {7,6},4
 		ui_push_parent(ui,body)
-		if len(parts)>1 {
-			_ = ui_label(ui,fmt.tprintf("%d/%d components  /  %d corners###fx_info_%d_%d",len(g.members),len(parts),g.count,panel,id),true,1.4)
-		}
 		labels := [4]string{"Name","Radius","Width","Length"}
 		values := effect_values(e^)
-		if e.bump {
+		if e.set_id!=0 {
+			_ = ui_label(ui,"Joint type",true)
+			_ = row(ui,panel,id,"filter")
+			for label,k in ([4]string{"All","Tabs","Slots","Notches"}) {
+				selected := e.filter==Joint_Filter(k)
+				sig := ui_button(ui,fmt.tprintf("%s###fx_filter_%d_%d_%d",label,panel,id,k),0,selected)
+				sig.box.pref_size[0] = ui_pct(0.25,0)
+				sig.box.padding.x = 1
+				if sig.clicked && inside && !selected {
+					app_push_command(app,Cmd_Effect{action=.Filter,id=id,value={filter=Joint_Filter(k)}})
+				}
+			}
+			ui_pop_parent(ui)
+			_ = ui_label(ui,"Joint feature",true)
 			_ = row(ui,panel,id,"type")
-			for label,k in ([2]string{"Outside","Crush rib"}) {
-				sig := ui_button(ui,fmt.tprintf("%s###fx_type_%d_%d_%d",label,panel,id,k),0,!g.mixed[6] && e.crush==(k==1))
-				sig.box.pref_size[0] = ui_pct(0.5,0)
-				if sig.clicked && inside && (g.mixed[6] || e.crush!=(k==1)) {
-					app_push_command(app,Cmd_Effect{action=.Style,id=id,value={crush=k==1}})
+			for label,k in ([3]string{"Fillet","Bump","Crush rib"}) {
+				if e.filter==.Slots && k!=0 { continue }
+				selected := e.bump==(k!=0) && e.crush==(k==2)
+				sig := ui_button(ui,fmt.tprintf("%s###fx_type_%d_%d_%d",label,panel,id,k),0,selected)
+				sig.box.pref_size[0] = ui_pct(e.filter==.Slots ? 1 : 1.0/3,0)
+				sig.box.padding.x = 1
+				if sig.clicked && inside && !selected {
+					app_push_command(app,Cmd_Effect{action=.Type,id=id,value={bump=k!=0,crush=k==2}})
 				}
 			}
 			ui_pop_parent(ui)
-			_ = row(ui,panel,id,"sides")
-			for label,k in ([3]string{"Both","Left","Right"}) {
-				sig := ui_button(ui,fmt.tprintf("%s###fx_sides_%d_%d_%d",label,panel,id,k),0,!g.mixed[7] && e.side==Bump_Side(k))
-				sig.box.pref_size[0] = ui_pct(1.0/3,0)
-				if sig.clicked && inside && (g.mixed[7] || e.side!=Bump_Side(k)) {
-					app_push_command(app,Cmd_Effect{action=.Sides,id=id,value={side=Bump_Side(k)}})
-				}
-			}
-			ui_pop_parent(ui)
-			if e.crush { labels[2] = "Distance" }
 		}
+		if e.crush { labels[2] = "Distance" }
 		for field in 1..=4 {
 			if (field>2 && !e.bump) || (field>3 && e.crush) || (field>1 && g.mixed[6]) { break }
 			label := labels[field-1]
 			if field == 2 && e.bump && !e.crush { label = "Rounding" }
-			_ = row(ui,panel,id,label)
-			key := ui_make_box(ui,fmt.tprintf("%s###fx_label_%d_%d_%d",label,panel,id,field),{.Draw_Text,.Clickable,.Clip})
-			key.pref_size = {ui_pct(0.36,1),ui_pct(1,1)}
-			key.text_color = muted
-			key.hover_cursor = field==1 ? .IBeam : .Size_WE
+			key := fmt.tprintf("###fx_prop_%d_%d_%d",panel,id,field)
 			if fx.field == field {
-				box := ui_text_input_box(ui,fmt.tprintf("fx_edit_%d_%d_%d",panel,id,field),&fx.input,"","","",true,ui_em(ui,1.8,1))
-				box.pref_size[0] = ui_fill()
-				fx.rect = box.rect
-				ui_pop_parent(ui)
+				fx.rect = insp_input(ui,fmt.tprintf("fx_edit_%d_%d_%d",panel,id,field),label,&fx.input,1.8,unit=field > 1 ? "mm" : "")
 				continue
 			}
 			value := effect_name(e)
 			if field != 1 { value = fmt.tprintf("%g",values[field-2]) }
-			display := g.mixed[field] ? "Mixed" : value
-			box := ui_make_box(ui,fmt.tprintf("%s###fx_prop_%d_%d_%d",display,panel,id,field),{.Clickable,.Draw_Text,.Draw_Background,.Draw_Hot_Effects,.Clip})
-			box.pref_size = {ui_fill(),ui_pct(1,1)}
-			box.padding.x = 5
-			box.bg_color,box.hot_bg_color = 0,ui_theme_color(ui,.Button_Hot)
-			box.text_color = g.mixed[field] ? ui_theme_color(ui,.Diff_Modified) : fg
-			box.hover_cursor = key.hover_cursor
-			if field != 1 {
-				unit := ui_make_box(ui,fmt.tprintf("mm###fx_unit_%d_%d_%d",panel,id,field),{.Draw_Text})
-				unit.pref_size = {ui_text_dim(0,1),ui_pct(1,1)}
-				unit.text_color = muted
-			}
-			sig := ui_signal_from_box(ui,box)
-			k := ui_signal_from_box(ui,key)
-			if k.dragging || k.released || k.pressed { sig = k }
-			dx := ui.input.mouse_pos.x-ui.drag_start_pos.x
-			if field > 1 && (sig.dragging || sig.released) && math.abs(dx) >= 3 {
-				fx.scrub,fx.delta = field,f64(math.round(dx))*0.01
-				box.label = g.mixed[field] ? fmt.tprintf("%+.2f",fx.delta) : fmt.tprintf("%.3f",values[field-2]+fx.delta)
+			display := g.mixed[field] ? "Mixed" : field > 1 ? fmt.tprintf("%s mm",value) : value
+			sig,box := insp_value(ui,key,label,display,1.8,numeric=field > 1,tint=g.mixed[field] ? ui_theme_color(ui,.Warning) : fg)
+			delta,scrub := insp_scrub(ui,sig,0.01)
+			if field > 1 && scrub {
+				fx.scrub,fx.delta = field,delta
+				box.label = g.mixed[field] ? fmt.tprintf("%+.2f mm",delta) : fmt.tprintf("%.3f mm",values[field-2]+delta)
 				if sig.released { effect_commit_input(app) }
 			} else if sig.clicked && inside {
 				app.inspector_edit.field = .None
-				fx.field,fx.rect,fx.picking = field,box.rect,false
-					seed := g.mixed[field] ? "" : value
-					if field > 1 && len(g.members) > 1 { seed = "$" }
-					ui_text_input_set(&fx.input,seed)
+				app.instr.editing_color = false
+				fx.field,fx.rect,fx.picking = field,sig.box.rect,false
+				seed := g.mixed[field] ? "" : value
+				if field > 1 && len(g.members) > 1 { seed = "$" }
+				ui_text_input_set(&fx.input,seed)
 				fx.input.mark,fx.input.cursor = 0,fx.input.len
 			}
-			ui_pop_parent(ui)
 		}
-		if g.mixed[5] {
-			_ = ui_label(ui,fmt.tprintf("Mixed assignments###fx_mixed_%d",panel),true,1.4)
+		if g.mixed[6] {
+			_ = ui_label(ui,"Choose a common type to edit joints",true)
 		} else {
-			owned := make(map[u32]bool,context.temp_allocator)
-			for i in g.members { owned[d.sets[i].id] = true }
-			corners := make([dynamic]Effect_Corner,context.temp_allocator)
-			for item in d.corners {
-				if !owned[item.owner] || item.excluded != e.automatic { continue }
-				c := item
-				c.owner = id
-				append(&corners,c)
+			if e.bump && !e.crush && e.radius>bump_radius(e) {
+				_ = ui_label(ui,fmt.tprintf("Rounding limited to %.3g mm",bump_radius(e)),true)
 			}
-			scroll = inspector_slot_list(app,panel,sc,e,corners[:])
+			if e.set_id!=0 && e.bump && e.filter==.All { _ = ui_label(ui,"Tabs and notches",true) }
+			scroll = joint_input(app,panel,sc,&d,g)
+			_ = row(ui,panel,id,"assign")
+			if e.set_id!=0 {
+				fill := ui_button(ui,fmt.tprintf("Fill with valid joints###fx_fill_%d_%d",panel,id))
+				fill.box.pref_size[0] = ui_fill()
+				if fill.clicked && inside { app_push_command(app,Cmd_Effect{action=.Fill,id=id}) }
+			}
+			if g.count!=0 && ui_button(ui,fmt.tprintf("Clear###fx_clear_%d_%d",panel,id)).clicked && inside {
+				app_push_command(app,Cmd_Effect{action=.Clear,id=id})
+			}
+			ui_pop_parent(ui)
 		}
 		ui_pop_parent(ui)
 	}
@@ -1339,7 +1647,72 @@ effect_component_test :: proc(t: ^testing.T) {
 }
 
 @(test)
-effect_inspector_test :: proc(t: ^testing.T) {
+joint_feature_types_test :: proc(t: ^testing.T) {
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,0,nil,nil)) { return }
+	defer app_destroy(&app)
+	vs := &app.vector_space
+	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="notches"}))
+	testing.expect(t,app_execute_command(&app,Cmd_Select_All_Parts{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Clear_Selection{}))
+	testing.expect(t,effect_script(&app,{"add_joint_set"}))
+	empty := vs.effect_id
+	testing.expect(t,effect_script(&app,{"fill_joints","1"}))
+	d := effect_read(vs,vs.effect_id)
+	if !testing.expect(t,len(d.sets)==1 && effect_verify(vs)) { return }
+	testing.expect_value(t,d.sets[0].count,u32(2))
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}) && vs.effect_id==empty)
+	testing.expect(t,app_execute_command(&app,Cmd_Redo{}))
+	// A selection must not restrict the scan, property edits or assignments.
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=3}))
+	radii := [3]f64{0.5,1,0.2}
+	for kind,k in ([3]string{"fillet","bump","crush_rib"}) {
+		testing.expect(t,effect_script(&app,{"joint_type","1",kind}))
+		testing.expect(t,effect_script(&app,{"effect_clear","1"}))
+		testing.expect(t,effect_script(&app,{"fill_joints","1"}))
+		d = effect_read(vs,vs.effect_id)
+		testing.expect(t,effect_verify(vs) && d.sets[0].count==2)
+		if k==1 { testing.expect_value(t,effect_values(d.sets[0]),[3]f64{1,0.7,1.5}) }
+		for it in vs.items {
+			if it.kind!=.Part { continue }
+			slot := proj_pool_slot(&vs.proj_pool,it.proj_id)
+			arcs := 0
+			for lp in vs.proj_pool.loops[vs.proj_pool.loop_start[slot]:][:vs.proj_pool.loop_count[slot]] {
+				segs := vs.proj_pool.segs[lp.seg_start:][:lp.seg_count]
+				for seg,i in segs {
+					testing.expect(t,draw_len(seg.p1-segs[(i+1)%len(segs)].p0)<1e-8 && draw_len(seg.p1-seg.p0)>1e-9)
+					if seg.kind!=1 { continue }
+					testing.expect(t,abs(seg.radius-radii[k])<1e-9)
+					arcs += 1
+				}
+			}
+			testing.expect_value(t,arcs,2)
+		}
+	}
+	testing.expect(t,effect_script(&app,{"joint_filter","1","tabs"}))
+	d = effect_read(vs,vs.effect_id)
+	testing.expect(t,d.sets[0].count==1 && vs.items[3].proj_id==effect_source(vs,vs.items[3].proj_id))
+	testing.expect(t,effect_script(&app,{"add_joint_set"}))
+	testing.expect(t,effect_script(&app,{"joint_filter","2","notches"}))
+	testing.expect(t,effect_script(&app,{"joint_type","2","bump"}))
+	testing.expect(t,effect_script(&app,{"fill_joints","2"}))
+	tab := vs.items[2].proj_id
+	for values in ([3][3]string{{"0.35","0.8","1"},{"0.9","2","0"},{"0.6","2.5","1.3"}}) {
+		testing.expect(t,effect_script(&app,{"effect_bump_params","2",values[0],values[1],values[2]}))
+		d = effect_read(vs,vs.effect_id)
+		testing.expect(t,effect_verify(vs) && d.sets[0].count==1 && d.sets[1].count==1)
+		testing.expect(t,vs.items[2].proj_id==tab && vs.items[3].proj_id!=effect_source(vs,vs.items[3].proj_id))
+	}
+	before := vs.effect_id
+	testing.expect(t,!effect_script(&app,{"effect_bump_params","2","-1","1","1"}) && vs.effect_id==before)
+	testing.expect(t,effect_script(&app,{"joint_filter","2","slots"}))
+	testing.expect(t,!effect_script(&app,{"joint_type","2","bump"}))
+	testing.expect(t,!effect_script(&app,{"joint_type","2","crush_rib"}))
+}
+
+@(test)
+joint_features_panel_test :: proc(t: ^testing.T) {
 	app: App_State
 	if !app_init(&app,true,0,nil,nil) { testing.expect(t,false); return }
 	defer app_destroy(&app)
@@ -1348,10 +1721,8 @@ effect_inspector_test :: proc(t: ^testing.T) {
 	testing.expect(t,app_execute_command(&app,Cmd_Select_All_Parts{}))
 	testing.expect(t,app_execute_command(&app,Cmd_Send_Flat{}))
 	testing.expect(t,app_execute_command(&app,Cmd_Clear_Selection{}))
-	testing.expect(t,app_execute_command(&app,Cmd_Detect_Tab_Slots{JOINT_DEFAULT_CLEARANCE}))
-	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=vs.items[3].id}))
-	source := vs.items[3].proj_id
-	testing.expect(t,app_execute_command(&app,Cmd_Effect{action=.Round}))
+	pid,ti,found := panel_find_view(app.panels,.Joint_Features)
+	if !testing.expect(t,found) { return }
 	input := UI_Input{viewport_w=1440,viewport_h=900,dt=0.016}
 	app_gui_frame(&app,input)
 	find :: proc(b: ^UI_Box,label: string) -> ^UI_Box {
@@ -1367,7 +1738,55 @@ effect_inspector_test :: proc(t: ^testing.T) {
 		ev.mouse_left,ev.mouse_left_dn,ev.mouse_left_up = false,false,true
 		app_gui_frame(app,ev)
 	}
-	title := find(app.ui.root,"Slot rounding")
+	for label in ([4]string{"Slots (","Tabs (","Notches (","EFFECTS"}) {
+		testing.expect(t,find(app.ui.root,label)==nil)
+	}
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Tab{panel_id=pid,tab_idx=ti}))
+	app_gui_frame(&app,input)
+	add := find(app.ui.root,"Add new set")
+	if !testing.expect(t,add!=nil) { return }
+	source := vs.items[3].proj_id
+	click(&app,rect_center(add.rect))
+	app_gui_frame(&app,input)
+	if !testing.expect(t,find(app.ui.root,"Joints (0)")!=nil && !app.tab_slots.valid && vs.items[3].proj_id==source) { return }
+	filter := find(app.ui.root,"Slots")
+	feature := find(app.ui.root,"Bump")
+	if !testing.expect(t,filter!=nil && feature!=nil && filter.rect.y0<feature.rect.y0) { return }
+	click(&app,rect_center(filter.rect))
+	app_gui_frame(&app,input)
+	testing.expect(t,find(app.ui.root,"Bump")==nil && find(app.ui.root,"Crush rib")==nil)
+	testing.expect(t,len(effect_read(vs,vs.effect_id).corners)==0)
+	testing.expect(t,app_execute_command(&app,Cmd_Effect{action=.Box,id=1,box={min={-1000,-1000},max={1000,1000}}}))
+	testing.expect(t,!app.tab_slots.valid && vs.items[3].proj_id!=source && effect_verify(vs))
+	testing.expect(t,app_execute_command(&app,Cmd_Effect{action=.Clear,id=1}) && vs.items[3].proj_id==source)
+	app_gui_frame(&app,input)
+	fill := find(app.ui.root,"Fill with valid joints")
+	if !testing.expect(t,fill!=nil) { return }
+	start := app.undo_cursor
+	click(&app,rect_center(fill.rect))
+	app_gui_frame(&app,input)
+	if !testing.expect(t,find(app.ui.root,"Joints (1)")!=nil && app.undo_cursor==start+1 && vs.items[3].proj_id!=source) { return }
+	source = effect_source(vs,vs.items[3].proj_id)
+	tabs := find(app.ui.root,"Tabs")
+	if !testing.expect(t,tabs!=nil) { return }
+	click(&app,rect_center(tabs.rect))
+	app_gui_frame(&app,input)
+	for label in ([2]string{"Bump","Crush rib"}) {
+		button := find(app.ui.root,label)
+		if !testing.expect(t,button!=nil) { return }
+		click(&app,rect_center(button.rect))
+		app_gui_frame(&app,input)
+		testing.expect(t,find(app.ui.root,"Joints (0)")!=nil && vs.items[3].proj_id==source)
+		testing.expect(t,find(app.ui.root,"Both")==nil && find(app.ui.root,"Left")==nil && find(app.ui.root,"Right")==nil)
+		testing.expect(t,(find(app.ui.root,"Distance")!=nil)==(label=="Crush rib"))
+		testing.expect(t,(find(app.ui.root,"Width")!=nil)==(label=="Bump"))
+	}
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
+	app.fx.id = 1
+	app_gui_frame(&app,input)
+	title := find(app.ui.root,"Joint feature set")
 	if title == nil { testing.expect(t,false,"Missing effect title"); return }
 	at := Vec2{title.rect.x0+8,title.rect.y0+6}
 	click(&app,at)
@@ -1388,35 +1807,33 @@ effect_inspector_test :: proc(t: ^testing.T) {
 	_ = app_drain_commands(&app)
 	testing.expect(t,app.undo_cursor == undo+1 && vs.items[3].proj_id != proj)
 	app_gui_frame(&app,input)
-	field := find(app.ui.root,"Excluded corners")
-	if field == nil { testing.expect(t,false,"Missing exclusion field"); return }
-	slots := find(app.ui.root,"Slots (")
-	if slots == nil { testing.expect(t,false,"Missing slots field"); return }
-	initial := rect_height(slots.parent.rect)
+	field := find(app.ui.root,"Joints (1)")
+	if !testing.expect(t,field!=nil) { return }
+	initial := rect_height(field.parent.rect)
 	testing.expect(t,app_execute_command(&app,Cmd_Resize_Part_List{height_em=5,field_id=1}))
 	app_gui_frame(&app,input)
-	testing.expect(t,rect_height(slots.parent.rect)==initial && rect_height(field.parent.rect)>initial)
+	testing.expect(t,rect_height(field.parent.rect)>initial)
 	testing.expect(t,app_execute_command(&app,Cmd_Resize_Part_List{height_em=2,field_id=1}))
 	app_gui_frame(&app,input)
 	click(&app,{field.rect.x0+8,field.rect.y0+6})
 	testing.expect(t,app.fx.picking)
 	d := effect_read(vs,vs.effect_id)
-	if len(d.corners) != 6 { testing.expect(t,false,"Expected four slot and two tab corners"); return }
 	for c in d.corners {
-		if c.flank != 0 { continue }
+		if c.owner != 1 { continue }
 		p := effect_world(vs,c,3)
 		vs.pan_mm = Vec2_f64{120,120}-p
 		click(&app,vector_mm_to_screen(vs,app.ui.vector_rect,p))
 		break
 	}
 	d = effect_read(vs,vs.effect_id)
-	testing.expect_value(t,d.sets[0].count,u32(3))
+	testing.expect(t,d.sets[0].count==0 && vs.items[3].proj_id==source)
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
 	before := app.undo_cursor
 	testing.expect(t,app_execute_command(&app,Cmd_Effect{action=.Box,id=1,remove=true,box={min={-1000,-1000},max={1000,1000}}}))
 	testing.expect(t,app.undo_cursor == before+1 && vs.items[3].proj_id == source)
 	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
 	d = effect_read(vs,vs.effect_id)
-	testing.expect_value(t,d.sets[0].count,u32(3))
+	testing.expect_value(t,d.sets[0].count,u32(1))
 	bad := d.sets[0]
 	bad.radius = 100
 	testing.expect(t,!app_execute_command(&app,Cmd_Effect{action=.Edit,id=1,value=bad}))
@@ -1430,6 +1847,7 @@ effect_verify :: proc(vs: ^Vector_Space_State) -> bool {
 	d := effect_read(vs,vs.effect_id)
 	if len(d.sets) == 0 { return false }
 	counts := make(map[u32]u32,context.temp_allocator)
+	counted := make(map[Joint_Target]bool,context.temp_allocator)
 	sources := make(map[u32]u32,context.temp_allocator)
 	for link in d.links {
 		if proj_pool_slot(pp,link.source) < 0 || proj_pool_slot(pp,link.result) < 0 { return false }
@@ -1450,12 +1868,12 @@ effect_verify :: proc(vs: ^Vector_Space_State) -> bool {
 		if c.segment >= lp.seg_count || pp.segs[lp.seg_start+c.segment].p0 != c.key.point { return false }
 		if c.owner == 0 { continue }
 		e := effect_find(&d,c.owner)
-		if e == nil || e.group != c.key.group || effect_kind(e^) != u32(abs(c.flank)) { return false }
-		if !c.excluded && (e.side==.Both || e.side==c.side) { counts[e.id] += 1 }
+		if e == nil || e.set_id==0 && e.group!=c.key.group || !effect_accepts(e^,c) { return false }
+		if effect_count_target(e,c,&counted) { counts[e.id] += 1 }
 	}
 	last := u32(0)
 	for &e in d.sets {
-		if e.group not_in items || e.id <= last || !effect_valid(&e) || e.count != counts[e.id] { return false }
+		if e.set_id==0 && e.group not_in items || e.id <= last || !effect_valid(&e) || e.count != counts[e.id] { return false }
 		last = e.id
 	}
 	return true

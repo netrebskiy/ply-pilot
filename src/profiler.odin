@@ -162,7 +162,7 @@ profile_record :: proc(app: ^App_State, input: UI_Input, reuse: bool) {
 	s.other = s.cpu-s.input-s.ui-s.submit-s.params-s.post_ui-s.commands
 	s.items, s.bytes, s.draws = vector_space_total_count(&app.vector_space), r.vector_bytes, r.vector_draws
 	s.stroke_bytes, s.ui_bytes = r.stroke_bytes, r.ui_bytes
-	s.stroke_records, s.stroke_instances = len(app.ui.draw_list.strokes)+len(app.k3.slots), r.stroke_instances
+	s.stroke_records, s.stroke_instances = len(app.k3.overlays[0].samples)+len(app.k3.slots), r.stroke_instances
 	s.pan = app.vector_space.pan_mm
 	s.mode = int(app.vec_transform_mode)
 	s.gpu_preview,s.tool = app.preview.gpu_active,app.draw.tool
@@ -234,7 +234,7 @@ profile_panel :: proc(app: ^App_State, panel_id: u32) {
 	ui_label(ui,fmt.tprintf("Linked %d strokes    %d fills    %d draws###prof_linked_%d",last.linked_strokes,last.linked_fills,last.linked_draws,panel_id))
 	ui_label(ui,fmt.tprintf("Select a column   /   4 and 6.94 ms###budgets_%d",panel_id),true)
 	names := [?]string{"Frame interval","CPU","Input","UI","Canvas","Commands","Submit","GPU","Present","Spatial queries","Projection CPU","Fill","Upload KiB","Events"}
-	tags := [?]UI_Theme_Tag{.Text,.Selection_Outline,.Axis_Y,.Axis_Z,.Text_Accent,.Diff_Modified,.Axis_X,.Diff_Added,.Diff_Modified,.Axis_Z,.Text_Accent,.Diff_Added,.Axis_Z,.Text}
+	tags := [?]UI_Theme_Tag{.Text,.Selection_Outline,.Axis_Y,.Axis_Z,.Text_Accent,.Warning,.Axis_X,.Success,.Warning,.Axis_Z,.Text_Accent,.Success,.Axis_Z,.Text}
 	for name,k in names {
 		values := make([]f32,len(p.history),context.temp_allocator)
 		peak := f32(0)

@@ -42,7 +42,7 @@ Cmd_Load_File :: struct { path: string }
 Cmd_Ingest_Buffer :: struct { data: []u8, source_label: string }
 Cmd_Save_BRP0 :: struct { path: string }
 
-Cmd_Select_Face :: struct { face_id: u32 }
+Cmd_Select_Face :: struct { face_id: u32, additive: bool }
 Cmd_Select_Part :: struct { body_id: u32, additive: bool }
 Cmd_Clear_Selection :: struct {}
 Cmd_Detect_Tab_Slots :: struct { clearance_mm: f64 }
@@ -95,6 +95,7 @@ Cmd_Collapse_All_Child_Nodes :: struct { node_idx: u32 }
 Cmd_Toggle_Hide_Selected :: struct {}
 Cmd_Row_Visibility :: struct { id: u32, source: enum {Node,Body,Item} }
 Cmd_Toggle_Markings :: struct {}
+Cmd_Toggle_Plywood :: struct {}
 Cmd_Isolate_Selection :: struct {}
 Cmd_Show_All :: struct {}
 Cmd_Isolate_Laid :: struct {}
@@ -114,6 +115,8 @@ Cmd_Rotate_Selected_Flats :: struct { delta_deg: f64, pivot: Vec2_f64, custom: b
 Cmd_Add_Sheet :: struct { size_mm: Vec2_f64, pos_mm: Vec2_f64, has_pos: bool }
 Cmd_Resize_Sheet :: struct { item_id: u32, size_mm: Vec2_f64 }
 Cmd_Set_Sheet_Rank :: struct { item_id: u32, rank: u16 }
+Cmd_Place_IDs :: struct {}
+Cmd_Export_Sheets :: struct { path: string }
 Cmd_Add_Label :: struct { parent_id: u32, text_height_mm: f64, anchor: Label_Anchor, ephemeral: bool }
 Cmd_Format_Text :: struct { content, family: string, mask, value: u8 }
 Cmd_Open_Font_Menu :: struct { query: string }
@@ -147,25 +150,8 @@ Cmd_Export_DXF :: struct { face_id: u32, out_path: string, selection_only: bool 
 
 Cmd_Copy_SVG :: struct { selection_only: bool }
 
-Cmd_Reject_Changes :: struct { node, change: int }
-Cmd_Review_Branch :: struct { node: int, keep: bool }
 Cmd_Snap_Transform :: struct { origin, reference, target: Vec2_f64, rotate: bool }
-Cmd_Set_Diff_Mode :: struct { mode: Diff_Mode }
-Cmd_Select_Diff_Change :: struct { index: int }
-Cmd_Next_Diff_Change :: struct { unresolved_only: bool }
-Cmd_Prev_Diff_Change :: struct { unresolved_only: bool }
-Cmd_Sync_Updated_Flats :: struct {}
-Cmd_Accept_Diff :: struct {}
-Cmd_Reject_Update :: struct {}
 Cmd_Target_Update :: struct { node_idx: int }
-Cmd_Resolve_Diff_Accept :: struct { change_idx: int }
-Cmd_Resolve_Diff_Keep_Old :: struct { change_idx: int }
-Cmd_Resolve_Diff_Delete_Vector :: struct { change_idx: int }
-Cmd_Resolve_Diff_Keep_Detached :: struct { change_idx: int }
-Cmd_Resolve_Diff_Relink :: struct { change_idx: int, target_comp_idx: u32, target_body_id: u32 }
-Cmd_Resolve_Diff_Send_Flat :: struct { change_idx: int }
-Cmd_Begin_Relink_Picker :: struct { change_idx: int, pick_3d: bool }
-Cmd_Cancel_Relink_Picker :: struct {}
 
 Cmd_Split_Panel :: struct { panel_id: u32, dir: Panel_Split_Dir, view_kind: View_Kind }
 Cmd_Close_Panel :: struct { panel_id: u32 }
@@ -262,6 +248,7 @@ Command :: union {
 	Cmd_Add_Sheet,
 	Cmd_Resize_Sheet,
 	Cmd_Set_Sheet_Rank,
+	Cmd_Place_IDs, Cmd_Export_Sheets, Cmd_Export_Config,
 	Cmd_Add_Label,
 	Cmd_Format_Text,
 	Cmd_Open_Font_Menu,
@@ -278,23 +265,8 @@ Command :: union {
 	Cmd_Export_SVG,
 	Cmd_Export_DXF,
 	Cmd_Copy_SVG,
-	Cmd_Reject_Changes, Cmd_Review_Branch, Cmd_Snap_Transform,
-	Cmd_Set_Diff_Mode,
-	Cmd_Select_Diff_Change,
-	Cmd_Next_Diff_Change,
-	Cmd_Prev_Diff_Change,
-	Cmd_Sync_Updated_Flats,
-	Cmd_Accept_Diff,
-	Cmd_Reject_Update,
+	Cmd_Snap_Transform,
 	Cmd_Target_Update,
-	Cmd_Resolve_Diff_Accept,
-	Cmd_Resolve_Diff_Keep_Old,
-	Cmd_Resolve_Diff_Delete_Vector,
-	Cmd_Resolve_Diff_Keep_Detached,
-	Cmd_Resolve_Diff_Relink,
-	Cmd_Resolve_Diff_Send_Flat,
-	Cmd_Begin_Relink_Picker,
-	Cmd_Cancel_Relink_Picker,
 	Cmd_Split_Panel,
 	Cmd_Close_Panel,
 	Cmd_Resize_Split,
@@ -336,7 +308,7 @@ Command :: union {
 	Cmd_Collapse_All_Child_Nodes,
 	Cmd_Toggle_Hide_Selected,
 	Cmd_Row_Visibility,
-	Cmd_Toggle_Markings,
+	Cmd_Toggle_Markings, Cmd_Toggle_Plywood,
 	Cmd_Isolate_Selection,
 	Cmd_Show_All,
 	Cmd_Isolate_Laid,
@@ -375,6 +347,7 @@ Active_Modal :: enum u8 {
 	None,
 	// Stage 1: Text & inline input owners
 	Text_Instr_Note,
+	Text_Export_Name,
 	Text_Offset_Edit,
 	Text_Effect_Field,
 	Text_Palette,
@@ -387,7 +360,6 @@ Active_Modal :: enum u8 {
 	Modal_KB_Insert,
 	Modal_Slot,
 	Modal_Effect_Pick,
-	Modal_Relink,
 	Modal_Drag_Tab,
 	Modal_Transform,
 	Modal_Align,
@@ -422,7 +394,8 @@ app_preview_clear :: proc(app: ^App_State) {
 app_active_modal :: proc(app: ^App_State) -> Active_Modal {
 	focused_node: ^Panel_Node = panel_is_leaf(app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
 	if app.instr.edit.mode != .None { return .Modal_Instr_Edit }
-	if app.studio == .Instructions && (app.instr.editing_note || app.instr.editing_color) { return .Text_Instr_Note }
+	if app.instr.editing_color || app.studio == .Instructions && app.instr.editing_note { return .Text_Instr_Note }
+	if app.exports.editing { return .Text_Export_Name }
 	if app.offset_edit.active || app.offset_edit.scrubbing { return .Text_Offset_Edit }
 	if app.fx.field != 0 { return .Text_Effect_Field }
 	if app.slot_mode && app.palette.kind == .None { return .Modal_Slot }
@@ -434,7 +407,6 @@ app_active_modal :: proc(app: ^App_State) -> Active_Modal {
 	if app.inspector_edit.field != .None { return .Text_Inspector }
 	if app.fx.picking { return .Modal_Effect_Pick }
 	if app.ui.drag_tab.active { return .Modal_Drag_Tab }
-	if app.diff.relink_active && !app.diff.relink_pick_3d { return .Modal_Relink }
 	if app.visual_mode { return .Modal_Visual_Chord }
 	if app.draw_pending { return .Modal_Draw_Chord }
 	if app.vec_transform_active { return .Modal_Transform }
@@ -449,7 +421,7 @@ app_is_text_modal :: proc(m: Active_Modal) -> bool {
 }
 
 app_is_overlay_modal :: proc(app: ^App_State) -> bool {
-	return app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active || (app.diff.relink_active && !app.diff.relink_pick_3d)
+	return app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active
 }
 
 app_is_text_editing :: proc(app: ^App_State) -> bool {
@@ -493,6 +465,7 @@ Inspector_Field :: enum u8 {
 	Label_Height,
 	Label_Parent,
 	Label_Text,
+	Rope_Diameter, Arrow_Width, Detail_Width,
 }
 
 Inspector_Edit_State :: struct {
@@ -510,6 +483,7 @@ Inspector_Edit_State :: struct {
 Async_Load_Kind :: enum u8 {
 	None,
 	Artwork,
+	Instruction_SVG,
 	Sample,
 	File,
 	Buffer,
@@ -519,6 +493,7 @@ Async_Load_Kind :: enum u8 {
 }
 
 Async_Load_State :: struct {
+	graphic: Instr_SVG_Data,
 	artwork, operands: []Draw_Curve,
 	operation: Path_Op,
 	art_tag: u32,
@@ -526,8 +501,6 @@ Async_Load_State :: struct {
 	art_layer: Proj_Layer,
 	branch_base:         ^Render_Snapshot,
 	branch_target:       int,
-	reject_source: ^Render_Snapshot,
-	reject_tokens: []string,
 	remember_path:       bool,
 	kind:                Async_Load_Kind,
 	in_flight:           bool,
@@ -535,19 +508,13 @@ Async_Load_State :: struct {
 	name_buf:            [260]u8,
 	name_len:            int,
 	input_buf:           []u8,
-	prev_input_buf:      []u8,
-	prev_name_buf:       [260]u8,
-	prev_name_len:       int,
 	generation:          u64,
 	allocator:           mem.Allocator,
 	result_snap:         ^Render_Snapshot,
-	result_prev_snap:    ^Render_Snapshot,
 	result_err:          BRP0_Load_Error,
 	result_ok:           bool,
 	tess_jd:             Tessellate_Job_Data,
-	prev_tess_jd:        Tessellate_Job_Data,
 	// Project / Restore_Version async outputs
-	result_file_raw:     Project_View,
 	result_vs:           Vector_Space_State,
 	result_cache:        Vector_Cache,
 	result_baseline:     []Packed_Flat_Item,
@@ -557,10 +524,7 @@ Async_Load_State :: struct {
 	result_meta:         Version_Meta,
 	result_layout:       PLYP_Layout,
 	result_studios:      PLYP_Studios,
-	result_diff:         Model_Diff,
-	result_blobs:        [dynamic]PLYP2_Parsed_Blob,
 	result_curr_blob_id: u32,
-	result_prev_blob_id: u32,
 	result_version_id:   u32,
 	undo_target:         int, // one-based, zero denotes version checkout
 	undo_generation:     u64,
@@ -569,6 +533,11 @@ Async_Load_State :: struct {
 }
 
 Export_Job :: struct {
+	placement: ID_Placement,
+	mapped: bool,
+	colors: Sheet_Colors,
+	excluded, crossing: int,
+	settings: Export_Settings_IO,
 	print: Instr_Print,
 	in_flight, done, selection_only, clipboard: bool,
 	markup: string,
@@ -596,8 +565,7 @@ Async_Save_State :: struct {
 	proj_pool:        Proj_Pool,
 	versions:         Version_Store,
 	items:            []Packed_Flat_Item,
-	blobs:            [dynamic]PLYP2_Blob_Input,
-	source:           Project_View,
+	blobs:            [dynamic]BRep_Blob_Entry,
 	ser_input:        PLYP2_Serialize_Input,
 }
 
@@ -606,7 +574,6 @@ MAX_UNDO_ENTRIES :: 128
 File_Dialog_Proc :: #type proc(ctx: rawptr, default_path: string, allocator: mem.Allocator) -> (path: string, ok: bool)
 
 BRep_Blob_Entry :: struct {
-	mapped: bool,
 	id:    u32,
 	hash:  u64,
 	label: string,
@@ -623,7 +590,6 @@ Undo_Entry :: struct {
 	gen:               u64,
 	meta:              Version_Meta,
 	curr_blob_id:      u32,
-	prev_blob_id:      u32,
 	active_version_id: u32,
 	patch:             bool,
 	item_count:        int,
@@ -717,25 +683,23 @@ App_State :: struct {
 	snapshot:             ^Render_Snapshot,
 	tab_slots:            Joint_Results,
 	joint_job:            Joint_Job,
-	prev_snapshot:        ^Render_Snapshot,
 	pending_update:       ^Render_Snapshot,
-	diff:                 Model_Diff,
 	async_load:           Async_Load_State,
 	async_save:           Async_Save_State,
+	close_state:          enum { None, Requested, Save_Failed },
 	flat_job:             Send_Flat_Job_Data,
 	draw: Draw_State,
 	trim: Trim_Stroke,
 	export_job:           Export_Job,
+	exports:              Export_Panel,
 	next_gen:             u64,
 	last_file_path:       [260]u8,
 	last_file_len:        int,
 
 	// RAM-backed Undo/Redo history, Version_Store, and deduplicated B-rep blobs
-	project_view:         Project_View,
 	brep_blobs:           [dynamic]BRep_Blob_Entry,
 	next_blob_id:         u32,
 	curr_blob_id:         u32,
-	prev_blob_id:         u32,
 	versions:             Version_Store,
 	undo_stack:           [dynamic]Undo_Entry,
 	undo_cursor:          int,
@@ -767,6 +731,7 @@ App_State :: struct {
 	hidden_parts:         []bool,
 	visual_mode:          bool,
 	hide_markings:        bool,
+	preview_plywood:      bool,
 	scores:               Score_Job,
 	auto_select_pending: bool,
 	w_select:             W_Select_State,
@@ -788,7 +753,6 @@ App_State :: struct {
 	hierarchy_ids: [dynamic]u32,
 	outliner_design_collapsed: bool,
 	outliner_vector_collapsed: bool,
-	diff_panel_auto_opened: bool,
 
 	// Unified reusable palette (Command Palette, Add Tab Palette, etc.) & keyboard pane insertion
 	palette:              Palette_State,
@@ -822,27 +786,18 @@ App_State :: struct {
 	vec_lmb_down:            bool,
 	vec_lmb_pos:             Vec2,
 	vec_transform_active:         bool,
-	vec_mode_key: u32,
-	vec_mode_timer: Timer,
-	vec_snap: Vector_Snap,
 	vec_original_mode: Vec_Transform_Mode,
 	vec_transform_mode:           Vec_Transform_Mode,
-	vec_axis_lock:           Vec_Axis_Lock,
 	vec_transform_ephemeral: bool,
-	vec_transform_start_mm:  Vec2_f64,
+	using gesture: Canvas_Gesture,
 	vec_grab_mm:             Vec2_f64,
-	vec_spacing_start_dist:  f64,
 	scaling_text:            bool,
 	spacing_equal, spacing_group: bool,
 	spacing_axis: Vec_Axis_Lock,
 	spacing_groups: int,
-	vec_rot_pivot_mm:        Vec2_f64,
 	vec_edit_base:           Cmd_Draw,
 	vec_edit_slots:          [dynamic]int,
 	vec_edit_revision:       u64,
-	vec_rot_prev_angle:      f64,
-	vec_rot_accum_rad:       f64,
-	vec_rot_angle_init:      bool,
 	vec_align:               Vec_Align_State,
 	vec_rot_align:           Vec_Rot_Align_State,
 	vec_pattern:             Vec_Pattern_State,
@@ -855,6 +810,7 @@ App_State :: struct {
 	tab_mode:                bool,
 	notch_mode:              bool,
 	slot_targets:            [dynamic]Slot_Target,
+	joint_picks:             [dynamic]Effect_Corner,
 	font_menu_item:          u32,
 	font_catalog:            Font_Catalog,
 }
@@ -889,7 +845,6 @@ Vec_Align_State :: struct {
 	center_mode:         bool,
 	mode:                Align_Mode,
 	start_px:            Vec2,
-	start_mm:            Vec2_f64,
 	ref_bbox_mm:         BBox2_f64,
 	has_ref_bbox:        bool,
 	moved_any:           bool,
@@ -1005,42 +960,16 @@ app_is_body_laid :: proc(app: ^App_State, body_id: u32) -> bool {
 	return vector_space_has_active_part_for_body(&app.vector_space, body_id)
 }
 
-app_is_body_diff_forced_visible :: proc(app: ^App_State, body_id: u32) -> bool {
-	if !app.diff.active { return false }
-	snap := app_get_snapshot(app)
-	if snap == nil || int(body_id) >= len(snap.model.bodies) { return false }
-	comp_idx := snap.model.bodies[body_id].component_idx
-
-	if app.diff.relink_active && (comp_idx == app.diff.relink_hover_comp || body_id == app.diff.relink_hover_body) {
-		return true
-	}
-	for ch, ci in app.diff.changes {
-		matches := (ch.curr_body_id == body_id) ||
-		           (comp_idx != max(u32) && ch.curr_comp_idx == comp_idx)
-		if !matches { continue }
-		if ci == app.diff.active_change { return true }
-		if ch.resolution == .Pending && (ch.conflict == .Geometry_Changed || ch.conflict == .Became_Non_Flat || ch.conflict == .Qty_Changed || ch.conflict == .Added_Part) {
-			return true
-		}
-	}
-	return false
-}
-
 app_is_body_hidden_in_design :: proc(app: ^App_State, body_id: u32) -> bool {
 	snap := app_get_snapshot(app)
 	if snap != nil && int(body_id) < len(snap.model.bodies) {
+		if app.studio == .Instructions {
+			instr_prepare(app,snap)
+			return !instr_visible(&app.instr,snap,int(body_id))
+		}
 		if brep_body_is_flat_only(&snap.model, body_id) {
 			return true
 		}
-	}
-	if app.diff.active && app.diff.mode == .Changes_Only && int(body_id) < len(app.diff.curr_body_diff) {
-		if app.diff.curr_body_diff[body_id] == .Unchanged {
-			return true
-		}
-	}
-	// Always keep active or unresolved conflict bodies visible in 3D so changes are visible in both spaces
-	if app_is_body_diff_forced_visible(app, body_id) {
-		return false
 	}
 	if int(body_id) < len(app.selected_parts) {
 		return app.hidden_parts[body_id]
@@ -1107,7 +1036,7 @@ app_unhide_unlaid_bodies :: proc(app: ^App_State) {
 	components := make([]bool, len(snap.model.components), context.temp_allocator)
 	tokens := make(map[string]bool, context.temp_allocator)
 	for &it in app.vector_space.items {
-		if it.kind != .Part || it.detached || it.diff_kind == .Removed { continue }
+		if it.kind != .Part || it.detached || it.missing { continue }
 		if int(it.source_body_id) < limit { bodies[it.source_body_id] = true }
 		if int(it.source_comp_idx) < len(components) { components[it.source_comp_idx] = true }
 		if tok := flat_item_token(&app.vector_space, &it); len(tok) > 0 { tokens[tok] = true }
@@ -1415,6 +1344,7 @@ app_selected_part_count :: proc(app: ^App_State) -> int {
 }
 
 app_clear_part_selection :: proc(app: ^App_State) {
+	if !app.instr.edit.rope { app.instr.rope_edit = 0 }
 	for i in 0 ..< len(app.selected_parts) { app.selected_parts[i] = false }
 	app.selected_face = max(u32)
 }
@@ -1441,10 +1371,10 @@ app_is_same_design_update :: proc(old_snap, new_snap: ^Render_Snapshot) -> bool 
 app_publish_snapshot :: proc(
 	app: ^App_State,
 	new_snap: ^Render_Snapshot,
-	keep_prev_for_diff: bool = true,
+	updating: bool = true,
 	record_pre_update_version: bool = false,
 ) {
-	if record_pre_update_version && keep_prev_for_diff && new_snap != nil && app_get_snapshot(app) != nil {
+	if record_pre_update_version && updating && new_snap != nil && app_get_snapshot(app) != nil {
 		lbl := fmt.tprintf("Before update: %s", new_snap.source_label)
 		_ = app_create_version_entry(app, .Pre_Fusion_Update, lbl)
 	}
@@ -1457,88 +1387,32 @@ app_publish_snapshot :: proc(
 	app.draw_pending = false
 	app.offset_edit = {}
 	app.w_select = W_Select_State{}
-	if !keep_prev_for_diff || new_snap == nil { instr_clear(&app.instr) }
+	if !updating || new_snap == nil { instr_clear(&app.instr) }
 	old := intrinsics.atomic_exchange_explicit(&app.snapshot, new_snap, .Acq_Rel)
 	app_resize_body_state(app, new_snap)
 	if new_snap == nil {
 		app.curr_blob_id = 0
-		app.prev_blob_id = 0
 		for i in 0 ..< len(app.selected_parts) { app.hidden_parts[i] = false }
 		app_collapse_all_outliner_nodes(app)
 		if old != nil { snapshot_destroy(old, app.allocator) }
-		if app.prev_snapshot != nil { snapshot_destroy(app.prev_snapshot, app.allocator); app.prev_snapshot = nil }
-		diff_destroy(&app.diff)
 		return
 	}
 	app_collapse_all_outliner_nodes(app)
 	new_blob_id := app_register_brep_blob(app, new_snap.model.raw, new_snap.source_label)
-	if keep_prev_for_diff && old != nil {
-		app.prev_blob_id = app.curr_blob_id
+	if updating && old != nil {
 		app.curr_blob_id = new_blob_id
-		if app.prev_snapshot != nil { snapshot_destroy(app.prev_snapshot, app.allocator) }
-		app.prev_snapshot = old
-		diff_destroy(&app.diff)
-		app.diff = diff_compute(app.prev_snapshot, new_snap, &app.vector_space, app.allocator)
 		effect_restore_sources(&app.vector_space)
-		vector_space_apply_model_diff(&app.vector_space, new_snap, &app.diff)
+		vector_space_update_model(&app.vector_space,old,new_snap)
+		snapshot_destroy(old, app.allocator)
 		_ = effect_refresh(app)
 		app_sync_hidden_to_laid(app)
-		if app.diff.active && app.diff.active_change >= 0 && app.diff.active_change < len(app.diff.changes) {
-			app_focus_diff_change(app, app.diff.active_change)
-		}
-		if app.diff.active && len(app.diff.changes) > 0 {
-			app_open_and_focus_diff_solver(app)
-		}
 	} else {
-		app.prev_blob_id = 0
 		app.curr_blob_id = new_blob_id
 		for i in 0 ..< len(app.selected_parts) { app.hidden_parts[i] = false }
 		if old != nil { snapshot_destroy(old, app.allocator) }
-		if app.prev_snapshot != nil { snapshot_destroy(app.prev_snapshot, app.allocator); app.prev_snapshot = nil }
-		diff_destroy(&app.diff)
 		// Undo can still reference projections and names from the prior document.
 		vector_space_clear(&app.vector_space, len(app.undo_stack) > 0)
 		version_store_clear(&app.versions)
-		app_close_auto_diff_solver(app)
-	}
-}
-
-app_open_and_focus_diff_solver :: proc(app: ^App_State) {
-	if pid, ti, ok := panel_find_view(app.panels, .Diff_Inspector); ok {
-		if pid != PANEL_NULL && int(pid) < PANEL_POOL_MAX {
-			app.panels.nodes[pid].selected_tab = ti
-			app.panels.focused = pid
-		}
-		return
-	}
-	target := PANEL_NULL
-	if ipid, _, ok_i := panel_find_view(app.panels, .Inspector); ok_i {
-		target = ipid
-	} else if panel_is_leaf(app.panels, app.panels.focused) {
-		target = app.panels.focused
-	} else {
-		target = panel_first_leaf(app.panels, app.panels.root)
-	}
-	if target != PANEL_NULL {
-		tab := Panel_Tab{view_id = panel_next_view_id(app.panels), kind = .Diff_Inspector}
-		if panel_add_tab(app.panels, target, tab, true) {
-			app.panels.focused = target
-			app.diff_panel_auto_opened = true
-		}
-	}
-}
-
-app_close_auto_diff_solver :: proc(app: ^App_State) {
-	if !app.diff_panel_auto_opened { return }
-	defer app.diff_panel_auto_opened = false
-	pid, ti, ok := panel_find_view(app.panels, .Diff_Inspector)
-	if !ok || !panel_is_leaf(app.panels, pid) { return }
-	n := &app.panels.nodes[pid]
-	if n.tab_count > 1 {
-		_ = panel_close_tab(app.panels, pid, ti)
-		if ipid, iti, ok_i := panel_find_view(app.panels, .Inspector); ok_i && ipid == pid {
-			app.panels.nodes[pid].selected_tab = iti
-		}
 	}
 }
 
@@ -1556,17 +1430,17 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 		return app.headless
 	case Cmd_Ingest_Buffer:
 		return app.headless && app.pending_update == nil
-	case Cmd_Review_Branch, Cmd_Snap_Transform, Cmd_Accept_Diff, Cmd_Sync_Updated_Flats, Cmd_Offset_Thickness,
-	     Cmd_Resolve_Diff_Accept, Cmd_Resolve_Diff_Keep_Old, Cmd_Resolve_Diff_Delete_Vector,
-	     Cmd_Resolve_Diff_Keep_Detached, Cmd_Resolve_Diff_Relink, Cmd_Resolve_Diff_Send_Flat:
+	case Cmd_Snap_Transform, Cmd_Offset_Thickness:
 		return true
 	case Cmd_Target_Update:
 		return app.headless && c.node_idx != FUSION_CHOOSE_TARGET
-	case Cmd_Restore_Version, Cmd_Reject_Update, Cmd_Reject_Changes:
+	case Cmd_Restore_Version:
 		return app.headless
 	case Cmd_Row_Visibility: return c.source != .Item
+	case Cmd_Effect: return c.action != .Fill // Detection commits the assignments and flags together.
 	case Cmd_Instr: return app.instr.changed
-	case Cmd_Instr_PDF, Cmd_Instr_PNG: return false
+	case Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera: return app.studio == .Instructions && app.instr.changed
+	case Cmd_Place_IDs, Cmd_Export_Sheets, Cmd_Export_Config, Cmd_Instr_PDF, Cmd_Instr_PNG: return false
 	case Cmd_Warp:
 		return c.action in bit_set[Warp_Action]{.Create,.Source,.Remove,.Apply,.Publish} || app.headless && c.action != .Enter
 	case Cmd_Draw:
@@ -1581,25 +1455,22 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 	     Cmd_Add_Sheet, Cmd_Resize_Sheet, Cmd_Set_Sheet_Rank,
 	     Cmd_Format_Text, Cmd_Set_Label_Height, Cmd_Set_Label_Anchor, Cmd_Set_Flat_Parent,
 	     Cmd_Edit_Selected, Cmd_Set_Flat_Transform, Cmd_Delete_Selected_Flats, Cmd_Flip_Flat_Side, Cmd_Set_Flat_Face,
-	     Cmd_Align_Selected_Flats, Cmd_Pattern_Selected_Flats, Cmd_Remove_Slot, Cmd_Edit_Slots, Cmd_Effect,
+	     Cmd_Align_Selected_Flats, Cmd_Pattern_Selected_Flats, Cmd_Remove_Slot, Cmd_Edit_Slots,
 	     Cmd_Toggle_Hide_Selected, Cmd_Isolate_Selection,
 	     Cmd_Show_All, Cmd_Isolate_Laid, Cmd_Isolate_Unlaid:
 		return true
 	case Cmd_Undo, Cmd_Redo, Cmd_Save_Project, Cmd_New_Project, Cmd_Load_Project, Cmd_Create_Version, Cmd_Delete_Version,
 	     Cmd_Save_BRP0, Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Copy_SVG, Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection, Cmd_Detect_Tab_Slots,
 	     Cmd_Select_All_Parts, Cmd_Select_Component, Cmd_Select_Flat, Cmd_Box_Select, Cmd_Resize_Part_List, Cmd_Slot_Mode,
-	     Cmd_Set_Diff_Mode, Cmd_Select_Diff_Change, Cmd_Next_Diff_Change, Cmd_Prev_Diff_Change,
-	     Cmd_Begin_Relink_Picker, Cmd_Cancel_Relink_Picker,
 	     Cmd_Split_Panel, Cmd_Close_Panel, Cmd_Resize_Split, Cmd_Select_Tab,
 	     Cmd_Move_Tab, Cmd_Dock_Tab_Split, Cmd_Close_Tab, Cmd_Focus_Panel,
 	     Cmd_Focus_Panel_Cycle, Cmd_Focus_Panel_Dir, Cmd_Toggle_Zoom_Panel,
 	     Cmd_Open_View, Cmd_Toggle_Tab_Bar_Side, Cmd_Toggle_Pane_Search,
 	     Cmd_Switch_Studio, Cmd_Scroll_Mode,
-	     Cmd_Reset_Layout, Cmd_Set_Camera, Cmd_Orbit_Camera, Cmd_Pan_Camera,
-	     Cmd_Zoom_Camera, Cmd_Reset_Camera, Cmd_Frame_Selection, Cmd_End_Eagle, Cmd_Pan_Zoom_Vector,
+	     Cmd_Reset_Layout, Cmd_Set_Camera, Cmd_Reset_Camera, Cmd_Frame_Selection, Cmd_End_Eagle, Cmd_Pan_Zoom_Vector,
 	     Cmd_Set_Font_Size, Cmd_Open_Palette, Cmd_Open_Font_Menu, Cmd_Begin_KB_Insert,
 	     Cmd_Dismiss_Flat_Prompt, Cmd_Select_Node, Cmd_Toggle_Outliner_Section,
-	     Cmd_Toggle_Vector_Branch, Cmd_Toggle_Markings, Cmd_Preview_Spacing, Cmd_Cancel_Spacing, Cmd_Toggle_Spacing,
+	     Cmd_Toggle_Vector_Branch, Cmd_Toggle_Markings, Cmd_Toggle_Plywood, Cmd_Preview_Spacing, Cmd_Cancel_Spacing, Cmd_Toggle_Spacing,
 	     Cmd_Collapse_All_Child_Nodes,
 	     Cmd_Hierarchy_Select_Step, Cmd_Enter_Radius_Select, Cmd_Select_Radius,
 	     Cmd_Begin_Flat_Face_Select, Cmd_Stop_Flat_Face_Select,
@@ -1622,6 +1493,7 @@ app_init :: proc(
 	app^ = App_State{
 		allocator     = allocator,
 		headless      = headless,
+		preview_plywood = true,
 		out_dir       = out_dir,
 		camera        = camera_default(),
 		draw = {layer = .Score, mode = 1, join = .Round},
@@ -1696,35 +1568,19 @@ async_load_cleanup_unconsumed :: proc(st: ^Async_Load_State, alloc: mem.Allocato
 		undo_entry_destroy(&entry, alloc)
 	}
 	delete(st.retired_undo)
-	for b in st.owned_blobs {
-		if len(b.label) > 0 { delete(b.label,alloc) }
-		if !b.mapped { mem.free(raw_data(b.bytes),alloc) }
-	}
-	delete(st.owned_blobs)
 	if st.artwork != nil { delete(st.artwork,alloc) }
+	if st.graphic.bytes != nil { delete(st.graphic.bytes,alloc) }
 	if st.operands != nil { delete(st.operands,alloc) }
-	if st.reject_tokens != nil { delete(st.reject_tokens, alloc) }
 	if st.result_snap != nil {
 		snapshot_destroy(st.result_snap, alloc)
 		st.result_snap = nil
-	}
-	if st.result_prev_snap != nil {
-		snapshot_destroy(st.result_prev_snap, alloc)
-		st.result_prev_snap = nil
 	}
 	if st.kind != .Restore_Version && st.input_buf != nil {
 		delete(st.input_buf, alloc)
 		st.input_buf = nil
 	}
-	if st.kind != .Restore_Version && st.prev_input_buf != nil {
-		delete(st.prev_input_buf, alloc)
-		st.prev_input_buf = nil
-	}
-	project_unmap(st.result_file_raw)
-	if st.result_blobs != nil {
-		delete(st.result_blobs)
-		st.result_blobs = nil
-	}
+	project_free_blobs(st.owned_blobs[:],alloc)
+	delete(st.owned_blobs)
 	if st.has_result_vs {
 		vector_space_destroy(&st.result_vs)
 		st.has_result_vs = false
@@ -1733,7 +1589,6 @@ async_load_cleanup_unconsumed :: proc(st: ^Async_Load_State, alloc: mem.Allocato
 		version_store_destroy(&st.result_versions)
 		st.has_result_versions = false
 	}
-	diff_destroy(&st.result_diff)
 	st^ = Async_Load_State{}
 }
 
@@ -1787,6 +1642,7 @@ app_destroy :: proc(app: ^App_State) {
 	delete(app.parts_list.next)
 	delete(app.list_heights_em)
 	delete(app.slot_targets)
+	delete(app.joint_picks)
 	font_catalog_close(&app.font_catalog)
 	profile_finish(&app.profiler, true)
 	ingest_server_stop(&app.server)
@@ -1794,9 +1650,12 @@ app_destroy :: proc(app: ^App_State) {
 	io_worker_destroy(&app.io)
 	delete(app.scores.parts)
 	delete(app.scores.curves)
+	delete(app.scores.paths)
 	delete(app.scores.contours)
 	if app.scores.arena.curr_block != nil { arena_destroy(&app.scores.arena) }
 	delete(app.scores.vertices)
+	delete(app.scores.replaced)
+	delete(app.scores.live.replaced)
 	delete(app.scores.gpu_parts)
 	delete(app.scores.gpu_links)
 	delete(app.scores.gpu_curves)
@@ -1812,6 +1671,7 @@ app_destroy :: proc(app: ^App_State) {
 	delete(app.warp_cache.samples,app.allocator)
 	joint_clear(&app.tab_slots)
 	if app.export_job.in_flight { _ = app_finish_export(app) }
+	delete(app.exports.presets)
 	delete(app.headless_clipboard, app.allocator)
 	app_clear_flat_job(app)
 	async_load_cleanup_unconsumed(&app.async_load, app.allocator)
@@ -1867,6 +1727,7 @@ app_resolve_out_path :: proc(app: ^App_State, path: string) -> string {
 // --- SPMD Multi-Part Projection Job for Cmd_Send_Flat ---
 
 Send_Flat_Task :: struct {
+	change_idx: int,
 	comp_idx: u32,
 	body_id:  u32,
 	face_id:  u32,
@@ -1880,6 +1741,14 @@ Send_Flat_Job_Data :: struct {
 	tasks: []Send_Flat_Task,
 	arenas: [MAX_LANES]virtual.Arena,
 	used: [MAX_LANES]bool,
+}
+
+snapshot_component_projection :: proc(snap: ^Render_Snapshot, ci: int, flipped: bool, allocator: mem.Allocator) -> (Proj_Face_2D, Project_Error) {
+	side := 2*ci+int(flipped)
+	if side < len(snap.score_surfaces) && len(snap.score_surfaces[side].projection.loops) > 0 {
+		return snap.score_surfaces[side].projection, .None
+	}
+	return project_component_flat(&snap.model,ci,snap.comp_analysis[ci],flipped,allocator)
 }
 
 spmd_project_parts_job :: proc(user_data: rawptr) {
@@ -1897,12 +1766,7 @@ spmd_project_parts_job :: proc(user_data: rawptr) {
 	for i in s ..< e {
 		t := &jd.tasks[i]
 		if t.comp_idx != max(u32) && int(t.comp_idx) < len(jd.snap.comp_analysis) {
-			side := 2*int(t.comp_idx)+int(t.flipped)
-			if side < len(jd.snap.score_surfaces) && len(jd.snap.score_surfaces[side].projection.loops) > 0 {
-				t.proj = jd.snap.score_surfaces[side].projection
-			} else {
-				t.proj, t.err = project_component_flat(model,int(t.comp_idx),jd.snap.comp_analysis[t.comp_idx],t.flipped,out)
-			}
+			t.proj, t.err = snapshot_component_projection(jd.snap,int(t.comp_idx),t.flipped,out)
 		} else {
 			t.proj, t.err = project_planar_face(model, t.face_id, out)
 		}
@@ -1957,7 +1821,7 @@ app_commit_flat_job :: proc(app: ^App_State) -> bool {
 		} else {
 			already_laid = vector_space_has_active_part_for_body(&app.vector_space, t.body_id)
 		}
-		_ = vector_space_upsert_flat(&app.vector_space, t.body_id, proj.face_id, pname, proj, false, t.comp_idx, tok, qty, t.flipped, &cursor,jd.snap)
+		_ = vector_space_upsert_flat(&app.vector_space, t.body_id, proj.face_id, pname, proj, t.comp_idx, tok, qty, t.flipped, &cursor,jd.snap)
 		// Deselect and hide newly laid parts (do not hide parts that were already laid)
 		if !already_laid {
 			if int(t.comp_idx) < len(hide_components) { hide_components[t.comp_idx] = true }
@@ -2092,13 +1956,13 @@ vector_prepare_pick_blocks :: proc(vs: ^Vector_Space_State, cache: ^Vector_Cache
 	}
 }
 
-app_pick_vector_item :: proc(vs: ^Vector_Space_State, vr: Rect, mouse_pos: Vec2, diff_active: bool, diff_mode: Diff_Mode, cache: ^Vector_Cache = nil) -> u32 {
+app_pick_vector_item :: proc(vs: ^Vector_Space_State, vr: Rect, mouse_pos: Vec2, cache: ^Vector_Cache = nil) -> u32 {
 	if !rect_contains(vr, mouse_pos) { return FLAT_ITEM_NONE }
 	pt_mm := vector_screen_to_mm(vs, vr, mouse_pos)
 	pad_mm := 4.0 / max(f64(vs.zoom), 0.01)
 
 	kinds := [3]Flat_Item_Kind{.Label, .Part, .Sheet}
-	indexed := cache != nil && !diff_active
+	indexed := cache != nil
 	if indexed { vector_prepare_pick_blocks(vs, cache) }
 	for k,j in kinds {
 		best := FLAT_ITEM_NONE
@@ -2116,15 +1980,7 @@ app_pick_vector_item :: proc(vs: ^Vector_Space_State, vr: Rect, mouse_pos: Vec2,
 			it := &vs.items[i]
 			if it.kind != k || arrange_hidden(vs,it) { continue }
 			before := nearest
-			if it.kind == .Part && diff_active {
-				old, current := flat_visible_projections(it, true, diff_mode)
-				for id in ([2]u32{current, old}) {
-					if id == PROJ_ID_NONE { continue }
-					view := it^
-					view.proj_id = id
-					if app_flat_item_point_hit(vs, &view, pt_mm, pad_mm, &nearest) { return it.id }
-				}
-			} else if app_flat_item_point_hit(vs, it, pt_mm, pad_mm, &nearest) {
+			if app_flat_item_point_hit(vs, it, pt_mm, pad_mm, &nearest) {
 				return it.id
 			}
 			if nearest < before && nearest <= pad_mm { best = it.id }
@@ -2181,24 +2037,6 @@ activate_participants :: proc(vs: ^Vector_Space_State) {
 	for tx in vs.curve_tx { art_set_in_transform(&vs.curves[tx.curve_idx],true) }
 }
 
-app_body_screen_rect :: proc(vp: Mat4, dr: Rect, body: BRP0_Body) -> Rect {
-	mn := Vec3{f32(body.bbox_min[0]), f32(body.bbox_min[1]), f32(body.bbox_min[2])}
-	mx := Vec3{f32(body.bbox_max[0]), f32(body.bbox_max[1]), f32(body.bbox_max[2])}
-	corners := [8]Vec3{
-		{mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z}, {mn.x, mx.y, mn.z}, {mx.x, mx.y, mn.z},
-		{mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z}, {mn.x, mx.y, mx.z}, {mx.x, mx.y, mx.z},
-	}
-	r := Rect{1e30, 1e30, -1e30, -1e30}
-	for c in corners {
-		sp := camera_project_point(vp, dr, c)
-		r.x0 = min(r.x0, sp.x)
-		r.y0 = min(r.y0, sp.y)
-		r.x1 = max(r.x1, sp.x)
-		r.y1 = max(r.y1, sp.y)
-	}
-	return r
-}
-
 // --- Render Scene Parameter Builder ---
 
 app_active_pane_search :: proc(app: ^App_State, kind: View_Kind) -> (query: string, sel_idx: int) {
@@ -2241,12 +2079,6 @@ app_pane_search_match_count :: proc(app: ^App_State, kind: View_Kind, q: string)
 			}
 		}
 		cnt += len(vector_search_matches(&app.vector_space,&app.vector_cache,q))
-	case .Diff_Inspector:
-		if app.diff.active {
-			for ch in app.diff.changes {
-				if search_contains(pattern,ch.name) { cnt += 1 }
-			}
-		}
 	case .Export_Log:
 		for i := app.log_count - 1; i >= 0; i -= 1 {
 			if search_contains(pattern,string(app.log_entries[i].text[:app.log_entries[i].len])) { cnt += 1 }
@@ -2257,7 +2089,7 @@ app_pane_search_match_count :: proc(app: ^App_State, kind: View_Kind, q: string)
 			s := fmt.tprintf("v%d %s", id, lbl)
 			if search_contains(pattern,s) { cnt += 1 }
 		}
-	case .Profiler, .BOM, .Step_3D, .Instructions_Canvas:
+	case .Profiler, .BOM, .Step_3D, .Instructions_Canvas, .Joint_Features, .Export:
 		return 0
 	case .Inspector:
 		cnt = 1
@@ -2316,17 +2148,6 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 		if kind == .Outliner { app_activate_vector_match(app,q,sel_idx-mi,commit,additive) }
 	case .Vector_Space:
 		app_activate_vector_match(app,q,sel_idx,commit,additive)
-	case .Diff_Inspector:
-		if !app.diff.active { return }
-		for ch, ci in app.diff.changes {
-			if !search_contains(pattern,ch.name) { continue }
-			if mi == sel_idx {
-				app.diff.active_change = ci
-				camera_fit_bbox(&app.camera, app_diff_fit_bounds(app, ch), app.ui.design_rect)
-				return
-			}
-			mi += 1
-		}
 	case .Versions:
 		for i := len(app.versions.ids) - 1; i >= 0; i -= 1 {
 			id := app.versions.ids[i]
@@ -2340,218 +2161,8 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 			}
 			mi += 1
 		}
-	case .Inspector, .Export_Log, .Profiler, .BOM, .Step_3D, .Instructions_Canvas:
+	case .Inspector, .Export_Log, .Profiler, .BOM, .Step_3D, .Instructions_Canvas, .Joint_Features, .Export:
 	}
-}
-
-app_diff_fit_bounds :: proc(app: ^App_State, ch: Diff_Change_Item) -> BBox_f64 {
-	snap := app_get_snapshot(app)
-	prev := app.prev_snapshot
-	b := ch.bbox
-	curr_ok := snap != nil && int(ch.curr_body_id) < len(snap.body_fit) && snap.body_fit[ch.curr_body_id].valid
-	if curr_ok { b = snap.body_fit[ch.curr_body_id].fit }
-	if prev != nil && int(ch.prev_body_id) < len(prev.body_fit) && prev.body_fit[ch.prev_body_id].valid {
-		old := prev.body_fit[ch.prev_body_id].fit
-		b = curr_ok ? bbox_union(b, old) : old
-	}
-	return b
-}
-
-app_focus_diff_change :: proc(app: ^App_State, idx: int) {
-	if !app.diff.active || idx < 0 || idx >= len(app.diff.changes) { return }
-	app.diff.active_change = idx
-	ch := app.diff.changes[idx]
-	camera_fit_bbox(&app.camera, app_diff_fit_bounds(app, ch), app.ui.design_rect)
-
-	// Center Vector Space viewport on the affected laid part(s) if present
-	if ch.part_group_id != 0 && app.ui.has_vector_rect {
-		vr := app.ui.vector_rect
-		vw := rect_width(vr)
-		vh := rect_height(vr)
-		if vw > 40 && vh > 40 {
-			b: BBox2_f64
-			has_b := false
-			for &it in app.vector_space.items {
-				if it.kind == .Part && it.part_group_id == ch.part_group_id {
-					if fb, ok := flat_item_world_bbox_mm(&app.vector_space, &it); ok {
-						bbox2_expand_point(&b, fb.min, &has_b)
-						bbox2_expand_point(&b, fb.max, &has_b)
-					}
-				}
-			}
-			if has_b {
-				pad := f64(28.0)
-				z := max(f64(app.vector_space.zoom), 0.01)
-				center_mm := Vec2_f64{(b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5}
-				app.vector_space.pan_mm.x = ((f64(vw) * 0.5 - pad) / z) - center_mm.x
-				app.vector_space.pan_mm.y = ((f64(vh) * 0.5 - pad) / z) - center_mm.y
-			}
-		}
-	}
-}
-
-app_diff_clear_body_flags_for_change :: proc(app: ^App_State, ch: Diff_Change_Item) {
-	snap := app_get_snapshot(app)
-	if snap != nil {
-		for b, bi in snap.model.bodies {
-			if bi >= len(app.diff.curr_body_diff) { break }
-			if (ch.curr_comp_idx != max(u32) && b.component_idx == ch.curr_comp_idx) ||
-			   (ch.curr_comp_idx == max(u32) && u32(bi) == ch.curr_body_id) {
-				app.diff.curr_body_diff[bi] = .Unchanged
-			}
-		}
-	}
-	if app.prev_snapshot != nil {
-		for b, pi in app.prev_snapshot.model.bodies {
-			if pi >= len(app.diff.prev_body_diff) { break }
-			if (ch.prev_comp_idx != max(u32) && b.component_idx == ch.prev_comp_idx) ||
-			   (ch.prev_comp_idx == max(u32) && u32(pi) == ch.prev_body_id) {
-				app.diff.prev_body_diff[pi] = .Unchanged
-			}
-		}
-	}
-}
-
-app_diff_restore_body_flags_for_change :: proc(app: ^App_State, ch: Diff_Change_Item) {
-	dk: Diff_Kind = .Modified
-	switch ch.kind {
-	case .Added:     dk = .Added
-	case .Removed:   dk = .Removed
-	case .Modified, .Moved, .Unchanged: dk = .Modified
-	}
-	snap := app_get_snapshot(app)
-	if snap != nil && ch.kind != .Removed {
-		for b, bi in snap.model.bodies {
-			if bi >= len(app.diff.curr_body_diff) { break }
-			if (ch.curr_comp_idx != max(u32) && b.component_idx == ch.curr_comp_idx) ||
-			   (ch.curr_comp_idx == max(u32) && u32(bi) == ch.curr_body_id) {
-				app.diff.curr_body_diff[bi] = dk
-			}
-		}
-	}
-	if app.prev_snapshot != nil && ch.kind != .Added {
-		for b, pi in app.prev_snapshot.model.bodies {
-			if pi >= len(app.diff.prev_body_diff) { break }
-			if (ch.prev_comp_idx != max(u32) && b.component_idx == ch.prev_comp_idx) ||
-			   (ch.prev_comp_idx == max(u32) && u32(pi) == ch.prev_body_id) {
-				app.diff.prev_body_diff[pi] = dk
-			}
-		}
-	}
-}
-
-app_reconcile_diff_after_restore :: proc(app: ^App_State) {
-	if !app.diff.active { return }
-
-	// If a Relink was undone/redone across vector items, recompute diff baseline first so
-	// Missing_Part / Added_Part / Geometry_Changed entries match the restored vector items.
-	need_recompute := false
-	for &ch in app.diff.changes {
-		if ch.part_group_id != 0 {
-			for &it in app.vector_space.items {
-				if it.kind == .Part && it.part_group_id == ch.part_group_id {
-					if ch.conflict == .Geometry_Changed && it.diff_kind == .Removed {
-						need_recompute = true
-						break
-					}
-					it_tok := flat_item_token(&app.vector_space, &it)
-					if ch.conflict == .Missing_Part && ch.resolution == .Pending &&
-					   len(it_tok) > 0 && it_tok != ch.component_token {
-						need_recompute = true
-						break
-					}
-				}
-			}
-		}
-		if need_recompute { break }
-	}
-	if need_recompute {
-		if snap := app_get_snapshot(app); snap != nil && app.prev_snapshot != nil {
-			diff_destroy(&app.diff)
-			app.diff = diff_compute(app.prev_snapshot, snap, &app.vector_space, app.allocator)
-		}
-	}
-
-	for &ch in app.diff.changes {
-		switch ch.conflict {
-		case .Geometry_Changed, .Became_Non_Flat, .Qty_Changed:
-			if ch.part_group_id != 0 {
-				found := false
-				any_detached := false
-				any_stale := false
-				cur_qty := u32(0)
-				for &it in app.vector_space.items {
-					if it.kind == .Part && it.part_group_id == ch.part_group_id {
-						found = true
-						if it.detached { any_detached = true }
-						if it.stale || flat_item_has_pending_proj(&it) { any_stale = true }
-						cur_qty = it.qty
-					}
-				}
-				if !found {
-					ch.resolution = .Deleted_Vector
-					app_diff_clear_body_flags_for_change(app, ch)
-				} else if any_detached {
-					ch.resolution = .Kept_Detached
-					app_diff_clear_body_flags_for_change(app, ch)
-				} else if !any_stale {
-					if ch.conflict == .Qty_Changed && cur_qty == ch.old_qty {
-						ch.resolution = .Kept_Old
-					} else if ch.resolution != .Kept_Old {
-						ch.resolution = .Accepted
-					}
-					app_diff_clear_body_flags_for_change(app, ch)
-				} else {
-					ch.resolution = .Pending
-					app_diff_restore_body_flags_for_change(app, ch)
-				}
-			}
-		case .Missing_Part:
-			if ch.part_group_id != 0 {
-				found := false
-				any_detached := false
-				relinked_tok := ""
-				for &it in app.vector_space.items {
-					if it.kind == .Part && it.part_group_id == ch.part_group_id {
-						found = true
-						if it.detached { any_detached = true }
-						relinked_tok = flat_item_token(&app.vector_space, &it)
-					}
-				}
-				if !found {
-					ch.resolution = .Deleted_Vector
-					app_diff_clear_body_flags_for_change(app, ch)
-				} else if any_detached {
-					ch.resolution = .Kept_Detached
-					app_diff_clear_body_flags_for_change(app, ch)
-				} else if len(relinked_tok) > 0 && relinked_tok != ch.component_token {
-					ch.resolution = .Relinked
-					app_diff_clear_body_flags_for_change(app, ch)
-				} else {
-					ch.resolution = .Pending
-					app_diff_restore_body_flags_for_change(app, ch)
-				}
-			}
-		case .Added_Part:
-			laid := false
-			if len(ch.component_token) > 0 {
-				laid = vector_space_has_active_part_for_component(&app.vector_space, ch.component_token, ch.curr_comp_idx)
-			} else if ch.curr_body_id != max(u32) {
-				laid = vector_space_has_active_part_for_body(&app.vector_space, ch.curr_body_id)
-			}
-			if laid {
-				if ch.resolution != .Relinked {
-					ch.resolution = .Sent_Flat
-				}
-				app_diff_clear_body_flags_for_change(app, ch)
-			} else {
-				ch.resolution = .Pending
-				app_diff_restore_body_flags_for_change(app, ch)
-			}
-		case .Removed_Unlaid:
-		}
-	}
-	diff_recompute_counts(&app.diff)
 }
 
 app_build_render_params :: proc(
@@ -2562,7 +2173,6 @@ app_build_render_params :: proc(
 	snap := app_get_snapshot(app)
 	p := Render_Scene_Params{
 		curr_snap       = snap,
-		prev_snap       = app.prev_snapshot,
 		cam             = app.camera,
 		design_rect     = app.ui.design_rect,
 		has_design_rect = app.ui.has_design_rect,
@@ -2572,40 +2182,36 @@ app_build_render_params :: proc(
 		hovered_face    = app.hovered_face,
 		draw_curr_3d    = true,
 		hide_markings   = app.hide_markings,
-		draw_prev_ghost = false,
-		prev_solid_mode = false,
 		outline_color   = {0.42, 0.70, 1.0, 1.0},
 		vec2d_list      = vec2d_list,
-		k3              = vec2d_list != nil ? &app.k3 : nil,
+		k3              = vec2d_list != nil || draw_list != nil ? &app.k3 : nil,
 		ui_draw_list    = draw_list,
 	}
-	if draw_list != nil && app.studio != .Instructions { score_refresh(app,snap,&p) }
-
-	active_hunk_curr := max(u32)
-	active_hunk_prev := max(u32)
-	active_hunk_comp := max(u32)
-	active_hunk_prev_comp := max(u32)
-	if app.diff.active && app.diff.active_change >= 0 && app.diff.active_change < len(app.diff.changes) {
-		ch := app.diff.changes[app.diff.active_change]
-		active_hunk_curr = ch.curr_body_id
-		active_hunk_prev = ch.prev_body_id
-		active_hunk_comp = ch.curr_comp_idx
-		active_hunk_prev_comp = ch.prev_comp_idx
+	r := &app.renderer
+	layout := draw_list != nil && app.studio == .Instructions && (app.instr.edit.canvas || app.instr.edit.rope) && r.initialized && snap != nil
+	if draw_list != nil {
+		r.layout_count = 0
+		if !layout || r.layout_timer != app.instr.edit.timer || r.uploaded_gen != snap.generation {
+			layout_views_trim(r,0)
+			r.layout_timer = app.instr.edit.timer
+		}
 	}
+	view_prepare(app,&p,layout=layout)
+	if draw_list != nil && snap != nil {
+		if app.studio == .Instructions { instr_tiles(app,&p) }
+		score_refresh(app,snap,&p)
+		layout_views_trim(r,r.layout_count)
+	}
+	return p
+}
 
+arrange_appearance :: proc(app: ^App_State,p: ^Render_Scene_Params) {
+	snap,vec2d_list := p.curr_snap,p.vec2d_list
 	ds_search, ds_search_sel := app_active_pane_search(app, .Design_Space)
 	design_query := search_pattern(ds_search)
-	has_manual_sel := app.selected_face != max(u32) || app_selected_part_count(app) > 0
-	has_active_diff_outline := false
 
 	if snap != nil {
 		limit := len(snap.model.bodies)
-		p.curr_body_flags = make([]u32, limit, context.temp_allocator)
-		if app.studio == .Instructions {
-			instr_render(app,&p)
-			if draw_list != nil { instr_tiles(app,&p) }
-			return p
-		}
 		sel_bodies: []bool
 		if app.flat_face_select_active {
 			sel_bodies = make([]bool, limit, context.temp_allocator)
@@ -2638,7 +2244,7 @@ app_build_render_params :: proc(
 		if !reuse {
 			tokens := make(map[string]bool, context.temp_allocator)
 			for &it in app.vector_space.items {
-				if it.kind != .Part || it.detached || it.diff_kind == .Removed { continue }
+				if it.kind != .Part || it.detached || it.missing { continue }
 				if it.selected || flat_item_has_selected_group_ancestor(&app.vector_space, &it) {
 					if int(it.source_body_id) < limit { linked[it.source_body_id] = true }
 					if int(it.source_comp_idx) < len(linked_comp) { linked_comp[it.source_comp_idx] = true }
@@ -2651,25 +2257,6 @@ app_build_render_params :: proc(
 				if tok := brep_component_token(&snap.model, ci); len(tok) > 0 { sent = tokens[tok] }
 			}
 		}
-		forced := make([]bool, limit, context.temp_allocator)
-		warn := make([]bool, limit, context.temp_allocator)
-		forced_comp := make([]bool, len(laid_components), context.temp_allocator)
-		warn_comp := make([]bool, len(laid_components), context.temp_allocator)
-		if app.diff.active {
-			for ch, ci in app.diff.changes {
-				pending := ch.resolution == .Pending
-				bad := pending && ch.conflict == .Became_Non_Flat
-				if ci != app.diff.active_change && !bad && !(pending && (ch.conflict == .Geometry_Changed || ch.conflict == .Qty_Changed || ch.conflict == .Added_Part)) { continue }
-				if int(ch.curr_body_id) < limit {
-					forced[ch.curr_body_id] = true
-					if bad { warn[ch.curr_body_id] = true }
-				}
-				if int(ch.curr_comp_idx) < len(forced_comp) {
-					forced_comp[ch.curr_comp_idx] = true
-					if bad { warn_comp[ch.curr_comp_idx] = true }
-				}
-			}
-		}
 		ds_match_idx := 0
 		for bi in 0 ..< limit {
 			flags: u32 = 0
@@ -2678,10 +2265,8 @@ app_build_render_params :: proc(
 			has_comp := int(comp_idx) < len(laid_components)
 			is_laid := !is_flat_only && (laid[bi] || (has_comp && laid_components[comp_idx]))
 			bom_hot := int(comp_idx) < len(bom) && bom[comp_idx]
-			visible := bom_hot || linked[bi] || (has_comp && linked_comp[comp_idx]) || forced[bi] || (has_comp && forced_comp[comp_idx]) ||
-			           (app.diff.active && app.diff.relink_active && (comp_idx == app.diff.relink_hover_comp || u32(bi) == app.diff.relink_hover_body))
-			filtered := app.diff.active && app.diff.mode == .Changes_Only && bi < len(app.diff.curr_body_diff) && app.diff.curr_body_diff[bi] == .Unchanged
-			is_hidden := is_flat_only || filtered || (app.hidden_parts[bi] && !visible)
+			visible := bom_hot || linked[bi] || (has_comp && linked_comp[comp_idx])
+			is_hidden := is_flat_only || (app.hidden_parts[bi] && !visible)
 
 			if app.flat_face_select_active {
 				if is_flat_only || !sel_bodies[bi] {
@@ -2708,84 +2293,15 @@ app_build_render_params :: proc(
 					}
 					ds_match_idx += 1
 				} else {
-					flags |= BODY_FLAG_DIFF_MUTED
+					flags |= BODY_FLAG_MUTED
 				}
 			}
 			if app.flat_prompt.active && app.flat_prompt.marked_bodies[bi] {
 				flags |= BODY_FLAG_WARN
 			}
-			if app.diff.active && bi < len(app.diff.curr_body_diff) {
-				switch app.diff.curr_body_diff[bi] {
-				case .Added:
-					flags |= BODY_FLAG_DIFF_ADDED
-				case .Modified, .Moved:
-					flags |= BODY_FLAG_DIFF_MOD
-				case .Unchanged:
-					flags |= BODY_FLAG_DIFF_MUTED
-				case .Removed:
-				}
-				if warn[bi] || (has_comp && warn_comp[comp_idx]) { flags |= BODY_FLAG_WARN }
-				is_active_hunk := (u32(bi) == active_hunk_curr) ||
-				                  (active_hunk_comp != max(u32) && comp_idx == active_hunk_comp)
-				if is_active_hunk {
-					flags |= BODY_FLAG_DIFF_ACTIVE
-					has_active_diff_outline = true
-				}
-			}
-			if app.diff.relink_active && ((app.diff.relink_hover_comp != max(u32) && comp_idx == app.diff.relink_hover_comp) ||
-			   (app.diff.relink_hover_body != max(u32) && u32(bi) == app.diff.relink_hover_body)) {
-				flags |= BODY_FLAG_DIFF_ACTIVE | BODY_FLAG_HOVERED
-				has_active_diff_outline = true
-			}
 			p.curr_body_flags[bi] = flags
 		}
 	}
-
-	if !has_manual_sel && has_active_diff_outline {
-		p.outline_color = {1.0, 0.84, 0.28, 1.0}
-	}
-
-	if app.diff.active && app.prev_snapshot != nil {
-		limit := len(app.prev_snapshot.model.bodies)
-		p.prev_body_flags = make([]u32, limit, context.temp_allocator)
-		switch app.diff.mode {
-		case .Overlay, .Changes_Only:
-			p.draw_curr_3d = true
-			p.draw_prev_ghost = true
-			p.prev_solid_mode = false
-			for bi in 0 ..< limit {
-				dk := (bi < len(app.diff.prev_body_diff)) ? app.diff.prev_body_diff[bi] : Diff_Kind.Unchanged
-				pcomp := app.prev_snapshot.model.bodies[bi].component_idx
-				if dk == .Removed || dk == .Modified {
-					flags := BODY_FLAG_DIFF_REM
-					if u32(bi) == active_hunk_prev || (active_hunk_prev_comp != max(u32) && pcomp == active_hunk_prev_comp) {
-						flags |= BODY_FLAG_DIFF_ACTIVE
-					}
-					p.prev_body_flags[bi] = flags
-				} else {
-					p.prev_body_flags[bi] = BODY_FLAG_HIDDEN
-				}
-			}
-		case .New_Only:
-			p.draw_curr_3d = true
-			p.draw_prev_ghost = false
-		case .Old_Only:
-			p.draw_curr_3d = false
-			p.draw_prev_ghost = true
-			p.prev_solid_mode = true
-			for bi in 0 ..< limit {
-				dk := (bi < len(app.diff.prev_body_diff)) ? app.diff.prev_body_diff[bi] : Diff_Kind.Unchanged
-				pcomp := app.prev_snapshot.model.bodies[bi].component_idx
-				flags: u32 = (dk == .Removed || dk == .Modified) ? BODY_FLAG_DIFF_REM : BODY_FLAG_DIFF_MUTED
-				if u32(bi) == active_hunk_prev || (active_hunk_prev_comp != max(u32) && pcomp == active_hunk_prev_comp) {
-					flags |= BODY_FLAG_DIFF_ACTIVE
-				}
-				p.prev_body_flags[bi] = flags
-			}
-		}
-	}
-
-	return p
 }
 
 app_drain_commands :: proc(app: ^App_State) -> int {
@@ -2799,135 +2315,10 @@ app_drain_commands :: proc(app: ^App_State) -> int {
 
 app_empty_workspace :: proc(app: ^App_State) -> bool {
 	items := app.vector_space.items
-	return app_get_snapshot(app) == nil && app.prev_snapshot == nil && app.draw.tool == .Off &&
-	       !app.vec_pattern.active && !app.vec_transform_active && !app.diff.active &&
+	return app_get_snapshot(app) == nil && app.draw.tool == .Off &&
+	       !app.vec_pattern.active && !app.vec_transform_active &&
 	       (len(items) == 0 || (len(items) <= 2 && items[0].kind == .Sheet && items[0].rot_deg == 0 &&
 	        (len(items) == 1 || (items[1].kind == .Label && items[1].parent_id == items[0].id && items[1].name_str_id == 0))))
-}
-
-// The panel tree has resolved capture and the current viewport. Consume
-// the pointer once, before emitting either part geometry or artwork.
-app_vector_pointer :: proc(app: ^App_State,input: UI_Input) {
-	overlay_open := app_is_overlay_modal(app)
-	text_editing := app_is_text_editing(app)
-	vec_modal_active := app_is_vec_modal(app)
-	// --- 2D Vector Space Selection Controls (LMB = Pick / Box-Select, Ctrl/Shift+LMB = Additive, Ctrl+Box = Deselect) ---
-	if !overlay_open && !vec_modal_active {
-		vr := app.ui.vector_rect
-		in_vec := rect_contains(vr, input.mouse_pos) && !app.ui.mouse_over_ui
-
-		nodes := app.draw.tool == .Nodes
-		if input.focus_lost || input.mouse_right_dn {
-			app.vec_lmb_down = false
-			if app.ui.box_select.in_vector { app.ui.box_select = {} }
-			if nodes || app.draw.tool == .Off { return }
-		}
-		if app.draw.tool == .Off && in_vec && (input.mouse_left_dbl || input.mouse_left_up) {
-			app.vector_space.hovered_item = app_pick_vector_item(&app.vector_space,vr,input.mouse_pos,app.diff.active,app.diff.mode,&app.vector_cache)
-		}
-		if !nodes && app.draw.tool != .Off && app.draw.tool != .Prefix && !text_editing {
-			down := in_vec && input.mouse_left_dn
-			start := app.draw.down
-			if input.mouse_right_dn || input.focus_lost {
-				app_push_command(app,Cmd_Draw{action=.Tool,tool=.Nodes})
-			} else if down {
-				start = vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
-				app_push_command(app,Cmd_Draw{action=.Begin,p=start,constrain=input.shift,free=input.ctrl})
-			}
-			if app.draw.tool == .Trim && app.draw.mode == 1 && app.draw.pressed && !down &&
-			   (input.mouse_left || input.mouse_left_up) && !input.focus_lost && !input.mouse_right_dn {
-				p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
-				if app.draw.pending_revision != app.vector_space.revision {
-					trim_reset(&app.trim)
-					app.draw.pressed = false
-				} else if len(app.trim.points)>0 || draw_len(p-start)*f64(app.vector_space.zoom) >= 3 {
-					trim_sample(app,start,p)
-				}
-			}
-			if input.mouse_left_up && (down || app.draw.pressed) && !input.focus_lost && !input.mouse_right_dn {
-				p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
-				d := p-start
-				if draw_len(d)*f64(app.vector_space.zoom) < 3 { d = {} }
-				tool := app.draw.tool == .Trim ? Draw_Tool.Trim : .Off
-				app_push_command(app,Cmd_Draw{action=.Point,p=start,drag=d,tool=tool,free=input.ctrl,constrain=input.shift})
-			}
-			app.vec_lmb_down = false
-		} else if !app.slot_mode && !app.fx.picking && in_vec && input.mouse_left_dbl {
-			app.vec_lmb_down = false
-			p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
-			if !app.draw.parts_only && warp_double_click(app,vr,input.mouse_pos) {
-			} else if nodes {
-				_ = app_execute_command(app,Cmd_Draw{action=.Connected,index=-1,p=p,additive=input.shift,subtract=input.ctrl})
-			} else if it := selected_text(app); it != nil && it.id == app.vector_space.hovered_item {
-				app_inspector_begin_edit(app,.Label_Text,it.id,flat_item_name(&app.vector_space,it))
-			} else if idx,part := arrange_pick_artwork(app,p); idx >= 0 {
-				_ = app_execute_command(app,Cmd_Draw{action=part >= 0 ? .Frame_Source : .Connected,index=idx,additive=input.shift})
-			}
-		} else if in_vec && input.mouse_left_dn {
-			if hit,ok := warp_visual_hit(app,vr,input.mouse_pos); ok && !app.draw.parts_only {
-				app_push_command(app,Cmd_Warp{action=hit.action,owner=hit.owner,cols=hit.cols,rows=hit.rows})
-			} else {
-				app.vec_lmb_down = true
-				app.vec_lmb_pos = input.mouse_pos
-			}
-		}
-		if app.vec_lmb_down {
-			delta := input.mouse_pos - app.vec_lmb_pos
-			moved := math.abs(delta.x) > 4 || math.abs(delta.y) > 4
-			if moved && !app.ui.box_select.active {
-				vs := &app.vector_space
-				start := vector_screen_to_mm(vs,vr,app.vec_lmb_pos)
-				drag := false
-				if nodes {
-					drag = app_execute_command(app,Cmd_Draw{action=.Point,p=start,mode=1,additive=input.shift})
-				}
-				if drag {
-					app.vec_lmb_down = false
-					app_begin_vector_transform(app,app.vec_lmb_pos)
-					app.draw.dragging = app.vec_transform_active
-					app_update_vector_transform(app,input.mouse_pos,input.shift,false,free=input.ctrl)
-					if input.mouse_left_up { app_confirm_vector_transform(app) }
-				}
-			}
-			if app.vec_lmb_down && moved {
-				app.ui.box_select = UI_Box_Select{active = true, in_vector = true, start_pos = app.vec_lmb_pos, end_pos = input.mouse_pos}
-			}
-			if app.vec_lmb_down && input.mouse_left_up {
-				if app.fx.picking {
-					effect_pick(app,vr,app.vec_lmb_pos,input.mouse_pos,moved,input.ctrl)
-					app.ui.box_select = {}
-				} else if app.slot_mode {
-					c := Cmd_Edit_Slots{
-						point=vector_screen_to_mm(&app.vector_space,vr,app.vec_lmb_pos),
-						end=vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos),
-						box=app.ui.box_select.active && app.ui.box_select.in_vector,
-						tolerance=4/f64(app.vector_space.zoom),
-					}
-					if input.ctrl { c.action = .Remove } else if input.shift || c.box { c.action = .Add }
-					app_push_command(app,c)
-					app.ui.box_select = {}
-				} else if app.ui.box_select.active && app.ui.box_select.in_vector {
-					_ = app_execute_command(app,Cmd_Box_Select{
-						in_vector = true,
-						start_pos = app.ui.box_select.start_pos,
-						end_pos   = input.mouse_pos,
-						additive  = input.shift && (nodes || !input.ctrl),
-						deselect  = input.ctrl,
-					})
-					app.ui.box_select.active = false
-				} else if nodes {
-					_ = app_execute_command(app,Cmd_Draw{action=.Point,p=vector_screen_to_mm(&app.vector_space,vr,app.vec_lmb_pos),additive=input.shift,subtract=input.ctrl})
-				} else if idx,part := arrange_pick_artwork(app,vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)); idx >= 0 && part < 0 {
-					_ = app_execute_command(app,Cmd_Draw{action=.Select,index=idx,additive=input.ctrl || input.shift})
-				} else if app.vector_space.hovered_item != FLAT_ITEM_NONE {
-					_ = app_execute_command(app,Cmd_Select_Flat{flat_id = app.vector_space.hovered_item, additive = input.ctrl || input.shift})
-				} else if !input.ctrl && !input.shift {
-					_ = app_execute_command(app,Cmd_Clear_Selection{})
-				}
-				app.vec_lmb_down = false
-			}
-		}
-	}
 }
 
 app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
@@ -2969,7 +2360,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		app.offset_edit.active = false
 	}
 	if app.fx.field != 0 && input.mouse_left_dn && !rect_contains(app.fx.rect,input.mouse_pos) { effect_commit_input(app) }
-	if app.inspector_edit.field == .Label_Text && input.mouse_left_dn && !rect_contains(app.inspector_edit.text_rect,input.mouse_pos) {
+	if app.inspector_edit.field != .None && input.mouse_left_dn && !rect_contains(app.inspector_edit.text_rect,input.mouse_pos) {
 		app_inspector_commit_edit(app)
 	}
 	if app.eagle.active && (input.focus_lost || !input.z_held) {
@@ -2980,6 +2371,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	}
 	// Drain keyboard & queued commands BEFORE building UI so Esc / S / Ctrl+F / A take effect on the exact same frame (0 delay!)
 	_ = app_drain_commands(app)
+	if app.instr.rope_press.active { rope_drag(app,input) }
 	if app.instr.edit.mode != .None {
 		instr_edit_input(app,input)
 		input.mouse_left_dn,input.mouse_right_dn = false,false
@@ -2995,89 +2387,13 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		app_set_vector_rotation(app, input.r_held || (input.a_held && !input.ctrl && !input.alt), input.mouse_pos)
 	}
 
-	release := app.draw.dragging && input.mouse_left_up
-	if key := app.vec_mode_key; key != 0 {
-		held := (key == 'G' && input.g_held) || (key == 'R' && input.r_held) || (key == 'S' && input.s_held) || (key == 'A' && input.a_held)
-		if !held {
-			release = timer_elapsed_ms(app.vec_mode_timer) >= 250
-			app.vec_mode_key = 0
-		}
+	if !overlay_open { app_canvas_navigation(app,input,text_editing) }
+	vec_modal_consumed_click := (app.vec_transform_active || app.vec_align.active) && (input.mouse_left_dn || input.mouse_right_dn)
+	if app.vec_align.active && (overlay_open || text_editing || app.vec_transform_active || app.vec_pattern.active) {
+		app_cancel_vector_align(app,false)
 	}
-	// Apply navigation before generating the draw list so the final mouse event is visible.
-	if !overlay_open && app.ui.has_vector_rect {
-		in_vec := rect_contains(app.ui.vector_rect, input.mouse_pos) && !app.ui.mouse_over_ui
-		w_select := app.draw.tool == .Off && input.w_held && !text_editing && !app.vec_transform_active && !app.vec_align.active && !app.vec_pattern.active
-		if !app.eagle.active && !w_select && in_vec && input.mouse_wheel != 0 && (!app.vec_pattern.active || input.ctrl) {
-			_ = app_execute_command(app, Cmd_Pan_Zoom_Vector{wheel_delta = input.mouse_wheel, has_zoom_pos = true, zoom_pos = input.mouse_pos})
-		}
-		if !app.eagle.active && in_vec && input.mouse_middle_dn { app.vec_panning = true }
-		if app.vec_panning {
-			app.vec_panning = input.mouse_middle
-			if app.vec_panning && input.mouse_delta != {} {
-				_ = app_execute_command(app, Cmd_Pan_Zoom_Vector{dpan_px = input.mouse_delta})
-			}
-		}
-	}
-
-	vec_modal_consumed_click := false
-	snapping := app.vec_transform_active && app.vec_snap.stage != .Off
-	if snapping {
-		if input.mouse_right_dn || input.focus_lost { app_cancel_vector_transform(app) } else { app_update_snap(app,input) }
-		vec_modal_consumed_click = input.mouse_left_dn || input.mouse_right_dn
-	}
-	// --- Move and rotate transforms in Vector Space ---
-	if app.vec_transform_active && !snapping && app.vec_transform_mode != .Spacing {
-		vec_modal_consumed_click = input.mouse_left_dn || input.mouse_right_dn
-		if input.mouse_right_dn || input.focus_lost {
-			app_cancel_vector_transform(app)
-		} else if input.mouse_left_dn || release {
-			if !app.vec_rot_align.active { app_update_vector_transform(app, input.mouse_pos, input.shift, false, free=input.ctrl) }
-			app_confirm_vector_transform(app)
-		} else if app.vec_transform_mode == .Rotate && input.a_held && !input.ctrl && !input.alt {
-			if !app.vec_rot_align.active {
-				app_begin_rot_edge_align(app)
-			}
-			app_update_rot_edge_align(app, input.mouse_pos)
-		} else {
-			if app.vec_rot_align.active {
-				resume := app.vec_rot_align.resume_gpu
-				app_end_rot_edge_align(app)
-				app.preview.gpu_active = resume
-			}
-			navigating := app.vec_panning || (!app.eagle.active && input.mouse_wheel != 0)
-			app_update_vector_transform(app, input.mouse_pos, input.shift, navigating, free=input.ctrl)
-		}
-	}
-
-	// Update spacing before emitting geometry so guides and scale follow this frame's input.
-	if app.vec_transform_active && app.vec_transform_mode == .Spacing {
-		if input.mouse_right_dn {
-			_ = app_execute_command(app, Cmd_Cancel_Spacing{})
-			vec_modal_consumed_click = true
-		} else {
-			app_update_vector_transform(app, input.mouse_pos, input.shift, false, free=input.ctrl)
-			if input.mouse_left_dn || release {
-				app_confirm_vector_transform(app)
-				vec_modal_consumed_click = true
-			}
-		}
-	}
-	// Hold-'A' Align Mode lifecycle (before app_build_ui for 0-frame guide/HUD latency)
-	if app.vec_align.active {
-		if overlay_open || text_editing || app.vec_transform_active || app.vec_pattern.active {
-			app_cancel_vector_align(app, false)
-		} else if input.mouse_right_dn {
-			app_cancel_vector_align(app, true)
-			vec_modal_consumed_click = true
-		} else if input.mouse_left_dn {
-			app_confirm_vector_align(app, true)
-			vec_modal_consumed_click = true
-		} else if release {
-			app_update_vector_align(app, input.mouse_pos, input.e_held)
-			app_confirm_vector_align(app, false)
-		} else {
-			app_update_vector_align(app, input.mouse_pos, input.e_held)
-		}
+	if app.vec_transform_active || app.vec_align.active {
+		canvas_transform_input(app,input)
 	} else if (app.draw.tool == .Off || app.draw.tool == .Nodes) && input.a_held && !app.vec_align.suppressed_until_up && !input.ctrl && !input.alt &&
 	          !overlay_open && !text_editing && !app.visual_mode && !app.vec_transform_active && !app.vec_pattern.active &&
 	          app_vector_pane_active(app, input.mouse_pos) {
@@ -3163,6 +2479,10 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	if !overlay_open && !vec_modal_active && !vec_modal_consumed_click && app.ui.has_design_rect {
 		dr := app.ui.design_rect
 		in_design := rect_contains(dr, input.mouse_pos) && !app.ui.mouse_over_ui
+		if app.studio == .Instructions && instr_rope_input(app,input) {
+			input.mouse_left_dn,input.mouse_left_up,input.mouse_left = false,false,false
+			in_design = false
+		}
 
 		if app.flat_face_select_active && in_design && snap != nil && app.renderer.initialized && !app.design_orbiting && !app.design_panning {
 			rp_hov := app_build_render_params(app, nil, nil)
@@ -3189,7 +2509,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 			}
 		}
 		if in_design && !text_editing && !app.eagle.active && (input.touch_scroll != {} || input.touch_pan != {} || input.touch_zoom != 0) {
-			instr_touch_camera(app,input,dr)
+			view_touch_camera(app,input,dr)
 		}
 		if in_design && input.mouse_wheel != 0 {
 			if input.w_held && !text_editing {
@@ -3246,10 +2566,29 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		if !app.slot_mode && in_design && input.mouse_left_dn {
 			app.design_lmb_down = true
 			app.design_lmb_pos = input.mouse_pos
+			if app.studio == .Instructions && app.instr.rope_nodes && instr_has_rope(&app.instr) {
+				if !input.ctrl && !input.shift { rope_only(&app.instr,-1) }
+			} else if app.flat_face_select_active {
+				if snap != nil {
+					rp_tmp := app_build_render_params(app, nil, nil)
+					if fid, hit := render_pick_face(&app.renderer, snap, rp_tmp.cam, dr, i32(input.mouse_pos.x), i32(input.mouse_pos.y), rp_tmp.curr_body_flags, false, rp_tmp.poses); hit {
+						app_push_command(app, Cmd_Set_Flat_Face{item_id = FLAT_ITEM_NONE, face_id = fid})
+					}
+				}
+			} else if snap != nil {
+				rp_tmp := app_build_render_params(app, nil, nil)
+				if fid, hit := render_pick_face(&app.renderer, snap, rp_tmp.cam, dr, i32(input.mouse_pos.x), i32(input.mouse_pos.y), rp_tmp.curr_body_flags, false, rp_tmp.poses); hit {
+					if int(fid) < len(snap.model.faces) {
+							app_push_command(app, Cmd_Select_Face{face_id = fid, additive = input.ctrl || input.shift})
+					}
+				} else if !input.ctrl && !input.shift {
+					app_push_command(app, Cmd_Clear_Selection{})
+				}
+			}
 		}
 		if app.design_lmb_down {
 			delta := input.mouse_pos - app.design_lmb_pos
-			moved := math.abs(delta.x) > 4 || math.abs(delta.y) > 4
+			moved := canvas_drag_started(delta)
 			if input.mouse_left && moved && !app.flat_face_select_active {
 				app.ui.box_select = UI_Box_Select{active = true, in_vector = false, start_pos = app.design_lmb_pos, end_pos = input.mouse_pos}
 			}
@@ -3259,36 +2598,10 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 						in_vector = false,
 						start_pos = app.ui.box_select.start_pos,
 						end_pos   = input.mouse_pos,
-						additive  = input.shift && !input.ctrl,
+						additive  = input.shift && (rope_editing(app) || !input.ctrl),
 						deselect  = input.ctrl,
 					})
 					app.ui.box_select.active = false
-				} else if app.flat_face_select_active {
-					if snap != nil {
-						rp_tmp := app_build_render_params(app, nil, nil)
-						if fid, hit := render_pick_face(&app.renderer, snap, rp_tmp.cam, dr, i32(input.mouse_pos.x), i32(input.mouse_pos.y), rp_tmp.curr_body_flags, false, rp_tmp.poses); hit {
-							app_push_command(app, Cmd_Set_Flat_Face{item_id = FLAT_ITEM_NONE, face_id = fid})
-						}
-					}
-				} else if snap != nil {
-					rp_tmp := app_build_render_params(app, nil, nil)
-					if fid, hit := render_pick_face(&app.renderer, snap, rp_tmp.cam, dr, i32(input.mouse_pos.x), i32(input.mouse_pos.y), rp_tmp.curr_body_flags, false, rp_tmp.poses); hit {
-						if int(fid) < len(snap.model.faces) {
-							picked_bid := snap.model.faces[fid].body_id
-							if app.diff.relink_active && app.diff.relink_pick_3d {
-								picked_ci := (int(picked_bid) < len(snap.model.bodies)) ? snap.model.bodies[picked_bid].component_idx : max(u32)
-								app_push_command(app, Cmd_Resolve_Diff_Relink{
-									change_idx      = app.diff.relink_change_idx,
-									target_comp_idx = picked_ci,
-									target_body_id  = picked_bid,
-								})
-							} else {
-								app_push_command(app, Cmd_Select_Part{body_id = picked_bid, additive = input.ctrl || input.shift})
-							}
-						}
-					} else if !input.ctrl && !input.shift && !(app.diff.relink_active && app.diff.relink_pick_3d) {
-						app_push_command(app, Cmd_Clear_Selection{})
-					}
 				}
 				app.design_lmb_down = false
 			}
@@ -3340,7 +2653,7 @@ startup: struct {
 	names: [32]string,
 	ms: [32]f64,
 	memory: [32]windows.PROCESS_MEMORY_COUNTERS_EX,
-	blobs, mapped, snapshots, undo, ui, targets: int,
+	blobs, snapshots, undo, ui, targets: int,
 	worker_reserved, worker_committed: uint,
 }
 
@@ -3359,7 +2672,7 @@ startup_mark :: proc(name: string) {
 startup_footprint :: proc(app: ^App_State) {
 	if !startup.enabled { return }
 	for b in app.brep_blobs {
-		if b.mapped { startup.mapped += len(b.bytes) } else { startup.blobs += len(b.bytes) }
+		startup.blobs += len(b.bytes)
 	}
 	if worker_pool_active_job(&app.pool) == .None {
 		for &lane in app.pool.lanes[:app.pool.lane_count] {
@@ -3371,9 +2684,7 @@ startup_footprint :: proc(app: ^App_State) {
 			}
 		}
 	}
-	for s in ([2]^Render_Snapshot{app_get_snapshot(app), app.prev_snapshot}) {
-		if s != nil { startup.snapshots += int(s.arena.total_used) }
-	}
+	if s := app_get_snapshot(app); s != nil { startup.snapshots += int(s.arena.total_used) }
 	for e in app.undo_stack { startup.undo += len(e.items)*size_of(Packed_Flat_Item) + len(e.deltas)*size_of(Undo_Delta_Slot) }
 	startup.ui = cap(app.vector_vertices)*size_of(Vector_2D_Vertex) + int(app.ui.persist_arena.total_used + app.ui.frame_arena.total_used) + cap(app.ui.draw_storage)*size_of(UI_Quad)
 	r := &app.renderer
@@ -3391,7 +2702,7 @@ startup_report :: proc() -> bool {
 		m := startup.memory[i]
 		fmt.sbprintf(&sb, "%s,%.4f,%d,%d,%d,%d", startup.names[i], startup.ms[i], m.PrivateUsage, m.WorkingSetSize, m.PeakPagefileUsage, m.PeakWorkingSetSize)
 		if i == startup.count-1 {
-			fmt.sbprintf(&sb, ",%d,%d,%d,%d,%d,%d,%d,%d\n", startup.blobs, startup.snapshots, startup.undo, startup.ui, startup.targets, startup.mapped, startup.worker_reserved, startup.worker_committed)
+			fmt.sbprintf(&sb, ",%d,%d,%d,%d,%d,%d,%d,%d\n", startup.blobs, startup.snapshots, startup.undo, startup.ui, startup.targets, 0, startup.worker_reserved, startup.worker_committed)
 		} else {
 			fmt.sbprintln(&sb, ",,,,,,,,")
 		}

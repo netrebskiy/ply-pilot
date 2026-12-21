@@ -402,9 +402,7 @@ test_panel_tree_and_box_select_and_hide_arranged :: proc(t: ^testing.T) {
 	testing.expect(t, app_is_body_hidden_in_design(&app, 0), "part 0 hidden in Design Space after Send_Flat")
 	testing.expect(t, !app_is_body_hidden_in_design(&app, 1), "unarranged part 1 remains visible in Design Space")
 
-	// Update to cabinet_v2 -> git-diff (+1 ~1 -1)
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v2"}), "load cabinet_v2")
-	testing.expect(t, app.diff.active && app.diff.added_count == 1 && app.diff.modified_count == 1 && app.diff.removed_count == 1, "git-diff counts")
 
 	// Verify Blender G transform & cancel
 	pidx := vector_space_find_by_body(&app.vector_space, 0)
@@ -1240,7 +1238,7 @@ test_async_load_loading_bar_keybinds_and_find_nav :: proc(t: ^testing.T) {
 	// Arrow Up ('k' / VK_UP) also works in keyboard pane insertion mode
 	app_process_keyboard(&app, in_ct)
 	app_drain_commands(&app)
-	app.palette.sel_idx = 4 // Diff Inspector
+	app.palette.sel_idx = 4
 	app_process_keyboard(&app, in_cret)
 	app_drain_commands(&app)
 	testing.expect(t, app.kb_insert.active, "kb_insert active for arrow test")
@@ -1396,7 +1394,6 @@ test_duplicate_body_names_find_textbox_isolation_and_instant_esc :: proc(t: ^tes
 	raw := brep_builder_serialize(&b, context.temp_allocator)
 
 	testing.expect(t, app_execute_command(&app, Cmd_Ingest_Buffer{data = raw, source_label = "FusionShelf"}), "ingest FusionShelf")
-	testing.expect(t, !app.diff.active, "fresh unrelated model must not trigger bogus diff")
 
 	// Select only body 0 and press 'a' -> body 0 sent, bodies 1 & 2 remain visible in Design Space
 	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0, additive = true}), "select body 0")
@@ -1802,7 +1799,7 @@ test_vector_space_sheet_move_duplicate_cancel_and_parenting :: proc(t: ^testing.
 		zoom := vs.zoom
 		vs.zoom = 2
 		pick := proc(vs: ^Vector_Space_State, vr: Rect, x: f64) -> u32 {
-			return app_pick_vector_item(vs, vr, vector_mm_to_screen(vs, vr, {x, 40}), false, .Overlay)
+			return app_pick_vector_item(vs, vr, vector_mm_to_screen(vs, vr, {x, 40}))
 		}
 		testing.expect_value(t, pick(vs, vr, 10), p0_id)
 		testing.expect_value(t, pick(vs, vr, 9.5), FLAT_ITEM_NONE)
@@ -1929,8 +1926,8 @@ test_vector_space_sheet_move_duplicate_cancel_and_parenting :: proc(t: ^testing.
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v2"}), "reload cabinet_v2")
 	for &it in app.vector_space.items {
 		if it.kind == .Part {
-			testing.expect_value(t, it.diff_kind, Diff_Kind.Modified)
-			testing.expect(t, math.abs(it.delta_w_mm - 18.0) < 1e-4, "both instances updated width +18mm")
+			testing.expect(t, !it.missing)
+			testing.expect(t, math.abs(flat_item_local_size_mm(&app.vector_space,&it).x - 158) < 1e-4, "both instances updated width +18mm")
 		}
 	}
 
@@ -1939,15 +1936,15 @@ test_vector_space_sheet_move_duplicate_cancel_and_parenting :: proc(t: ^testing.
 	sh_a := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, sh_a_id)]
 	sh_center_px := vector_mm_to_screen(&app.vector_space, vr, flat_item_world_center_mm(&app.vector_space, sh_a))
 	sh_edge_px := vector_mm_to_screen(&app.vector_space, vr, sh_a.pos_mm + Vec2_f64{sh_a.size_mm.x * 0.5, 0})
-	testing.expect_value(t, app_pick_vector_item(&app.vector_space, vr, sh_center_px, false, .Overlay), FLAT_ITEM_NONE)
-	testing.expect_value(t, app_pick_vector_item(&app.vector_space, vr, sh_edge_px, false, .Overlay), sh_a_id)
+	testing.expect_value(t, app_pick_vector_item(&app.vector_space, vr, sh_center_px), FLAT_ITEM_NONE)
+	testing.expect_value(t, app_pick_vector_item(&app.vector_space, vr, sh_edge_px), sh_a_id)
 	app.vector_space.hovered_item = sh_a_id
 	app_begin_vector_transform(&app, sh_edge_px, false)
 	testing.expect(t, !app.vec_transform_active, "transform must not start without selection")
 }
 
 @(test)
-test_fusion_component_tree_layers_sheet_metal_and_token_diff :: proc(t: ^testing.T) {
+test_fusion_component_tree_layers_sheet_metal_and_token_update :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer {
@@ -2036,7 +2033,7 @@ test_fusion_component_tree_layers_sheet_metal_and_token_diff :: proc(t: ^testing
 	testing.expect(t, app_execute_command(&app, Cmd_Flip_Flat_Side{item_id = p_eng_id}), "flip back")
 	testing.expect(t, !app.vector_space.items[vector_space_find_by_id(&app.vector_space, p_eng_id)].flipped_side, "flipped_side = false")
 
-	// Move Panel_Engraved manually before diff to verify placement preservation across rename + reparent
+	// Move Panel_Engraved manually before update to verify placement preservation across rename + reparent
 	p_eng_idx = vector_space_find_by_id(&app.vector_space, p_eng_id)
 	app.vector_space.items[p_eng_idx].pos_mm = {55.0, 66.0}
 
@@ -2046,51 +2043,19 @@ test_fusion_component_tree_layers_sheet_metal_and_token_diff :: proc(t: ^testing
 	dxf, ok_dxf := export_vector_space_dxf(&app.vector_space, context.temp_allocator)
 	testing.expect(t, ok_dxf && strings.contains(dxf, "SCORE\n62\n3\n") && strings.contains(dxf, "ENGRAVE\n62\n6\n"), "multi-layer DXF")
 
-	// 6. Load fusion_v2 -> Panel_Engraved renamed + moved out produces ZERO false diff;
-	//    Rib wider (+15mm) + qty 2->1 produces 1 Geometry_Changed conflict (with Quantity reason).
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v2"}), "load fusion_v2")
-	testing.expect(t, app.diff.active, "diff active")
-	testing.expect_value(t, app.diff.moved_count, 0)
-	testing.expect_value(t, app.diff.modified_count, 1)
-	testing.expect_value(t, app.diff.removed_count, 0)
-	testing.expect_value(t, len(app.diff.changes), 1)
-	testing.expect_value(t, app.diff.changes[0].conflict, Diff_Conflict_Kind.Geometry_Changed)
-	testing.expect_value(t, app.diff.changes[0].old_qty, u32(2))
-	testing.expect_value(t, app.diff.changes[0].new_qty, u32(1))
-	testing.expect(t, .Quantity in app.diff.changes[0].reasons, "Quantity reason flagged on Rib")
 
 	p_eng_after := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, p_eng_id)]
-	testing.expect_value(t, p_eng_after.diff_kind, Diff_Kind.Unchanged)
 	testing.expect_value(t, flat_item_name(&app.vector_space, p_eng_after), "Panel_Engraved_Renamed")
 	testing.expect(t, math.abs(p_eng_after.pos_mm.x - 55.0) < 1e-6 && math.abs(p_eng_after.pos_mm.y - 66.0) < 1e-6, "placement preserved across rename + reparent")
 
 	p_rib_after := &app.vector_space.items[vector_space_find_by_token(&app.vector_space, "tok:rib")]
-	testing.expect_value(t, p_rib_after.diff_kind, Diff_Kind.Modified)
-	testing.expect(t, flat_item_has_pending_proj(p_rib_after), "Rib update staged in pending_proj")
-	testing.expect_value(t, p_rib_after.qty, u32(2))
-	testing.expect(t, math.abs(p_rib_after.delta_w_mm - 15.0) < 1e-4, "Rib width +15mm staged")
-
-	tree := diff_tree(&app)
-	testing.expect_value(t, tree.pending[1], 1)
-	testing.expect_value(t, tree.pending[0], 0)
-	testing.expect(t, app_execute_command(&app, Cmd_Reject_Changes{node = 1}))
-	restored := app_get_snapshot(&app)
-	testing.expect_value(t, len(restored.model.nodes), 6)
-	testing.expect_value(t, brep_node_name(&restored.model,0), "Panel_Engraved_Renamed:1")
-	testing.expect_value(t, app.diff.unresolved_count, 0)
+	testing.expect_value(t, p_rib_after.qty, u32(1))
+	testing.expect(t, !p_rib_after.missing && !p_eng_after.missing)
 	testing.expect(t, app_execute_command(&app,Cmd_Undo{}))
-	testing.expect_value(t, app.diff.unresolved_count, 1)
+	testing.expect_value(t, app.vector_space.items[vector_space_find_by_token(&app.vector_space, "tok:rib")].qty,u32(2))
 	testing.expect(t, app_execute_command(&app,Cmd_Redo{}))
-	testing.expect_value(t, len(app_get_snapshot(&app).model.nodes),6)
-	testing.expect(t, app_execute_command(&app,Cmd_Undo{}))
-
-	// Resolve Rib update -> swaps pending_proj -> proj and updates qty 2 -> 1
-	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Accept{change_idx = 0}), "resolve accept Rib update")
-	p_rib_resolved := &app.vector_space.items[vector_space_find_by_token(&app.vector_space, "tok:rib")]
-	testing.expect_value(t, p_rib_resolved.qty, u32(1))
-	testing.expect(t, !flat_item_has_pending_proj(p_rib_resolved), "pending_proj cleared on accept")
-	testing.expect_value(t, p_rib_resolved.diff_kind, Diff_Kind.Unchanged)
-	testing.expect_value(t, app.diff.unresolved_count, 0)
+	testing.expect_value(t, app.vector_space.items[vector_space_find_by_token(&app.vector_space, "tok:rib")].qty,u32(1))
 }
 
 @(test)
@@ -2753,17 +2718,13 @@ test_undo_redo_and_plyp_project_save_load :: proc(t: ^testing.T) {
 		testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo flip")
 		testing.expect(t, app_execute_command(&app, Cmd_Rotate_Selected_Flats{delta_deg = 90.0}), "re-apply 90 deg")
 
-		// 4. Revision update fusion_v1 -> fusion_v2 adds 2nd blob, diff active; Undo restores fusion_v1 + clears diff!
 		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v2"}), "update to fusion_v2")
 		testing.expect_value(t, len(app.brep_blobs), 2)
-		testing.expect(t, app.diff.active, "diff active on fusion_v2")
 
 		testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo revision update back to fusion_v1")
-		testing.expect(t, !app.diff.active, "diff inactive after undoing fusion_v2")
 		testing.expect(t, app_get_snapshot(&app).source_label == "fusion_v1", "snapshot restored to fusion_v1")
 
 		testing.expect(t, app_execute_command(&app, Cmd_Redo{}), "redo revision update to fusion_v2")
-		testing.expect(t, app.diff.active, "diff active again after redo fusion_v2")
 		testing.expect(t, app_get_snapshot(&app).source_label == "fusion_v2", "snapshot restored to fusion_v2")
 
 		// Undo back to fusion_v1 so pre_svg matches saved state cleanly, then Save + Reload .plyp
@@ -2964,100 +2925,33 @@ test_rigid_transform_brp0 :: proc(raw_src: []u8, axis_in: Vec3_f64, angle_rad: f
 }
 
 @(test)
-test_rigid_invariant_diff_move_rotate_vs_geometry :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer {
-		testing.expect_value(t, len(track.allocation_map), 0)
-		testing.expect_value(t, len(track.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&track)
+test_legacy_update_layout_and_projection :: proc(t: ^testing.T) {
+	pt: Panel_Tree
+	panel_tree_init_default(&pt,.Arrange)
+	layout := plyp_pack_layout(&pt)
+	pid,tab,found := panel_find_view(&pt,.Inspector)
+	if !testing.expect(t,found) { return }
+	for &rec in layout.nodes[:layout.count] {
+		if rec.id != pid { continue }
+		rec.kinds[rec.count] = 4 // Retired review tab.
+		rec.selected = rec.count
+		rec.count += 1
 	}
-	alloc := mem.tracking_allocator(&track)
-	defer free_all(context.temp_allocator)
+	restored: Panel_Tree
+	testing.expect(t,plyp_restore_layout(&layout,&restored))
+	testing.expect_value(t,restored.nodes[pid].tab_count,pt.nodes[pid].tab_count)
+	testing.expect_value(t,restored.nodes[pid].tabs[tab].kind,View_Kind.Inspector)
 
-	base_raw := test_build_single_comp_plate("tok:plate", "TestPlate", 140.0, 90.0, 18.0, 14.0, {0, 0}, 1, alloc); defer delete(base_raw, alloc)
-	moved_raw := test_rigid_transform_brp0(base_raw, {0, 0, 1}, 0.0, {500.0, -230.0, 85.0}, alloc); defer delete(moved_raw, alloc)
-	rot_raw := test_rigid_transform_brp0(base_raw, {1, 2, 3}, 37.0 * math.PI / 180.0, {120.0, 45.0, -60.0}, alloc); defer delete(rot_raw, alloc)
-	hole_raw := test_build_single_comp_plate("tok:plate", "TestPlate", 140.0, 90.0, 18.0, 14.0, {20.0, 0.0}, 1, alloc); defer delete(hole_raw, alloc)
-	thick_raw := test_build_single_comp_plate("tok:plate", "TestPlate", 155.0, 90.0, 12.0, 14.0, {0, 0}, 1, alloc); defer delete(thick_raw, alloc)
-
-	s_base, e1 := snapshot_create_from_bytes(base_raw, 1, "base", nil, alloc); testing.expect(t, e1 == .None, "base snap"); defer snapshot_destroy(s_base, alloc)
-	s_moved, e2 := snapshot_create_from_bytes(moved_raw, 2, "moved", nil, alloc); testing.expect(t, e2 == .None, "moved snap"); defer snapshot_destroy(s_moved, alloc)
-	s_rot, e3 := snapshot_create_from_bytes(rot_raw, 3, "rot", nil, alloc); testing.expect(t, e3 == .None, "rot snap"); defer snapshot_destroy(s_rot, alloc)
-	s_hole, e4 := snapshot_create_from_bytes(hole_raw, 4, "hole", nil, alloc); testing.expect(t, e4 == .None, "hole snap"); defer snapshot_destroy(s_hole, alloc)
-	s_thick, e5 := snapshot_create_from_bytes(thick_raw, 5, "thick", nil, alloc); testing.expect(t, e5 == .None, "thick snap"); defer snapshot_destroy(s_thick, alloc)
-
-	// 1. Pure 3D translation -> ZERO diff
-	d_move := diff_compute(s_base, s_moved, nil, alloc); defer diff_destroy(&d_move)
-	testing.expect(t, !d_move.active && len(d_move.changes) == 0, "pure 3D translation produces zero diff")
-
-	// 2. Arbitrary 3D rotation + translation -> ZERO diff
-	d_rot := diff_compute(s_base, s_rot, nil, alloc); defer diff_destroy(&d_rot)
-	testing.expect(t, !d_rot.active && len(d_rot.changes) == 0, "3D rotation + translation produces zero diff")
-
-	// A different planar parameter frame is not a physical dimension change.
-	for &face in s_moved.model.faces {
-		if Surface_Type(face.surface_type) != .Plane { continue }
-		u, v := face.u_axis, face.v_axis
-		face.u_axis = (u+v)*math.sqrt(f64(0.5))
-		face.v_axis = (v-u)*math.sqrt(f64(0.5))
-	}
-	d_frame := diff_compute(s_base,s_moved,nil,alloc)
-	defer diff_destroy(&d_frame)
-	testing.expect(t,!d_frame.active,"rotating only the face basis leaves geometry unchanged")
-
-	// 3. Shifted hole inside identical outer plate -> detected via feature centroid invariant!
-	d_hole := diff_compute(s_base, s_hole, nil, alloc); defer diff_destroy(&d_hole)
-	testing.expect(t, d_hole.active && len(d_hole.changes) == 1, "shifted hole triggers Geometry_Changed")
-	testing.expect_value(t, d_hole.changes[0].conflict, Diff_Conflict_Kind.Geometry_Changed)
-	testing.expect(t, .Features in d_hole.changes[0].reasons, "shifted hole flags Features")
-
-	// 4. Thickness & width change -> detected with accurate local deltas
-	d_thick := diff_compute(s_base, s_thick, nil, alloc); defer diff_destroy(&d_thick)
-	testing.expect(t, d_thick.active && len(d_thick.changes) == 1, "thickness+width triggers Geometry_Changed")
-	testing.expect_value(t, d_thick.changes[0].conflict, Diff_Conflict_Kind.Geometry_Changed)
-	testing.expect(t, .Dimensions in d_thick.changes[0].reasons, "flags Dimensions")
-	testing.expect(t, math.abs(d_thick.changes[0].delta_w_mm - 15.0) < 1e-3, "delta_w_mm == +15")
-	testing.expect(t, math.abs(d_thick.changes[0].delta_t_mm + 6.0) < 1e-3, "delta_t_mm == -6")
+	p := Packed_Flat_Item{kind=u8(Flat_Item_Kind.Part),proj_id=2,pending_proj_id=3,flags=PACKED_FLAG_STALE,diff_kind=2}
+	it := unpack_flat_item(p)
+	testing.expect(t,!it.stale && !it.missing && it.proj_id==3)
+	p.diff_kind,p.pending_proj_id = PACKED_MISSING,PROJ_ID_NONE
+	it = unpack_flat_item(p)
+	testing.expect(t,it.missing && it.proj_id==2)
 }
 
 @(test)
-test_diff_ignores_curved_face_mesh_area :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer {
-		testing.expect_value(t, len(track.allocation_map), 0)
-		testing.expect_value(t, len(track.bad_free_array), 0)
-		mem.tracking_allocator_destroy(&track)
-	}
-	alloc := mem.tracking_allocator(&track)
-	defer free_all(context.temp_allocator)
-
-	base_raw := test_build_single_comp_plate("tok:plate", "TestPlate", 140.0, 90.0, 18.0, 14.0, {0, 0}, 1, alloc); defer delete(base_raw, alloc)
-
-	// Same B-rep re-sent with a different Fusion display-mesh resolution: curved face areas (summed from
-	// the mesh by the exporter) shift by a few percent while every analytic edge and loop is identical.
-	remesh_raw := slice.clone(base_raw, alloc); defer delete(remesh_raw, alloc)
-	m, lerr := brep_load_from_bytes(remesh_raw)
-	testing.expect(t, lerr == .None, "load remeshed copy")
-	curved := 0
-	for &f in m.faces {
-		if Surface_Type(f.surface_type) != .Plane {
-			f.area *= 1.03
-			curved += 1
-		}
-	}
-	testing.expect(t, curved > 0, "sample plate has curved faces")
-
-	s_base, e1 := snapshot_create_from_bytes(base_raw, 1, "base", nil, alloc); testing.expect(t, e1 == .None, "base snap"); defer snapshot_destroy(s_base, alloc)
-	s_remesh, e2 := snapshot_create_from_bytes(remesh_raw, 2, "remesh", nil, alloc); testing.expect(t, e2 == .None, "remesh snap"); defer snapshot_destroy(s_remesh, alloc)
-
-	d := diff_compute(s_base, s_remesh, nil, alloc); defer diff_destroy(&d)
-	testing.expect(t, !d.active && len(d.changes) == 0, "re-meshed curved faces on unchanged geometry produce zero diff")
-}
-
-@(test)
-test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
+test_direct_update_missing_qty_and_undo :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer {
@@ -3089,102 +2983,42 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 2)
 
 	insp_pid_before, _, has_insp_before := panel_find_view(app.panels, .Inspector)
-	testing.expect(t, has_insp_before, "Inspector pane present before diff")
+	testing.expect(t, has_insp_before, "Inspector pane present before update")
 
 	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v2"}), "load cabinet_v2")
-	testing.expect(t, app.diff.active, "diff active")
-
-	// Diff Solver auto-opens inside Inspector pane, selects it, and focuses that pane
-	ds_pid, ds_ti, has_ds := panel_find_view(app.panels, .Diff_Inspector)
-	testing.expect(t, has_ds, "Diff Solver tab auto-opened")
-	testing.expect_value(t, ds_pid, insp_pid_before)
-	testing.expect_value(t, app.panels.focused, ds_pid)
-	testing.expect_value(t, app.panels.nodes[ds_pid].selected_tab, ds_ti)
-	testing.expect_value(t, app.diff.missing_count, 1)
-	testing.expect_value(t, app.diff.modified_count, 1)
-	testing.expect_value(t, app.diff.added_count, 1)
-	// Sorted by priority: [0]=Missing_Part(BackBrace), [1]=Geometry_Changed(SidePanel_L), [2]=Added_Part(MiddleDivider)
-	testing.expect_value(t, app.diff.changes[0].conflict, Diff_Conflict_Kind.Missing_Part)
-	testing.expect_value(t, app.diff.changes[1].conflict, Diff_Conflict_Kind.Geometry_Changed)
-	testing.expect_value(t, app.diff.changes[2].conflict, Diff_Conflict_Kind.Added_Part)
-
-	// SidePanel_L keeps original geometry until resolved & stages new geometry in pending_proj
-	sp_cur := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, sp_id)]
-	testing.expect(t, flat_item_has_pending_proj(sp_cur), "SidePanel_L has pending_proj")
-	sp_old_w := flat_item_local_size_mm(&app.vector_space, sp_cur).x
-	testing.expect(t, math.abs(sp_old_w - 140.0) < 1e-3, "old SidePanel_L proj stays 140mm until accepted")
-
-	// The pending panel extends 18 mm beyond the old profile.
-	vr_pick := Rect{0, 0, 2048, 1024}
-	extension := vector_mm_to_screen(&app.vector_space, vr_pick, sp_cur.pos_mm + Vec2_f64{150, 30})
-	testing.expect_value(t, app_pick_vector_item(&app.vector_space, vr_pick, extension, true, .New_Only), sp_id)
-	testing.expect_value(t, app_pick_vector_item(&app.vector_space, vr_pick, extension, true, .Old_Only), FLAT_ITEM_NONE)
-
-	// 1a. Delete_Vector on Missing_Part cascades its attached label, Undo restores both
-	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Delete_Vector{change_idx = 0}), "delete BackBrace vector")
-	testing.expect(t, vector_space_find_by_id(&app.vector_space, bb_id) < 0, "BackBrace removed")
-	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 1)
-	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo delete vector")
-	testing.expect(t, vector_space_find_by_id(&app.vector_space, bb_id) >= 0, "BackBrace restored by undo")
-	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 2)
-	testing.expect_value(t, app.diff.changes[0].resolution, Diff_Resolution.Pending)
-
-	// 1b. Keep_Detached marks item detached, Undo restores Pending
-	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Keep_Detached{change_idx = 0}), "keep detached")
-	testing.expect(t, app.vector_space.items[vector_space_find_by_id(&app.vector_space, bb_id)].detached, "detached flag set")
-	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo detach")
-	testing.expect(t, !app.vector_space.items[vector_space_find_by_id(&app.vector_space, bb_id)].detached, "detached cleared by undo")
-
-	// 1c. Re-link BackBrace -> MiddleDivider (body 2 in v2): preserves placement & labels, auto-resolves Added_Part
-	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Relink{change_idx = 0, target_comp_idx = max(u32), target_body_id = 2}), "relink BackBrace -> MiddleDivider")
-	testing.expect_value(t, app.diff.changes[2].resolution, Diff_Resolution.Relinked)
-	testing.expect_value(t, app.diff.changes[0].conflict, Diff_Conflict_Kind.Geometry_Changed)
-	testing.expect_value(t, app.diff.changes[0].resolution, Diff_Resolution.Pending)
-	relinked_it := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, bb_id)]
-	testing.expect_value(t, flat_item_name(&app.vector_space, relinked_it), "MiddleDivider")
-	testing.expect(t, flat_item_has_pending_proj(relinked_it), "relinked item stages MiddleDivider shape")
-	testing.expect(t, math.abs(relinked_it.pos_mm.x - bb_pos.x) < 1e-6 && math.abs(relinked_it.pos_mm.y - bb_pos.y) < 1e-6, "placement preserved across relink")
-	testing.expect_value(t, vector_space_count_kind(&app.vector_space, .Label), 2)
-	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Accept{change_idx = 0}), "accept relinked shape")
-	testing.expect(t, !flat_item_has_pending_proj(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, bb_id)]), "pending swapped on accept")
-
-	// 1d. Keep_Old on SidePanel_L keeps 140mm vector; Undo brings pending back; Accept updates to 158mm
-	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Keep_Old{change_idx = 1}), "keep old SidePanel_L")
-	sp_kept := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, sp_id)]
-	testing.expect(t, !flat_item_has_pending_proj(sp_kept) && math.abs(flat_item_local_size_mm(&app.vector_space, sp_kept).x - 140.0) < 1e-3, "kept old 140mm")
-	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo keep_old")
-	testing.expect(t, app_execute_command(&app, Cmd_Resolve_Diff_Accept{change_idx = 1}), "accept SidePanel_L")
-	sp_acc := &app.vector_space.items[vector_space_find_by_id(&app.vector_space, sp_id)]
-	testing.expect(t, !flat_item_has_pending_proj(sp_acc) && math.abs(flat_item_local_size_mm(&app.vector_space, sp_acc).x - 158.0) < 1e-3, "accepted new 158mm")
-	testing.expect_value(t, app.diff.unresolved_count, 0)
-
-	// Undo & Redo replay cleanly
-	testing.expect(t, app_execute_command(&app, Cmd_Undo{}), "undo accept SidePanel_L")
-	testing.expect_value(t, app.diff.unresolved_count, 1)
-	testing.expect(t, app_execute_command(&app, Cmd_Redo{}), "redo accept SidePanel_L")
-	testing.expect_value(t, app.diff.unresolved_count, 0)
-
-	// Accept Diff closes auto-opened Diff Solver tab and returns pane to Inspector
-	testing.expect(t, app_execute_command(&app, Cmd_Accept_Diff{}), "accept diff closes auto Diff Solver")
-	_, _, still_ds := panel_find_view(app.panels, .Diff_Inspector)
-	testing.expect(t, !still_ds, "auto-opened Diff Solver closed after Accept Diff")
-	testing.expect_value(t, app.panels.nodes[insp_pid_before].tabs[app.panels.nodes[insp_pid_before].selected_tab].kind, View_Kind.Inspector)
+	insp_pid, _, found := panel_find_view(app.panels, .Inspector)
+	testing.expect(t, found && insp_pid == insp_pid_before)
+	vs := &app.vector_space
+	brace := &vs.items[vector_space_find_by_id(vs,bb_id)]
+	testing.expect(t, brace.missing && brace.pos_mm == bb_pos && brace.source_body_id == max(u32))
+	testing.expect(t, !vs.items[vector_space_find_by_id(vs,sp_id)].missing)
+	testing.expect_value(t, vector_space_count_kind(vs, .Label), 2)
+	testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
+	testing.expect(t, !vs.items[vector_space_find_by_id(vs,bb_id)].missing)
+	testing.expect(t, app_execute_command(&app, Cmd_Redo{}))
+	testing.expect(t, vs.items[vector_space_find_by_id(vs,bb_id)].missing)
+	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{"cabinet_v1"}))
+	brace = &vs.items[vector_space_find_by_id(vs,bb_id)]
+	testing.expect(t, !brace.missing && brace.pos_mm == bb_pos && brace.source_body_id == 2)
 
 	// A visible-only Fusion export must replace only the matching occurrence.
 	partial: App_State
 	testing.expect(t, app_init(&partial, true, 0, nil, nil, ".build/out", alloc))
 	defer app_destroy(&partial)
 	testing.expect(t, app_execute_command(&partial, Cmd_Load_Sample{name = "fusion_v1"}))
+	base := app_get_snapshot(&partial)
+	// With multiple remaining roots, removing a top-level component is a
+	// whole-design update even though the incoming tree is smaller.
+	revision := Render_Snapshot{source_label=base.source_label}
+	revision.model.nodes = base.model.nodes[:len(base.model.nodes)-1]
+	testing.expect_value(t,fusion_update_target(base,&revision),FUSION_WHOLE_DESIGN)
 	patch := test_build_single_comp_plate("tok:panel_eng", "Panel_Engraved", 160, 90, 18, 10, {0, 0}, 1, context.temp_allocator)
 	testing.expect(t, app_execute_command(&partial, Cmd_Ingest_Buffer{data = patch, source_label = "fusion_v1"}))
 	merged := app_get_snapshot(&partial)
 	testing.expect_value(t, len(merged.model.nodes), 6)
-	testing.expect_value(t, partial.diff.removed_count, 0)
-	testing.expect_value(t, partial.diff.modified_count, 1)
 	testing.expect_value(t, brep_node_name(&merged.model, 4), "BentBracket:1")
-	testing.expect(t, app_execute_command(&partial, Cmd_Reject_Update{}))
+	testing.expect(t, app_execute_command(&partial, Cmd_Undo{}))
 	testing.expect_value(t, len(app_get_snapshot(&partial).model.nodes), 6)
-	testing.expect(t, !partial.diff.active)
 
 	unknown := test_build_single_comp_plate("tok:new", "New", 120, 90, 18, 0, {0, 0}, 1, context.temp_allocator)
 	testing.expect(t, app_execute_command(&partial, Cmd_Ingest_Buffer{data = unknown, source_label = "fusion_v1"}))
@@ -3193,10 +3027,9 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 	testing.expect(t, app_execute_command(&partial, Cmd_Ingest_Buffer{data = unknown, source_label = "fusion_v1"}))
 	testing.expect(t, app_execute_command(&partial, Cmd_Target_Update{node_idx = 1}))
 	testing.expect_value(t, brep_node_name(&app_get_snapshot(&partial).model, 1), "New:1")
-	testing.expect(t, app_execute_command(&partial, Cmd_Reject_Update{}))
+	testing.expect(t, app_execute_command(&partial, Cmd_Undo{}))
 	testing.expect_value(t, len(app_get_snapshot(&partial).model.nodes), 6)
 
-	// 2. Quantity changed conflict (identical geometry, qty 2 -> 3) must prompt in conflict queue!
 	q1_raw := test_build_single_comp_plate("tok:qtypart", "QtyPlate", 120.0, 80.0, 18.0, 8.0, {0, 0}, 2, context.temp_allocator)
 	q2_raw := test_build_single_comp_plate("tok:qtypart", "QtyPlate", 120.0, 80.0, 18.0, 8.0, {0, 0}, 3, context.temp_allocator)
 
@@ -3209,30 +3042,23 @@ test_diff_conflict_resolution_relink_qty_and_undo :: proc(t: ^testing.T) {
 	q_item_idx := vector_space_find_by_token(&app_q.vector_space, "tok:qtypart")
 	testing.expect_value(t, app_q.vector_space.items[q_item_idx].qty, u32(2))
 
+	moved := test_rigid_transform_brp0(q1_raw,{1,2,3},0.73,{80,-10,25},context.temp_allocator)
+	before := app_q.vector_space.items[q_item_idx]
+	testing.expect(t,app_execute_command(&app_q,Cmd_Ingest_Buffer{data=moved,source_label="design"}))
+	after := &app_q.vector_space.items[q_item_idx]
+	testing.expect(t,!after.missing && before.pos_mm==after.pos_mm && before.rot_deg==after.rot_deg)
+	testing.expect(t,abs(flat_item_local_size_mm(&app_q.vector_space,after).x-120.0) < 1e-4)
+
 	rotated_token := test_build_single_comp_plate("tok:replacement", "QtyPlate", 120.0, 80.0, 18.0, 8.0, {0, 0}, 2, context.temp_allocator)
 	testing.expect(t, app_execute_command(&app_q, Cmd_Ingest_Buffer{data = rotated_token, source_label = "design"}))
-	testing.expect_value(t, len(app_q.diff.changes), 0)
 	testing.expect_value(t, vector_space_find_by_token(&app_q.vector_space, "tok:replacement"), q_item_idx)
-	testing.expect(t, app_execute_command(&app_q, Cmd_Reject_Update{}))
+	testing.expect(t, app_execute_command(&app_q, Cmd_Undo{}))
 	testing.expect_value(t, vector_space_find_by_token(&app_q.vector_space, "tok:qtypart"), q_item_idx)
 
 	testing.expect(t, app_execute_command(&app_q, Cmd_Ingest_Buffer{data = q2_raw, source_label = "design"}), "ingest q2")
-	testing.expect(t, app_q.diff.active, "qty diff active")
-	testing.expect_value(t, app_q.diff.qty_changed_count, 1)
-	testing.expect_value(t, len(app_q.diff.changes), 1)
-	testing.expect_value(t, app_q.diff.changes[0].conflict, Diff_Conflict_Kind.Qty_Changed)
-	testing.expect_value(t, app_q.diff.changes[0].old_qty, u32(2))
-	testing.expect_value(t, app_q.diff.changes[0].new_qty, u32(3))
-	// Quantity NOT silently overwritten before user resolution
-	testing.expect_value(t, app_q.vector_space.items[vector_space_find_by_token(&app_q.vector_space, "tok:qtypart")].qty, u32(2))
-
-	// Keep old qty vs Undo + Accept new qty
-	testing.expect(t, app_execute_command(&app_q, Cmd_Resolve_Diff_Keep_Old{change_idx = 0}), "keep qty 2")
-	testing.expect_value(t, app_q.vector_space.items[vector_space_find_by_token(&app_q.vector_space, "tok:qtypart")].qty, u32(2))
-	testing.expect(t, app_execute_command(&app_q, Cmd_Undo{}), "undo keep qty")
-	testing.expect(t, app_execute_command(&app_q, Cmd_Resolve_Diff_Accept{change_idx = 0}), "accept qty 3")
-	testing.expect_value(t, app_q.vector_space.items[vector_space_find_by_token(&app_q.vector_space, "tok:qtypart")].qty, u32(3))
-	testing.expect_value(t, app_q.diff.unresolved_count, 0)
+	testing.expect_value(t, app_q.vector_space.items[q_item_idx].qty, u32(3))
+	testing.expect(t, app_execute_command(&app_q, Cmd_Undo{}))
+	testing.expect_value(t, app_q.vector_space.items[q_item_idx].qty, u32(2))
 }
 
 @(test)
@@ -4045,7 +3871,6 @@ test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
 		testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "fusion_v2"}), "update to fusion_v2")
 		testing.expect_value(t, len(app.versions.ids), 2)
 		testing.expect_value(t, app.versions.triggers[1], Version_Trigger.Pre_Fusion_Update)
-		testing.expect(t, app.diff.active, "diff active after fusion_v2")
 		v2_pre_id := app.versions.ids[1]
 
 		// Save again (.Manual_Save -> v3) so v1, v2, v3 are all packed into the .plyp project
@@ -4061,16 +3886,14 @@ test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
 		testing.expect(t, app_execute_command(&app2, Cmd_Load_Project{path = plyp_rel}), "open saved plyp")
 		testing.expect_value(t, len(app2.versions.ids), 3)
 		testing.expect_value(t, len(app2.brep_blobs), 2)
-		testing.expect(t, app2.diff.active, "app2 starts on v3 (fusion_v2 diff)")
 		blob := app_find_brep_blob(&app2, app2.curr_blob_id)
-		testing.expect(t, blob != nil && blob.mapped && raw_data(blob.bytes) == raw_data(app_get_snapshot(&app2).model.raw))
+		testing.expect(t, blob != nil && hash_bytes_simd(blob.bytes) == blob.hash && raw_data(blob.bytes) == raw_data(app_get_snapshot(&app2).model.raw))
 		testing.expect(t, app_get_snapshot(&app2).source_label == "fusion_v2", "app2 snapshot is fusion_v2")
 		testing.expect(t, len(app2.vector_space.proj_pool.ids) <= 2, "Proj_Pool deduplicates shared vectors")
 
 		// 4. Restore v2 (pre-fusion-update) -> reverts to fusion_v1 and matches svg_v1; Cmd_Undo goes back to fusion_v2
 		testing.expect(t, app_execute_command(&app2, Cmd_Restore_Version{version_id = v2_pre_id}), "restore pre-update v2")
 		testing.expect_value(t, app2.versions.active_id, v2_pre_id)
-		testing.expect(t, !app2.diff.active, "diff cleared on restored fusion_v1")
 		testing.expect(t, app_get_snapshot(&app2).source_label == "fusion_v1", "restored snapshot is fusion_v1")
 
 		svg_restored, ok_svg_res := export_vector_space_svg(&app2.vector_space, alloc)
@@ -4079,9 +3902,9 @@ test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
 		testing.expect(t, svg_restored == svg_v1, "restored v2 matches pre-update SVG byte-for-byte")
 
 		testing.expect(t, app_execute_command(&app2, Cmd_Undo{}), "undo version restore")
-		testing.expect(t, app2.diff.active && app_get_snapshot(&app2).source_label == "fusion_v2", "undo brings back fusion_v2")
+		testing.expect(t, app_get_snapshot(&app2).source_label == "fusion_v2", "undo brings back fusion_v2")
 
-		// Replaying a different mapped model in the GUI must go to the worker.
+		// Replaying a different model in the GUI must go to the worker.
 		app2.headless = false
 		for cmd in ([2]Command{Cmd_Redo{}, Cmd_Undo{}}) {
 			testing.expect(t, app_execute_command(&app2, cmd))
@@ -4091,7 +3914,7 @@ test_versioning_save_fusion_update_and_restore :: proc(t: ^testing.T) {
 			testing.expect(t, verify_invariants(&app2))
 		}
 		app2.headless = true
-		testing.expect(t, app2.diff.active && app_get_snapshot(&app2).source_label == "fusion_v2")
+		testing.expect(t, app_get_snapshot(&app2).source_label == "fusion_v2")
 
 		// 5. Delete versions and verify pruning/invariants
 		v3_id := app2.versions.ids[2]
@@ -4173,18 +3996,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		updated := app_get_snapshot(&app)
 		testing.expect_value(t, len(updated.model.nodes), 4)
 		testing.expect_value(t, brep_node_name(&updated.model, 2), "BentBracket:1")
-		testing.expect_value(t, app.diff.removed_count, 1)
-		testing.expect_value(t, app.diff.modified_count, 1)
-		for ch,i in app.diff.changes {
-			if ch.kind != .Removed { continue }
-			testing.expect(t,app_execute_command(&app,Cmd_Reject_Changes{node = -1,change = i}))
-			worker_pool_wait_idle(&app.pool)
-			app_consume_async_load(&app)
-			break
-		}
-		testing.expect_value(t,app.diff.removed_count,0)
-		testing.expect_value(t,app.diff.modified_count,1)
-		testing.expect(t, app_execute_command(&app, Cmd_Reject_Update{}))
+		testing.expect(t, app_execute_command(&app, Cmd_Undo{}))
 		worker_pool_wait_idle(&app.pool)
 		app_consume_async_load(&app)
 		testing.expect_value(t, len(app_get_snapshot(&app).model.nodes), 6)
@@ -4210,7 +4022,16 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		testing.expect(t, app_execute_command(&app, Cmd_Toggle_Zoom_Panel{panel_id = PANEL_NULL}))
 		layout := plyp_pack_layout(app.panels)
 		// Async PLYP2 save on SPMD Worker_Pool
-		testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = plyp_rel}), "dispatch async project save")
+		app.save_dialog_fn = proc(_: rawptr, _: string, _: mem.Allocator) -> (string, bool) {
+			return "", false
+		}
+		app.close_state = .Requested
+		testing.expect(t, !app_ready_to_close(&app) && app.close_state == .None, "cancel Save As keeps project open")
+		testing.expect(t, app_project_is_dirty(&app) && !app.async_save.in_flight)
+		app_set_project_path(&app, full_plyp)
+		app.close_state = .Requested
+		testing.expect(t, !app_ready_to_close(&app) && app.async_save.in_flight, "close saves dirty project")
+		testing.expect(t, !app_ready_to_close(&app), "wait for the save before closing")
 		testing.expect(t, app_execute_command(&app, Cmd_Reset_Layout{}))
 		testing.expect_value(t, len(app.versions.ids), 1)
 		testing.expect(t, app_execute_command(&app, Cmd_Create_Version{label = "after dispatch", trigger = .Manual_Checkpoint}))
@@ -4219,6 +4040,7 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		testing.expect(t, app_has_completed_async_save(&app), "async save completed")
 		app_consume_async_save(&app)
 		testing.expect(t, !app_project_is_dirty(&app), "clean after async save consume")
+		testing.expect(t, app_ready_to_close(&app), "clean project closes without another save")
 		// A regular file as the parent directory forces a failed save.
 		bad_path := fmt.tprintf("%s/child.plyp", full_plyp)
 		parent := app.versions.active_id
@@ -4226,6 +4048,8 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		testing.expect(t, !app.async_save.owns_pools, "save starts without geometry/history copies")
 		app_wait_idle(&app)
 		app_consume_async_save(&app)
+		testing.expect(t, app.close_state == .Save_Failed, "failed save stops close")
+		app.close_state = .None
 		testing.expect_value(t, app.versions.active_id, parent)
 		testing.expect_value(t, len(app.versions.ids), 2)
 
@@ -4254,6 +4078,20 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		defer delete(svg_loaded, alloc)
 		testing.expect(t, svg_loaded == svg_orig, "async roundtrip preserves SVG byte-for-byte")
 		testing.expect(t, verify_invariants(&app2), "app2 invariants valid")
+		app2.close_state = .Requested
+		for i in 1 ..= 2 {
+			app2.vector_space.items[0].pos_mm.x += 1
+			app_push_undo_snapshot(&app2)
+			if i == 2 {
+				app_wait_idle(&app2)
+				app_consume_async_save(&app2)
+			}
+			testing.expect(t, !app_ready_to_close(&app2) && app2.async_save.in_flight, "close saves the latest edit")
+		}
+		app_wait_idle(&app2)
+		app_consume_async_save(&app2)
+		testing.expect(t, app_ready_to_close(&app2))
+		app2.close_state = .None
 		for i in 0 ..< MAX_UNDO_ENTRIES + 4 {
 			app2.vector_space.items[0].pos_mm.x = f64(i)
 			app_push_undo_snapshot(&app2)
@@ -4500,6 +4338,17 @@ test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) 
 	testing.expect_value(t, vector_space_selected_count(&app.vector_space), 2)
 	vr_center := rect_center(vr)
 
+	// Surface picking initializes D3D. Read the displayed pose for both CPU
+	// and GPU previews and check committed geometry separately.
+	preview_pose :: proc(a: ^App_State,i: int) -> Flat_Item {
+		it := a.vector_space.items[i]
+		draw_preview_pose(a,&it)
+		return it
+	}
+	preview_center :: proc(a: ^App_State,i: int) -> Vec2_f64 {
+		it := preview_pose(a,i)
+		return flat_item_world_center_mm(&a.vector_space,&it)
+	}
 	// 3. 'G' mode + 'X' lock & 'Y' lock
 	in_g := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, key_count = 1}
 	in_g.keys[0] = UI_Key_Event{vk = 'G'}
@@ -4511,15 +4360,15 @@ test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) 
 	app_gui_frame(&app, in_x)
 	testing.expect(t, app.vec_axis_lock == .X, "X locks horizontal")
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}})
-	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.x - 100.0) > 1.0, "X moves horizontally")
-	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.y - 100.0) < 1e-6, "X lock keeps Y fixed")
+	testing.expect(t, math.abs(preview_pose(&app,i0).pos_mm.x - 100.0) > 1.0, "X moves horizontally")
+	testing.expect(t, math.abs(preview_pose(&app,i0).pos_mm.y - 100.0) < 1e-6, "X lock keeps Y fixed")
 
 	in_y := UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}, key_count = 1}
 	in_y.keys[0] = UI_Key_Event{vk = 'Y'}
 	app_gui_frame(&app, in_y)
 	testing.expect(t, app.vec_axis_lock == .Y, "Y locks vertical")
-	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.x - 100.0) < 1e-6, "Y lock restores X")
-	testing.expect(t, math.abs(app.vector_space.items[i0].pos_mm.y - 100.0) > 1.0, "Y moves vertically")
+	testing.expect(t, math.abs(preview_pose(&app,i0).pos_mm.x - 100.0) < 1e-6, "Y lock restores X")
+	testing.expect(t, math.abs(preview_pose(&app,i0).pos_mm.y - 100.0) > 1.0, "Y moves vertically")
 
 	// Hold R inside G mode -> Rotate while held, return to Move on release, then cancel
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center + Vec2{40, 60}, r_held = true})
@@ -4560,19 +4409,21 @@ test_selection_deselect_visibility_undo_and_vector_modes :: proc(t: ^testing.T) 
 	// Move mouse to 2x distance from midpoint -> spacing doubles
 	double_sp_px := vector_mm_to_screen(&app.vector_space, vr, mid_mm + Vec2_f64{100, 0})
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = double_sp_px})
-	c0_2x := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i0])
-	c1_2x := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i1])
+	c0_2x := preview_center(&app,i0)
+	c1_2x := preview_center(&app,i1)
 	testing.expect(t, math.abs((c1_2x.x - c0_2x.x) - 2.0 * (c1_before.x - c0_before.x)) < 1.0, "2x X spacing")
 	testing.expect(t, math.abs((c1_2x.y - c0_2x.y) - 2.0 * (c1_before.y - c0_before.y)) < 1.0, "2x Y spacing")
 
 	// Lock X in Spacing mode -> Y spacing stays 1x while X spacing stays 2x
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = double_sp_px, key_count = 1, keys = {0 = UI_Key_Event{vk = 'X'}}})
-	c0_xlock := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i0])
-	c1_xlock := flat_item_world_center_mm(&app.vector_space, &app.vector_space.items[i1])
+	c0_xlock := preview_center(&app,i0)
+	c1_xlock := preview_center(&app,i1)
 	testing.expect(t, math.abs((c1_xlock.x - c0_xlock.x) - 2.0 * (c1_before.x - c0_before.x)) < 1.0, "X-locked spacing expands X")
 	testing.expect(t, math.abs((c1_xlock.y - c0_xlock.y) - (c1_before.y - c0_before.y)) < 1e-5, "X-locked spacing preserves Y")
 	app_confirm_vector_transform(&app)
 
+	testing.expect(t,flat_item_world_center_mm(&app.vector_space,&app.vector_space.items[i0]) == c0_xlock)
+	testing.expect(t,flat_item_world_center_mm(&app.vector_space,&app.vector_space.items[i1]) == c1_xlock)
 	testing.expect(t, app_execute_command(&app, Cmd_Frame_Selection{arrange = true, eagle = true}) && app.eagle.active)
 	overview_zoom, overview_pan := app.vector_space.zoom, app.vector_space.pan_mm
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = rect_center(app.ui.vector_rect), z_held = true, mouse_middle_dn = true, mouse_middle = true, mouse_delta = {8, 4}, mouse_wheel = 1, key_count = 1, keys = {0 = UI_Key_Event{vk = 'V'}}})
@@ -4975,26 +4826,28 @@ test_instructions_canvas_pointer :: proc(t: ^testing.T) {
 	s := &app.instr
 	c := &s.board
 	c.rect,c.pan,c.zoom = {100,100,900,700},{20,30},2
+	start := s.views[0].pos
 	camera := s.views[0].camera
 	pump :: proc(a: ^App_State) {
-		instr_canvas_input(a,a.panels.focused)
+		app_canvas_navigation(a,a.ui.input,false)
+		app_canvas_pointer(a,a.ui.input,a.panels.focused)
 		_ = app_drain_commands(a)
 	}
-	app.ui.input = {mouse_pos={200,200},mouse_left_dn=true,mouse_left=true}
+	app.ui.input = {mouse_pos={380,200},mouse_left_dn=true,mouse_left=true}
 	pump(&app)
-	app.ui.input = {mouse_pos={280,240},mouse_left_up=true}
+	app.ui.input = {mouse_pos={460,240},mouse_left_up=true}
 	pump(&app)
-	testing.expect(t,s.views[0].pos == Vec2_f64{40,20})
-	app.ui.input = {mouse_pos={280,240},mouse_left_dn=true,mouse_left=true}
+	testing.expect(t,s.views[0].pos == start && s.edit.mode == .None)
+	app.ui.input = {mouse_pos={460,240},mouse_left_dn=true,mouse_left=true}
 	pump(&app)
 	app.ui.input = {mouse_pos={340,400},mouse_right_dn=true}
 	pump(&app)
-	testing.expect(t,c.moving == .None && s.views[0].pos == Vec2_f64{40,20})
+	testing.expect(t,!app.vec_transform_active && s.views[0].pos == start && s.edit.mode == .None)
 	local := Vec2{180,140}
-	anchor := (local-c.pan)/c.zoom
+	anchor := canvas_world({},c.pan,c.zoom,local)
 	app.ui.input = {mouse_pos={280,240},mouse_wheel=1}
 	pump(&app)
-	err := (local-c.pan)/c.zoom-anchor
+	err := canvas_world({},c.pan,c.zoom,local)-anchor
 	testing.expect(t,c.zoom > 2 && math.abs(err.x)+math.abs(err.y) < 0.001)
 	testing.expect(t,camera == s.views[0].camera)
 }
@@ -5017,13 +4870,15 @@ test_instructions_camera_group :: proc(t: ^testing.T) {
 		testing.expect(t,app_execute_command(&app,Cmd_Instr{action=.Begin}))
 		testing.expect(t,app_execute_command(&app,Cmd_Orbit_Camera{dyaw=0.15,droll=0.1}))
 		testing.expect(t,app_execute_command(&app,Cmd_Pan_Camera{dx_px=16,dy_px=20,vp_h=200}))
-		testing.expect(t,s.views[0].camera == s.views[2].camera && s.views[0].camera.target != old.target)
+		testing.expect(t,s.views[0].camera == old && s.views[2].camera == old && instr_work_view(&app).camera.target != old.target)
 		testing.expect(t,s.views[1].camera == old)
 		testing.expect(t,app_execute_command(&app,Cmd_Instr{action=end}))
-		testing.expect(t,!s.dragging && (s.views[0].camera == old) == (end == .Cancel))
+		testing.expect(t,!s.dragging && s.views[0].camera == old && (instr_work_view(&app).camera == old) == (end == .Cancel))
 	}
+	testing.expect(t,app_execute_command(&app,Cmd_Instr{action=.Commit_Camera}))
+	testing.expect(t,s.views[0].camera != old && s.views[0].camera == s.views[2].camera && s.views[1].camera == old)
 	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
-	testing.expect(t,s.selected[0] && !s.selected[1] && s.selected[2])
+	testing.expect(t,s.selected[1] && !s.selected[2] && s.selected[3])
 	for v in s.views { testing.expect(t,v.camera == old) }
 }
 
@@ -5908,4 +5763,22 @@ test_svg_projected_engraving :: proc(t: ^testing.T) {
 	testing.expect_value(t,open,1)
 	testing.expect(t,strings.contains(svg," C ") && strings.contains(svg," A 4.000000 "))
 	testing.expect_value(t,len(vs.curves),7)
+}
+
+app_body_screen_rect :: proc(vp: Mat4, dr: Rect, body: BRP0_Body) -> Rect {
+	mn := Vec3{f32(body.bbox_min[0]), f32(body.bbox_min[1]), f32(body.bbox_min[2])}
+	mx := Vec3{f32(body.bbox_max[0]), f32(body.bbox_max[1]), f32(body.bbox_max[2])}
+	corners := [8]Vec3{
+		{mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z}, {mn.x, mx.y, mn.z}, {mx.x, mx.y, mn.z},
+		{mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z}, {mn.x, mx.y, mx.z}, {mx.x, mx.y, mx.z},
+	}
+	r := Rect{1e30, 1e30, -1e30, -1e30}
+	for c in corners {
+		sp := camera_project_point(vp, dr, c)
+		r.x0 = min(r.x0, sp.x)
+		r.y0 = min(r.y0, sp.y)
+		r.x1 = max(r.x1, sp.x)
+		r.y1 = max(r.y1, sp.y)
+	}
+	return r
 }

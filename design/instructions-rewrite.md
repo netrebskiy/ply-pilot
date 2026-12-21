@@ -1,6 +1,6 @@
 # Rebuilding the Instructions editor
 
-Design proposal. The [illustration guidelines](assembly-instructions.md) cover the look of the manual.
+Historical design proposal. The [reverse authoring plan](instructions-authoring.md) supersedes its capture order, manual sheet marks, placement rules and spline interaction. The [illustration guidelines](assembly-instructions.md) cover the look of the manual.
 
 **A step is a framed view of the assembly on a page.** Its position tells the reader where to look. Its position in one ordered array tells the editor what comes next. The author can change either independently.
 

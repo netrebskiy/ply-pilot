@@ -81,19 +81,24 @@ svg_attr :: proc(el: ^xml.Element,key: string) -> string {
 	return ""
 }
 
-svg_length :: proc(el: ^xml.Element,key: string,mm := false) -> f64 {
-	s := svg_attr(el,key)
+svg_parse_length :: proc(value: string,mm := false) -> (f64,bool) {
+	s := value
 	v,ok := svg_number(&s)
-	if !ok { return 0 }
+	if !ok { return 0,false }
 	k := mm ? f64(1) : 96.0/25.4
 	switch strings.to_lower(strings.trim_space(s),context.temp_allocator) {
-	case "mm": return v*k
-	case "cm": return v*k*10
-	case "in": return v*k*25.4
-	case "pt": return v*k*25.4/72
-	case "%": return 0
+	case "","px": return v*k*25.4/96,true
+	case "mm": return v*k,true
+	case "cm": return v*k*10,true
+	case "in": return v*k*25.4,true
+	case "pt": return v*k*25.4/72,true
 	}
-	return v*k*25.4/96
+	return 0,false
+}
+
+svg_length :: proc(el: ^xml.Element,key: string,mm := false) -> f64 {
+	v,_ := svg_parse_length(svg_attr(el,key),mm)
+	return v
 }
 
 svg_transform :: proc(frame: ^SVG_Frame,transform: string) -> bool {
@@ -256,14 +261,15 @@ svg_path :: proc(out: ^[dynamic]Draw_Curve,f: SVG_Frame,data: string,poly := fal
 	return true
 }
 
-svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve) -> bool {
+svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve,shapes: ^[dynamic]SVG_Shape = nil) -> bool {
+	if shapes != nil && !strings.has_suffix(strings.trim_space(string(data)),">") { return false }
 	doc,err := xml.parse_bytes(data,allocator=context.temp_allocator)
 	if doc == nil { return false }
 	defer xml.destroy(doc,context.temp_allocator)
 	if err != .None || len(doc.elements) == 0 { return false }
 	unit :: 25.4/96
 	// Store children in reverse document order for a depth-first stack.
-	Visit :: struct { index: int, frame: SVG_Frame, depth: int, instance: bool }
+	Visit :: struct { index: int, frame: SVG_Frame, depth: int, instance: bool, paint: SVG_Paint }
 	stack := make([dynamic]Visit,context.temp_allocator)
 	ids := make(map[string]int,context.temp_allocator)
 	child := make([]int,len(doc.elements),context.temp_allocator)
@@ -272,7 +278,8 @@ svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve) -> bool
 		if id := svg_attr(&el,"id"); id != "" { ids[id] = i }
 		if i > 0 && int(el.parent)<i { prev[i],child[el.parent] = child[el.parent],i }
 	}
-	append(&stack,Visit{0,{x={unit,0},y={0,unit},layer=layer},0,false})
+	if shapes != nil && doc.elements[0].ident != "svg" { return false }
+	append(&stack,Visit{0,{x={unit,0},y={0,unit},layer=layer},0,false,{fill=0xff000000,width=1}})
 	budget := len(doc.elements)+1000000
 	for len(stack)>0 {
 		item := pop(&stack)
@@ -304,10 +311,17 @@ svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve) -> bool
 		f.skip = svg_attr(&el,"display") == "none"
 		visibility := svg_attr(&el,"visibility")
 		stroke := svg_attr(&el,"stroke")
+		paint := item.paint
+		if shapes != nil {
+			for attr in el.attribs {
+				if !svg_paint_set(&paint,attr.key,attr.val) { return false }
+			}
+		}
 		for style in strings.split(svg_attr(&el,"style"),";",context.temp_allocator) {
 			k := strings.index(style,":")
 			if k < 0 { continue }
 			key,value := style[:k],style[k+1:]
+			if shapes != nil && !svg_paint_set(&paint,strings.trim_space(key),strings.trim_space(value)) { return false }
 			switch strings.trim_space(key) {
 			case "stroke": stroke = strings.trim_space(value)
 			case "display": f.skip = strings.trim_space(value) == "none"
@@ -322,13 +336,22 @@ svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve) -> bool
 			ref := svg_attr(&el,"href")
 			if ref == "" { ref = svg_attr(&el,"xlink:href") }
 			if len(ref)>1 && ref[0]=='#' {
-				if id,ok := ids[ref[1:]]; ok { append(&stack,Visit{id,f,item.depth+1,true}) }
+				if id,ok := ids[ref[1:]]; ok { append(&stack,Visit{id,f,item.depth+1,true,paint}) }
 			}
 			continue
 		}
-		for j := child[item.index]; j != 0; j = prev[j] { append(&stack,Visit{j,f,item.depth,false}) }
+		for j := child[item.index]; j != 0; j = prev[j] { append(&stack,Visit{j,f,item.depth,false,paint}) }
 		if f.hidden { continue }
+		begin := len(out)
+		defer {
+			if shapes != nil && len(out) > begin {
+				paint.width *= math.sqrt(math.abs(draw_cross(f.x,f.y)))
+				append(shapes,SVG_Shape{begin,len(out),paint})
+			}
+		}
 		switch el.ident {
+		case "text","image","style","foreignObject":
+			if shapes != nil { return false }
 		case "path": if !svg_path(out,f,svg_attr(&el,"d")) { return false }
 		case "polygon","polyline": if !svg_path(out,f,svg_attr(&el,"points"),true,el.ident == "polygon") { return false }
 		case "line":

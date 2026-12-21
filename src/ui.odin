@@ -68,11 +68,10 @@ UI_Theme_Tag :: enum u8 {
 	Text_Muted,
 	Text_Accent,
 	Axis_X, Axis_Y, Axis_Z, Axis_Normal,
-	Diff_Added,
-	Diff_Removed,
-	Diff_Removed_Bg,
-	Diff_Modified,
-	Diff_Unchanged,
+	Success,
+	Danger,
+	Danger_Bg,
+	Warning,
 }
 
 UI_Box_Flag :: enum u32 {
@@ -112,7 +111,6 @@ UI_Icon :: enum u8 {
 	Flip          = 14,
 	Arrow_Left    = 18,
 	Arrow_Right   = 19,
-	Diff          = 20,
 	Checkout      = 21,
 	Trash         = 22,
 	Bold          = 23,
@@ -155,11 +153,7 @@ UI_Draw_List :: struct {
 	count: int,
 	storage: ^[dynamic]UI_Quad,
 	chrome_start: int,
-	strokes: []UI_Quad,
-	warp: ^Warp_Constants,
-	projected_clip: Rect,
-	stroke_start: int,
-	stroke_generation: u64,
+
 }
 
 UI_Glyph :: struct {
@@ -219,7 +213,7 @@ UI_Input :: struct {
 	a_held:          bool,
 	e_held:          bool,
 	r_held:          bool,
-	g_held, s_held: bool,
+	g_held, s_held, d_held: bool,
 	keys:            [UI_MAX_KEY_EVENTS]UI_Key_Event,
 	key_count:       int,
 	viewport_w:      f32,
@@ -379,13 +373,14 @@ View_Kind :: enum u8 {
 	Vector_Space   = 1,
 	Outliner       = 2,
 	Inspector      = 3,
-	Diff_Inspector = 4,
 	Export_Log     = 5,
 	Versions       = 6,
 	Profiler       = 7,
 	BOM            = 9,
 	Step_3D = 10,
 	Instructions_Canvas = 11,
+	Export = 12,
+	Joint_Features = 13,
 }
 
 Panel_Split_Dir :: enum u8 {
@@ -538,8 +533,8 @@ view_kind_title :: proc(kind: View_Kind) -> string {
 		return "Outliner"
 	case .Inspector:
 		return "Inspector"
-	case .Diff_Inspector:
-		return "Diff Solver"
+	case .Joint_Features: return "Joint Features"
+	case .Export: return "Export"
 	case .Export_Log:
 		return "Export Log"
 	case .Versions:
@@ -567,8 +562,8 @@ view_kind_from_name :: proc(name: string) -> (View_Kind, bool) {
 		return .Outliner, true
 	case "inspector", "properties", "props":
 		return .Inspector, true
-	case "diff", "diff_inspector", "diff_solver":
-		return .Diff_Inspector, true
+	case "joint_features": return .Joint_Features, true
+	case "export": return .Export, true
 	case "log", "export_log":
 		return .Export_Log, true
 	case "versions", "version", "history", "versions_inspector":
@@ -581,7 +576,7 @@ view_kind_from_name :: proc(name: string) -> (View_Kind, bool) {
 	return .Design_Space, false
 }
 
-// --- Built-in Semantic Tag Theme (Dark Black + Crisp White Highlights + Git-Diff tokens) ---
+// --- Built-in Semantic Tag Theme (Dark Black + Crisp White Highlights) ---
 
 UI_DEFAULT_FONT_SIZE :: f32(13)
 
@@ -614,11 +609,10 @@ ui_default_theme :: proc() -> UI_Theme {
 	t.colors[.Axis_Y] = pack_rgba8(123,208,82,255)
 	t.colors[.Axis_Z] = pack_rgba8(78,148,248,255)
 	t.colors[.Axis_Normal] = pack_rgba8(246,186,73,255)
-	t.colors[.Diff_Added]       = pack_rgba8(72, 214, 122, 255)
-	t.colors[.Diff_Removed]     = pack_rgba8(238, 86, 86, 255)
-	t.colors[.Diff_Removed_Bg]  = pack_rgba8(48, 18, 20, 255)
-	t.colors[.Diff_Modified]    = pack_rgba8(244, 184, 64, 255)
-	t.colors[.Diff_Unchanged]   = pack_rgba8(96, 96, 106, 255)
+	t.colors[.Success]       = pack_rgba8(72, 214, 122, 255)
+	t.colors[.Danger]     = pack_rgba8(238, 86, 86, 255)
+	t.colors[.Danger_Bg]  = pack_rgba8(48, 18, 20, 255)
+	t.colors[.Warning]    = pack_rgba8(244, 184, 64, 255)
 	return t
 }
 
@@ -1341,12 +1335,12 @@ ui_push_quad :: proc(dl: ^UI_Draw_List, q: UI_Quad) {
 }
 
 // Emits a single 64-byte procedural bullet-grid quad (O(1) CPU & GPU cost at any resolution/zoom)
-ui_push_bullet_grid :: proc(ui: ^UI_State, rect: Rect, origin_px: Vec2, step_px: f32, radius_px: f32, color: u32) {
+ui_push_bullet_grid :: proc(ui: ^UI_State, rect: Rect, origin_px: Vec2, step_px: f32) {
 	ui_push_quad(&ui.draw_list, UI_Quad{
 		rect         = {rect.x0, rect.y0, rect.x1, rect.y1},
 		clip_rect    = {rect.x0, rect.y0, rect.x1, rect.y1},
-		uv_rect      = {origin_px.x, origin_px.y, step_px, radius_px},
-		color        = color,
+		uv_rect      = {origin_px.x, origin_px.y, step_px, 0},
+		color        = 0xffffffff,
 		flags_border = 4, // bit 2 = procedural bullet grid
 	})
 }
@@ -1500,7 +1494,7 @@ ui_emit_box_recursive :: proc(ui: ^UI_State, box: ^UI_Box, parent_clip: Rect) {
 				for budget in ([2]f32{4,1000.0/144}) {
 					y := math.round(r.y1-rect_height(r)*budget/box.histogram_ms)
 					ui_push_quad(&ui.draw_list,{rect={r.x0,y,r.x1,y+1},clip_rect=bounds,
-					                          color=ui_apply_alpha(ui_theme_color(ui,.Diff_Modified),0.65)})
+					                          color=ui_apply_alpha(ui_theme_color(ui,.Warning),0.65)})
 				}
 			}
 			if box.histogram_cursor > 0 {
@@ -1729,7 +1723,7 @@ ui_icon_button :: proc(ui: ^UI_State, spec: string, icon: UI_Icon, accent: bool 
 	box.hover_cursor = .Hand
 	sig := ui_signal_from_box(ui, box)
 
-	txt_col := danger ? ui_theme_color(ui, .Diff_Removed) : ui_theme_color(ui, .Text)
+	txt_col := danger ? ui_theme_color(ui, .Danger) : ui_theme_color(ui, .Text)
 	ui_push_parent(ui, box)
 	if fill_w { ui_spacer(ui) }
 	if icon != .None {
@@ -1768,7 +1762,7 @@ ui_mini_icon_button :: proc(ui: ^UI_State, key: string, icon: UI_Icon, icon_col:
 	box.border_px = 0.0
 	box.hover_cursor = .Hand
 	sig := ui_signal_from_box(ui, box)
-	box.text_color = (danger && sig.hovering) ? ui_theme_color(ui, .Diff_Removed) : icon_col
+	box.text_color = (danger && sig.hovering) ? ui_theme_color(ui, .Danger) : icon_col
 	return sig
 }
 
@@ -2436,6 +2430,10 @@ panel_tree_init_default :: proc(pt: ^Panel_Tree, studio: Studio_Kind = .Arrange)
 	}
 	pt.nodes[inspector_id].tabs[1] = Panel_Tab{view_id = panel_next_view_id(pt), kind = .Versions}
 	pt.nodes[inspector_id].tab_count = 2
+	if studio == .Arrange {
+		pt.nodes[inspector_id].tabs[2] = Panel_Tab{view_id = panel_next_view_id(pt), kind = .Joint_Features}
+		pt.nodes[inspector_id].tab_count = 3
+	}
 	pt.root = root_id
 	pt.zoom_root = PANEL_NULL
 }

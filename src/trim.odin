@@ -214,17 +214,17 @@ trim_preview :: proc(app: ^App_State,vr: Rect,mouse: Vec2_f64) {
 		if i < 0 || part >= 0 { return }
 		h,ok := heal_plan(vs,i,p)
 		if ok {
-			for c in h.removed { draw_curve_ui(app,vr,c,true,{},red) }
-			for c in h.bridge { draw_curve_ui(app,vr,c,true,{},pack_rgba8(60,255,186,255)) }
+			for c in h.removed { draw_preview_curve(app,vr,c,true,{},red) }
+			for c in h.bridge { draw_preview_curve(app,vr,c,true,{},pack_rgba8(60,255,186,255)) }
 		}
 		return
 	}
 	if !app.draw.pressed || app.draw.pending_revision != vs.revision { return }
 	for p,k in s.points {
-		if k>0 { draw_segment_quad(&app.ui,vr,vector_mm_to_screen(vs,vr,s.points[k-1]),vector_mm_to_screen(vs,vr,p),ui_theme_color(&app.ui,.Selection_Outline)) }
+		if k>0 { overlay_line(app,vr,vector_mm_to_screen(vs,vr,s.points[k-1]),vector_mm_to_screen(vs,vr,p),ui_theme_color(&app.ui,.Selection_Outline)) }
 	}
 	for cut in s.cuts {
 		c := art_to_draw(vs,&vs.curves[cut.slot])
-		draw_curve_ui(app,vr,draw_sub(c,cut.lo,cut.hi),true,{},red)
+		draw_preview_curve(app,vr,draw_sub(c,cut.lo,cut.hi),true,{},red)
 	}
 }

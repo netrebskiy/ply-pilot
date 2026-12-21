@@ -13,23 +13,27 @@ apply_item_delta :: proc(vs: ^Vector_Space_State,it: ^Flat_Item,base,delta: Vec2
 	it.pos_mm = base+d
 }
 
+apply_item_rigid_transform :: proc(vs: ^Vector_Space_State,it: ^Flat_Item,base: Vec2_f64,base_angle: f64,p: Preview_Delta) {
+	if p.kind == .Move {
+		apply_item_delta(vs,it,base,p.delta_mm)
+	} else if parent := flat_item_geometric_parent_idx(vs,it); parent >= 0 {
+		par := &vs.items[parent]
+		pos,angle := flat_item_world_pose(vs,par)
+		center := pos+flat_item_local_size_mm(vs,par)*0.5
+		world := center+rotate_vec2_cw_deg(base,angle)
+		dest := canvas_rotate(world,p.pivot_mm,p.angle_deg)
+		it.pos_mm = rotate_vec2_cw_deg(dest-center,-angle)
+		it.rot_deg = normalize_deg_180(base_angle+p.angle_deg)
+	} else {
+		flat_apply_rotation_around_pivot(vs,it,base,base_angle,p.pivot_mm,p.angle_deg)
+	}
+}
+
 // Mouse, snap and command transforms use the same captured poses and pivot.
 apply_rigid_transform :: proc(vs: ^Vector_Space_State,p: Preview_Delta) {
 	for tx in vs.item_tx {
 		it := &vs.items[tx.index]
-		if p.kind == .Move {
-			apply_item_delta(vs,it,tx.base,p.delta_mm)
-		} else if parent := flat_item_geometric_parent_idx(vs,it); parent >= 0 {
-			par := &vs.items[parent]
-			pos,angle := flat_item_world_pose(vs,par)
-			center := pos+flat_item_local_size_mm(vs,par)*0.5
-			world := center+rotate_vec2_cw_deg(tx.base,angle)
-			dest := p.pivot_mm+rotate_vec2_cw_deg(world-p.pivot_mm,p.angle_deg)
-			it.pos_mm = rotate_vec2_cw_deg(dest-center,-angle)
-			it.rot_deg = normalize_deg_180(tx.base_angle+p.angle_deg)
-		} else {
-			flat_apply_rotation_around_pivot(vs,it,tx.base,tx.base_angle,p.pivot_mm,p.angle_deg)
-		}
+		apply_item_rigid_transform(vs,it,tx.base,tx.base_angle,p)
 	}
 	for &tx in vs.curve_tx {
 		e := &vs.curves[tx.curve_idx]
@@ -234,7 +238,7 @@ preview_numeric_items :: proc(app: ^App_State,edit: Numeric_Edit) {
 	vs,sel := &app.vector_space,&app.selection
 	if len(sel.item_slots) == 0 { return }
 	query,_ := app_active_pane_search(app,.Vector_Space)
-	rigid := app.renderer.initialized && !app.diff.active && query == "" && app.draw.tool == .Off &&
+	rigid := app.renderer.initialized && query == "" && app.draw.tool == .Off &&
 	         (edit.field == .Pos_X || edit.field == .Pos_Y || edit.field == .Rot_Deg && len(sel.item_slots) == 1)
 	if rigid {
 		first := &vs.items[sel.first]
@@ -243,7 +247,7 @@ preview_numeric_items :: proc(app: ^App_State,edit: Numeric_Edit) {
 		for i,k in sel.item_slots {
 			it := &vs.items[i]
 			v,_ := inspector_number(it,edit.field)
-			if it.kind != .Part || it.diff_kind == .Removed ||
+			if it.kind != .Part || it.missing ||
 			   flat_item_geometric_parent_idx(vs,it) >= 0 || math.abs(edit.values[k]-v-delta) > 1e-9 {
 				rigid = false
 				break

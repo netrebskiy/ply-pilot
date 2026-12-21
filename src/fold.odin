@@ -7,12 +7,12 @@ import "core:slice"
 // Packed RGBA for the model viewport only. Arrange and file layers keep
 // their editing colors.
 SCORE_3D :: u32(0xff000000)
-ENGRAVE_3D :: u32(0xff162b50) // #502b16
+ENGRAVE_3D :: u32(0xff315486) // #865431
 
 // Arrange artwork is mutable. Capture only placed sheet poses, score curves
 // and display triangles. A worker never borrows editable items or a BRP0 blob.
 Score_Part :: struct {
-	body, group: u32,
+	body, group, proj: u32,
 	pos: Vec2_f64,
 	angle: f64,
 	box: BBox2_f64,
@@ -21,7 +21,12 @@ Score_Part :: struct {
 	contour_start, contour_end: int,
 }
 
+// Half-open ranges in the immutable snapshot edge buffer.
+Score_Range :: struct { first, end: u32 }
+Score_Line_Swap :: struct { front, back: Score_Range }
+
 Score_Occurrence :: struct {
+	fill: Score_Range,
 	body: u32,
 	frame: Marking_Frame,
 }
@@ -29,9 +34,10 @@ Score_Occurrence :: struct {
 Score_Surface :: struct {
 	basis: Planar_Basis,
 	patches: []Fold_Patch,
-	cuts: []Stroke_Edge,
+	cuts, engraving: []Stroke_Edge,
 	mesh: []BRP0_Mesh_Vertex,
 	reverse_normal: bool,
+	lines: Score_Range, // Snapshot only. Includes all linked occurrences.
 	projection: Proj_Face_2D, // Snapshot only. Picking never tessellates a sheet on the UI thread.
 	occurrences: []Score_Occurrence, // First occurrence owns the flat coordinate system.
 }
@@ -39,6 +45,7 @@ Score_Surface :: struct {
 score_surface_copy :: proc(src: Score_Surface, arena: ^virtual.Arena, keep_projection := false) -> Score_Surface {
 	a := arena_allocator(arena)
 	dst := Score_Surface{basis=src.basis,patches=slice.clone(src.patches,a),cuts=slice.clone(src.cuts,a),
+	                     engraving=slice.clone(src.engraving,a),
 	                     mesh=slice.clone(src.mesh,a),reverse_normal=src.reverse_normal,occurrences=slice.clone(src.occurrences,a)}
 	for &patch in dst.patches { patch.boundary = slice.clone(patch.boundary,a) }
 	if keep_projection {
@@ -143,6 +150,7 @@ Score_GPU_Link_Rec :: struct {
 }
 
 Score_GPU_Lane :: struct {
+	replaced: [dynamic]Score_Range,
 	parts:  [dynamic]Score_Part_GPU,
 	links:  [dynamic]Score_GPU_Link_Rec,
 	curves: [dynamic]Score_Curve_GPU,
@@ -151,6 +159,7 @@ Score_GPU_Lane :: struct {
 }
 
 Score_Output :: struct {
+	replaced: [dynamic]Score_Range,
 	fill_count: u32,
 	vertices:   [dynamic]Edge_Vertex,
 	gpu_parts:  [dynamic]Score_Part_GPU,
@@ -160,16 +169,26 @@ Score_Output :: struct {
 	gpu_ids:    [dynamic]u32,
 }
 
+// Copy the same contour boundaries that Arrange uses, before projecting to a part.
+// A closed path is queried as a unit, even when some edges lie outside the part.
+Score_Path :: struct {
+	first,count: int,
+	filled: bool,
+}
+
 Score_Job :: struct {
 	key: Score_Key,
 	pending, ready, gpu_mode: bool,
-	cursor, body_count: int,
+	cursor, path_cursor, body_count: int,
+	paths: [dynamic]Score_Path,
 	parts: [dynamic]Score_Part,
 	curves: [dynamic]Draw_Curve,
 	contours: [dynamic]Draw_Curve,
 	arena: virtual.Arena,
 	surfaces: []Score_Surface,
 	ranges: []Draw_Extent,
+	receivers, next: []int,
+	replaced: [dynamic]Score_Range,
 	lanes: [MAX_LANES][]Edge_Vertex,
 	fills: [MAX_LANES][]Edge_Vertex,
 	lane_gpu: [MAX_LANES]Score_GPU_Lane,
@@ -192,6 +211,7 @@ score_publish_live :: proc(j: ^Score_Job, snap: ^Render_Snapshot, p: ^Render_Sce
 	p.score_vertices = j.live.vertices[:]
 	p.score_gpu = {
 		generation = j.generation,
+		replaced = j.live.replaced[:],
 		parts      = j.live.gpu_parts[:],
 		links      = j.live.gpu_links[:],
 		curves     = j.live.gpu_curves[:],
@@ -201,6 +221,7 @@ score_publish_live :: proc(j: ^Score_Job, snap: ^Render_Snapshot, p: ^Render_Sce
 }
 
 score_commit_live :: proc(j: ^Score_Job, model_gen: u64) {
+	j.live.replaced, j.replaced = j.replaced, j.live.replaced
 	j.live.fill_count, j.fill_count = j.fill_count, j.live.fill_count
 	j.live.vertices, j.vertices = j.vertices, j.live.vertices
 	j.live.gpu_parts, j.gpu_parts = j.gpu_parts, j.live.gpu_parts
@@ -245,86 +266,71 @@ score_encode_curve_gpu :: proc(c: Draw_Curve, box: BBox2_f64, color: u32) -> Sco
 	return q
 }
 
-score_build_gpu_part :: proc(lane: ^Score_GPU_Lane, part: Score_Part, curves: []Draw_Curve, hits: []int) {
+score_build_gpu_part :: proc(lane: ^Score_GPU_Lane, part: Score_Part, strokes,closed: []Draw_Curve) {
 	surface := part.surface
-	center := part.pos + (part.box.max - part.box.min) * 0.5
 	stroke_start := len(lane.curves)
-	engrave := make([dynamic]Draw_Curve, 0, min(len(hits), 64), context.temp_allocator)
 	grid_box := BBox2_f64{}
 	grid_init := false
-
-	for idx in hits {
-		c := curves[idx]
-		for p, i in ([4]^Vec2_f64{&c.a, &c.b, &c.u, &c.v}) {
-			if i == 2 && c.kind == .Line || i == 3 && c.kind != .Cubic { break }
-			if c.group == 0 { p^ = rotate_vec2_cw_deg(p^ - center, -part.angle) }
-			p.y = -p.y
-			p^ += (part.box.min + part.box.max) * 0.5
-		}
-		if c.kind == .Circle || c.kind == .Arc { c.v.x = -c.v.x }
+	for c in strokes {
 		box := draw_bounds(c)
-		if !draw_overlaps(box, part.box) { continue }
 		color := c.layer == .Engrave ? ENGRAVE_3D : SCORE_3D
 		append(&lane.curves, score_encode_curve_gpu(c, box, color))
 		bbox2_expand_point(&grid_box, box.min, &grid_init)
 		bbox2_expand_point(&grid_box, box.max, &grid_init)
-		if c.layer == .Engrave && len(surface.patches) > 0 {
-			c.group = 0
-			append(&engrave, c)
-		}
 	}
 	stroke_count := len(lane.curves) - stroke_start
-	if stroke_count == 0 { return }
-
-	// Build 2D uniform spatial grid over strokes
 	grid_offset := u32(len(lane.cells))
-	gw := max(grid_box.max.x - grid_box.min.x, 1e-3)
-	gh := max(grid_box.max.y - grid_box.min.y, 1e-3)
-	aspect := clamp_f64(gw / gh, 0.125, 8.0)
-	target_cells := f64(clamp(stroke_count / 2, 1, 1024))
-	nx := clamp(int(math.round(math.sqrt(target_cells * aspect))), 1, 32)
-	ny := clamp(int(math.round(math.sqrt(target_cells / aspect))), 1, 32)
-	cell_w := gw / f64(nx)
-	cell_h := gh / f64(ny)
-	inv_cw := 1.0 / cell_w
-	inv_ch := 1.0 / cell_h
-	pad_x := cell_w * 0.15 + 0.5
-	pad_y := cell_h * 0.15 + 0.5
-	total_cells := nx * ny
-	counts := make([]u32, total_cells, context.temp_allocator)
-	for ci in stroke_start ..< len(lane.curves) {
-		b := lane.curves[ci].bbox
-		x0 := clamp(int(math.floor((f64(b.x) - pad_x - grid_box.min.x) * inv_cw)), 0, nx - 1)
-		y0 := clamp(int(math.floor((f64(b.y) - pad_y - grid_box.min.y) * inv_ch)), 0, ny - 1)
-		x1 := clamp(int(math.floor((f64(b.z) + pad_x - grid_box.min.x) * inv_cw)), 0, nx - 1)
-		y1 := clamp(int(math.floor((f64(b.w) + pad_y - grid_box.min.y) * inv_ch)), 0, ny - 1)
-		for cy in y0 ..= y1 {
-			row_off := cy * nx
-			for cx in x0 ..= x1 { counts[row_off + cx] += 1 }
+	nx,ny: int
+	inv_cw,inv_ch: f64
+	if stroke_count > 0 {
+		gw := max(grid_box.max.x - grid_box.min.x, 1e-3)
+		gh := max(grid_box.max.y - grid_box.min.y, 1e-3)
+		aspect := clamp_f64(gw / gh, 0.125, 8.0)
+		target_cells := f64(clamp(stroke_count / 2, 1, 1024))
+		nx = clamp(int(math.round(math.sqrt(target_cells * aspect))), 1, 32)
+		ny = clamp(int(math.round(math.sqrt(target_cells / aspect))), 1, 32)
+		cell_w := gw / f64(nx)
+		cell_h := gh / f64(ny)
+		inv_cw = 1.0 / cell_w
+		inv_ch = 1.0 / cell_h
+		pad_x := cell_w * 0.15 + 0.5
+		pad_y := cell_h * 0.15 + 0.5
+		total_cells := nx * ny
+		counts := make([]u32, total_cells, context.temp_allocator)
+		for ci in stroke_start ..< len(lane.curves) {
+			b := lane.curves[ci].bbox
+			x0 := clamp(int(math.floor((f64(b.x) - pad_x - grid_box.min.x) * inv_cw)), 0, nx - 1)
+			y0 := clamp(int(math.floor((f64(b.y) - pad_y - grid_box.min.y) * inv_ch)), 0, ny - 1)
+			x1 := clamp(int(math.floor((f64(b.z) + pad_x - grid_box.min.x) * inv_cw)), 0, nx - 1)
+			y1 := clamp(int(math.floor((f64(b.w) + pad_y - grid_box.min.y) * inv_ch)), 0, ny - 1)
+			for cy in y0 ..= y1 {
+				row_off := cy * nx
+				for cx in x0 ..= x1 { counts[row_off + cx] += 1 }
+			}
 		}
-	}
-	ids_base := u32(len(lane.ids))
-	running := ids_base
-	cursors := make([]u32, total_cells, context.temp_allocator)
-	reserve(&lane.cells, len(lane.cells) + total_cells)
-	for cnt, i in counts {
-		append(&lane.cells, [2]u32{running, cnt})
-		cursors[i] = running
-		running += cnt
-	}
-	resize(&lane.ids, int(running))
-	for ci in stroke_start ..< len(lane.curves) {
-		b := lane.curves[ci].bbox
-		x0 := clamp(int(math.floor((f64(b.x) - pad_x - grid_box.min.x) * inv_cw)), 0, nx - 1)
-		y0 := clamp(int(math.floor((f64(b.y) - pad_y - grid_box.min.y) * inv_ch)), 0, ny - 1)
-		x1 := clamp(int(math.floor((f64(b.z) + pad_x - grid_box.min.x) * inv_cw)), 0, nx - 1)
-		y1 := clamp(int(math.floor((f64(b.w) + pad_y - grid_box.min.y) * inv_ch)), 0, ny - 1)
-		for cy in y0 ..= y1 {
-			row_off := cy * nx
-			for cx in x0 ..= x1 {
-				slot := cursors[row_off + cx]
-				lane.ids[slot] = u32(ci)
-				cursors[row_off + cx] = slot + 1
+		ids_base := u32(len(lane.ids))
+		running := ids_base
+		cursors := make([]u32, total_cells, context.temp_allocator)
+		reserve(&lane.cells, len(lane.cells) + total_cells)
+		for cnt, i in counts {
+			append(&lane.cells, [2]u32{running, cnt})
+			cursors[i] = running
+			running += cnt
+		}
+		resize(&lane.ids, int(running))
+		for ci in stroke_start ..< len(lane.curves) {
+			b := lane.curves[ci].bbox
+			x0 := clamp(int(math.floor((f64(b.x) - pad_x - grid_box.min.x) * inv_cw)), 0, nx - 1)
+			y0 := clamp(int(math.floor((f64(b.y) - pad_y - grid_box.min.y) * inv_ch)), 0, ny - 1)
+			x1 := clamp(int(math.floor((f64(b.z) + pad_x - grid_box.min.x) * inv_cw)), 0, nx - 1)
+			y1 := clamp(int(math.floor((f64(b.w) + pad_y - grid_box.min.y) * inv_ch)), 0, ny - 1)
+			for cy in y0 ..= y1 {
+				row_off := cy * nx
+				for cx in x0 ..= x1 {
+					slot := cursors[row_off + cx]
+					lane.ids[slot] = u32(ci)
+					cursors[row_off + cx] = slot + 1
+				}
 			}
 		}
 	}
@@ -333,37 +339,34 @@ score_build_gpu_part :: proc(lane: ^Score_GPU_Lane, part: Score_Part, curves: []
 	fill_start := u32(len(lane.curves))
 	fill_count := u32(0)
 	fill_box := [4]f32{1e30, 1e30, -1e30, -1e30}
-	if len(engrave) > 0 {
-		closed := score_closed_edges(engrave[:])
-		if len(closed) > 0 {
-			for c in closed {
-				box := draw_bounds(c)
-				e := score_encode_curve_gpu(c, box, 0)
-				e.bbox = {f32(box.min.y), f32(box.max.y), f32(box.max.x), 0}
-				e.extra = transmute(u32)f32(box.min.x)
-				fill_box.x = min(fill_box.x, f32(box.min.x))
-				fill_box.y = min(fill_box.y, f32(box.min.y))
-				fill_box.z = max(fill_box.z, f32(box.max.x))
-				fill_box.w = max(fill_box.w, f32(box.max.y))
-				append(&lane.curves, e)
-			}
-			fill_count = u32(len(lane.curves)) - fill_start
-			span := lane.curves[fill_start:]
-			if len(span) >= 64 {
-				slice.sort_by(span, proc(a, b: Score_Curve_GPU) -> bool { return a.bbox.x < b.bbox.x })
-				for width := 2; width <= len(span); width *= 2 {
-					for j := 0; j + width <= len(span); j += width {
-						a, b := &span[j], &span[j + width / 2]
-						y0, y1 := a.bbox.x, a.bbox.y
-						if width == 2 {
-							y0, y1 = min(y0, b.bbox.x), max(y1, b.bbox.y)
-						} else {
-							y0 = min(transmute(f32)a.color, transmute(f32)b.color)
-							y1 = max(a.bbox.w, b.bbox.w)
-						}
-						a.color, a.bbox.w = transmute(u32)y0, y1
-						a.kind = (a.kind & 3) | (u32(width) << 2)
+	if len(closed) > 0 {
+		for c in closed {
+			box := draw_bounds(c)
+			e := score_encode_curve_gpu(c, box, 0)
+			e.bbox = {f32(box.min.y), f32(box.max.y), f32(box.max.x), 0}
+			e.extra = transmute(u32)f32(box.min.x)
+			fill_box.x = min(fill_box.x, f32(box.min.x))
+			fill_box.y = min(fill_box.y, f32(box.min.y))
+			fill_box.z = max(fill_box.z, f32(box.max.x))
+			fill_box.w = max(fill_box.w, f32(box.max.y))
+			append(&lane.curves, e)
+		}
+		fill_count = u32(len(lane.curves)) - fill_start
+		span := lane.curves[fill_start:]
+		if len(span) >= 64 {
+			slice.sort_by(span, proc(a, b: Score_Curve_GPU) -> bool { return a.bbox.x < b.bbox.x })
+			for width := 2; width <= len(span); width *= 2 {
+				for j := 0; j + width <= len(span); j += width {
+					a, b := &span[j], &span[j + width / 2]
+					y0, y1 := a.bbox.x, a.bbox.y
+					if width == 2 {
+						y0, y1 = min(y0, b.bbox.x), max(y1, b.bbox.y)
+					} else {
+						y0 = min(transmute(f32)a.color, transmute(f32)b.color)
+						y1 = max(a.bbox.w, b.bbox.w)
 					}
+					a.color, a.bbox.w = transmute(u32)y0, y1
+					a.kind = (a.kind & 3) | (u32(width) << 2)
 				}
 			}
 		}
@@ -382,10 +385,15 @@ score_build_gpu_part :: proc(lane: ^Score_GPU_Lane, part: Score_Part, curves: []
 			if surface.reverse_normal { flags |= 8 }
 		}
 	}
+	// Imported pockets lower the receiving skin below the nominal flat plane.
+	tol: f32 = 0.05
+	if len(surface.engraving) > 0 && part.contour_start == part.contour_end {
+		tol = f32(ENGRAVE_DEPTH_MM + ENGRAVE_DEPTH_TOL_MM)
+	}
 	part_idx := u32(len(lane.parts))
 	append(&lane.parts, Score_Part_GPU{
 		origin_flags      = {f32(basis.origin.x), f32(basis.origin.y), f32(basis.origin.z), transmute(f32)flags},
-		u_tol             = {f32(basis.u.x), f32(basis.u.y), f32(basis.u.z), 0.05},
+		u_tol             = {f32(basis.u.x), f32(basis.u.y), f32(basis.u.z), tol},
 		v_width           = {f32(basis.v.x), f32(basis.v.y), f32(basis.v.z), f32(bend.width)},
 		n_straight        = {f32(basis.n.x), f32(basis.n.y), f32(basis.n.z), f32(bend.straight)},
 		bend_start_dev    = {f32(bend.start.x), f32(bend.start.y), f32(bend.start.z), f32(bend.developed)},
@@ -465,24 +473,51 @@ score_replicate :: proc(dst: ^[dynamic]Edge_Vertex, start: int, copies: []Score_
 score_worker :: proc(data: rawptr) {
 	j := cast(^Score_Job)data
 	if lane_idx() == 0 {
-		ranges := make([dynamic]Draw_Extent,0,len(j.curves),context.temp_allocator)
-		for c,i in j.curves {
-			if c.group == 0 { append(&ranges,Draw_Extent{box=draw_bounds(c),slot=i}) }
+		ranges := make([dynamic]Draw_Extent,0,len(j.paths),context.temp_allocator)
+		for path,i in j.paths {
+			if j.curves[path.first].group != 0 { continue }
+			box := draw_bounds(j.curves[path.first])
+			valid := true
+			for c in j.curves[path.first+1:path.first+path.count] {
+				b := draw_bounds(c)
+				bbox2_expand_point(&box,b.min,&valid)
+				bbox2_expand_point(&box,b.max,&valid)
+			}
+			append(&ranges,Draw_Extent{box=box,slot=i})
 		}
 		draw_extent_order(ranges[:])
 		if len(ranges) > 0 { draw_extent_build(ranges[:]) }
 		j.ranges = ranges[:]
+
+		// Gather placements of the same projected face before resolving parity.
+		// Bound paths belong to the face, free paths to individual sheet placements.
+		heads := make(map[[2]u32]int,context.temp_allocator)
+		receivers := make([dynamic]int,context.temp_allocator)
+		j.next = make([]int,len(j.parts),context.temp_allocator)
+		for part,i in j.parts {
+			key := [2]u32{part.body,part.proj}
+			if head,ok := heads[key]; ok {
+				j.next[i],j.next[head] = j.next[head],i
+			} else {
+				heads[key],j.next[i] = i,-1
+				append(&receivers,i)
+			}
+		}
+		j.receivers = receivers[:]
 	}
 	lane_sync()
 	out := make([dynamic]Edge_Vertex,context.temp_allocator)
 	fill := make([dynamic]Edge_Vertex,context.temp_allocator)
 	gpu_lane := Score_GPU_Lane{
+		replaced = make([dynamic]Score_Range,context.temp_allocator),
 		parts  = make([dynamic]Score_Part_GPU,context.temp_allocator),
 		links  = make([dynamic]Score_GPU_Link_Rec,context.temp_allocator),
 		curves = make([dynamic]Score_Curve_GPU,context.temp_allocator),
 		cells  = make([dynamic][2]u32,context.temp_allocator),
 		ids    = make([dynamic]u32,context.temp_allocator),
 	}
+	strokes := make([dynamic]Draw_Curve,context.temp_allocator)
+	projected := make([dynamic]Draw_Curve,context.temp_allocator)
 	engrave := make([dynamic]Draw_Curve,context.temp_allocator)
 	edges := make([dynamic]Stroke_Edge,context.temp_allocator)
 	custom := make([dynamic]Stroke_Edge,context.temp_allocator)
@@ -491,26 +526,66 @@ score_worker :: proc(data: rawptr) {
 	lines := make([dynamic]Marking_Vertex,context.temp_allocator)
 	crossings := make([dynamic]f64,context.temp_allocator)
 	limits := make([dynamic]f64,context.temp_allocator)
-	first,last := lane_range(len(j.parts))
-	for part in j.parts[first:last] {
+	first,last := lane_range(len(j.receivers))
+	for head in j.receivers[first:last] {
+		part := j.parts[head]
 		line_start,fill_start := len(out),len(fill)
 		clear(&engrave)
 		surface := part.surface
-		center := part.pos+(part.box.max-part.box.min)*0.5
-		clear(&hits)
-		extent := BBox2_f64{}
-		valid := false
-		for p in ([4]Vec2_f64{part.box.min,part.box.max,{part.box.min.x,part.box.max.y},{part.box.max.x,part.box.min.y}}) {
-			bbox2_expand_point(&extent,flat_map_point_sheet_mm(part.pos,part.angle,part.box,p),&valid)
+		clear(&strokes)
+		clear(&projected)
+		gpu := j.gpu_mode && len(surface.patches) <= 1
+		for index := head; index >= 0; index = j.next[index] {
+			placement := &j.parts[index]
+			center := placement.pos+(part.box.max-part.box.min)*0.5
+			clear(&hits)
+			extent := BBox2_f64{}
+			valid := false
+			for p in ([4]Vec2_f64{part.box.min,part.box.max,{part.box.min.x,part.box.max.y},{part.box.max.x,part.box.min.y}}) {
+				bbox2_expand_point(&extent,flat_map_point_sheet_mm(placement.pos,placement.angle,part.box,p),&valid)
+			}
+			draw_extent_query(j.ranges,extent,&hits)
+			if index == head && len(j.ranges) != len(j.paths) {
+				for contour,i in j.paths {
+					group := j.curves[contour.first].group
+					if group != 0 && group == part.group { append(&hits,i) }
+				}
+			}
+			if len(hits) == 0 { continue }
+			for idx in hits {
+				contour := j.paths[idx]
+				for source in j.curves[contour.first:contour.first+contour.count] {
+					c := source
+					for p,i in ([4]^Vec2_f64{&c.a,&c.b,&c.u,&c.v}) {
+						if i == 2 && c.kind == .Line || i == 3 && c.kind != .Cubic { break }
+						if c.group == 0 { p^ = rotate_vec2_cw_deg(p^-center,-placement.angle) }
+						p.y = -p.y
+						p^ += (part.box.min+part.box.max)*0.5
+					}
+					if c.kind == .Circle || c.kind == .Arc { c.v.x = -c.v.x }
+					if contour.filled && (len(surface.patches) > 0 || gpu) {
+						append(&engrave,c)
+					} else if draw_overlaps(draw_bounds(c),part.box) {
+						if gpu && (c.layer == .Engrave || len(surface.patches) == 0) { append(&projected,c) }
+						else { append(&strokes,c) }
+					}
+				}
+			}
 		}
-		draw_extent_query(j.ranges,extent,&hits)
-		if len(j.ranges) != len(j.curves) {
-			for c,i in j.curves { if c.group != 0 && c.group == part.group { append(&hits,i) } }
+		// Match Arrange's receiver mask. The imported boundary and all artwork
+		// toggle one fill. Leave unedited faces on their immutable triangles.
+		if len(engrave) > 0 && part.contour_start == part.contour_end && len(surface.engraving) > 0 {
+			for edge in surface.engraving {
+				append(&engrave,Draw_Curve{kind=.Line,layer=.Engrave,a=edge.a,b=edge.b})
+			}
+			for copy in surface.occurrences {
+				if copy.fill.end > copy.fill.first { append(&gpu_lane.replaced,copy.fill) }
+			}
 		}
-		if len(hits) == 0 { continue }
-		if j.gpu_mode && len(surface.patches) <= 1 {
-			score_build_gpu_part(&gpu_lane, part, j.curves[:], hits[:])
-			continue
+		if gpu {
+			if len(projected)+len(engrave) > 0 { score_build_gpu_part(&gpu_lane,part,projected[:],engrave[:]) }
+			clear(&engrave)
+			if len(strokes) == 0 { continue }
 		}
 		// A manually picked plane can differ from both default plate sides.
 		// Use its saved cut contours, including holes, in its own basis.
@@ -524,24 +599,11 @@ score_worker :: proc(data: rawptr) {
 			}
 			surface.cuts,surface.patches = custom[:],plane[:]
 		}
-		for idx in hits {
-			c := j.curves[idx]
-			for p,i in ([4]^Vec2_f64{&c.a,&c.b,&c.u,&c.v}) {
-				if i == 2 && c.kind == .Line || i == 3 && c.kind != .Cubic { break }
-				if c.group == 0 { p^ = rotate_vec2_cw_deg(p^-center,-part.angle) }
-				p.y = -p.y
-				p^ += (part.box.min+part.box.max)*0.5
-			}
-			if c.kind == .Circle || c.kind == .Arc { c.v.x = -c.v.x }
+		for c in strokes {
 			color := c.layer == .Engrave ? ENGRAVE_3D : SCORE_3D
 			box := draw_bounds(c)
-			if !draw_overlaps(box,part.box) { continue }
 			score_path(c,&path)
 			if len(surface.patches) > 0 {
-				if c.layer == .Engrave {
-					c.group = 0
-					append(&engrave,c)
-				}
 				clear(&lines)
 				marking_path(&lines,path[:],surface.cuts,surface.patches,color,&crossings,&limits)
 				for v in lines {
@@ -572,7 +634,7 @@ score_worker :: proc(data: rawptr) {
 		score_replicate(&out,line_start,surface.occurrences)
 		if len(engrave) == 0 { continue }
 		clear(&edges)
-		for c in score_closed_edges(engrave[:]) {
+		for c in engrave {
 			score_path(c,&path)
 			for i in 1..<len(path) { append(&edges,Stroke_Edge{path[i-1],path[i]}) }
 		}
@@ -600,6 +662,10 @@ score_worker :: proc(data: rawptr) {
 		clear(&j.gpu_curves)
 		clear(&j.gpu_cells)
 		clear(&j.gpu_ids)
+		clear(&j.replaced)
+		for lg in j.lane_gpu[:lane_count()] { append(&j.replaced,..lg.replaced[:]) }
+		slice.sort_by(j.replaced[:],proc(a,b: Score_Range) -> bool { return a.first < b.first })
+		j.receivers,j.next = nil,nil
 		total_gpu_parts := 0
 		for lg in j.lane_gpu[:lane_count()] { total_gpu_parts += len(lg.parts) }
 		if total_gpu_parts > 0 && j.body_count > 0 {
@@ -645,7 +711,7 @@ score_worker :: proc(data: rawptr) {
 
 score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_Params) {
 	j,vs := &app.scores,&app.vector_space
-	if snap == nil || app.hide_markings || !p.has_design_rect || vector_space_total_count(vs) == 0 { return }
+	if snap == nil || p.hide_markings || !p.has_design_rect && len(p.tiles) == 0 || vector_space_total_count(vs) == 0 { return }
 	key := Score_Key{snap.generation,vs.revision,raw_data(vs.items),vector_space_total_count(vs)}
 	if j.pending {
 		if worker_pool_active_job(&app.pool) != .None {
@@ -663,7 +729,8 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 			j.surfaces = make([]Score_Surface,len(snap.score_surfaces),arena_allocator(&j.arena))
 			j.live_model = 0
 		}
-		j.key,j.ready,j.cursor = key,false,0
+		j.key,j.ready,j.cursor,j.path_cursor = key,false,0,0
+		clear(&j.paths)
 		clear(&j.parts)
 		clear(&j.curves)
 		clear(&j.contours)
@@ -674,8 +741,11 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 	if j.ready { return }
 	if !app.headless && (app.vec_transform_active || app_is_loading(app)) { return }
 	if j.parts.allocator.procedure == nil {
+		j.replaced = make([dynamic]Score_Range,app.allocator)
+		j.live.replaced = make([dynamic]Score_Range,app.allocator)
 		j.parts = make([dynamic]Score_Part,app.allocator)
 		j.curves = make([dynamic]Draw_Curve,app.allocator)
+		j.paths = make([dynamic]Score_Path,app.allocator)
 		j.contours = make([dynamic]Draw_Curve,app.allocator)
 		j.vertices = make([dynamic]Edge_Vertex,app.allocator)
 		j.gpu_parts = make([dynamic]Score_Part_GPU,app.allocator)
@@ -694,29 +764,41 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 	j.body_count = len(snap.model.bodies)
 	m := &snap.model
 	start := timer_start()
-	total_scan := len(vs.items) + len(vs.curves)
+	sources := artwork_sources(vs)
+	total_scan := len(vs.items)
+	for src in sources { if src!=nil { total_scan+=len(src.curves) } }
 	for j.cursor < total_scan {
 		if !app.headless && j.cursor%256 == 0 && timer_elapsed_ms(start) > 0.6 {
 			app.needs_redraw = true
 			return
 		}
 		if j.cursor >= len(vs.items) {
-			ac := &vs.curves[j.cursor - len(vs.items)]
-			j.cursor += 1
+			slot := j.cursor-len(vs.items)
+			src := sources[0]
+			if slot>=len(src.curves) { slot-=len(src.curves); src=sources[1] }
+			ct := &src.contours
+			if slot==0 { j.path_cursor=0 }
+			path := ct.paths[j.path_cursor]
+			ac := &src.curves[ct.order[slot]/2]
 			if ac.layer == .Score || ac.layer == .Engrave {
-				append(&j.curves, art_to_draw(vs,ac))
+				if slot == path.first {
+					append(&j.paths,Score_Path{len(j.curves),path.count,path.closed && ac.layer == .Engrave})
+				}
+				append(&j.curves,art_to_draw(src,ac))
 			}
+			j.cursor += 1
+			if slot+1 == path.first+path.count { j.path_cursor += 1 }
 			continue
 		}
 		it := &vs.items[j.cursor]
 		j.cursor += 1
-		if it.kind != .Part || it.detached || it.diff_kind == .Removed || int(it.source_body_id) >= len(m.bodies) { continue }
+		if it.kind != .Part || it.detached || it.missing || int(it.source_body_id) >= len(m.bodies) { continue }
 		b := m.bodies[it.source_body_id]
 		if b.component_idx != it.source_comp_idx { continue }
 		slot := proj_pool_slot(&vs.proj_pool,it.proj_id)
 		if slot < 0 { continue }
 		pos,angle := flat_item_world_pose(vs,it)
-		part := Score_Part{body=it.source_body_id,group=it.part_group_id,pos=pos,angle=angle,
+		part := Score_Part{body=it.source_body_id,group=it.part_group_id,proj=it.proj_id,pos=pos,angle=angle,
 		                   box=vs.proj_pool.bboxes[slot],basis=vs.proj_pool.bases[slot]}
 		side := 2*int(b.component_idx)+int(it.flipped_side)
 		if side < len(j.surfaces) {
@@ -742,6 +824,7 @@ score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_
 		append(&j.parts,part)
 	}
 	if len(j.parts) == 0 || len(j.curves) == 0 {
+		clear(&j.replaced)
 		clear(&j.vertices)
 		clear(&j.gpu_parts)
 		clear(&j.gpu_links)
@@ -1353,7 +1436,7 @@ marking_path :: proc(out: ^[dynamic]Marking_Vertex, path: []Vec2_f64, cuts: []St
 	}
 }
 
-projected_markings :: proc(proj: Proj_Face_2D, patches: []Fold_Patch, surface_only := false) -> Marking_Geometry {
+projected_markings :: proc(proj: Proj_Face_2D, patches: []Fold_Patch, flipped := false) -> Marking_Geometry {
 	pts := make([dynamic]Vec2_f64, context.temp_allocator)
 	cuts := make([dynamic]Stroke_Edge, context.temp_allocator)
 	art := make([dynamic]Stroke_Edge, context.temp_allocator)
@@ -1362,7 +1445,7 @@ projected_markings :: proc(proj: Proj_Face_2D, patches: []Fold_Patch, surface_on
 	out := Marking_Geometry{lines=make([dynamic]Marking_Vertex,context.temp_allocator),
 	                        fill=make([dynamic]Marking_Vertex,context.temp_allocator),valid=true}
 	for lp in proj.loops {
-		if lp.layer != .Cut && lp.layer != .Engrave || lp.is_open { continue }
+		if lp.layer != .Cut && (flipped || lp.layer != .Engrave) || lp.is_open { continue }
 		dst := lp.layer == .Cut ? &cuts : &art
 		for seg in lp.segments {
 			path := marking_points(seg,&pts)
@@ -1388,10 +1471,12 @@ projected_markings :: proc(proj: Proj_Face_2D, patches: []Fold_Patch, surface_on
 		   draw_len(blank.max-unfolded.max) > COPLANAR_TOL_MM { return {} }
 	}
 	out.surface = {basis=proj.basis,patches=patches,cuts=cuts[:],projection=proj}
-	if surface_only { return out }
+	// Native scores follow the upward skin. Recessed engraving stays on
+	// its modeled face, even when the flat is flipped.
+	out.surface.engraving = art[:]
 	for patch in patches { marking_fill(&out.fill,patch,cuts[:],art[:]) }
 	for lp in proj.loops {
-		if lp.layer != .Score && lp.layer != .Engrave { continue }
+		if lp.layer != .Score && (lp.layer != .Engrave || !lp.is_open) { continue }
 		color := lp.layer == .Score ? SCORE_3D : ENGRAVE_3D
 		for seg in lp.segments {
 			path := marking_points(seg,&pts)
@@ -1710,17 +1795,4 @@ marking_frame :: proc(m: ^BRP0_Model, owner, id: u32) -> (Marking_Frame,bool) {
 		return match,count == 1
 	}
 	return {},false
-}
-
-// Folded surfaces have their own clipped, part-local engraving edges.
-score_closed_edges :: proc(edges: []Draw_Curve) -> []Draw_Curve {
-	links,_ := draw_links(edges,pair_only=true)
-	path_prune_open(edges,links)
-	n := 0
-	for c,i in edges {
-		if links[2*i] == -2 { continue }
-		edges[n] = c
-		n += 1
-	}
-	return edges[:n]
 }

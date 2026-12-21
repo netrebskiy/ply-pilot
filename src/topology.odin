@@ -19,7 +19,7 @@ art_ids :: proc(vs: ^Vector_Space_State,e: ^Art_Curve) -> (u32,u32) {
 	return vs.art_nodes[e.ends[0]].id,vs.art_nodes[e.ends[1]].id
 }
 
-art_add_nodes :: proc(vs: ^Vector_Space_State,a,b: Vec2_f64,ids: [2]u32) -> [2]u32 {
+art_add_nodes :: proc(vs: ^Art_Geometry,a,b: Vec2_f64,ids: [2]u32) -> [2]u32 {
 	vs.contours.valid = false
 	first := u32(len(vs.art_nodes))
 	append(&vs.art_nodes,Art_Node{a,ids.x},Art_Node{b,ids.y})
@@ -53,7 +53,7 @@ art_detach_copy :: proc(vs: ^Vector_Space_State,edges: []Art_Curve) {
 
 // Compact after structural commands. Only unresolved inputs use the legacy
 // group/island tolerance. Two existing identities never weld on contact.
-art_index_nodes :: proc(vs: ^Vector_Space_State) {
+art_index_nodes :: proc(vs: ^Art_Geometry) {
 	old := vs.art_nodes
 	nodes := make([dynamic]Art_Node,0,min(len(old),2*len(vs.curves)),vs.allocator)
 	by_id := make(map[[3]u32]u32,len(old),context.temp_allocator)
@@ -67,7 +67,8 @@ art_index_nodes :: proc(vs: ^Vector_Space_State) {
 	for &e in vs.curves {
 		for &ref,j in e.ends {
 			node := old[ref]
-			if e.kind == .Circle && j == 1 { ref = e.ends[0]; continue }
+			// A circular pen stroke can have two explicit ends at the same point.
+			if e.kind == .Circle && j == 1 && node.id == 0 { ref = e.ends[0]; continue }
 			key := [3]u32{node.id,e.group,e.island}
 			if node.id != 0 {
 				if k,ok := by_id[key]; ok {
@@ -219,6 +220,34 @@ contour_table_build :: proc(ct: ^Contour_Table,art: []Art_Curve,node_count: int,
 	}
 }
 
+// Geometry from a non-node editor can reuse the same dirty slots as a
+// direct curve edit. Only a connectivity change needs a new contour table.
+art_sync_geometry :: proc(dst,src: ^Art_Geometry) {
+	ct := &dst.contours
+	rebuild := !ct.valid || len(dst.curves)!=len(src.curves) || len(dst.art_nodes)!=len(src.art_nodes)
+	if !rebuild {
+		for &e,i in src.curves {
+			old := &dst.curves[i]
+			if e.ends!=old.ends || e.kind!=old.kind || e.layer!=old.layer || e.id!=old.id {
+				rebuild = true
+				break
+			}
+			if art_to_draw(src,&e)!=art_to_draw(dst,old) { art_note_change(dst,i) }
+		}
+	}
+	resize(&dst.curves,len(src.curves))
+	resize(&dst.art_nodes,len(src.art_nodes))
+	copy(dst.curves[:],src.curves[:])
+	copy(dst.art_nodes[:],src.art_nodes[:])
+	dst.next_node_id = src.next_node_id
+	if rebuild {
+		contour_table_build(ct,dst.curves[:],len(dst.art_nodes),dst.allocator)
+		ct.valid = true
+	} else if len(ct.spatial)>0 {
+		for i in ct.changed { art_refit_curve(dst,i) }
+	}
+}
+
 art_break_end :: proc(vs: ^Vector_Space_State,slot,side: int) {
 	vs.contours.valid = false
 	e := &vs.curves[slot]
@@ -242,8 +271,7 @@ art_selection :: proc(vs: ^Vector_Space_State) {
 
 // The primary pick selects a node, including its incident segments. Clicking
 // an already selected point to start a drag preserves the existing set.
-art_pick_node :: proc(app: ^App_State,cmd: Cmd_Draw,i,j: int) -> bool {
-	vs := &app.vector_space
+art_pick_node :: proc(vs: ^Vector_Space_State,cmd: Cmd_Draw,i,j: int) -> bool {
 	ct := &vs.contours
 	if cmd.mode == 1 && vs.curves[i].nodes & (u8(1)<<uint(j)) != 0 { return true }
 	for &it,k in vs.items {

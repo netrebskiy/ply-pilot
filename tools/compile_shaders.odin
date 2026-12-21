@@ -45,6 +45,8 @@ main :: proc() {
 	compile("k3_fill_vs", K3_SHADER_HLSL, "vs_fill", "vs_5_0")
 	compile("k3_cover_vs", K3_SHADER_HLSL, "vs_cover", "vs_5_0")
 	compile("k3_cover_ps", K3_SHADER_HLSL, "ps_cover", "ps_5_0")
+	compile("k3_ribbon_vs", K3_SHADER_HLSL, "vs_ribbon", "vs_5_0")
+	compile("k3_ribbon_ps", K3_SHADER_HLSL, "ps_ribbon", "ps_5_0")
 	compile("k3_stroke_vs", K3_SHADER_HLSL, "vs_stroke", "vs_5_0")
 	compile("k3_stroke_ps", K3_SHADER_HLSL, "ps_stroke", "ps_5_0")
 }

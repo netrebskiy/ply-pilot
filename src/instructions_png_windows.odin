@@ -7,11 +7,21 @@ import "core:math"
 import w "core:sys/windows"
 import stbi "vendor:stb/image"
 
+GDI_LOGBRUSH :: struct {
+	style: w.UINT,
+	color: w.COLORREF,
+	hatch: uintptr,
+}
+
 foreign import print_gdi "system:gdi32.lib"
 foreign print_gdi {
 	GdiFlush :: proc "system" () -> w.BOOL ---
 	PolyBezierTo :: proc "system" (dc: w.HDC, pts: [^]w.POINT, count: u32) -> w.BOOL ---
+	CloseFigure :: proc "system" (dc: w.HDC) -> w.BOOL ---
 	FillPath :: proc "system" (dc: w.HDC) -> w.BOOL ---
+	StrokePath :: proc "system" (dc: w.HDC) -> w.BOOL ---
+	SetPolyFillMode :: proc "system" (dc: w.HDC, mode: c.int) -> c.int ---
+	ExtCreatePen :: proc "system" (style: w.DWORD, width: w.DWORD, brush: ^GDI_LOGBRUSH, style_count: w.DWORD, styles: [^]w.DWORD) -> w.HPEN ---
 }
 
 Instr_Raster :: struct {
@@ -70,29 +80,78 @@ instr_raster_art :: proc(r: ^Instr_Raster, art: Instr_Print_Art) -> bool {
 	point :: proc(r: ^Instr_Raster, p: Vec2_f64) -> w.POINT {
 		return {i32(math.round(p.x*r.scale)),i32(r.height)-i32(math.round(p.y*r.scale))}
 	}
+	if len(art.arrow) > 0 {
+		if !GdiFlush() { return false }
+		mask := instr_arrow_mask(art.arrow,r.scale*72/25.4,r.width,r.height)
+		defer delete(mask.pixels)
+		for alpha,i in mask.pixels {
+			if alpha == 0 { continue }
+			pixel := &r.pixels[(mask.y+i/mask.w)*r.width+mask.x+i%mask.w]
+			a := int(alpha)
+			if pixel.a == 0 { pixel.a = 255 }
+			if pixel.a == 1 { pixel.a = 0 }
+			for k in 0 ..< 3 {
+				channel := int((art.fill>>u32(8*(2-k)))&255)
+				pixel[k] = u8((a*channel+(255-a)*int(pixel[k])+127)/255)
+			}
+			pixel.a = u8(a+(255-a)*int(pixel.a)/255)
+		}
+		return true
+	}
+	emit_loops :: proc(r: ^Instr_Raster,loops: []Proj_Loop,close_all: bool) -> bool {
+		point :: proc(r: ^Instr_Raster, p: Vec2_f64) -> w.POINT {
+			return {i32(math.round(p.x*r.scale)),i32(r.height)-i32(math.round(p.y*r.scale))}
+		}
+		if !BeginPath(r.dc) { return false }
+		for loop in loops {
+			for seg,k in loop.segments {
+				if k == 0 {
+					first := point(r,seg.p0)
+					if !w.MoveToEx(r.dc,first.x,first.y,nil) { return false }
+				}
+				end := point(r,seg.p1)
+				if seg.kind == .Cubic_Bezier {
+					pts := [3]w.POINT{point(r,seg.c1),point(r,seg.c2),end}
+					if !PolyBezierTo(r.dc,&pts[0],3) { return false }
+				} else if !w.LineTo(r.dc,end.x,end.y) { return false }
+			}
+			if close_all || loop.is_outer { _ = CloseFigure(r.dc) }
+		}
+		return bool(EndPath(r.dc))
+	}
+	if v := art.vector; len(v.subpaths) > 0 {
+		if v.fill != 0 {
+			w.SetDCBrushColor(r.dc,w.COLORREF(v.fill & 0xffffff))
+			_ = SetPolyFillMode(r.dc,v.even_odd ? 1 : 2)
+			defer _ = SetPolyFillMode(r.dc,1)
+			if !emit_loops(r,v.subpaths,true) || !FillPath(r.dc) { return false }
+		}
+		if v.stroke != 0 && v.width > 0 {
+			style := w.DWORD(0x00010000) | (v.round_caps ? w.DWORD(0) : w.DWORD(0x00000200))
+			lb := GDI_LOGBRUSH{color=w.COLORREF(v.stroke & 0xffffff)}
+			pen := ExtCreatePen(style,max(1,w.DWORD(math.round(v.width*r.scale))),&lb,0,nil)
+			if pen == nil { return false }
+			prev := w.SelectObject(r.dc,w.HGDIOBJ(pen))
+			defer {
+				w.SelectObject(r.dc,prev)
+				w.DeleteObject(w.HGDIOBJ(pen))
+			}
+			if !emit_loops(r,v.subpaths,false) || !StrokePath(r.dc) { return false }
+		}
+		return true
+	}
 	if len(art.path) > 0 {
 		points: [7]w.POINT
-		for v,i in art.path { points[i] = point(r,v) }
 		w.SetDCBrushColor(r.dc,w.COLORREF(art.fill))
-		if !w.Polygon(r.dc,&points[0],c.int(len(art.path))) { return false }
+		n := art.triangles ? 3 : len(art.path)
+		for i := 0; i < len(art.path); i += n {
+			for v,j in art.path[i:i+n] { points[j] = point(r,v) }
+			if !w.Polygon(r.dc,&points[0],c.int(n)) { return false }
+		}
 	}
 	if art.text == "" { return true }
 	w.SetDCBrushColor(r.dc,w.COLORREF(art.ink))
-	if !BeginPath(r.dc) { return false }
-	for loop in instr_print_glyphs(art) {
-		for seg,k in loop.segments {
-			if k == 0 {
-				first := point(r,seg.p0)
-				if !w.MoveToEx(r.dc,first.x,first.y,nil) { return false }
-			}
-			end := point(r,seg.p1)
-			if seg.kind == .Cubic_Bezier {
-				pts := [3]w.POINT{point(r,seg.c1),point(r,seg.c2),end}
-				if !PolyBezierTo(r.dc,&pts[0],3) { return false }
-			} else if !w.LineTo(r.dc,end.x,end.y) { return false }
-		}
-	}
-	return bool(EndPath(r.dc)) && bool(FillPath(r.dc))
+	return emit_loops(r,instr_print_glyphs(art),true) && bool(FillPath(r.dc))
 }
 
 instr_raster_write :: proc(r: ^Instr_Raster, job: ^Export_Job) -> bool {

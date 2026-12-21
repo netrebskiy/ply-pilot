@@ -255,3 +255,120 @@ test_outliner_input_and_pose_history :: proc(t: ^testing.T) {
 	testing.expect(t,app_execute_command(&app,Cmd_Redo{}))
 	testing.expect_value(t,vs.items[slot].pos_mm,before+Vec2_f64{2,0})
 }
+
+@(test)
+test_step_outliner :: proc(t: ^testing.T) {
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,0)) { return }
+	defer app_destroy(&app)
+	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{name="cabinet_v1"}))
+	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Instructions}))
+	for action in ([]Instr_Action{.New_Step,.Rope,.Toggle_Rope_Edit}) {
+		testing.expect(t,app_execute_command(&app,Cmd_Instr{action=action}))
+	}
+	panel,_,ok := panel_find_view(app.panels,.Outliner)
+	if !testing.expect(t,ok) { return }
+	ev := UI_Input{viewport_w=1400,viewport_h=800,dt=0.016}
+	app_build_ui(&app,ev,nil)
+	app_build_ui(&app,ev,nil)
+	snap := app_get_snapshot(&app)
+	o := &app.outliner
+	if !testing.expect(t,len(o.design) == 4 && len(o.arranged) == 0) { return }
+	for i,k in ([]int{0,0,3,3}) {
+		box := ui_box_lookup_or_create(&app.ui,fnv64a_str(fmt.tprintf("out_n_%d_%d",panel,i)))
+		ev.mouse_pos = rect_center(box.rect)
+		eye := k%2 == 1
+		if eye { ev.mouse_pos.x = box.rect.x1-6 }
+		ev.mouse_left_dn,ev.mouse_left,ev.mouse_left_up = true,true,false
+		app_build_ui(&app,ev,nil)
+		_ = app_drain_commands(&app)
+		if i == 0 {
+			testing.expect(t,app.selected_parts[0] && app.instr.rope_edit == 0)
+			testing.expect(t,instr_visible(&app.instr,snap,0) == !eye)
+		} else if !eye { testing.expect(t,app.instr.rope_edit > 0) }
+		ev.mouse_left_dn,ev.mouse_left,ev.mouse_left_up = false,false,true
+		app_build_ui(&app,ev,nil)
+		_ = app_drain_commands(&app)
+	}
+	testing.expect(t,len(instr_tile(&app,0,{}).effects.ropes) == 0)
+	ui_text_input_set(&o.inputs[1],"rope")
+	o.valid = false
+	app_build_ui(&app,ev,nil)
+	testing.expect(t,len(o.design) == 1 && o.design[0].index == 3)
+	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Arrange}))
+	testing.expect(t,!app_is_body_hidden_in_design(&app,0))
+}
+
+@(test)
+test_fuzzy_palette :: proc(t: ^testing.T) {
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,0)) { return }
+	defer app_destroy(&app)
+	press :: proc(a: ^App_State,k: UI_Key_Event) {
+		app_process_keyboard(a,{key_count=1,keys={0=k}})
+		_ = app_drain_commands(a)
+	}
+	search :: proc(a: ^App_State,q: string) -> []Palette_Match {
+		ui_text_input_set(&a.palette.input,q)
+		return palette_results(a)
+	}
+	testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{"cabinet_v1"}))
+	testing.expect(t,app_execute_command(&app,Cmd_Open_Palette{kind=.Command}))
+	all := app_build_palette_items(&app)
+	empty := search(&app,"  ")
+	if !testing.expect(t,len(empty) == len(all)) { return }
+	for match,i in empty { testing.expect_value(t,match.item.title,all[i].title) }
+	for q in ([]string{"SFF","slct fl fc","  Select flat FACE "}) {
+		results := search(&app,q)
+		if !testing.expect(t,len(results) > 0) { return }
+		testing.expect_value(t,results[0].item.title,"Select Flat Face")
+	}
+	testing.expect_value(t,len(search(&app,"zzzzzz")),0)
+	press(&app,{vk=VK_RETURN})
+	testing.expect(t,app.palette.kind == .Command)
+	ui_text_input_clear(&app.palette.input)
+	press(&app,{vk=VK_DOWN})
+	for r in "tpp" { press(&app,{char_rune=r}) }
+	testing.expect_value(t,app.palette.sel_idx,0)
+	app_build_ui(&app,{viewport_w=1200,viewport_h=800,dt=0.016},nil)
+	first := ui_box_lookup_or_create(&app.ui,fnv64a_str("pal_t_0"))
+	testing.expect_value(t,first.label,"Toggle plywood preview")
+	plywood := app.preview_plywood
+	press(&app,{vk=VK_RETURN})
+	testing.expect(t,app.palette.kind == .None && app.preview_plywood != plywood)
+
+	// Arrange Studio also contains A, R, T in order. The contiguous
+	// prefix of Artwork Mode should outrank it and receive the click.
+	testing.expect(t,app_execute_command(&app,Cmd_Open_Palette{kind=.Command}))
+	_ = search(&app,"art")
+	ev := UI_Input{viewport_w=1200,viewport_h=800,dt=0.016}
+	app_build_ui(&app,ev,nil)
+	app_build_ui(&app,ev,nil)
+	testing.expect_value(t,first.label,"Artwork Mode")
+	ev.mouse_pos = rect_center(ui_box_lookup_or_create(&app.ui,fnv64a_str("pal_row_0")).rect)
+	ev.mouse_left,ev.mouse_left_dn = true,true
+	app_build_ui(&app,ev,nil)
+	ev.mouse_left,ev.mouse_left_dn,ev.mouse_left_up = false,false,true
+	app_build_ui(&app,ev,nil)
+	_ = app_drain_commands(&app)
+	testing.expect(t,app.palette.kind == .None && app.draw.tool == .Nodes)
+
+	testing.expect(t,app_execute_command(&app,Cmd_Open_Palette{kind=.Command}))
+	studios := search(&app,"stdo")
+	if !testing.expect(t,len(studios) >= 2) { return }
+	testing.expect_value(t,studios[1].item.title,"Instructions Studio")
+	press(&app,{vk=VK_DOWN})
+	press(&app,{vk=VK_RETURN})
+	testing.expect(t,app.studio == .Instructions)
+	testing.expect(t,app_execute_command(&app,Cmd_Open_Palette{kind=.Command}))
+	steps := search(&app,"nwstp")
+	if !testing.expect(t,len(steps) > 0) { return }
+	testing.expect_value(t,steps[0].item.title,"New step")
+	press(&app,{vk=VK_RETURN})
+	testing.expect_value(t,len(app.instr.views),1)
+
+	testing.expect(t,app_execute_command(&app,Cmd_Open_Palette{kind=.Add_Tab}))
+	_ = search(&app,"inspctr")
+	press(&app,{vk=VK_RETURN,ctrl=true})
+	testing.expect(t,app.kb_insert.active && app.kb_insert.view_kind == .Inspector)
+}

@@ -229,6 +229,7 @@ BRP0_Load_Error :: enum {
 	Unsupported_Version,
 	Invalid_Section_Bounds,
 	Invalid_Topology_Index,
+	Model_Checksum_Mismatch,
 }
 
 // GPU edge line vertex (2 vertices per line segment)
@@ -267,6 +268,7 @@ Render_Snapshot :: struct {
 	model:         BRP0_Model,
 	edge_verts:    []Edge_Vertex,
 	marking_count: u32, // Trailing marking vertices, including fill_count triangle vertices.
+	back_line_count: u32, // Alternate score lines between the front lines and fills.
 	material_coords: []Vec4, // Developed UV, thickness fraction, cut (+1) or skin (-1).
 	plate_frames: []Instr_Plate_GPU,
 	fill_count:    u32,
@@ -693,67 +695,10 @@ brep_replace_branch :: proc(base, incoming: ^BRP0_Model, node_idx: int) -> []u8 
 	return brep_combine_nodes(base, incoming, target, end, root)
 }
 
-// A revision decision applies to every occurrence of a component. Insert old leaves
-// under the matching parent, preserving the current tree order and unrelated edits.
-brep_reject_components :: proc(base, old: ^BRP0_Model, tokens: []string) -> []u8 {
-	a := context.temp_allocator
-	reject := make(map[string]bool, a)
-	for tok in tokens {
-		if tok == "" { return nil }
-		reject[tok] = true
-	}
-	parents := make(map[string]int, a)
-	for n,i in base.nodes {
-		if n.flags & BRP0_NODE_FLAG_LEAF != 0 { continue }
-		tok := brep_component_token(base,int(n.component_idx))
-		if tok in parents { parents[tok] = -1 } else { parents[tok] = i }
-	}
-	// Destination indices are one-based. Zero excludes a source occurrence.
-	dst := [2][]u32{make([]u32,len(base.nodes),a),make([]u32,len(old.nodes),a)}
-	old_parent := make([]u32,len(old.nodes),a)
-	first := make([]int,len(base.nodes)+1,a)
-	next := make([]int,len(old.nodes),a)
-	for i := len(old.nodes)-1; i >= 0; i -= 1 {
-		n := old.nodes[i]
-		if !reject[brep_component_token(old,int(n.component_idx))] { continue }
-		if n.flags & BRP0_NODE_FLAG_LEAF == 0 { return nil }
-		at := len(base.nodes)
-		old_parent[i] = max(u32)
-		if n.parent_node != max(u32) {
-			tok := brep_component_token(old,int(old.nodes[n.parent_node].component_idx))
-			p, ok := parents[tok]
-			if tok == "" || !ok || p < 0 { return nil }
-			old_parent[i] = u32(p)
-			at = p+1
-		}
-		next[i] = first[at]
-		first[at] = i+1
-	}
-	count := u32(0)
-	for i in 0 ..= len(base.nodes) {
-		for link := first[i]; link != 0; link = next[link-1] {
-			j := link-1
-			count += 1
-			dst[1][j] = count
-			if old_parent[j] != max(u32) { old_parent[j] = dst[0][old_parent[j]]-1 }
-		}
-		if i == len(base.nodes) { break }
-		n := base.nodes[i]
-		if reject[brep_component_token(base,int(n.component_idx))] {
-			if n.flags & BRP0_NODE_FLAG_LEAF == 0 { return nil }
-			continue
-		}
-		count += 1
-		dst[0][i] = count
-	}
-	if count == 0 { return nil }
-	return brep_combine_nodes(base,old,0,0,{},dst,old_parent,int(count))
-}
-
-brep_combine_nodes :: proc(base, incoming: ^BRP0_Model, target,end: int, root: BRP0_Node, dst := [2][]u32{}, old_parent: []u32 = nil, count := 0) -> []u8 {
+brep_combine_nodes :: proc(base, incoming: ^BRP0_Model, target,end: int, root: BRP0_Node) -> []u8 {
 	b: BRP0_Builder
 	brep_builder_init(&b)
-	resize(&b.nodes, count > 0 ? count : len(base.nodes) - (end - target) + len(incoming.nodes))
+	resize(&b.nodes, len(base.nodes) - (end - target) + len(incoming.nodes))
 	a := context.temp_allocator
 	for m, source in ([2]^BRP0_Model{base, incoming}) {
 		node_map := make([]u32, len(m.nodes), a)
@@ -762,7 +707,6 @@ brep_combine_nodes :: proc(base, incoming: ^BRP0_Model, target,end: int, root: B
 		edges := make([]u32, len(m.edges), a)
 		verts := make([]u32, len(m.mesh_verts), a)
 		for node, ni in m.nodes {
-			if count > 0 && dst[source][ni] == 0 { continue }
 			if source == 0 && ni >= target && ni < end { continue }
 			if node.component_idx == max(u32) { return nil }
 			ci := node.component_idx
@@ -770,7 +714,7 @@ brep_combine_nodes :: proc(base, incoming: ^BRP0_Model, target,end: int, root: B
 				c := m.components[ci]
 				tok := brep_component_token(m, int(ci))
 				// A component shared across the boundary needs a full export to update every instance.
-				if count == 0 && source == 0 && brep_find_component_by_token(incoming, tok) >= 0 { return nil }
+				if source == 0 && brep_find_component_by_token(incoming, tok) >= 0 { return nil }
 				c.token_offset, c.token_len = brep_builder_add_string(&b, tok)
 				c.name_offset, c.name_len = brep_builder_add_string(&b, brep_component_name(m, int(ci)))
 				c.visible_qty = 0
@@ -782,15 +726,7 @@ brep_combine_nodes :: proc(base, incoming: ^BRP0_Model, target,end: int, root: B
 			b.components[n.component_idx].visible_qty += 1
 			n.name_offset, n.name_len = brep_builder_add_string(&b, brep_node_name(m, ni))
 			idx := ni
-			if count > 0 {
-				idx = int(dst[source][ni])-1
-				if source == 1 {
-					n.parent_node = old_parent[ni]
-					n.depth = n.parent_node == max(u32) ? 0 : b.nodes[n.parent_node].depth+1
-				} else if n.parent_node != max(u32) {
-					n.parent_node = dst[0][n.parent_node]-1
-				}
-			} else if source == 1 {
+			if source == 1 {
 				idx += target
 				n.depth += root.depth
 				n.parent_node = node.parent_node == max(u32) ? root.parent_node : node.parent_node + u32(target)
@@ -1143,9 +1079,9 @@ Tessellate_Job_Data :: struct {
 	edge_faces:   []u32,
 	score_owners: []u32,
 	markings:     []Marking_Geometry,
-	back_surfaces: []Score_Surface,
+	back_marks: []Marking_Geometry,
 	fill_offsets: []u32,
-	mark_offsets: []u32,
+	mark_offsets: [][2]u32,
 	rolled: [][]Rolled_Skin,
 	mark_frames:  []Marking_Frame,
 	edge_bounds:  []BBox_f64,
@@ -1178,9 +1114,9 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 		// Fusion places free faces in the first display occurrence's frame.
 		jd.score_owners = make([]u32, len(model.components), context.temp_allocator)
 		jd.markings = make([]Marking_Geometry, len(model.components), context.temp_allocator)
-		jd.back_surfaces = make([]Score_Surface, len(model.components), context.temp_allocator)
+		jd.back_marks = make([]Marking_Geometry, len(model.components), context.temp_allocator)
 		jd.fill_offsets = make([]u32, len(model.bodies), context.temp_allocator)
-		jd.mark_offsets = make([]u32, len(model.bodies), context.temp_allocator)
+		jd.mark_offsets = make([][2]u32, len(model.bodies), context.temp_allocator)
 		if len(snap.material_coords) > 0 { jd.rolled = make([][]Rolled_Skin,len(model.bodies),context.temp_allocator) }
 		jd.mark_frames = make([]Marking_Frame, len(model.bodies), context.temp_allocator)
 		for &owner in jd.score_owners { owner = max(u32) }
@@ -1212,10 +1148,10 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 	first, last := lane_range(len(snap.comp_analysis))
 	for ci in first ..< last {
 		jd.markings[ci] = component_markings(snap, ci, jd.score_owners[ci])
-		jd.back_surfaces[ci] = component_markings(snap,ci,jd.score_owners[ci],true).surface
+		jd.back_marks[ci] = component_markings(snap,ci,jd.score_owners[ci],true)
 		if model.components[ci].flags & BRP0_COMP_FLAG_SHEET_METAL == 0 ||
 		   int(jd.score_owners[ci]) >= len(model.bodies) { continue }
-		front,back := &jd.markings[ci].surface,&jd.back_surfaces[ci]
+		front,back := &jd.markings[ci].surface,&jd.back_marks[ci].surface
 		if len(front.patches) > 0 && len(back.patches) > 0 { continue }
 		body := model.bodies[jd.score_owners[ci]]
 		reverse := len(front.patches) == 0 && rolled_reverse_normal(model,body,snap.comp_analysis[ci].front_normal)
@@ -1242,7 +1178,6 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 		frame, ok := marking_frame(model, jd.score_owners[ci], u32(bi))
 		if ok {
 			jd.mark_frames[bi] = frame
-			jd.mark_offsets[bi] = u32(len(marks.lines))
 			jd.fill_offsets[bi] = u32(len(marks.fill))
 		}
 	}
@@ -1278,12 +1213,12 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 			if int(ci) >= len(copies) || body.flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 || !snap.comp_analysis[ci].lay_flattable { continue }
 			if u32(bi) != jd.score_owners[ci] && jd.mark_frames[bi].src.n == {} { continue }
 			if len(copies[ci]) == 0 { copies[ci] = make([dynamic]Score_Occurrence,0,1,context.temp_allocator) }
-			append(&copies[ci],Score_Occurrence{u32(bi),jd.mark_frames[bi]})
+			append(&copies[ci],Score_Occurrence{body=u32(bi),frame=jd.mark_frames[bi]})
 		}
 		for marks,ci in jd.markings {
 			if !snap.comp_analysis[ci].lay_flattable { continue }
 			snap.score_surfaces[2*ci] = score_surface_copy(marks.surface,&snap.arena,true)
-			snap.score_surfaces[2*ci+1] = score_surface_copy(jd.back_surfaces[ci],&snap.arena,true)
+			snap.score_surfaces[2*ci+1] = score_surface_copy(jd.back_marks[ci].surface,&snap.arena,true)
 			snap.score_surfaces[2*ci+1].mesh = snap.score_surfaces[2*ci].mesh
 			instances := slice.clone(copies[ci][:],arena_allocator(&snap.arena))
 			snap.score_surfaces[2*ci].occurrences = instances
@@ -1295,16 +1230,33 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 			running += jd.edge_counts[ei]
 		}
 		plain := running
-		for &offset,bi in jd.mark_offsets {
-			count := offset
-			offset = count > 0 || jd.fill_offsets[bi] > 0 ? running : max(u32)
-			running += count
+		// Group linked occurrences together so changing the face only
+		// switches a draw range. The two sides can clip differently.
+		for sides,side in ([2][]Marking_Geometry{jd.markings,jd.back_marks}) {
+			start := running
+			for marks,ci in sides {
+				surface := &snap.score_surfaces[2*ci+side]
+				surface.lines.first = running
+				for instance in surface.occurrences {
+					jd.mark_offsets[instance.body][side] = running
+					running += u32(len(marks.lines))
+				}
+				surface.lines.end = running
+			}
+			if side == 1 { snap.back_line_count = running-start }
 		}
 		first_fill := running
 		for &offset in jd.fill_offsets {
 			count := offset
 			offset = running
 			running += count
+		}
+		for marks,ci in jd.markings {
+			if len(marks.fill) == 0 { continue }
+			for &instance in snap.score_surfaces[2*ci].occurrences {
+				first := jd.fill_offsets[instance.body]
+				instance.fill = {first,first+u32(len(marks.fill))}
+			}
 		}
 		snap.fill_count = running-first_fill
 		snap.marking_count = running-plain
@@ -1342,11 +1294,13 @@ spmd_tessellate_edges_job :: proc(user_data: rawptr) {
 
 	out_verts := (cast([^]Edge_Vertex)uintptr(verts_ptr_u64))[:int(total_verts_u64)]
 	for bi in bs ..< be {
-		if jd.mark_offsets[bi] == max(u32) { continue }
+		if model.bodies[bi].flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 { continue }
 		ci := model.bodies[bi].component_idx
+		if int(ci) >= len(jd.markings) || u32(bi) != jd.score_owners[ci] && jd.mark_frames[bi].src.n == {} { continue }
 		marks := jd.markings[ci]
-		for vertices,group in ([2][]Marking_Vertex{marks.lines[:],marks.fill[:]}) {
-			dst := out_verts[(group == 0 ? jd.mark_offsets[bi] : jd.fill_offsets[bi]):]
+		offsets := [3]u32{jd.mark_offsets[bi][0],jd.mark_offsets[bi][1],jd.fill_offsets[bi]}
+		for vertices,group in ([3][]Marking_Vertex{marks.lines[:],jd.back_marks[ci].lines[:],marks.fill[:]}) {
+			dst := out_verts[offsets[group]:]
 			for v,i in vertices {
 				p := v.p
 				if u32(bi) != jd.score_owners[ci] { p = marking_transform(jd.mark_frames[bi],p) }
@@ -1508,7 +1462,7 @@ snapshot_selected_bounds :: proc(snap: ^Render_Snapshot, selected: []bool) -> (b
 
 // A damaged index can still be in range. Mixing owners applies different
 // poses to one triangle and can even make hidden parts appear in a view.
-// Keep mapped project bytes intact and only allocate for damaged meshes.
+// Keep shared model bytes intact and only allocate for damaged meshes.
 snapshot_check_mesh :: proc(snap: ^Render_Snapshot) {
 	m := &snap.model
 	indices := m.mesh_indices
@@ -2339,7 +2293,7 @@ brep_apply_thickness_offset :: proc(
 	return raw, true
 }
 
-// --- Multi-Body Unarranged Assembly Sample & Git-Diff Revision Pairs ---
+// --- Multi-Body Unarranged Assembly Sample & Revision Pairs ---
 
 brep_append_plate_geom_only :: proc(
 	b: ^BRP0_Builder,
@@ -3100,7 +3054,7 @@ brep_build_sample_fusion_design :: proc(revision: int = 1, allocator := context.
 	return brep_builder_serialize(&b, allocator)
 }
 
-// Builds a multi-part unarranged cabinet assembly (revision 1 or 2 for git-diff demonstration)
+// Builds a multi-part unarranged cabinet assembly (revision 1 or 2 for update tests)
 brep_build_sample_assembly :: proc(revision: int = 1, allocator := context.allocator) -> []u8 {
 	b: BRP0_Builder
 	brep_builder_init(&b, context.temp_allocator)
@@ -3141,4 +3095,51 @@ brep_best_planar_face_for_body :: proc(model: ^BRP0_Model, body_id: u32) -> (fac
 		}
 	}
 	return best_fid, best_fid != max(u32)
+}
+
+// Two bored guides and a 48-sided pulley, axis parallel to Y.
+brep_rope_sample :: proc(allocator: mem.Allocator) -> []u8 {
+	b: BRP0_Builder
+	brep_builder_init(&b,context.temp_allocator)
+	brep_append_plate_body(&b,"Left guide",{-48,-21,0},36,42,6,6,{},4)
+	brep_append_plate_body(&b,"Right guide",{12,-21,0},36,42,6,6,{},4)
+	off,n := brep_builder_add_string(&b,"Pulley")
+	append(&b.components,BRP0_Component{token_offset=off,token_len=n,name_offset=off,name_len=n,flat_body_id=2,visible_qty=1,flags=BRP0_COMP_FLAG_LEAF})
+	append(&b.nodes,BRP0_Node{parent_node=max(u32),component_idx=2,display_body_id=2,name_offset=off,name_len=n,flags=BRP0_NODE_FLAG_LEAF})
+	append(&b.bodies,BRP0_Body{flags=BRP0_BODY_FLAG_SOLID,body_id=2,component_idx=2,node_idx=2,face_start=u32(len(b.faces)),
+		face_count=50,bbox_min={-28,-6,32},bbox_max={28,6,88},name_offset=off,name_len=n})
+	p: [48]Vec3_f64
+	for &pt,i in p {
+		a := f64(i)*2*math.PI/48
+		pt = {28*math.cos(a),6,60+28*math.sin(a)}
+	}
+	d := Vec3_f64{0,-12,0}
+	joint_sample_sides(&b,p[:],d)
+	joint_sample_cap(&b,p[:],{},{0,1,0},true,false)
+	joint_sample_cap(&b,p[:],d,{0,-1,0},false,false)
+	for &face,i in b.faces[b.bodies[2].face_start:] {
+		id := b.bodies[2].face_start+u32(i)
+		face.mesh_index_start = u32(len(b.mesh_indices))
+		if i < 48 {
+			a,c := p[i],p[(i+1)%48]
+			brep_add_quad_mesh(&b,a,c,c+d,a+d,face.normal,id,2)
+		} else {
+			for j in 0 ..< 24 {
+				k := 2*j
+				shift := i == 48 ? Vec3_f64{} : d
+				a,c := p[k],p[(k+2)%48]
+				if i == 48 { a,c = c,a }
+				brep_add_quad_mesh(&b,Vec3_f64{0,6,60}+shift,a+shift,p[k+1]+shift,c+shift,face.normal,id,2)
+			}
+		}
+		face.mesh_index_count = u32(len(b.mesh_indices))-face.mesh_index_start
+	}
+	return brep_builder_serialize(&b,allocator)
+}
+
+bbox_union :: proc(a, b: BBox_f64) -> BBox_f64 {
+	return BBox_f64{
+		min = {min(a.min.x, b.min.x), min(a.min.y, b.min.y), min(a.min.z, b.min.z)},
+		max = {max(a.max.x, b.max.x), max(a.max.y, b.max.y), max(a.max.z, b.max.z)},
+	}
 }

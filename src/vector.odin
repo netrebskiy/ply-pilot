@@ -406,7 +406,7 @@ vector_refresh_holes :: proc(vs: ^Vector_Space_State, snap: ^Render_Snapshot, sc
 	updated := make(map[[2]u32]u32, context.temp_allocator)
 	for &it in vs.items {
 		if scoped && !target_set[it.id] { continue }
-		if it.kind != .Part || it.detached || it.stale || flat_item_has_pending_proj(&it) { continue }
+		if it.kind != .Part || it.detached || it.stale { continue }
 		slot := proj_pool_slot(pp,it.proj_id)
 		if slot<0 { continue }
 		fid := it.source_face_id
@@ -763,41 +763,6 @@ proj_pool_compact :: proc(pp: ^Proj_Pool, keep_marks: []u8) {
 	delete(pp.pts_y); pp.pts_y = new_py
 }
 
-proj_pool_equals_proj :: proc(pp: ^Proj_Pool, id: u32, b: ^Proj_Face_2D) -> bool {
-	slot := proj_pool_slot(pp, id)
-	if slot < 0 {
-		return len(b.loops) == 0
-	}
-	ab := pp.bboxes[slot]
-	aw := ab.max.x - ab.min.x
-	ah := ab.max.y - ab.min.y
-	bw := b.bbox.max.x - b.bbox.min.x
-	bh := b.bbox.max.y - b.bbox.min.y
-	if math.abs(aw - bw) > DIFF_DIST_TOL_MM || math.abs(ah - bh) > DIFF_DIST_TOL_MM {
-		return false
-	}
-	lc := int(pp.loop_count[slot])
-	if lc != len(b.loops) {
-		return false
-	}
-	ls := int(pp.loop_start[slot])
-	for i in 0 ..< lc {
-		la := &pp.loops[ls + i]
-		lb := &b.loops[i]
-		if (la.is_outer != 0) != lb.is_outer || Proj_Layer(la.layer) != lb.layer || int(la.seg_count) != len(lb.segments) {
-			return false
-		}
-		ss := int(la.seg_start)
-		for s in 0 ..< int(la.seg_count) {
-			sa := &pp.segs[ss + s]
-			sb := &lb.segments[s]
-			if Proj_Seg_Kind(sa.kind) != sb.kind { return false }
-			if math.abs(sa.radius - sb.radius) > DIFF_DIST_TOL_MM { return false }
-		}
-	}
-	return true
-}
-
 // Derived single-line label stroke cache (never serialized into undo, versions, or .plyp)
 TEXT_FONTS :: [4]string{"Stroke", "Stroke Mono", "Stroke Condensed", "Stroke Extended"}
 TEXT_FONT_MASK :: u8(3)
@@ -927,7 +892,7 @@ art_set_ephemeral :: #force_inline proc(c: ^Art_Curve, on: bool) { if on { c.fla
 art_prev_selected :: #force_inline proc(c: ^Art_Curve) -> bool { return (c.flags & ART_PREV_SEL) != 0 }
 art_set_prev_selected :: #force_inline proc(c: ^Art_Curve, on: bool) { if on { c.flags |= ART_PREV_SEL } else { c.flags &~= ART_PREV_SEL } }
 
-art_from_draw :: proc(vs: ^Vector_Space_State,c: Draw_Curve, id: u32, parent_id: u32 = FLAT_ITEM_NONE, ids := [2]u32{}) -> Art_Curve {
+art_from_draw :: proc(vs: ^Art_Geometry,c: Draw_Curve, id: u32, parent_id: u32 = FLAT_ITEM_NONE, ids := [2]u32{}) -> Art_Curve {
 	fl: u8 = 0
 	if c.selected { fl |= ART_SELECTED }
 	if c.warp_output { fl |= ART_WARP_OUTPUT }
@@ -948,7 +913,7 @@ art_from_draw :: proc(vs: ^Vector_Space_State,c: Draw_Curve, id: u32, parent_id:
 	}
 }
 
-art_to_draw :: #force_inline proc(vs: ^Vector_Space_State,c: ^Art_Curve) -> Draw_Curve {
+art_to_draw :: #force_inline proc(vs: ^Art_Geometry,c: ^Art_Curve) -> Draw_Curve {
 	return Draw_Curve{
 		a           = vs.art_nodes[c.ends[0]].position,
 		b           = vs.art_nodes[c.ends[1]].position,
@@ -1012,7 +977,7 @@ art_transform_changed :: proc(vs: ^Vector_Space_State,tx: ^Art_Curve_Tx) -> bool
 
 // Interactive transforms preserve adjacency. Keep the picking bounds current
 // even when the gesture is cancelled or rebased before the next command.
-art_refit_curve :: proc(vs: ^Vector_Space_State,i: int) {
+art_refit_curve :: proc(vs: ^Art_Geometry,i: int) {
 	ct := &vs.contours
 	art_note_change(vs,i)
 	if !ct.valid || len(ct.spatial) != len(vs.curves) { return }
@@ -1108,12 +1073,19 @@ contour_table_clear :: proc(ct: ^Contour_Table) {
 	ct.valid = false
 }
 
-contour_table_sync :: proc(vs: ^Vector_Space_State) {
+contour_table_sync :: proc(vs: ^Art_Geometry) {
 	ct := &vs.contours
 	if ct.valid && len(ct.path_ids) == len(vs.curves) { return }
 	art_index_nodes(vs)
 	contour_table_build(ct,vs.curves[:],len(vs.art_nodes),vs.allocator)
 	ct.valid = true
+}
+
+// Two bits in the existing anchor byte. Zero retains legacy export styling.
+LABEL_OPERATION_MASK :: u8(0xc0)
+
+label_layer :: proc(it: ^Flat_Item) -> Proj_Layer {
+	return it.label_operation == 0 ? .Score : Proj_Layer(it.label_operation-1)
 }
 
 Label_Anchor :: enum u8 {
@@ -1171,16 +1143,13 @@ Flat_Item :: struct {
 	token_str_id:     u32,
 	name_str_id:      u32,
 	proj_id:          u32,
-	prev_proj_id:     u32,
-	pending_proj_id:  u32,
 	detached:         bool,
-	diff_kind:        Diff_Kind,
+	missing:          bool,
 	stale:            bool,
-	delta_w_mm:       f64,
-	delta_h_mm:       f64,
 
 	// Label payload (kind == .Label)
 	label_anchor:     Label_Anchor,
+	label_operation:  u8,
 	text_style:       u8,
 	text_height_mm:   f64,
 	geom_height_mm:   f64,
@@ -1240,14 +1209,10 @@ pack_flat_item :: proc(it: Flat_Item) -> Packed_Flat_Item {
 		pos_mm          = it.pos_mm,
 		rot_deg         = it.rot_deg,
 		size_mm         = it.size_mm,
-		delta_w_mm      = it.delta_w_mm,
-		delta_h_mm      = it.delta_h_mm,
 		text_height_mm  = it.text_height_mm,
 		id              = it.id,
 		parent_id       = it.parent_id,
 		proj_id         = it.proj_id,
-		prev_proj_id    = it.prev_proj_id,
-		pending_proj_id = it.pending_proj_id,
 		token_str_id    = it.token_str_id,
 		name_str_id     = it.name_str_id,
 		source_body_id  = it.source_body_id,
@@ -1258,13 +1223,18 @@ pack_flat_item :: proc(it: Flat_Item) -> Packed_Flat_Item {
 		sheet_rank      = it.sheet_rank,
 		kind            = u8(it.kind),
 		flags           = fl | (it.text_style << 4),
-		diff_kind       = u8(it.diff_kind),
-		// The anchor byte's upper nibble was zero in older projects (left aligned).
-		label_anchor    = u8(it.label_anchor) | (it.text_style & TEXT_ALIGN_MASK),
+		diff_kind       = it.missing ? PACKED_MISSING : 0,
+		// Bits 4-5 carry alignment and 6-7 carry the optional operation.
+		label_anchor    = u8(it.label_anchor) | (it.text_style & TEXT_ALIGN_MASK) | (it.label_operation << 6),
 	}
 }
 
+// Preserve the original on-disk value for deleted parts. Older projects
+// may also have a proposed projection waiting for approval.
+PACKED_MISSING :: 3
+
 unpack_flat_item :: proc(p: Packed_Flat_Item) -> Flat_Item {
+	pending := p.kind == u8(Flat_Item_Kind.Part) && p.pending_proj_id != PROJ_ID_NONE
 	return Flat_Item{
 		id              = p.id,
 		parent_id       = p.parent_id,
@@ -1282,15 +1252,12 @@ unpack_flat_item :: proc(p: Packed_Flat_Item) -> Flat_Item {
 		part_group_id   = p.part_group_id,
 		token_str_id    = p.token_str_id,
 		name_str_id     = p.name_str_id,
-		proj_id         = p.proj_id,
-		prev_proj_id    = p.prev_proj_id,
-		pending_proj_id = p.pending_proj_id,
+		proj_id         = pending ? p.pending_proj_id : p.proj_id,
 		detached        = (p.flags & PACKED_FLAG_DETACHED) != 0,
-		diff_kind       = Diff_Kind(p.diff_kind),
-		stale           = (p.flags & PACKED_FLAG_STALE) != 0,
-		delta_w_mm      = p.delta_w_mm,
-		delta_h_mm      = p.delta_h_mm,
-		label_anchor    = Label_Anchor(p.label_anchor &~ TEXT_ALIGN_MASK),
+		missing         = p.diff_kind == PACKED_MISSING,
+		stale           = !pending && (p.flags & PACKED_FLAG_STALE) != 0,
+		label_anchor    = Label_Anchor(p.label_anchor &~ (TEXT_ALIGN_MASK | LABEL_OPERATION_MASK)),
+		label_operation = p.label_anchor >> 6,
 		text_style      = (p.flags >> 4) | (p.label_anchor & TEXT_ALIGN_MASK),
 		text_height_mm  = p.text_height_mm,
 		host_sheet_id   = FLAT_ITEM_NONE,
@@ -1298,7 +1265,21 @@ unpack_flat_item :: proc(p: Packed_Flat_Item) -> Flat_Item {
 	}
 }
 
+Art_Geometry :: struct {
+	revision: u64,
+	contours: Contour_Table,
+	allocator:           mem.Allocator,
+	curves:              [dynamic]Art_Curve,
+	art_nodes:           [dynamic]Art_Node,
+	next_node_id:        u32,
+}
+
+art_geometry :: proc(a: mem.Allocator,edges:=0,nodes:=0) -> Art_Geometry {
+	return {allocator=a,curves=make([dynamic]Art_Curve,0,edges,a),art_nodes=make([dynamic]Art_Node,0,nodes,a)}
+}
+
 Vector_Space_State :: struct {
+	using art: Art_Geometry,
 	warp: Warp_Edit,
 	effect_id: u32, // Immutable effect definitions and projection links in str_pool.
 	undo_selection,pose_range: [2]int, // half-open item ranges
@@ -1319,20 +1300,15 @@ Vector_Space_State :: struct {
 	preview_curves: []Draw_Curve,
 	preview_label: ^Proj_Face_2D, // Scoped to the selected item's canvas draw.
 	label_heads: [256]u32, // One-based indices survive label_cache reallocations.
-	revision: u64,
 	parts_revision: u64, // Component membership, displayed IDs and valid placement counts.
 	path_revision: u64,
 	pieces: [dynamic]Path_Piece,
 	artifacts: Artifact_Cache,
-	contours: Contour_Table,
+	generated: ^Art_Geometry, // Derived paths only. Never part of history or the document.
 	item_tx: [dynamic]Item_Tx,
 	curve_tx: [dynamic]Art_Curve_Tx,
 	node_tx: [dynamic]Art_Node_Tx,
-	allocator:           mem.Allocator,
 	items:               [dynamic]Flat_Item,
-	curves:              [dynamic]Art_Curve,
-	art_nodes:           [dynamic]Art_Node,
-	next_node_id:        u32,
 	str_pool:            String_Pool,
 	proj_pool:           Proj_Pool,
 	label_cache:         [dynamic]Label_Cache_Entry,
@@ -1350,26 +1326,6 @@ flat_item_token :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> string {
 
 flat_item_name :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> string {
 	return str_pool_get(&vs.str_pool, it.name_str_id)
-}
-
-flat_item_has_prev_proj :: proc(it: ^Flat_Item) -> bool {
-	return it.prev_proj_id != PROJ_ID_NONE
-}
-
-flat_item_has_pending_proj :: proc(it: ^Flat_Item) -> bool {
-	return it.pending_proj_id != PROJ_ID_NONE
-}
-
-// Drawing and selection share the same old/new projection IDs.
-flat_visible_projections :: proc(it: ^Flat_Item, active: bool, mode: Diff_Mode) -> (old, current: u32) {
-	if active && mode == .Changes_Only && it.diff_kind == .Unchanged { return 0, 0 }
-	if active ? mode != .New_Only : flat_item_has_prev_proj(it) {
-		old = (it.diff_kind == .Removed || flat_item_has_pending_proj(it)) ? it.proj_id : it.prev_proj_id
-	}
-	if it.diff_kind != .Removed && (!active || mode != .Old_Only) {
-		current = flat_item_has_pending_proj(it) ? it.pending_proj_id : it.proj_id
-	}
-	return
 }
 
 flat_item_computed_id :: proc(it: ^Flat_Item) -> string {
@@ -1413,180 +1369,6 @@ sheet_str_to_rank :: proc(s: string) -> (rank: u16, ok: bool) {
 		}
 	}
 	return 0, false
-}
-
-// Built-in single-line stroke font (6x10 grid in Y-up, descenders to -2)
-stroke_glyph_strokes :: proc(ch: u8) -> (strokes: string, advance_units: f64) {
-	// Format: strokes separated by ';', points as pairs of base-36/signed chars? Simpler: space-separated x,y pairs!
-	// Even cleaner: compact ASCII digit pairs where x in '0'..'6', y in '0'..'9' or 'a'=-1, 'b'=-2.
-	switch ch {
-	case 'A': return "00 39 60;13 53", 7.8
-	case 'B': return "00 09 49 58 56 45 05;45 54 51 40 00", 7.8
-	case 'C': return "68 49 29 07 02 20 40 61", 7.8
-	case 'D': return "00 09 39 57 52 30 00", 7.8
-	case 'E': return "59 09 00 50;05 45", 7.5
-	case 'F': return "59 09 00;05 45", 7.3
-	case 'G': return "68 49 29 07 02 20 50 62 64 34", 7.8
-	case 'H': return "00 09;60 69;05 65", 7.8
-	case 'I': return "19 59;39 30;10 50", 7.2
-	case 'J': return "29 69;59 52 30 10 02", 7.6
-	case 'K': return "00 09;69 04;26 60", 7.8
-	case 'L': return "09 00 50", 7.3
-	case 'M': return "00 09 34 69 60", 8.0
-	case 'N': return "00 09 60 69", 7.8
-	case 'O': return "29 49 67 62 40 20 02 07 29", 7.8
-	case 'P': return "00 09 49 67 65 44 04", 7.8
-	case 'Q': return "29 49 67 62 40 20 02 07 29;42 60", 7.8
-	case 'R': return "00 09 49 67 65 44 04;34 60", 7.8
-	case 'S': return "68 49 29 08 06 25 44 63 61 40 20 01", 7.8
-	case 'T': return "09 69;39 30", 7.6
-	case 'U': return "09 02 20 40 62 69", 7.8
-	case 'V': return "09 30 69", 7.8
-	case 'W': return "09 10 35 50 69", 8.0
-	case 'X': return "09 60;69 00", 7.8
-	case 'Y': return "09 35 69;35 30", 7.8
-	case 'Z': return "09 69 00 60", 7.8
-
-	case 'a': return "15 45 54 50;53 13 02 01 10 40 51", 6.8
-	case 'b': return "09 00 40 51 54 45 05", 6.8
-	case 'c': return "54 45 15 04 01 10 40 51", 6.6
-	case 'd': return "59 50 10 01 04 15 55", 6.8
-	case 'e': return "03 53 54 45 15 04 01 10 40 51", 6.8
-	case 'f': return "58 49 39 28 20;05 45", 6.2
-	case 'g': return "55 15 04 01 10 40 51;55 5a 4b 1b 0a", 6.8
-	case 'h': return "09 00;04 15 45 54 50", 6.8
-	case 'i': return "25 20;28 27", 4.6
-	case 'j': return "35 3a 2b 1b 0a;38 37", 5.2
-	case 'k': return "09 00;55 02;23 50", 6.6
-	case 'l': return "29 21 30", 4.6
-	case 'm': return "05 00;04 15 25 34 30;34 45 55 64 60", 7.8
-	case 'n': return "05 00;04 15 45 54 50", 6.8
-	case 'o': return "15 45 54 51 40 10 01 04 15", 6.8
-	case 'p': return "05 0b;04 15 45 54 51 40 10 01", 6.8
-	case 'q': return "55 5b;54 45 15 04 01 10 40 51", 6.8
-	case 'r': return "05 00;04 25 45 54", 6.0
-	case 's': return "54 45 15 04 13 42 51 40 10 01", 6.6
-	case 't': return "28 21 30 50;05 45", 6.0
-	case 'u': return "05 01 10 40 51 55", 6.8
-	case 'v': return "05 30 55", 6.8
-	case 'w': return "05 10 33 50 65", 7.8
-	case 'x': return "05 50;55 00", 6.8
-	case 'y': return "05 30;55 2a 1b 0b", 6.8
-	case 'z': return "05 55 00 50", 6.6
-
-	case '0': return "29 49 67 62 40 20 02 07 29;12 57", 7.8
-	case '1': return "17 39 30;10 50", 7.2
-	case '2': return "07 29 49 67 65 00 60", 7.8
-	case '3': return "08 29 49 67 66 45 25;45 64 61 40 20 01", 7.8
-	case '4': return "50 59 03 63", 7.8
-	case '5': return "69 19 05 45 63 61 40 10 01", 7.8
-	case '6': return "58 49 29 07 01 20 40 61 64 45 05", 7.8
-	case '7': return "09 69 20", 7.8
-	case '8': return "25 06 08 29 49 68 66 45 25 04 01 20 40 61 64 45", 7.8
-	case '9': return "64 44 24 05 08 29 49 67 61 40 20 11", 7.8
-
-	case '?': return "07 29 49 67 65 34 32;31 30", 7.8
-	case '-': return "14 54", 7.2
-	case '_': return "00 60", 7.4
-	case ' ': return "", 5.0
-	}
-	return "00 60 69 09 00", 7.6
-}
-
-build_stroke_label_proj :: proc(text: string, height_mm: f64, allocator := context.allocator, style: u8 = 0) -> Proj_Face_2D {
-	h := max(f64(1.0), height_mm)
-	scale := h / 9.0
-	font := style & TEXT_FONT_MASK
-	widths := [4]f64{1, 1, 0.72, 1.25}
-	width := widths[font]
-	slant: f64 = (style & TEXT_ITALIC) != 0 ? 0.22 : 0
-	proj := Proj_Face_2D{
-		loops = make([dynamic]Proj_Loop, 0, 16, allocator),
-	}
-	bbox_init := false
-	cursor_x: f64 = 0.0
-
-	decode_y :: proc(c: u8) -> f64 {
-		if c >= '0' && c <= '9' { return f64(c - '0') }
-		if c == 'a' { return -1.0 }
-		if c == 'b' { return -2.0 }
-		return 0.0
-	}
-
-	for i in 0 ..< len(text) {
-		ch := text[i]
-		strokes, adv := stroke_glyph_strokes(ch)
-		offset: f64
-		if font == 1 {
-			offset = (9-adv)*0.5
-			adv = 9
-		}
-		if len(strokes) > 0 {
-			si := 0
-			for si < len(strokes) {
-				// Parse one stroke up to ';' or end
-				lp := Proj_Loop{
-					is_outer = true,
-					is_open  = true,
-					segments = make([dynamic]Proj_Segment, 0, 8, allocator),
-				}
-				has_prev := false
-				prev_pt: Vec2_f64
-				for si < len(strokes) {
-					if strokes[si] == ';' {
-						si += 1
-						break
-					}
-					if strokes[si] == ' ' {
-						si += 1
-						continue
-					}
-					if si + 1 < len(strokes) {
-						gx := f64(strokes[si] - '0')
-						gy := decode_y(strokes[si + 1])
-						pt := Vec2_f64{cursor_x + (offset + gx*width + gy*slant)*scale, gy*scale}
-						bbox2_expand_point(&proj.bbox, pt, &bbox_init)
-						if has_prev {
-							append(&lp.segments, Proj_Segment{
-								kind = .Line,
-								p0   = prev_pt,
-								p1   = pt,
-							})
-						}
-						prev_pt = pt
-						has_prev = true
-						si += 2
-					} else {
-						si += 1
-					}
-				}
-				if len(lp.segments) > 0 {
-					append(&proj.loops, lp)
-					if style & TEXT_BOLD != 0 {
-						// A second pen pass carries the weight into single-line exports.
-						pass := Proj_Loop{is_outer=true, is_open=true, segments=make([dynamic]Proj_Segment,0,len(lp.segments),allocator)}
-						for seg in lp.segments {
-							line := seg
-							line.p0.x += 0.55*scale
-							line.p1.x += 0.55*scale
-							bbox2_expand_point(&proj.bbox,line.p0,&bbox_init)
-							bbox2_expand_point(&proj.bbox,line.p1,&bbox_init)
-							append(&pass.segments,line)
-						}
-						append(&proj.loops,pass)
-					}
-				} else {
-					delete(lp.segments)
-				}
-			}
-		}
-		cursor_x += adv * scale * width
-	}
-
-	if !bbox_init {
-		proj.bbox = BBox2_f64{min = {0, 0}, max = {max(f64(1.0), h * 0.6), h}}
-	}
-	return proj
 }
 
 proj_face_destroy :: proc(p: ^Proj_Face_2D, allocator: mem.Allocator) {
@@ -1637,6 +1419,7 @@ label_text_proj :: proc(text,family: string,h: f64,style: u8,allocator: mem.Allo
 					seg.p0 += delta
 					seg.p1 += delta
 					if seg.kind == .Cubic_Bezier { seg.c1 += delta; seg.c2 += delta }
+					if seg.kind == .Arc || seg.kind == .Circle { seg.center += delta }
 				}
 				append(&result.loops,lp)
 			}
@@ -1747,7 +1530,7 @@ vector_space_find_by_body :: proc(vs: ^Vector_Space_State, body_id: u32) -> int 
 
 vector_space_has_active_part_for_body :: proc(vs: ^Vector_Space_State, body_id: u32) -> bool {
 	for it in vs.items {
-		if it.kind == .Part && !it.detached && it.source_body_id == body_id && it.diff_kind != .Removed {
+		if it.kind == .Part && !it.detached && it.source_body_id == body_id && !it.missing {
 			return true
 		}
 	}
@@ -1756,7 +1539,7 @@ vector_space_has_active_part_for_body :: proc(vs: ^Vector_Space_State, body_id: 
 
 vector_space_has_active_part_for_component :: proc(vs: ^Vector_Space_State, token: string, comp_idx: u32 = max(u32)) -> bool {
 	for &it in vs.items {
-		if it.kind != .Part || it.detached || it.diff_kind == .Removed { continue }
+		if it.kind != .Part || it.detached || it.missing { continue }
 		it_tok := flat_item_token(vs, &it)
 		if len(token) > 0 && it_tok == token {
 			return true
@@ -1817,6 +1600,11 @@ flat_item_geometric_parent_idx :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) 
 	return pidx
 }
 
+label_on_missing_part :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> bool {
+	idx := flat_item_geometric_parent_idx(vs,it)
+	return idx >= 0 && vs.items[idx].missing
+}
+
 flat_item_local_size_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> Vec2_f64 {
 	if it.kind == .Group {
 		return {0, 0}
@@ -1865,7 +1653,12 @@ vector_view_item :: proc(vs: ^Vector_Space_State,i: int) -> ^Flat_Item {
 	return &vs.items[i]
 }
 
-flat_item_world_pose :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, depth: int = 0) -> (pos_mm: Vec2_f64, rot_deg: f64) {
+flat_item_world_pose :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, depth: int = 0, preview: ^App_State = nil) -> (pos_mm: Vec2_f64, rot_deg: f64) {
+	if preview != nil && preview.preview.gpu_active && preview_moves(preview,it) {
+		view := it^
+		draw_preview_pose(preview,&view)
+		return flat_item_world_pose(vs,&view,depth)
+	}
 	if it.kind == .Group || depth >= 8 {
 		return it.pos_mm, it.rot_deg
 	}
@@ -1874,7 +1667,7 @@ flat_item_world_pose :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, depth: int
 		return it.pos_mm, it.rot_deg
 	}
 	par := vector_view_item(vs,pidx)
-	p_pos, p_rot := flat_item_world_pose(vs, par, depth + 1)
+	p_pos, p_rot := flat_item_world_pose(vs, par, depth + 1,preview)
 	p_size := flat_item_local_size_mm(vs, par)
 	p_center := p_pos + p_size * 0.5
 	c_size := flat_item_local_size_mm(vs, it)
@@ -1956,10 +1749,9 @@ flat_item_world_bbox_mm :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, rotated
 		pb := lp_proj.bbox
 		for lp in lp_proj.loops {
 			for seg in lp.segments {
-				if seg.kind == .Line {
-					bbox2_expand_point(&b, flat_map_point_sheet_mm(pos, rot, pb, seg.p0), &init)
-					bbox2_expand_point(&b, flat_map_point_sheet_mm(pos, rot, pb, seg.p1), &init)
-				}
+				bounds := draw_bounds(label_sheet_curve(seg,pos,rot,pb))
+				bbox2_expand_point(&b,bounds.min,&init)
+				bbox2_expand_point(&b,bounds.max,&init)
 			}
 		}
 		if !init {
@@ -2176,7 +1968,7 @@ contour_cubic :: proc(q: ^Contour_Query, a, u, v, b: Vec2_f64, depth := 0) -> bo
 	return contour_cubic(q, a, au, l, mid, depth+1) || contour_cubic(q, mid, h, vb, b, depth+1)
 }
 
-part_contour_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, box: BBox2_f64, point: bool, cuts_only := false, nearest: ^f64 = nil, only_loop := -1) -> bool {
+part_contour_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, box: BBox2_f64, point: bool, cuts_only := false, nearest: ^f64 = nil, only_loop := -1,point_layer := Proj_Layer.Cut) -> bool {
 	pp := &vs.proj_pool
 	slot := proj_pool_slot(pp, it.proj_id)
 	if slot < 0 { return false }
@@ -2188,7 +1980,7 @@ part_contour_hit :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, box: BBox2_f64
 	count := pp.loop_count[slot]
 	if only_loop >= 0 { start += u32(only_loop); count = 1 }
 	for lp in pp.loops[start : start + count] {
-		if (point || cuts_only) && (lp.is_open != 0 || Proj_Layer(lp.layer) != .Cut) { continue }
+		if (point || cuts_only) && (lp.is_open != 0 || Proj_Layer(lp.layer) != point_layer) { continue }
 		for seg in pp.segs[lp.seg_start : lp.seg_start + lp.seg_count] {
 			kind := Proj_Seg_Kind(seg.kind)
 			switch kind {
@@ -2498,10 +2290,6 @@ vector_update_hosts :: proc(vs: ^Vector_Space_State, preview: bool,slots: []int 
 		idx := preview ? vs.item_tx[k].index : slots != nil ? slots[k] : k
 		it := vector_view_item(vs,idx)
 		if it.kind != .Part { continue }
-		if it.diff_kind == .Removed {
-			if vs.preview_items == nil { it.host_sheet_id,it.sheet_rank,it.overhang_warn = FLAT_ITEM_NONE,0,false }
-			continue
-		}
 		pos, rot := flat_item_world_pose(vs,it)
 		if probe != nil {
 			pos += probe.delta_mm
@@ -2595,7 +2383,7 @@ vector_update_part_ids :: proc(vs: ^Vector_Space_State) {
 		by_id := make(map[u32]int, cap_hint, context.temp_allocator)
 		next := make([]int, len(vs.items), context.temp_allocator)
 		for &it, i in vs.items {
-			if it.kind != .Part || it.diff_kind == .Removed { continue }
+			if it.kind != .Part || it.missing { continue }
 			gi, found := by_id[it.part_group_id]
 			if !found {
 				gi = len(groups)
@@ -2775,11 +2563,9 @@ vector_space_seed_initial_sheet :: proc(vs: ^Vector_Space_State) {
 
 vector_space_init :: proc(vs: ^Vector_Space_State, allocator := context.allocator) {
 	vs^ = Vector_Space_State{
-		allocator     = allocator,
+		art           = art_geometry(allocator,32),
 		items         = make([dynamic]Flat_Item, 0, 32, allocator),
 		item_tx       = make([dynamic]Item_Tx, allocator),
-		art_nodes     = make([dynamic]Art_Node, allocator),
-		curves        = make([dynamic]Art_Curve, 0, 32, allocator),
 		label_cache   = make([dynamic]Label_Cache_Entry, 0, 16, allocator),
 		selected_item = FLAT_ITEM_NONE,
 		hovered_item  = FLAT_ITEM_NONE,
@@ -2798,6 +2584,12 @@ numbering_destroy :: proc(vs: ^Vector_Space_State) {
 }
 
 vector_space_destroy :: proc(vs: ^Vector_Space_State) {
+	if vs.generated != nil {
+		delete(vs.generated.curves)
+		delete(vs.generated.art_nodes)
+		contour_table_destroy(&vs.generated.contours)
+		free(vs.generated,vs.allocator)
+	}
 	// Flat items and Art_Curves own no allocations. Their projections and strings live in the pools.
 	delete(vs.items)
 	delete(vs.curves)
@@ -2862,7 +2654,6 @@ vector_space_upsert_flat :: proc(
 	face_id: u32,
 	part_name: string,
 	proj: Proj_Face_2D,
-	keep_prev_for_diff: bool = false,
 	comp_idx: u32 = max(u32),
 	component_token: string = "",
 	qty: u32 = 1,
@@ -2875,23 +2666,11 @@ vector_space_upsert_flat :: proc(
 	name_id := str_pool_intern(&vs.str_pool, part_name)
 	// Update ALL existing Part instances sharing component_token (or source_body_id when tokenless)
 	first_id := FLAT_ITEM_NONE
-	new_w := proj.bbox.max.x - proj.bbox.min.x
-	new_h := proj.bbox.max.y - proj.bbox.min.y
 	for &it in vs.items {
 		if it.kind != .Part || it.detached { continue }
 		match := (len(component_token) > 0) ? (flat_item_token(vs, &it) == component_token) : (it.source_body_id == body_id)
 		if !match { continue }
-		old_sz := flat_item_local_size_mm(vs, &it)
-		old_w := old_sz.x
-		old_h := old_sz.y
-		it.pending_proj_id = PROJ_ID_NONE
-		if keep_prev_for_diff {
-			it.prev_proj_id = it.proj_id
-			it.diff_kind = .Modified
-		} else {
-			it.prev_proj_id = PROJ_ID_NONE
-			it.diff_kind = .Unchanged
-		}
+		it.missing = false
 		it.proj_id = new_proj_id
 		it.source_body_id = body_id
 		it.source_face_id = face_id
@@ -2903,8 +2682,6 @@ vector_space_upsert_flat :: proc(
 			it.token_str_id = tok_id
 		}
 		it.stale = false
-		it.delta_w_mm = new_w - old_w
-		it.delta_h_mm = new_h - old_h
 		it.arrival_t = 1.0
 		if first_id == FLAT_ITEM_NONE { first_id = it.id }
 	}
@@ -2916,7 +2693,7 @@ vector_space_upsert_flat :: proc(
 	placement := Vec2_f64{}
 	if batch_cursor != nil {
 		placement = batch_cursor^
-		batch_cursor.x += new_w + 18.0
+		batch_cursor.x += proj.bbox.max.x - proj.bbox.min.x + 18.0
 	} else if bounds, ok := vector_space_bbox_mm(vs); ok {
 		placement = {bounds.max.x + 18.0, bounds.min.y}
 	}
@@ -2936,7 +2713,6 @@ vector_space_upsert_flat :: proc(
 		token_str_id    = tok_id,
 		name_str_id     = name_id,
 		proj_id         = new_proj_id,
-		diff_kind       = .Added,
 		stale           = false,
 		host_sheet_id   = FLAT_ITEM_NONE,
 		arrival_t       = 1.0,
@@ -3109,6 +2885,25 @@ vector_space_collect_include_masks :: proc(vs: ^Vector_Space_State, allocator :=
 	return include, include_curves, true
 }
 
+// Linked copies receive projected artwork from the same source. Cloning
+// that source with each receiver would stack identical strokes on every copy.
+vector_copy_masks :: proc(vs: ^Vector_Space_State,hosted:=false) -> (items,curves: []bool,ok: bool) {
+	items,curves,ok = vector_space_collect_include_masks(vs,hosted=hosted)
+	if !ok { return }
+	groups := make(map[u32]bool,context.temp_allocator)
+	for &it,i in vs.items {
+		if !items[i] { continue }
+		if it.part_group_id!=0 && draw_match(&it,it.part_group_id) { groups[it.part_group_id]=true }
+		if it.kind!=.Label { continue }
+		if p:=flat_item_geometric_parent_idx(vs,&it); p>=0 && items[p] {
+			parent := &vs.items[p]
+			if parent.part_group_id!=0 && draw_match(parent,parent.part_group_id) { items[i]=false }
+		}
+	}
+	for &c,i in vs.curves { if groups[c.group] { curves[i]=false } }
+	return
+}
+
 vector_space_collect_include_mask :: proc(vs: ^Vector_Space_State, allocator := context.temp_allocator) -> (include: []bool, any_sel: bool) {
 	inc, _, sel := vector_space_collect_include_masks(vs, allocator)
 	return inc, sel
@@ -3165,15 +2960,8 @@ vector_space_duplicate_selected :: proc(vs: ^Vector_Space_State, mark_ephemeral:
 	nc_orig := len(vs.curves)
 	if n_orig == 0 && nc_orig == 0 { return 0, false }
 
-	include, include_curves, any_sel := vector_space_collect_include_masks(vs,context.temp_allocator,hosted=true)
+	include, include_curves, any_sel := vector_copy_masks(vs,hosted=true)
 	if !any_sel { return 0, false }
-	// A bound path already appears on the new placement.
-	for &c, i in vs.curves {
-		if !include_curves[i] || c.group == 0 { continue }
-		for &part, j in vs.items {
-			if include[j] && draw_match(&part, c.group) { include_curves[i] = false; break }
-		}
-	}
 	// Pre-check available sheet ranks before mutating anything
 	clone_count := 0
 	sheet_clone_cnt := 0
@@ -3347,7 +3135,7 @@ vector_space_pattern_selected :: proc(
 		return 0, false
 	}
 
-	include, include_curves, any_sel := vector_space_collect_include_masks(vs, context.temp_allocator)
+	include, include_curves, any_sel := vector_copy_masks(vs)
 	if !any_sel { return 0, false }
 
 	// Pre-check available sheet ranks before mutating anything
@@ -3517,11 +3305,14 @@ vector_space_pattern_selected :: proc(
 }
 
 proj_face_rotate_90_cw_2d :: proc(p: ^Proj_Face_2D) {
+	// Skin projections may be borrowed from the immutable snapshot.
+	p.loops = slice.into_dynamic(slice.clone(p.loops[:],context.temp_allocator))
 	p.basis.u,p.basis.v = p.basis.v,-p.basis.u
 	rot_pt :: proc(v: Vec2_f64) -> Vec2_f64 { return {v.y, -v.x} }
 	bbox_init := false
 	p.bbox = BBox2_f64{}
 	for &lp in p.loops {
+		lp.segments = slice.into_dynamic(slice.clone(lp.segments[:],context.temp_allocator))
 		for &seg in lp.segments {
 			switch seg.kind {
 			case .Line:
@@ -3547,6 +3338,7 @@ proj_face_rotate_90_cw_2d :: proc(p: ^Proj_Face_2D) {
 					seg.center, seg.c1, seg.c2 = rot_pt(seg.center), rot_pt(seg.c1), rot_pt(seg.c2)
 					bbox2_expand_ellipse(&p.bbox, seg.center, seg.c1, seg.c2, &bbox_init)
 				}
+				seg.points = slice.clone(seg.points,context.temp_allocator)
 				for &pt in seg.points {
 					pt = rot_pt(pt)
 					bbox2_expand_point(&p.bbox, pt, &bbox_init)
@@ -3562,101 +3354,67 @@ proj_face_rotate_90_cw_2d :: proc(p: ^Proj_Face_2D) {
 	}
 }
 
-vector_space_apply_model_diff :: proc(vs: ^Vector_Space_State, curr_snap: ^Render_Snapshot, diff: ^Model_Diff) {
-	if curr_snap == nil {
-		return
-	}
+// A Fusion update replaces the source in place. Keep the last projection and
+// identity of missing parts so they can be selected, deleted, or restored.
+vector_space_update_model :: proc(vs: ^Vector_Space_State, prev_snap, curr_snap: ^Render_Snapshot) {
+	if len(vs.items) == 0 { return }
 	cm := &curr_snap.model
-
-	// Match each unique non-detached part_group_id by persistent component_token (fallback part_name)
-	Group_Match :: struct {
-		part_group_id:    u32,
-		matched_comp_idx: int,
-		matched_body_idx: int,
+	components := make(map[string]int, context.temp_allocator)
+	bodies := make(map[string]int, context.temp_allocator)
+	// Fusion sometimes issues a new token. Only use an unambiguous name
+	// when neither component can still be matched by token.
+	names := make(map[string]int, context.temp_allocator)
+	old_names := make(map[string]string, context.temp_allocator)
+	old_tokens := make(map[string]bool, context.temp_allocator)
+	for _, ci in prev_snap.model.components {
+		name := brep_component_name(&prev_snap.model,ci)
+		tok := brep_component_token(&prev_snap.model,ci)
+		old_tokens[tok] = true
+		if name in old_names { old_names[name] = "" } else { old_names[name] = tok }
 	}
-	gmatches := make([dynamic]Group_Match, 0, 16, context.temp_allocator)
-	used_comps := make([]bool, len(cm.components), context.temp_allocator)
-	used_bodies := make([]bool, len(cm.bodies), context.temp_allocator)
-
+	display := make([]int, len(cm.components), context.temp_allocator)
+	for c, ci in cm.components {
+		if tok := brep_component_token(cm, ci); tok != "" { components[tok] = ci }
+		name := brep_component_name(cm,ci)
+		if name in names { names[name] = -1 } else { names[name] = ci }
+		display[ci] = int(c.flat_body_id)
+	}
+	for b, bi in cm.bodies {
+		if brep_body_is_flat_only(cm, u32(bi)) { continue }
+		if ci := int(b.component_idx); ci < len(display) && display[ci] >= len(cm.bodies) { display[ci] = bi }
+		name := brep_body_name(cm, bi)
+		if name in bodies { bodies[name] = -1 } else { bodies[name] = bi }
+	}
+	for node in cm.nodes {
+		if int(node.component_idx) < len(display) && int(node.display_body_id) < len(cm.bodies) {
+			display[node.component_idx] = int(node.display_body_id)
+		}
+	}
+	// Linked copies share the new projection, including transferred slot edits.
+	Projection :: struct { id, face: u32 }
+	updated := make(map[[3]u32]Projection, context.temp_allocator)
 	for &it in vs.items {
 		if it.kind != .Part || it.detached { continue }
 		it_tok := flat_item_token(vs, &it)
 		it_name := flat_item_name(vs, &it)
-		gi := -1
-		for g, idx in gmatches {
-			if g.part_group_id == it.part_group_id {
-				gi = idx
-				break
+		matched_comp, matched_body := -1, -1
+		if it_tok != "" {
+			if ci, ok := components[it_tok]; ok {
+				matched_comp, matched_body = ci, display[ci]
+			} else if candidate, found := names[it_name]; found && candidate >= 0 && old_names[it_name] == it_tok &&
+			          !old_tokens[brep_component_token(cm,candidate)] {
+				matched_comp, matched_body = candidate, display[candidate]
 			}
+		} else if bi, ok := bodies[it_name]; ok && bi >= 0 {
+			matched_body = bi
+			if ci := int(cm.bodies[bi].component_idx); ci < len(cm.components) { matched_comp = ci }
 		}
-		if gi < 0 {
-			matched_comp := -1
-			matched_body := -1
-			if len(it_tok) > 0 {
-				for ci in 0 ..< len(cm.components) {
-					if !used_comps[ci] && brep_component_token(cm, ci) == it_tok {
-						matched_comp = ci
-						used_comps[ci] = true
-						break
-					}
-				}
-				if matched_comp < 0 && diff != nil && it.source_body_id != max(u32) {
-					for prev_id, bi in diff.curr_to_prev {
-						if prev_id != it.source_body_id { continue }
-						ci := int(cm.bodies[bi].component_idx)
-						if ci < len(used_comps) && !used_comps[ci] {
-							matched_comp = ci
-							used_comps[ci] = true
-							break
-						}
-					}
-				}
-				if matched_comp >= 0 {
-					for node in cm.nodes {
-						if node.component_idx == u32(matched_comp) && node.display_body_id != max(u32) {
-							matched_body = int(node.display_body_id)
-							break
-						}
-					}
-					if matched_body < 0 && cm.components[matched_comp].flat_body_id != max(u32) {
-						matched_body = int(cm.components[matched_comp].flat_body_id)
-					}
-				}
-			} else {
-				for bi in 0 ..< len(cm.bodies) {
-					if !used_bodies[bi] && !brep_body_is_flat_only(cm, u32(bi)) && brep_body_name(cm, bi) == it_name {
-						matched_body = bi
-						used_bodies[bi] = true
-						if cm.bodies[bi].component_idx != max(u32) {
-							matched_comp = int(cm.bodies[bi].component_idx)
-						}
-						break
-					}
-				}
-			}
-			append(&gmatches, Group_Match{
-				part_group_id    = it.part_group_id,
-				matched_comp_idx = matched_comp,
-				matched_body_idx = matched_body,
-			})
-			gi = len(gmatches) - 1
-		}
-
-		matched_comp := gmatches[gi].matched_comp_idx
-		matched_body := gmatches[gi].matched_body_idx
-		same_component := matched_comp >= 0 && len(it_tok) > 0 && brep_component_token(cm,matched_comp) == it_tok
-		if matched_comp < 0 && matched_body < 0 {
-			it.pending_proj_id = PROJ_ID_NONE
-			it.diff_kind = .Removed
-			it.stale = true
-			it.source_body_id = max(u32)
-			it.source_comp_idx = max(u32)
-			continue
-		}
-		if matched_body >= 0 {
-			it.source_body_id = u32(matched_body)
-		}
+		it.source_body_id, it.source_comp_idx, it.source_face_id = max(u32), max(u32), max(u32)
+		it.stale, it.missing = true, true
+		if matched_body < 0 || matched_body >= len(cm.bodies) { continue }
+		it.source_body_id = u32(matched_body)
 		if matched_comp >= 0 {
+			it.qty = max(1,cm.components[matched_comp].visible_qty)
 			it.source_comp_idx = u32(matched_comp)
 			if tok := brep_component_token(cm, matched_comp); tok != it_tok {
 				it.token_str_id = str_pool_intern(&vs.str_pool, tok)
@@ -3667,101 +3425,39 @@ vector_space_apply_model_diff :: proc(vs: ^Vector_Space_State, curr_snap: ^Rende
 			}
 		}
 
-		// Determine conflict state for this part group
-		conflict := Diff_Conflict_Kind.Added_Part
-		has_conflict := false
-		if diff != nil && diff.active {
-			for ch in diff.changes {
-				if ch.resolution != .Pending { continue }
-				if (it.part_group_id != 0 && ch.part_group_id == it.part_group_id) ||
-				   (matched_comp >= 0 && ch.curr_comp_idx == u32(matched_comp)) ||
-				   (matched_body >= 0 && ch.curr_body_id == u32(matched_body)) {
-					conflict = ch.conflict
-					has_conflict = true
-					break
-				}
-			}
-		}
-
-		if !has_conflict {
-			it.pending_proj_id = PROJ_ID_NONE
-			it.diff_kind = .Unchanged
-			it.stale = false
-			it.delta_w_mm = 0
-			it.delta_h_mm = 0
+		key := [3]u32{it.source_body_id,it.proj_id,u32(it.flipped_side)}
+		if result, ok := updated[key]; ok {
+			it.proj_id, it.source_face_id = result.id, result.face
+			it.stale, it.missing = false, false
 			continue
 		}
-
-		switch conflict {
-		case .Geometry_Changed:
-			new_proj: Proj_Face_2D
-			perr := Project_Error.Face_Not_Planar
-			if matched_comp >= 0 && matched_comp < len(curr_snap.comp_analysis) && curr_snap.comp_analysis[matched_comp].lay_flattable {
-				new_proj, perr = project_component_flat(cm, matched_comp, curr_snap.comp_analysis[matched_comp], it.flipped_side, context.temp_allocator)
-			} else if matched_body >= 0 {
-				if fid, ok_f := brep_best_planar_face_for_body(cm, u32(matched_body)); ok_f {
-					new_proj, perr = project_planar_face(cm, fid, context.temp_allocator)
-				}
+		new_proj: Proj_Face_2D
+		perr := Project_Error.Face_Not_Planar
+		if matched_comp >= 0 && matched_comp < len(curr_snap.comp_analysis) && curr_snap.comp_analysis[matched_comp].lay_flattable {
+			new_proj, perr = snapshot_component_projection(curr_snap,matched_comp,it.flipped_side,context.temp_allocator)
+		} else if matched_comp < 0 {
+			if fid, ok_f := brep_best_planar_face_for_body(cm, u32(matched_body)); ok_f {
+				new_proj, perr = project_planar_face(cm, fid, context.temp_allocator)
 			}
-			if perr == .None {
-				old_sz := flat_item_local_size_mm(vs, &it)
-				old_w := old_sz.x
-				old_h := old_sz.y
-				new_w := new_proj.bbox.max.x - new_proj.bbox.min.x
-				new_h := new_proj.bbox.max.y - new_proj.bbox.min.y
-				if math.abs(new_w - new_h) > 1.0 && math.abs(new_w - old_h) + math.abs(new_h - old_w) + 1.0 < math.abs(new_w - old_w) + math.abs(new_h - old_h) {
-					proj_face_rotate_90_cw_2d(&new_proj)
-					new_w = new_proj.bbox.max.x - new_proj.bbox.min.x
-					new_h = new_proj.bbox.max.y - new_proj.bbox.min.y
-				}
-				// Non-destructive: keep accepted old geometry in it.proj_id, store proposed geometry in it.pending_proj_id
-				it.pending_proj_id = proj_pool_intern(&vs.proj_pool, new_proj,curr_snap)
-				if same_component { it.pending_proj_id = slot_transfer(&vs.proj_pool,it.proj_id,it.pending_proj_id) }
-				it.source_face_id = new_proj.face_id
-				it.diff_kind = .Modified
-				it.stale = true
-				it.delta_w_mm = new_w - old_w
-				it.delta_h_mm = new_h - old_h
+		}
+		if perr == .None {
+			old_sz := flat_item_local_size_mm(vs, &it)
+			old_w := old_sz.x
+			old_h := old_sz.y
+			new_w := new_proj.bbox.max.x - new_proj.bbox.min.x
+			new_h := new_proj.bbox.max.y - new_proj.bbox.min.y
+			if math.abs(new_w - new_h) > 1.0 && math.abs(new_w - old_h) + math.abs(new_h - old_w) + 1.0 < math.abs(new_w - old_w) + math.abs(new_h - old_h) {
+				proj_face_rotate_90_cw_2d(&new_proj)
 			}
-		case .Became_Non_Flat, .Qty_Changed:
-			it.pending_proj_id = PROJ_ID_NONE
-			it.diff_kind = .Modified
-			it.stale = true
-		case .Missing_Part, .Removed_Unlaid:
-			it.pending_proj_id = PROJ_ID_NONE
-			it.diff_kind = .Removed
-			it.stale = true
-		case .Added_Part:
+			id := proj_pool_intern(&vs.proj_pool,new_proj,curr_snap)
+			if id == PROJ_ID_NONE { continue }
+			if it_tok != "" { id = slot_transfer(&vs.proj_pool,it.proj_id,id) }
+			it.proj_id, it.source_face_id = id, new_proj.face_id
+			it.stale, it.missing = false, false
+			updated[key] = {id,new_proj.face_id}
 		}
 	}
 	vector_refresh_holes(vs,curr_snap)
-	vector_space_recompute_ids(vs)
-}
-
-vector_space_sync_updated :: proc(vs: ^Vector_Space_State) {
-	// Remove .Removed non-detached parts (cascading to attached labels); accept pending geometry on remaining parts
-	removed_ids := make([dynamic]u32, 0, 8, context.temp_allocator)
-	for &it in vs.items {
-		if it.kind == .Part && !it.detached && it.diff_kind == .Removed {
-			append(&removed_ids, it.id)
-		}
-	}
-	for rid in removed_ids {
-		_ = vector_space_remove_item(vs, rid)
-	}
-	for &it in vs.items {
-		if it.kind != .Part { continue }
-		if it.pending_proj_id != PROJ_ID_NONE {
-			it.proj_id = it.pending_proj_id
-			it.pending_proj_id = PROJ_ID_NONE
-		}
-		it.prev_proj_id = PROJ_ID_NONE
-		it.stale = false
-		it.diff_kind = .Unchanged
-		it.delta_w_mm = 0
-		it.delta_h_mm = 0
-		it.arrival_t = 1.0
-	}
 	vector_space_recompute_ids(vs)
 }
 
@@ -3769,7 +3465,7 @@ selected_text :: proc(app: ^App_State) -> ^Flat_Item {
 	sel := app_selection(app)
 	if sel.sel_cnt != 1 || sel.first < 0 { return nil }
 	it := &app.vector_space.items[sel.first]
-	if .Editable_Text not_in item_capabilities(it) || it.name_str_id == 0 || it.id != app.vector_space.selected_item { return nil }
+	if .Editable_Text not_in item_capabilities(it) || it.id != app.vector_space.selected_item { return nil }
 	return it
 }
 
@@ -3787,6 +3483,8 @@ text_scale_preview :: proc(src: ^Proj_Face_2D, k: f64) -> Proj_Face_2D {
 			s.p1 *= k
 			s.c1 *= k
 			s.c2 *= k
+			s.center *= k
+			s.radius *= k
 			append(&out.segments,s)
 		}
 		append(&dst.loops,out)
@@ -3812,7 +3510,7 @@ vector_include_slot :: proc(span: ^[2]int,i: int) {
 
 // One record per touched curve until the next draw. A topology change
 // invalidates all slots and the subsequent build starts from the document.
-art_note_change :: proc(vs: ^Vector_Space_State,i: int) {
+art_note_change :: proc(vs: ^Art_Geometry,i: int) {
 	ct := &vs.contours
 	if !ct.valid || i >= len(ct.queued) || ct.queued[i] { return }
 	ct.queued[i] = true
@@ -3821,6 +3519,7 @@ art_note_change :: proc(vs: ^Vector_Space_State,i: int) {
 
 vector_note_selection :: proc(vs: ^Vector_Space_State,i: int) {
 	if i >= len(vs.items) { art_note_change(vs,i-len(vs.items)) }
+	else if i>=0 && vs.items[i].kind==.Label && vs.generated!=nil { vs.generated.revision=max(u64) }
 	if vs.undo_slots.allocator.procedure == nil { vs.undo_slots = make([dynamic]int,vs.allocator) }
 	vector_include_slot(&vs.undo_selection,i)
 	// Repeated selection changes without a commit must stay bounded by
@@ -3877,8 +3576,7 @@ flat_apply_rotation_around_pivot :: proc(
 ) {
 	half := flat_item_local_size_mm(vs, it) * 0.5
 	base_center := base_pos_mm + half
-	rel := base_center - pivot_mm
-	rot_center := pivot_mm + rotate_vec2_cw_deg(rel, delta_deg)
+	rot_center := canvas_rotate(base_center,pivot_mm,delta_deg)
 	it.pos_mm = rot_center - half
 	it.rot_deg = normalize_deg_180(base_rot_deg + delta_deg)
 }
@@ -3932,7 +3630,8 @@ vector_space_bbox_mm :: proc(vs: ^Vector_Space_State) -> (b: BBox2_f64, ok: bool
 }
 
 // Export all Vector Space Flat_Items into a single multi-color SVG (Sheets, Parts, Labels in distinct colors/groups)
-export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.temp_allocator) -> (svg: string, ok: bool) {
+export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.temp_allocator, style_map: ^SVG_Inks = nil) -> (svg: string, ok: bool) {
+	inks := style_map == nil ? svg_inks() : style_map^
 	sheet_box, has := vector_space_bbox_mm(vs)
 	if !has {
 		return "", false
@@ -4038,7 +3737,7 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 	pp := &vs.proj_pool
 
 	// 1. Sheets (Blue reference boundary)
-	fmt.sbprint(&sb, "  <g id=\"sheets\" fill=\"none\" stroke=\"#2563EB\" stroke-width=\"0.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
+	fmt.sbprintf(&sb, "  <g id=\"sheets\" fill=\"none\" stroke=\"%s\" stroke-width=\"0.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n", inks.colors[.Sheets])
 	for &it in vs.items {
 		if it.kind != .Sheet { continue }
 		corners := flat_item_world_corners_mm(vs, &it)
@@ -4058,9 +3757,9 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 	// 2. Parts (Black cut contours)
 	has_score := false
 	has_engrave := false
-	fmt.sbprint(&sb, "  <g id=\"parts\" fill=\"none\" stroke=\"#000000\" stroke-width=\"0.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
+	fmt.sbprintf(&sb, "  <g id=\"parts\" fill=\"none\" stroke=\"%s\" stroke-width=\"0.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n", inks.colors[.Outlines])
 	for &it in vs.items {
-		if it.kind != .Part || it.diff_kind == .Removed { continue }
+		if it.kind != .Part || it.missing { continue }
 		pos, rot := flat_item_world_pose(vs, &it)
 		cid := flat_item_computed_id(&it)
 		pname := flat_item_name(vs, &it)
@@ -4079,7 +3778,7 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 				if lp.is_outer != 0 {
 					fmt.sbprint(&sb, "      <path data-loop=\"outer\" d=\"")
 				} else {
-					fmt.sbprintf(&sb, "      <path data-loop=\"inner\" data-layer=\"%s\" stroke=\"%s\" d=\"", lp.is_slot & 1 != 0 ? "SLOT" : "DECORATIVE", lp.is_slot & 1 != 0 ? "#FFD600" : "#FF8000")
+					fmt.sbprintf(&sb, "      <path data-loop=\"inner\" data-layer=\"%s\" stroke=\"%s\" d=\"", lp.is_slot & 1 != 0 ? "SLOT" : "DECORATIVE", inks.colors[lp.is_slot & 1 != 0 ? .Slots : .Holes])
 				}
 				append_pool_loop_svg_d(&sb, pp, lp, pos, rot, pb, sheet_box)
 				fmt.sbprint(&sb, "\" />\n")
@@ -4091,9 +3790,9 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 
 	// 2b. Score detail (Green open/closed vector lines from surface bodies)
 	if has_score {
-		fmt.sbprint(&sb, "  <g id=\"score\" fill=\"none\" stroke=\"#16A34A\" stroke-width=\"0.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
+		fmt.sbprintf(&sb, "  <g id=\"score\" fill=\"none\" stroke=\"%s\" stroke-width=\"0.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n", inks.colors[.Scores])
 		for &it in vs.items {
-			if it.kind != .Part || it.diff_kind == .Removed { continue }
+			if it.kind != .Part || it.missing { continue }
 			slot := proj_pool_slot(pp, it.proj_id)
 			if slot < 0 { continue }
 			pos, rot := flat_item_world_pose(vs, &it)
@@ -4114,9 +3813,9 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 
 	// 2c. Engraving (Purple closed compound loops with evenodd island cutout support)
 	if has_engrave {
-		fmt.sbprint(&sb, "  <g id=\"engrave\" fill=\"#9333EA\" fill-opacity=\"0.35\" fill-rule=\"evenodd\" stroke=\"#9333EA\" stroke-width=\"0.15\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
+		fmt.sbprintf(&sb, "  <g id=\"engrave\" fill=\"%s\" fill-opacity=\"0.35\" fill-rule=\"evenodd\" stroke=\"%s\" stroke-width=\"0.15\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n", inks.colors[.Engrave], inks.colors[.Engrave])
 		for &it in vs.items {
-			if it.kind != .Part || it.diff_kind == .Removed { continue }
+			if it.kind != .Part || it.missing { continue }
 			slot := proj_pool_slot(pp, it.proj_id)
 			if slot < 0 { continue }
 			pos, rot := flat_item_world_pose(vs, &it)
@@ -4128,6 +3827,12 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 			for li in 0 ..< lc {
 				lp := pp.loops[ls + li]
 				if Proj_Layer(lp.layer) != .Engrave || lp.seg_count == 0 { continue }
+				if lp.is_open != 0 {
+					fmt.sbprintf(&sb,"    <path data-kind=\"engrave\" data-id=\"%s\" fill=\"none\" d=\"",cid)
+					append_pool_loop_svg_d(&sb,pp,lp,pos,rot,pb,sheet_box)
+					fmt.sbprint(&sb,"\" />\n")
+					continue
+				}
 				seen_g := false
 				for g in emitted_groups {
 					if g == lp.group_id { seen_g = true; break }
@@ -4137,7 +3842,7 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 				fmt.sbprintf(&sb, "    <path data-kind=\"engrave\" data-id=\"%s\" d=\"", cid)
 				for li2 in 0 ..< lc {
 					lp2 := pp.loops[ls + li2]
-					if Proj_Layer(lp2.layer) == .Engrave && lp2.group_id == lp.group_id && lp2.seg_count > 0 {
+					if Proj_Layer(lp2.layer) == .Engrave && lp2.is_open == 0 && lp2.group_id == lp.group_id && lp2.seg_count > 0 {
 						append_pool_loop_svg_d(&sb, pp, lp2, pos, rot, pb, sheet_box)
 					}
 				}
@@ -4147,46 +3852,16 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 		fmt.sbprint(&sb, "  </g>\n")
 	}
 
-	// 3. Open stroke labels and closed Windows font outlines.
-	fmt.sbprint(&sb, "  <g id=\"labels\" fill=\"none\" stroke=\"#DC2626\" stroke-width=\"0.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
-	for &it in vs.items {
-		if it.kind != .Label { continue }
-		lp_proj := vector_space_get_label_proj(vs, &it)
-		if lp_proj == nil { continue }
-		pos, rot := flat_item_world_pose(vs, &it)
-		cid := flat_item_computed_id(&it)
-		escaped,_ := strings.replace_all(cid,"&","&amp;",context.temp_allocator)
-		escaped,_ = strings.replace_all(escaped,"\"","&quot;",context.temp_allocator)
-		escaped,_ = strings.replace_all(escaped,"<","&lt;",context.temp_allocator)
-		fmt.sbprintf(&sb, "    <g data-kind=\"label\" data-id=\"%s\">\n", escaped)
-		for lp in lp_proj.loops {
-			if len(lp.segments) == 0 { continue }
-			fmt.sbprint(&sb, "      <path d=\"")
-			started := false
-			for seg in lp.segments {
-				if seg.kind == .Line || seg.kind == .Cubic_Bezier {
-					p0 := map_svg(pos, rot, lp_proj.bbox, sheet_box, seg.p0)
-					p1 := map_svg(pos, rot, lp_proj.bbox, sheet_box, seg.p1)
-					if !started {
-						fmt.sbprintf(&sb, "M %.6f %.6f ", p0.x, p0.y)
-						started = true
-					}
-					if seg.kind == .Cubic_Bezier {
-						c1 := map_svg(pos,rot,lp_proj.bbox,sheet_box,seg.c1)
-						c2 := map_svg(pos,rot,lp_proj.bbox,sheet_box,seg.c2)
-						fmt.sbprintf(&sb,"C %.6f %.6f %.6f %.6f %.6f %.6f ",c1.x,c1.y,c2.x,c2.y,p1.x,p1.y)
-					} else {
-						fmt.sbprintf(&sb, "L %.6f %.6f ", p1.x, p1.y)
-					}
-				}
-			}
-			if !lp.is_open { fmt.sbprint(&sb,"Z") }
-			fmt.sbprint(&sb, "\" />\n")
-		}
-		fmt.sbprint(&sb, "    </g>\n")
+	// Sheet names are guides. All production paths share the artwork writer.
+	fmt.sbprint(&sb,"  <g id=\"labels\">\n")
+	guides := sheet_guide_art(vs)
+	guide_inks := inks
+	guide_inks.colors[.Scores] = inks.configured ? inks.colors[.Sheets] : "#DC2626"
+	draw_export_svg(&sb,vs,&guides,sheet_box,guide_inks)
+	fmt.sbprint(&sb,"  </g>\n")
+	for src in artwork_sources(vs) {
+		if src!=nil { draw_export_svg(&sb,vs,src,sheet_box,inks) }
 	}
-	fmt.sbprint(&sb, "  </g>\n")
-	draw_export_svg(&sb,vs,sheet_box)
 	fmt.sbprint(&sb, "</svg>\n")
 	return strings.to_string(sb), true
 }
@@ -4228,39 +3903,15 @@ export_vector_space_dxf :: proc(vs: ^Vector_Space_State, allocator := context.te
 		}
 	}
 
-	// 2. Parts (Layers OUTER/INNER, ACI 7 = White/Black) & Labels (Layer LABEL, ACI 1 = Red)
+	// 2. Part contours
 	pp := &vs.proj_pool
 	for &it in vs.items {
-		if it.kind == .Sheet || it.kind == .Group || (it.kind == .Part && it.diff_kind == .Removed) {
+		if it.kind == .Sheet || it.kind == .Group || (it.kind == .Part && it.missing) {
 			continue
 		}
 		pos, rot := flat_item_world_pose(vs, &it)
 		theta := rot * (math.PI / 180.0)
-		if it.kind == .Label {
-			lp_proj := vector_space_get_label_proj(vs, &it)
-			if lp_proj == nil { continue }
-			pts := make([dynamic]Vec2_f64,0,32,context.temp_allocator)
-			for lp in lp_proj.loops {
-				for seg in lp.segments {
-					clear(&pts)
-					if seg.kind == .Cubic_Bezier {
-						cubic_bezier_flatten(seg.p0,seg.c1,seg.c2,seg.p1,NURBS_CHORD_TOL_MM,&pts)
-					} else {
-						append(&pts,seg.p1)
-					}
-					p0 := map_dxf(pos,rot,lp_proj.bbox,sheet_box,seg.p0)
-					for pt in pts {
-						p1 := map_dxf(pos,rot,lp_proj.bbox,sheet_box,pt)
-						fmt.sbprintf(&sb,
-							"0\nLINE\n8\nLABEL\n62\n1\n10\n%.6f\n20\n%.6f\n30\n0.0\n11\n%.6f\n21\n%.6f\n31\n0.0\n",
-							p0.x, p0.y, p1.x, p1.y,
-						)
-						p0 = p1
-					}
-				}
-			}
-			continue
-		}
+		if it.kind == .Label { continue }
 		slot := proj_pool_slot(pp, it.proj_id)
 		if slot < 0 { continue }
 		pb := pp.bboxes[slot]
@@ -4336,7 +3987,11 @@ export_vector_space_dxf :: proc(vs: ^Vector_Space_State, allocator := context.te
 			}
 		}
 	}
-	draw_export_dxf(&sb,vs,sheet_box)
+	guides := sheet_guide_art(vs)
+	draw_export_dxf(&sb,vs,&guides,sheet_box,true)
+	for src in artwork_sources(vs) {
+		if src!=nil { draw_export_dxf(&sb,vs,src,sheet_box) }
+	}
 	fmt.sbprint(&sb, "0\nENDSEC\n0\nEOF\n")
 	return strings.to_string(sb), true
 }

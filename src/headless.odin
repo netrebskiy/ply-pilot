@@ -64,21 +64,6 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 					return false
 				}
 			}
-			if it.prev_proj_id != PROJ_ID_NONE && proj_pool_slot(&app.vector_space.proj_pool, it.prev_proj_id) < 0 {
-				log_msg(.Error, "Invariant violation: Arrange item #%d dangling prev_proj_id #%d", it.id, it.prev_proj_id)
-				return false
-			}
-			if it.pending_proj_id != PROJ_ID_NONE {
-				pb, ok_pb := proj_pool_bbox(&app.vector_space.proj_pool, it.pending_proj_id)
-				if !ok_pb {
-					log_msg(.Error, "Invariant violation: Arrange item #%d dangling pending_proj_id #%d", it.id, it.pending_proj_id)
-					return false
-				}
-				if pb.min.x > pb.max.x + 1e-6 || pb.min.y > pb.max.y + 1e-6 {
-					log_msg(.Error, "Invariant violation: Arrange item #%d inverted pending_proj bbox", it.id)
-					return false
-				}
-			}
 		}
 		if it.parent_id != FLAT_ITEM_NONE {
 			if vector_space_find_by_id(&app.vector_space, it.parent_id) < 0 {
@@ -92,27 +77,7 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 		}
 	}
 
-	// 3. Git-Diff invariants
-	if app.diff.active {
-		if app.diff.added_count + app.diff.modified_count + app.diff.removed_count + app.diff.qty_changed_count + app.diff.moved_count != len(app.diff.changes) {
-			log_msg(.Error, "Invariant violation: diff summary counts mismatch changes len")
-			return false
-		}
-		pend_cnt := 0
-		for ch in app.diff.changes {
-			if ch.resolution == .Pending { pend_cnt += 1 }
-		}
-		if pend_cnt != app.diff.unresolved_count {
-			log_msg(.Error, "Invariant violation: diff unresolved_count %d != actual pending %d", app.diff.unresolved_count, pend_cnt)
-			return false
-		}
-		if len(app.diff.changes) > 0 && (app.diff.active_change < 0 || app.diff.active_change >= len(app.diff.changes)) {
-			log_msg(.Error, "Invariant violation: diff active_change %d out of range [0..%d)", app.diff.active_change, len(app.diff.changes))
-			return false
-		}
-	}
-
-	// 3b. Undo/Redo & B-rep blob deduplication invariants
+	// 3. Undo/Redo & B-rep blob deduplication invariants
 	if len(app.undo_stack) == 0 {
 		if app.undo_cursor != -1 {
 			log_msg(.Error, "Invariant violation: empty undo_stack with undo_cursor=%d", app.undo_cursor)
@@ -127,10 +92,6 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 	for u, ui in app.undo_stack {
 		if u.curr_blob_id != 0 && app_find_brep_blob(app, u.curr_blob_id) == nil {
 			log_msg(.Error, "Invariant violation: undo entry %d dangling curr_blob_id=%d", ui, u.curr_blob_id)
-			return false
-		}
-		if u.prev_blob_id != 0 && app_find_brep_blob(app, u.prev_blob_id) == nil {
-			log_msg(.Error, "Invariant violation: undo entry %d dangling prev_blob_id=%d", ui, u.prev_blob_id)
 			return false
 		}
 		for pit in u.items {
@@ -203,10 +164,6 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 	}
 	if app.curr_blob_id != 0 && app_find_brep_blob(app, app.curr_blob_id) == nil {
 		log_msg(.Error, "Invariant violation: dangling app.curr_blob_id=%d", app.curr_blob_id)
-		return false
-	}
-	if app.prev_blob_id != 0 && app_find_brep_blob(app, app.prev_blob_id) == nil {
-		log_msg(.Error, "Invariant violation: dangling app.prev_blob_id=%d", app.prev_blob_id)
 		return false
 	}
 
@@ -364,15 +321,6 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		"  \"vector_sheet_count\": %d,\n" +
 		"  \"vector_part_count\": %d,\n" +
 		"  \"vector_label_count\": %d,\n" +
-		"  \"diff_active\": %v,\n" +
-		"  \"diff_added\": %d,\n" +
-		"  \"diff_modified\": %d,\n" +
-		"  \"diff_removed\": %d,\n" +
-		"  \"diff_moved\": %d,\n" +
-		"  \"diff_qty_changed\": %d,\n" +
-		"  \"diff_missing\": %d,\n" +
-		"  \"diff_unresolved\": %d,\n" +
-		"  \"diff_mode\": \"%v\",\n" +
 		"  \"hidden_part_count\": %d,\n" +
 		"  \"outliner_design_collapsed\": %v,\n" +
 		"  \"outliner_vector_collapsed\": %v,\n" +
@@ -412,15 +360,6 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		vector_space_count_kind(&app.vector_space, .Sheet),
 		vector_space_count_kind(&app.vector_space, .Part),
 		vector_space_count_kind(&app.vector_space, .Label),
-		app.diff.active,
-		app.diff.added_count,
-		app.diff.modified_count,
-		app.diff.removed_count,
-		app.diff.moved_count,
-		app.diff.qty_changed_count,
-		app.diff.missing_count,
-		app.diff.unresolved_count,
-		app.diff.mode,
 		hidden_cnt,
 		app.outliner_design_collapsed,
 		app.outliner_vector_collapsed,
@@ -497,7 +436,13 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		for action in Instr_Action {
 			if fmt.tprintf("%v",action) != toks[1] { continue }
 			cmd := Cmd_Instr{action=action}
-			if action == .Page_Format || action == .Reflow || action == .Layout_Lock || action == .Edit_Note {
+			if action == .Select_Map {
+				if len(toks) != 4 { return false }
+				page,vp := strconv.parse_int(toks[2])
+				ordinal,vo := strconv.parse_int(toks[3])
+				if !vp || !vo || page <= 0 || ordinal <= 0 || page > int(max(u32)) || ordinal > int(max(u32)) { return false }
+				cmd.id,cmd.axis = u32(page),u32(ordinal)
+			} else if action == .Page_Format || action == .Reflow || action == .Layout_Lock || action == .Edit_Note {
 				if len(toks) != 4 { return false }
 				id,ok := strconv.parse_int(toks[2])
 				if !ok || id < 0 || id > int(max(u32)) { return false }
@@ -516,6 +461,76 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 					for g in Instr_Grid { if fmt.tprintf("%v",g) == toks[3] { cmd.grid,ok = g,true } }
 					if !ok { return false }
 				case: return false
+				}
+			} else if action == .Detail_Shape || action == .Detail_Width || action == .Detail_Shadow {
+				if len(toks) != (action == .Detail_Shape || action == .Detail_Width ? 4 : 3) { return false }
+				id,ok := strconv.parse_int(toks[2])
+				if !ok || id < 0 || id > int(max(u32)) { return false }
+				cmd.id = u32(id)
+				if action == .Detail_Shape {
+					switch toks[3] {
+					case "Square": cmd.axis = 0
+					case "Rounded": cmd.axis = 1
+					case "Circle": cmd.axis = 2
+					case: return false
+					}
+				} else if action == .Detail_Width {
+					width,valid := strconv.parse_f64(toks[3])
+					if !valid { return false }
+					cmd.delta.x = f32(width)
+				}
+			} else if action == .Arrow_Point || action == .Arrow_Fade || action == .Arrow_Color || action == .Arrow_Width {
+				if len(toks) != (action == .Arrow_Point ? 6 : action == .Arrow_Fade ? 3 : 4) { return false }
+				id,ok := strconv.parse_int(toks[2])
+				if !ok || id < 0 { return false }
+				cmd.id = u32(id)
+				if action == .Arrow_Color { cmd.text = toks[3] }
+				else if action == .Arrow_Width {
+					width,valid := strconv.parse_f64(toks[3])
+					if !valid { return false }
+					cmd.delta.x = f32(width)
+				} else if action == .Arrow_Point {
+					num,valid := strconv.parse_int(toks[3])
+					if !valid || num < 0 || num > 3 { return false }
+					cmd.axis = u32(num)
+					for t,i in toks[4:] {
+						value,parsed := strconv.parse_f64(t)
+						if !parsed { return false }
+						cmd.delta[i] = f32(value)
+					}
+				}
+			} else if action == .Extrude {
+				if len(toks) != 5 { return false }
+				for t,i in toks[2:] {
+					x,valid := strconv.parse_f64(t)
+					if !valid { return false }
+					cmd.direction[i] = x
+				}
+			} else if action == .Insert_Knot {
+				if len(toks) != 4 { return false }
+				id,ok := strconv.parse_int(toks[2])
+				t,valid := strconv.parse_f64(toks[3])
+				if !ok || !valid || id < 0 || id > int(max(u32)) { return false }
+				cmd.id,cmd.delta.x = u32(id),f32(t)
+			} else if action == .Rope_Point {
+				if len(toks) != 6 { return false }
+				id,ok := strconv.parse_int(toks[2])
+				if !ok || id < 0 || id > 4 { return false }
+				cmd.id = u32(id)
+				for t,i in toks[3:] {
+					value,valid := strconv.parse_f64(t)
+					if !valid { return false }
+					cmd.delta[i] = f32(value)
+				}
+			} else if action == .Insert {
+				if len(toks) != 3 && len(toks) != 5 { return false }
+				id,ok := strconv.parse_int(toks[2])
+				if !ok || id < 0 || id > int(max(u32)) { return false }
+				cmd.id = u32(id)
+				for t,i in toks[3:] {
+					value,valid := strconv.parse_f64(t)
+					if !valid { return false }
+					cmd.delta[i] = f32(value)
 				}
 			} else if action == .Transform {
 				if len(toks) < 6 || len(toks) > 7 || (toks[2] != "canvas" && toks[2] != "3d") { return false }
@@ -545,26 +560,31 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 					} else if toks[3] == "individual" { cmd.individual = true }
 					else { return false }
 				}
-			} else if action == .Color || action == .Material {
+			} else if action == .Color || action == .Rope_Color || action == .Engraving || action == .Material {
 				if len(toks) != 3 { return false }
-				if action == .Color { cmd.text = toks[2] }
+				if action != .Material { cmd.text = toks[2] }
 				else {
 					cmd.id = max(u32)
 					for m in Instr_Material { if fmt.tprintf("%v",m) == toks[2] { cmd.id = u32(m) } }
 				}
-			} else if action == .Move_Object || action == .Note {
+			} else if action == .Move_Object || action == .Note || action == .Import_SVG {
+				if action == .Import_SVG && len(toks) == 3 {
+					cmd.text,cmd.keep = toks[2],true
+					return app_execute_command(app,cmd)
+				}
 				if len(toks) < 5 { return false }
+				if action == .Import_SVG && len(toks) != 5 { return false }
 				x,vx := strconv.parse_f64(toks[3])
 				y,vy := strconv.parse_f64(toks[4])
 				if !vx || !vy { return false }
 				cmd.delta = {f32(x),f32(y),0}
-				if action == .Note { cmd.text = toks[2] }
+				if action == .Note || action == .Import_SVG { cmd.text = toks[2] }
 				else {
 					id,valid := strconv.parse_int(toks[2])
 					if !valid || id < 0 { return false }
 					cmd.id = u32(id)
 				}
-			} else if action == .Select || action == .Place || action == .Select_Object || action == .Tree_Select || action == .Tree_Toggle {
+			} else if action == .Knot || action == .Handle_Type || action == .Rope_Controls || action == .Toggle_Rope || action == .Select_Rope || action == .Select || action == .Place || action == .Select_Object || action == .Tree_Select || action == .Tree_Toggle {
 				if len(toks) < 3 { return false }
 				id,valid := strconv.parse_int(toks[2])
 				if !valid || id < 0 { return false }
@@ -679,7 +699,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		if !x_ok || !y_ok || !ok { return false }
 		vs := &app.vector_space
 		vr := Rect{0, 0, 1440, 820}
-		got := app_pick_vector_item(vs, vr, vector_mm_to_screen(vs, vr, {x, y}), app.diff.active, app.diff.mode)
+		got := app_pick_vector_item(vs, vr, vector_mm_to_screen(vs, vr, {x, y}))
 		if got != u32(id) { log_msg(.Error, "Line %d: expected item %d, picked %d", line_num, id, got) }
 		return got == u32(id)
 
@@ -747,7 +767,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		return app_execute_command(app, Cmd_Select_Flat{flat_id = u32(fid), additive = additive})
 
 	case "warp": return warp_script(app,toks[1:])
-	case "effect_style","effect_sides","effect_rib_params","add_effect","effect_radius","effect_bump_params","effect_name","effect_toggle","effect_delete",
+	case "add_joint_set","fill_joints","joint_filter","joint_type","effect_style","effect_sides","effect_rib_params","add_effect","effect_radius","effect_bump_params","effect_name","effect_toggle","effect_delete",
 	     "effect_all","effect_clear","effect_add_selected","effect_remove_selected","effect_reset",
 	     "effect_include","effect_exclude","expect_effect_count","expect_effect_targets","expect_effect_total":
 		return effect_script(app,toks)
@@ -968,6 +988,11 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		if !ok0 || !ok1 || iid < 0 || r < 0 || r >= MAX_SHEET_COUNT { return false }
 		return app_execute_command(app, Cmd_Set_Sheet_Rank{item_id = u32(iid), rank = u16(r)})
 
+	case "place_part_ids": return app_execute_command(app,Cmd_Place_IDs{})
+	case "export_all_sheets":
+		return len(toks)==2 && app_execute_command(app,Cmd_Export_Sheets{path=toks[1]})
+	case "export_config":
+		return export_config_script(app,toks)
 	case "add_label":
 		if len(toks) < 2 { return false }
 		pid, ok0 := strconv.parse_int(toks[1])
@@ -1105,6 +1130,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return app_execute_command(app, Cmd_Export_DXF{face_id = max(u32), out_path = toks[1], selection_only = verb == "export_selection_dxf"})
 
+	case "toggle_plywood": return app_execute_command(app,Cmd_Toggle_Plywood{})
 	case "toggle_markings":
 		return app_execute_command(app, Cmd_Toggle_Markings{})
 
@@ -1139,49 +1165,6 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return app_execute_command(app, Cmd_Select_Radius{origin_mm = app.w_select.origin_mm, radius_mm = rad})
 
-	case "set_diff_mode":
-		if len(toks) < 2 {
-			return false
-		}
-		m := Diff_Mode.Overlay
-		switch strings.to_lower(toks[1], context.temp_allocator) {
-		case "overlay":
-			m = .Overlay
-		case "new", "new_only":
-			m = .New_Only
-		case "old", "old_only":
-			m = .Old_Only
-		case "changes", "changes_only":
-			m = .Changes_Only
-		case:
-			log_msg(.Error, "Line %d: unknown diff mode '%s'", line_num, toks[1])
-			return false
-		}
-		return app_execute_command(app, Cmd_Set_Diff_Mode{mode = m})
-
-	case "select_diff":
-		if len(toks) < 2 { return false }
-		idx, ok := strconv.parse_int(toks[1])
-		if !ok || idx < 0 { return false }
-		return app_execute_command(app, Cmd_Select_Diff_Change{index = idx})
-
-	case "next_diff":
-		unres := len(toks) >= 2 && (toks[1] == "unresolved" || toks[1] == "true" || toks[1] == "1")
-		return app_execute_command(app, Cmd_Next_Diff_Change{unresolved_only = unres})
-
-	case "prev_diff":
-		unres := len(toks) >= 2 && (toks[1] == "unresolved" || toks[1] == "true" || toks[1] == "1")
-		return app_execute_command(app, Cmd_Prev_Diff_Change{unresolved_only = unres})
-
-	case "reject_branch", "reject_change":
-		if len(toks) != 2 { return false }
-		idx, ok := strconv.parse_int(toks[1])
-		if !ok || idx < 0 { return false }
-		return app_execute_command(app, Cmd_Reject_Changes{node = toks[0] == "reject_branch" ? idx : -1, change = idx})
-	case "accept_branch", "keep_branch":
-		if len(toks) != 2 { return false }
-		idx, ok := strconv.parse_int(toks[1])
-		return ok && app_execute_command(app, Cmd_Review_Branch{node = idx, keep = toks[0] == "keep_branch"})
 	case "snap_move", "snap_rotate":
 		rot := toks[0] == "snap_rotate"
 		if len(toks) != (rot ? 7 : 5) { return false }
@@ -1192,68 +1175,10 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 			v[i] = value
 		}
 		return app_execute_command(app, Cmd_Snap_Transform{origin = {v[0],v[1]}, target = {v[2],v[3]}, reference = {v[4],v[5]}, rotate = rot})
-	case "resolve_accept":
-		idx := -1
-		if len(toks) >= 2 {
-			if p, ok := strconv.parse_int(toks[1]); ok { idx = p }
-		}
-		return app_execute_command(app, Cmd_Resolve_Diff_Accept{change_idx = idx})
-
-	case "resolve_keep_old":
-		idx := -1
-		if len(toks) >= 2 {
-			if p, ok := strconv.parse_int(toks[1]); ok { idx = p }
-		}
-		return app_execute_command(app, Cmd_Resolve_Diff_Keep_Old{change_idx = idx})
-
-	case "resolve_delete":
-		idx := -1
-		if len(toks) >= 2 {
-			if p, ok := strconv.parse_int(toks[1]); ok { idx = p }
-		}
-		return app_execute_command(app, Cmd_Resolve_Diff_Delete_Vector{change_idx = idx})
-
-	case "resolve_detach":
-		idx := -1
-		if len(toks) >= 2 {
-			if p, ok := strconv.parse_int(toks[1]); ok { idx = p }
-		}
-		return app_execute_command(app, Cmd_Resolve_Diff_Keep_Detached{change_idx = idx})
-
-	case "resolve_relink":
-		if len(toks) < 3 { return false }
-		idx, ok0 := strconv.parse_int(toks[1])
-		tid, ok1 := strconv.parse_int(toks[2])
-		if !ok0 || !ok1 || idx < 0 || tid < 0 { return false }
-		snap := app_get_snapshot(app)
-		t_comp := max(u32)
-		t_body := max(u32)
-		if snap != nil && len(snap.model.components) > 0 {
-			t_comp = u32(tid)
-		} else {
-			t_body = u32(tid)
-		}
-		return app_execute_command(app, Cmd_Resolve_Diff_Relink{change_idx = idx, target_comp_idx = t_comp, target_body_id = t_body})
-
-	case "resolve_send_flat":
-		idx := -1
-		if len(toks) >= 2 {
-			if p, ok := strconv.parse_int(toks[1]); ok { idx = p }
-		}
-		return app_execute_command(app, Cmd_Resolve_Diff_Send_Flat{change_idx = idx})
-
-	case "sync_flats":
-		return app_execute_command(app, Cmd_Sync_Updated_Flats{})
-
 	case "target_update":
 		if len(toks) != 2 { return false }
 		idx, ok := strconv.parse_int(toks[1])
 		return ok && app_execute_command(app, Cmd_Target_Update{node_idx = idx})
-	case "reject_update":
-		return app_execute_command(app, Cmd_Reject_Update{})
-	case "accept_diff":
-		return app_execute_command(app, Cmd_Accept_Diff{})
-
 	case "split_panel":
 		if len(toks) < 3 {
 			log_msg(.Error, "Line %d: split_panel requires <left|right|up|down> <view_kind>", line_num)
