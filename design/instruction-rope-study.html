@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Where does the rope stop?</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,CanvasText);--line:var(--border,#8a929844);--wash:var(--secondary,#9099a117);--signal:light-dark(#a7470e,#ffab63);--safe:light-dark(#106c64,#57d8c1)}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.45 var(--font-sans,system-ui,sans-serif);font-variant-numeric:tabular-nums}
+main{max-width:810px;margin:auto}p{margin:5px 0 10px}
+nav,.row,.choices{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+nav{border-bottom:1px solid var(--line);padding-bottom:10px;margin-bottom:10px}
+nav span{margin-right:auto;font-size:13px}
+button{cursor:pointer;background:transparent;color:inherit;padding:6px 10px;font:inherit;border:1px solid var(--line);border-radius:5px}
+button[aria-pressed=true]{border-color:var(--safe);color:var(--safe);background:color-mix(in srgb,var(--safe) 8%,transparent);font-weight:600}
+button:hover{background:var(--wash)}button:focus-visible,input:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+.row{justify-content:space-between}strong,output{font-weight:620}
+svg{display:block;width:100%;overflow:visible;color:var(--ink)}
+text{font:15px var(--font-sans,system-ui,sans-serif);fill:currentColor}
+#scene{margin:8px 0;background:var(--wash);border-radius:var(--radius,8px);padding:16px}
+#scene .row{font-size:13px}
+#result{padding-top:8px;border-top:1px solid var(--line);margin:0}
+#slider{display:flex;align-items:center;gap:10px;margin:8px 0}
+input{flex:1;min-width:30px;accent-color:var(--safe)}
+#note{font-size:12px;opacity:.77;margin-top:10px}
+#diam{display:flex;gap:5px;align-items:center}
+[hidden]{display:none!important}
+@media(max-width:510px){body{font-size:13px}nav span{flex-basis:100%}button{padding:5px 7px}#scene{padding:16px}text{font-size:20px}}
+</style>
+<main>
+<nav aria-label="Experiment"><span>Thread a cord through an 18 mm panel</span><button id="edit" aria-pressed="true">Insert a knot</button><button id="bulk" aria-pressed="false">Copy to steps</button></nav>
+<div id="one">
+<p>Step 4 ends at the far rim. Split the first span in half and watch where the printed tip lands.</p>
+<div class="choices" id="split"><button>Original</button><button>Keep % · current</button><button>Keep tip · proposed</button></div>
+</div>
+<div id="many" hidden>
+<p>Step 6 has the correct diameter. Preview copying it back to steps 3–5, where the cord is still being threaded.</p>
+<div class="choices" id="copy"><button>Original</button><button>Whole rope</button><button>Diameter only</button></div>
+</div>
+<section id="scene" aria-label="Cutaway preview">
+<div class="row"><strong id="where"></strong><span id="readout"></span></div>
+<svg viewBox="0 0 600 188" role="img" aria-labelledby="caption">
+<title id="caption"></title>
+<defs><pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(35)"><path d="M0 0V7" stroke="currentColor" stroke-opacity=".23" stroke-width="2"/></pattern></defs>
+<g fill="url(#hatch)" stroke="currentColor" stroke-opacity=".55"><rect x="260" y="12" width="72" height="60"/><rect x="260" y="112" width="72" height="49"/></g>
+<path d="M260 7V166M332 7V166" stroke="currentColor" stroke-opacity=".34" stroke-dasharray="3 4"/>
+<text x="248" y="28" text-anchor="end">Entry</text><text x="344" y="28">Exit</text>
+<text x="296" y="182" text-anchor="middle">18 mm</text>
+<path id="route" stroke="currentColor" fill="none" stroke-dasharray="5 6" stroke-width="2" opacity=".5"/>
+<path id="cord" stroke="var(--signal)" fill="none" stroke-linecap="butt"/>
+<path id="center" stroke="currentColor" fill="none" stroke-width="1" opacity=".45"/>
+<g id="knots"></g>
+<path id="pointer" stroke="currentColor" fill="none" stroke-width="2"/>
+<text id="tip" text-anchor="middle">Tip</text>
+</svg>
+<div class="row"><span id="facts"></span><span id="diam"></span></div>
+</section>
+<label id="slider">Original end <input type="range" min="0" max="300" value="200" id="pct"><output for="pct" id="val"></output><button id="reset">Exit rim</button></label>
+<div id="steps" hidden class="choices" aria-label="Inspect a step"><button>3 · Entry</button><button>4 · Exit</button><button>5 · Pull</button><button>6 · Source</button></div>
+<p id="result" aria-live="polite"></p>
+<p id="note">Illustrative cross-section · Dashed line shows the unprinted path. Geometry End divides the parameter range equally among spans. Only the straight bore here is linear in millimeters.</p>
+</main>
+<script>
+const el=id=>document.getElementById(id)
+const route=[[[18,58],[100,58],[176,92],[260,92]],[[260,92],[284,92],[308,92],[332,92]],[[332,92],[427,92],[430,145],[580,145]]]
+function split(c,t){
+ const lerp=(a,b)=>a.map((v,i)=>v+(b[i]-v)*t)
+ const [a,b,d,e]=c, u=lerp(a,b), v=lerp(b,d), w=lerp(d,e), l=lerp(u,v), r=lerp(v,w), p=lerp(l,r)
+ return [[a,u,l,p],[p,r,w,e]]
+}
+const refined=[...split(route[0],.5),...route.slice(1)]
+const remap=u=>u<1?2*u:u+1
+function cut(path,u){
+ let i=Math.min(path.length-1,Math.floor(u))
+ return [...path.slice(0,i),split(path[i],u-i)[0]]
+}
+const pathData=p=>'M'+p[0][0]+p.map(c=>'C'+c.slice(1).join(' ')).join('')
+const end=p=>p.at(-1)[3]
+const steps=[{u:1,d:4},{u:2,d:4},{u:2.55,d:6},{u:3,d:6}]
+function copied(mode,i){
+ const before=steps[i],source=steps[3]
+ return mode===0?before:mode===1?source:{...before,d:source.d}
+}
+let bulk=false,policy=1,copyMode=2,index=1
+function choose(group,choice){
+ Array.from(el(group).children).forEach((b,i)=>b.setAttribute('aria-pressed',String(i===choice)))
+}
+function show(){
+ el('one').hidden=el('slider').hidden=bulk
+ el('many').hidden=el('steps').hidden=!bulk
+ el('edit').setAttribute('aria-pressed',String(!bulk))
+ el('bulk').setAttribute('aria-pressed',String(bulk))
+ choose('split',policy);choose('copy',copyMode);choose('steps',index)
+ const orig=Number(el('pct').value)/100, target=copied(copyMode,index)
+ const path=bulk||policy===0?route:refined
+ const u=bulk?target.u:policy===2?remap(orig):orig*path.length/3
+ const shown=cut(path,u),[x,y]=end(shown),[ox,oy]=end(cut(route,orig))
+ const diam=bulk?target.d:4, pct=(u/path.length*100).toFixed(2)+'%'
+ el('where').textContent='Step '+(bulk?index+3:4)+(bulk&&index===3?' · Source':'')
+ el('readout').textContent='Geometry End  '+pct
+ el('route').setAttribute('d',pathData(route))
+ el('cord').setAttribute('d',pathData(shown))
+ el('cord').setAttribute('stroke-width',4*diam)
+ el('center').setAttribute('d',pathData(shown))
+ el('knots').innerHTML=path.map((c,i)=>'<circle cx="'+c[0][0]+'" cy="'+c[0][1]+'" r="4" fill="currentColor" />').join('')
+ el('pointer').setAttribute('d','M'+x+' '+(y-27)+'v'+(31+diam*2)+'m-5 0h10')
+ el('tip').setAttribute('x',Math.max(23,Math.min(x,577)));el('tip').setAttribute('y',y-32)
+ const loc=Math.abs(x-332)<1e-6?'At exit':Math.abs(x-260)<1e-6?'At entry':x>260&&x<332?((332-x)/4).toFixed(1)+' mm short of exit':x<260?'Before panel':'Beyond panel'
+ el('facts').textContent=loc
+ el('diam').textContent=path.length+' spans · Ø '+diam+' mm'
+ el('val').textContent=(orig*100/3).toFixed(2)+'%'
+ const delta=Math.hypot(ox-x,oy-y)/4
+ const targets=steps.slice(0,3)
+ const changed=targets.filter((s,i)=>s.u!==copied(copyMode,i).u).length
+ const widths=targets.filter((s,i)=>s.d!==copied(copyMode,i).d).length
+ el('result').textContent=bulk?widths+' diameter changes · '+changed+' tips moved. '+(changed?'All three steps now show the finished route.':copyMode===2?'Step 5 already had the requested diameter. All three threading stages survive.':'The original steps use two different diameters.'):policy===0?'The rope has three spans. The middle span passes through the panel.':delta<1e-6?'The tip stays at the original point. '+(policy===2?'The saved percentage is recalculated for four spans.':'At this position, keeping the percentage also keeps the tip.'):'The tip moved '+delta.toFixed(1)+' mm in the drawing. The underlying curve is identical.'
+ el('caption').textContent=el('where').textContent+', '+loc+', diameter '+diam+' mm'
+}
+function wire(id,fn){Array.from(el(id).children).forEach((b,i)=>b.onclick=()=>{fn(i);show()})}
+wire('split',i=>policy=i);wire('copy',i=>copyMode=i);wire('steps',i=>index=i)
+el('edit').onclick=()=>{bulk=false;show()}
+el('bulk').onclick=()=>{bulk=true;show()}
+el('pct').oninput=show
+el('reset').onclick=()=>{el('pct').value=200;show()}
+show()
+</script>
+</html>

@@ -1,0 +1,27 @@
+============================================================
+  Ply-Pilot Diagnostic / Crash Report
+============================================================
+Timestamp:      2026-12-22 13:38:57.242
+Reason:         Bounds check failed at C:/Users/nsky/projects/ply-pilot/src/joint_round.odin(45:10) : 20 is out of range 0..<4
+Build:          release (Windows x64)
+Process / TID:  pid=20420, tid=12644
+Last Command:   Cmd_Instr
+Active Project: .build\out\mate56\source.plyp
+Minidump:       .\plypilot_crash_20261222_133857_pid20420.dmp (written)
+
+--- Stack Trace (11 frames) ---
+  #00  0x00007FF63B2EA683
+  #01  0x00007FF63B32169F
+  #02  0x00007FF63B320413
+  #03  0x00007FF63B0A3F60
+  #04  0x00007FF63B0A2951
+  #05  0x00007FF63B0B1FC1
+  #06  0x00007FF63B0C55C4
+  #07  0x00007FF63B14F96F
+  #08  0x00007FF63B165FB9
+  #09  0x00007FFE3AF27344  BaseThreadInitThunk + 0x14
+  #10  0x00007FFE3B9826B1  RtlUserThreadStart + 0x21
+
+--- Recent Log Tail (165 bytes) ---
+[2026-12-22 13:38:53.466] [INFO] [T:9232] [UI] Ready
+[2026-12-22 13:38:56.580] [INFO] [T:9232] [UI] Opened project (197 versions) -> .build\out\mate56\source.plyp

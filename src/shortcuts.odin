@@ -297,7 +297,7 @@ resolve_shortcuts :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 	h.title,h.count = view_kind_title(kind),0
 	switch app_active_modal(app) {
 	case .Text_Export_Name:
-		h.title = "Configuration name"
+		h.title = app.exports.field==.fill ? "Configuration name" : "Layer setting"
 		hints(h,{"Enter","Save"},{"Esc","Cancel"})
 	case .Text_Instr_Note:
 		h.title = app.instr.editing_color ? "Color" : "Note"

@@ -1182,16 +1182,19 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 
 	case Cmd_Export_Config: return export_config_apply(app,c)
 	case Cmd_Place_IDs:
-		return app_start_export(app,max(u32),"",true,false,place_ids=true)
+		return app_start_export(app,max(u32),"",.SVG,false,place_ids=true)
 	case Cmd_Export_Sheets:
-		colors := export_colors(&app.exports)
-		return app_start_export(app,max(u32),c.path,true,false,colors=&colors)
+		if !app.headless && !app.exports.loaded && c.format!=.SVG && !app_is_loading(app) {
+			app.exports.pending = c.format
+			return export_config_apply(app,{action=.Load})
+		}
+		return app_start_export(app,max(u32),c.path,c.format,false,mapped=true)
 	case Cmd_Export_SVG:
-		return app_start_export(app, c.face_id, c.out_path, true, c.selection_only)
+		return app_start_export(app, c.face_id, c.out_path, .SVG, c.selection_only)
 	case Cmd_Export_DXF:
-		return app_start_export(app, c.face_id, c.out_path, false, c.selection_only)
+		return app_start_export(app, c.face_id, c.out_path, .DXF, c.selection_only)
 	case Cmd_Copy_SVG:
-		return app_start_export(app, max(u32), "", true, c.selection_only, true)
+		return app_start_export(app, max(u32), "", .SVG, c.selection_only, clipboard=true)
 
 
 	case Cmd_Edit_Selected:

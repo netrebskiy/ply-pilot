@@ -623,6 +623,8 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Delete Selected Vector Items", "X", Cmd_Delete_Selected_Flats{}},
 		Palette_Item{"Select All Parts", "", Cmd_Select_All_Parts{}},
 		Palette_Item{"Deselect All", "Esc", Cmd_Clear_Selection{}},
+		Palette_Item{"Export LightBurn...", "", Cmd_Export_Sheets{format=.LightBurn}},
+		Palette_Item{"Send to LightBurn", "", Cmd_Export_Sheets{format=.Send}},
 		Palette_Item{"Export Arrange SVG...", "", Cmd_Export_SVG{face_id = max(u32)}},
 		Palette_Item{"Export Arrange DXF...", "", Cmd_Export_DXF{face_id = max(u32)}},
 		Palette_Item{"Export Vector Selection SVG...", "", Cmd_Export_SVG{face_id = max(u32), selection_only = true}},
@@ -2272,7 +2274,9 @@ app_route_stage_text :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Ev
 		s := &app.exports
 		if ke.vk == VK_ESCAPE { s.editing = false }
 		else if ke.vk == VK_TAB || ke.vk == VK_RETURN {
-			app_push_command(app,Cmd_Export_Config{action=s.rename ? .Rename : .New,name=ui_text_input_str(&s.input)})
+			if s.field==.fill {
+				app_push_command(app,Cmd_Export_Config{action=s.rename ? .Rename : .New,name=ui_text_input_str(&s.input)})
+			} else { lb_commit(app) }
 		} else { _,_ = ui_text_input_handle_key(&s.input,ke^) }
 		input_event_consume(ev)
 		return true

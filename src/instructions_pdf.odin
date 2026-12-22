@@ -8,7 +8,6 @@ import "core:slice"
 import "core:strings"
 import "core:math"
 import "core:strconv"
-import deflate "core:compress/deflate"
 
 Cmd_Instr_PNG :: struct {
 	path: string,
@@ -450,8 +449,7 @@ instr_print_glyphs :: proc(art: Instr_Print_Art) -> []Proj_Loop {
 instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 	p := &job.print
 	// Slide a bounded MSAA target across a full-size viewport to preserve projection and roll.
-	Chunk :: struct { tile, x, y, w, h, full_w, full_h, alpha: int }
-	alpha_count := 0
+	Chunk :: struct { tile, x, y, w, h, full_w, full_h: int }
 	chunks := make([dynamic]Chunk,context.temp_allocator)
 	width,height,pad := 0,0,2
 	for tile,i in p.tiles {
@@ -461,21 +459,27 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 		pad = max(pad,2+int(math.ceil(ao_radius(2*camera_ortho_half_height(tile.cam)/f32(h)))))
 		for y := 0; y < h; y += 1536 {
 			for x := 0; x < w; x += 1536 {
-				c := Chunk{i,x,y,min(1536,w-x),min(1536,h-y),w,h,0}
-				if tile.frame.size > 0 && !p.png { alpha_count += 1; c.alpha = alpha_count }
+				c := Chunk{i,x,y,min(1536,w-x),min(1536,h-y),w,h}
 				append(&chunks,c)
 				width,height = max(width,c.w),max(height,c.h)
 			}
 		}
 	}
+	arrows := 0
+	for o in p.objects { if o.kind == .Arrow { arrows += 1 } }
+	has_art := arrows > 0 || len(p.layers) > 0
+	if has_art { width,height = max(width,512),max(height,512) }
 	width += 2*pad
 	height += 2*pad
 	lane_progress_set_total(u64(len(chunks))+1)
 	if intrinsics.atomic_load(&p.state) == .Canceled { return false }
 	r: D3D11_Renderer
-	if len(chunks) > 0 && !render_init_headless(&r,u32(width),u32(height)) { return false }
-	defer if len(chunks) > 0 { render_destroy(&r) }
-	pixels := make([]u8,width*height*(p.png || alpha_count > 0 ? 4 : 3))
+	if (has_art || len(chunks) > 0) && !render_init_headless(&r,u32(width),u32(height)) { return false }
+	defer if r.initialized { render_destroy(&r) }
+	gpu := Instr_Print_GPU{r=&r,print=p}
+	defer instr_gpu_release(&gpu)
+	pixels: []u8
+	if p.png { pixels = non_zero_make([]u8,width*height*4) }
 	defer delete(pixels)
 	page_count := int(p.page_count)
 	raster: Instr_Raster
@@ -484,48 +488,15 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 
 	buf := make([dynamic]u8)
 	defer delete(buf)
-	masks := make([dynamic]Arrow_Mask,context.temp_allocator)
-	defer { for mask in masks { delete(mask.pixels) } }
-	arrows := 0
-	for o in p.objects { if o.kind == .Arrow { arrows += 1 } }
-	offsets := make([]int,4+4*page_count+len(chunks)+alpha_count+2*arrows)
+	offsets := make([]int,4+4*page_count+2*len(chunks)+2*arrows)
 	defer delete(offsets)
 	write :: proc(buf: ^[dynamic]u8, str: string) { append(buf,..transmute([]u8)str) }
 	object :: proc(buf: ^[dynamic]u8, offsets: []int, id: int) {
 		offsets[id] = len(buf^)
 		write(buf,fmt.tprintf("%d 0 obj\n",id))
 	}
-	write_image :: proc(buf: ^[dynamic]u8,offsets: []int,id,alpha_id,w,h: int,rgb: []u8,premultiplied := true) -> bool {
-		extra := ""
-		if alpha_id != 0 {
-			alpha := make([]u8,w*h)
-			defer delete(alpha)
-			for &a,j in alpha {
-				a = rgb[4*j+3]
-				for k in 0..<3 {
-					v := int(rgb[4*j+k])
-					if premultiplied { v = min(255,(v*255+int(a)/2)/max(1,int(a))) }
-					rgb[3*j+k] = u8(v)
-				}
-			}
-			mask: [dynamic]u8
-			defer delete(mask)
-			if err := deflate.deflate_zlib(&mask,alpha); err != nil { return false }
-			object(buf,offsets,alpha_id)
-			write(buf,fmt.tprintf("<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length %d >>\nstream\n",w,h,len(mask)))
-			append(buf,..mask[:])
-			write(buf,"\nendstream\nendobj\n")
-			extra = fmt.tprintf("/SMask %d 0 R ",alpha_id)
-		}
-		compressed: [dynamic]u8
-		defer delete(compressed)
-		if err := deflate.deflate_zlib(&compressed,rgb[:w*h*3]); err != nil { return false }
-		object(buf,offsets,id)
-		write(buf,fmt.tprintf("<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB %s/BitsPerComponent 8 /Filter /FlateDecode /Length %d >>\nstream\n",w,h,extra,len(compressed)))
-		append(buf,..compressed[:])
-		write(buf,"\nendstream\nendobj\n")
-		return true
-	}
+	encoders := Instr_PDF_Queue{buf=&buf,offsets=offsets}
+	defer instr_pdf_close(&encoders)
 	write(&buf,"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
 	object(&buf,offsets,1)
 	write(&buf,"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
@@ -536,36 +507,20 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 	object(&buf,offsets,3)
 	write(&buf,"[/PDF /ImageC]\nendobj\n")
 	images := 4+2*page_count
-	// Flatten paper, contours, fills, tabs and shadows together. No sheet
-	// geometry enters a PDF content stream, including under another map.
-	arrow_base := images+len(chunks)+alpha_count
-	crops := make([]Instr_Map_Crop,page_count,context.temp_allocator)
-	for sheet,i in p.paper {
-		if p.png { break }
-		if intrinsics.atomic_load(&p.state) == .Canceled { return false }
-		c := instr_map_crop(p,sheet)
-		if c.end == 0 { continue }
-		surface: Instr_Raster
-		defer instr_raster_destroy(&surface)
-		if !instr_raster_open(&surface,c.w,c.h,p.dpi) || !instr_raster_maps(&surface,p,c) || !instr_raster_rgba(&surface) { return false }
-		c.image = arrow_base
-		arrow_base += 2
-		if !write_image(&buf,offsets,c.image,c.image+1,c.w,c.h,mem.slice_to_bytes(surface.pixels),false) { return false }
-		crops[i] = c
-	}
+	next_image := images+2*len(chunks)
 	start,chunk := 0,0
-	for page in 0 ..< page_count {
+	for sheet,page in p.paper {
 		if p.png { break }
 		if intrinsics.atomic_load(&p.state) == .Canceled { return false }
-		sheet := p.paper[page]
 		number := sheet.page
 		size := instr_paper(sheet.format)
 		points := size*(72.0/25.4)
 		stop := start
 		for stop < len(p.pages) && p.pages[stop] == number { stop += 1 }
 		id := 4+page*2
-		object(&buf,offsets,id)
-		write(&buf,fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.6f %.6f] /Contents %d 0 R /Resources << /ProcSet 3 0 R /XObject << ",points.x,points.y,id+1))
+		// Acquiring an encoder can append a finished image to buf. Build the
+		// page resources separately until all its images have been submitted.
+		resources := make([dynamic]u8,context.temp_allocator)
 		content := make([dynamic]u8,0,1024,context.temp_allocator)
 		write(&content,"0.15 g\n")
 		for i in start ..< stop {
@@ -575,14 +530,18 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 				c := chunks[chunk]
 				sx,sy := w/f32(c.full_w),h/f32(c.full_h)
 				left,bottom := x+f32(c.x)*sx,y+f32(c.full_h-c.y-c.h)*sy
-				write(&buf,fmt.tprintf("/I%d %d 0 R ",chunk,images+chunk))
+				write(&resources,fmt.tprintf("/I%d %d 0 R ",chunk,images+2*chunk))
 				write(&content,fmt.tprintf("q %.6f 0 0 %.6f %.6f %.6f cm /I%d Do Q\n",f32(c.w)*sx,f32(c.h)*sy,left,bottom,chunk))
 				chunk += 1
 			}
 		}
-		if c := crops[page]; c.image != 0 {
-			unit := 72/f64(p.dpi)
-			write(&buf,fmt.tprintf("/Maps %d 0 R ",c.image))
+		unit := 72/f64(p.dpi)
+		if c := instr_map_crop(p,sheet); c.end != 0 {
+			e := instr_pdf_acquire(&encoders,next_image,c.w,c.h)
+			if e == nil || !instr_gpu_maps(&gpu,c,e.rgba[:]) { return false }
+			instr_pdf_submit(&encoders)
+			write(&resources,fmt.tprintf("/Maps %d 0 R ",next_image))
+			next_image += 2
 			write(&content,fmt.tprintf("q %.6f 0 0 %.6f %.6f %.6f cm /Maps Do Q\n",f64(c.w)*unit,f64(c.h)*unit,f64(c.x)*unit,points.y-f64(c.y+c.h)*unit))
 		}
 		color :: proc(v: u32,op := "rg") -> string {
@@ -603,13 +562,15 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 		for art in instr_print_art(p,sheet) {
 			if len(art.arrow) != 0 {
 				scale := f64(p.dpi)/25.4
-				mask := instr_arrow_mask(art.arrow,scale,int(math.ceil(size.x*scale)),int(math.ceil(size.y*scale)))
+				mask,ok := instr_arrow_mask(&gpu,art.arrow,scale,int(math.ceil(size.x*scale)),int(math.ceil(size.y*scale)))
+				if !ok { return false }
 				if len(mask.pixels) == 0 { continue }
 				mask.color = art.fill
-				k := len(masks)
-				append(&masks,mask)
-				write(&buf,fmt.tprintf("/R%d %d 0 R ",k,arrow_base+2*k))
-				unit := 72/f64(p.dpi)
+				k := next_image
+				if instr_pdf_acquire(&encoders,k,mask.w,mask.h,mask) == nil { delete(mask.pixels); return false }
+				instr_pdf_submit(&encoders)
+				write(&resources,fmt.tprintf("/R%d %d 0 R ",k,k))
+				next_image += 2
 				write(&content,fmt.tprintf("q %.6f 0 0 %.6f %.6f %.6f cm /R%d Do Q\n",f64(mask.w)*unit,f64(mask.h)*unit,f64(mask.x)*unit,points.y-f64(mask.y+mask.h)*unit,k))
 				continue
 			}
@@ -639,6 +600,9 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 			emit_loops(&content,instr_print_glyphs(art),true)
 			write(&content,"f*\n")
 		}
+		object(&buf,offsets,id)
+		write(&buf,fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.6f %.6f] /Contents %d 0 R /Resources << /ProcSet 3 0 R /XObject << ",points.x,points.y,id+1))
+		append(&buf,..resources[:])
 		write(&buf,">> >> >>\nendobj\n")
 		object(&buf,offsets,id+1)
 		write(&buf,fmt.tprintf("<< /Length %d >>\nstream\n",len(content)))
@@ -646,73 +610,64 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 		write(&buf,"\nendstream\nendobj\n")
 		start = stop
 	}
-	for c,i in chunks {
+	for n in 0..<len(chunks)+INSTR_READBACKS-1 {
 		if intrinsics.atomic_load(&p.state) == .Canceled { return false }
-		defer lane_progress_add(1)
-		tile := p.tiles[c.tile]
-		scene := Render_Scene_Params{
-			print_background=p.png ? .Transparent : .Paper,
-			score_vertices=p.scores,score_fill_count=p.fills_3d,score_gpu=p.score_gpu,score_generation=p.score_gpu.generation,
-			curr_snap=job.snap, effects=tile.effects, cam=tile.cam, curr_body_flags=tile.flags, poses=tile.poses, plates=p.plates,score_swaps=p.score_swaps,
-			design_rect={f32(pad-c.x),f32(pad-c.y),f32(c.full_w+pad-c.x),f32(c.full_h+pad-c.y)},has_design_rect=true,draw_curr_3d=true,
-			selected_face=max(u32),hovered_face=max(u32),
+		if n < len(chunks) {
+			c := chunks[n]
+			tile := p.tiles[c.tile]
+			scene := Render_Scene_Params{
+				print_background=.Transparent,
+				score_vertices=p.scores,score_fill_count=p.fills_3d,score_gpu=p.score_gpu,score_generation=p.score_gpu.generation,
+				curr_snap=job.snap, effects=tile.effects, cam=tile.cam, curr_body_flags=tile.flags, poses=tile.poses, plates=p.plates,score_swaps=p.score_swaps,
+				design_rect={f32(pad-c.x),f32(pad-c.y),f32(c.full_w+pad-c.x),f32(c.full_h+pad-c.y)},has_design_rect=true,draw_curr_3d=true,
+				selected_face=max(u32),hovered_face=max(u32),
+			}
+			// Use the canvas frame pass for print too, with the same crop across chunks.
+			detail := [1]View_3D{tile}
+			if tile.frame.size > 0 {
+				margin := 3*tile.frame.shadow
+				inset := f32(c.full_w)*margin/(tile.frame.size+2*margin)
+				a := scene.design_rect
+				detail[0].rect = {a.x0+inset,a.y0+inset,a.x1-inset,a.y1-inset}
+				scene.has_design_rect,scene.draw_curr_3d = false,false
+				scene.canvas = {0,0,f32(width),f32(height)}
+				scene.tiles = detail[:]
+			}
+			render_draw_frame(&r,&scene)
+			if !instr_gpu_copy(&gpu,n,pad,pad,c.w,c.h) { return false }
 		}
-		// Use the canvas frame pass for print too, with the same crop across chunks.
-		detail := [1]View_3D{tile}
-		if tile.frame.size > 0 {
-			margin := 3*tile.frame.shadow
-			inset := f32(c.full_w)*margin/(tile.frame.size+2*margin)
-			a := scene.design_rect
-			detail[0].rect = {a.x0+inset,a.y0+inset,a.x1-inset,a.y1-inset}
-			scene.has_design_rect,scene.draw_curr_3d = false,false
-			scene.print_background = .Transparent
-			scene.canvas = {0,0,f32(width),f32(height)}
-			scene.tiles = detail[:]
+		i := n-(INSTR_READBACKS-1)
+		if i < 0 { continue }
+		c := chunks[i]
+		rgba := pixels
+		if !p.png {
+			e := instr_pdf_acquire(&encoders,images+2*i,c.w,c.h)
+			if e == nil { return false }
+			rgba = e.rgba[:]
 		}
-		render_draw_frame(&r,&scene)
-		stride := p.png || c.alpha > 0 ? 4 : 3
-		rgb := pixels[:width*height*stride]
-		if !render_read_image(&r,"","",rgb) { return false }
-		for row in 0 ..< c.h {
-			offset := ((row+pad)*width+pad)*stride
-			copy(rgb[row*c.w*stride:][:c.w*stride],rgb[offset:][:c.w*stride])
-		}
+		if !instr_gpu_read(&gpu,i,c.w,c.h,rgba,c.w) { return false }
 		if p.png {
-			instr_raster_blit(&raster,tile.rect,c.x,c.y,c.w,c.h,c.w,rgb)
-			continue
+			instr_raster_blit(&raster,p.tiles[c.tile].rect,c.x,c.y,c.w,c.h,rgba)
+		} else {
+			instr_pdf_submit(&encoders)
 		}
-		alpha_id := c.alpha > 0 ? images+len(chunks)+c.alpha-1 : 0
-		if !write_image(&buf,offsets,images+i,alpha_id,c.w,c.h,rgb) { return false }
+		lane_progress_add(1)
 	}
 	if p.png {
 		if intrinsics.atomic_load(&p.state) == .Canceled { return false }
-		if !instr_raster_maps(&raster,p,{end=len(p.layers)}) { return false }
+		if c := instr_map_crop(p,p.paper[0]); c.end != 0 {
+			surface := make([]u8,4*c.w*c.h)
+			defer delete(surface)
+			if !instr_gpu_maps(&gpu,c,surface) { return false }
+			instr_raster_blit(&raster,{},c.x,c.y-raster.height,c.w,c.h,surface)
+		}
 		for art in instr_print_art(p,p.paper[0]) {
-			if !instr_raster_art(&raster,art) { return false }
+			if !instr_raster_art(&raster,&gpu,art) { return false }
 		}
 		return instr_raster_write(&raster,job)
 	}
-	// One continuous opacity image per arrow avoids PDF viewer stitching.
-	for mask,k in masks {
-		for channel in 0 ..< 2 {
-			id := arrow_base+2*k+channel
-			object(&buf,offsets,id)
-			data := mask.pixels
-			extra := "/DeviceGray"
-			if channel == 0 {
-				data = make([]u8,len(mask.pixels))
-				extra = fmt.tprintf("[/Indexed /DeviceRGB 0 <%02X%02X%02X>] /SMask %d 0 R",u8(mask.color),u8(mask.color>>8),u8(mask.color>>16),id+1)
-			}
-			defer if channel == 0 { delete(data) }
-			compressed: [dynamic]u8
-			defer delete(compressed)
-			if err := deflate.deflate_zlib(&compressed,data); err != nil { return false }
-			write(&buf,fmt.tprintf("<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s /BitsPerComponent 8 /Filter /FlateDecode /Length %d >>\nstream\n",mask.w,mask.h,extra,len(compressed)))
-			append(&buf,..compressed[:])
-			write(&buf,"\nendstream\nendobj\n")
-		}
-	}
-	offsets = offsets[:arrow_base+2*len(masks)]
+	if !instr_pdf_drain(&encoders) { return false }
+	offsets = offsets[:next_image]
 	xref := len(buf)
 	write(&buf,fmt.tprintf("xref\n0 %d\n0000000000 65535 f \n",len(offsets)))
 	for offset in offsets[1:] { write(&buf,fmt.tprintf("%010d 00000 n \n",offset)) }

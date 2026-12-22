@@ -1,6 +1,7 @@
 package main
 
 import "core:fmt"
+import deflate "core:compress/deflate"
 import "core:math"
 import "core:os"
 import "core:path/filepath"
@@ -293,7 +294,7 @@ test_instruction_alpha :: proc(t: ^testing.T) {
 	if !testing.expect(t,instr_raster_create(&r,&print)) { return }
 	// Two covered pixels, then untouched page. Preserve white paint as opaque.
 	pixels := [2][4]u8{{255,255,255,255},{128,0,0,128}}
-	instr_raster_blit(&r,{},0,-r.height,2,1,2,mem.slice_to_bytes(pixels[:]))
+	instr_raster_blit(&r,{},0,-r.height,2,1,mem.slice_to_bytes(pixels[:]))
 	job := Export_Job{path=".build/instruction-alpha.png"}
 	if !testing.expect(t,instr_raster_write(&r,&job)) { return }
 	bytes,err := os.read_entire_file(job.path,context.temp_allocator)
@@ -3633,6 +3634,8 @@ integration_instructions_sequence :: proc(t: ^testing.T) {
 	pdf,err := os.read_entire_file(".build/out/sequence/sequence.pdf",context.temp_allocator)
 	end := strings.index(string(pdf),"endstream")
 	testing.expect(t,err == nil && end > 0 && strings.count(string(pdf[:end])," Do Q\n") == 3 && strings.count(string(pdf[:end]),"f*\n") == 1)
+	// Every step needs its own transparency mask, even without a detail frame.
+	testing.expect(t,strings.count(string(pdf),"/SMask ") == 3)
 	// A note occupies the fourth cell. Leave the first three steps where they are.
 	cli(&s,"instr Activate_Step 3")
 	cli(&s,"instr Note Tip 265 135")
@@ -5580,6 +5583,49 @@ integration_thread_pulley :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_instruction_pdf_parallel_images :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [dynamic]u8
+	defer delete(buf)
+	offsets: [21]int
+	q := Instr_PDF_Queue{buf=&buf,offsets=offsets[:]}
+	defer instr_pdf_close(&q)
+	// Reuse every slot with varying image sizes and verify the actual PDF
+	// streams, including the unpremultiplied color of translucent pixels.
+	for i in 0..<10 {
+		e := instr_pdf_acquire(&q,1+2*i,1+i,1)
+		if !testing.expect(t,e != nil) { return }
+		for j in 0..=i {
+			pixel := [4]u8{u8(i),u8(j),64,85}
+			copy(e.rgba[4*j:][:4],pixel[:])
+		}
+		instr_pdf_submit(&q)
+	}
+	if !testing.expect(t,instr_pdf_drain(&q)) { return }
+	for i in 0..<10 {
+		for channel in 0..<2 {
+			id := 1+2*i+channel
+			body := string(buf[offsets[id]:])
+			if !testing.expect(t,strings.has_prefix(body,fmt.tprintf("%d 0 obj\n",id))) { return }
+			_,_,stream := strings.partition(body,"\nstream\n")
+			data,_,_ := strings.partition(stream,"\nendstream")
+			raw: [dynamic]u8
+			defer delete(raw)
+			if !testing.expect(t,deflate.inflate_zlib(&raw,transmute([]u8)data) == nil) { return }
+			if !testing.expect(t,len(raw) == (i+1)*(channel == 0 ? 3 : 1)) { return }
+			for j in 0..=i {
+				if channel == 1 { testing.expect(t,raw[j] == 85); continue }
+				testing.expect(t,raw[3*j] == u8(3*i) && raw[3*j+1] == u8(3*j) && raw[3*j+2] == 192)
+			}
+		}
+	}
+	// Cancel with an uncollected mask. Closing the queue must release it.
+	mask := Arrow_Mask{w=1,h=1,pixels=make([]u8,1)}
+	if !testing.expect(t,instr_pdf_acquire(&q,1,1,1,mask) != nil) { delete(mask.pixels); return }
+	instr_pdf_submit(&q)
+}
+
+@(test)
 test_instruction_map_and_arrow :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	lines := make([dynamic]Stroke_Edge,context.temp_allocator)
@@ -5594,6 +5640,39 @@ test_instruction_map_and_arrow :: proc(t: ^testing.T) {
 		area += math.abs(draw_cross(p[1]-p[0],p[2]-p[0]))*0.5
 	}
 	testing.expect(t,area == 400-6*12-7*7)
+	r: D3D11_Renderer
+	if !testing.expect(t,render_init_headless(&r,512,128)) { return }
+	defer render_destroy(&r)
+	print := Instr_Print{dpi=300}
+	gpu := Instr_Print_GPU{r=&r,print=&print}
+	defer instr_gpu_release(&gpu)
+	// A solid ribbon with half-pixel edges crosses two tile boundaries.
+	// The edge samples should stay half covered, including at the joins.
+	ribbon := []Arrow_Section{{{3,1.5},{3,4.5},255},{{1031,1.5},{1031,4.5},255}}
+	mask,rendered := instr_arrow_mask(&gpu,ribbon,1,1100,8)
+	defer delete(mask.pixels)
+	if !testing.expect(t,rendered && mask.w == 1028 && mask.h == 4) { return }
+	for x in 0..<mask.w {
+		if !testing.expect(t,abs(int(mask.pixels[x])-128) <= 1 && mask.pixels[x+mask.w] == 255 &&
+		                     abs(int(mask.pixels[x+3*mask.w])-128) <= 1) { return }
+	}
+
+	// Map paper, filled triangles and shadows share the same multisample target.
+	defer delete(print.layers)
+	defer delete(print.fills)
+	unit := 25.4/f64(print.dpi)
+	append(&print.layers,Instr_Map_Layer{frame={no_tab=true},face={{0,0},Vec2_f64{520.5,140}*unit},fill_end=1})
+	append(&print.fills,Instr_Map_Fill{points={{0,0},Vec2_f64{520,0}*unit,Vec2_f64{520,130}*unit}})
+	pixels := make([]u8,524*144*4,context.temp_allocator)
+	if !testing.expect(t,instr_gpu_maps(&gpu,{end=1,w=524,h=144},pixels)) { return }
+	// Filled on both sides of x=512 and y=128, white below the diagonal.
+	for pt in ([][2]int{{511,100},{512,100},{518,127},{518,128}}) {
+		at := (pt.y*524+pt.x)*4
+		testing.expect(t,pixels[at] == u8(MAP_FILL & 255) && pixels[at+3] == 255)
+	}
+	testing.expect(t,pixels[4*(100*524+100)] == 255)
+	edge := pixels[4*(100*524+520)+3]
+	testing.expect(t,edge > 100 && edge < 200)
 	for length in ([]f64{96,-96,2}) {
 		o := Instr_Object{kind=.Arrow,pos={8,8}}
 		a := instr_arrow(o)
@@ -5602,7 +5681,8 @@ test_instruction_map_and_arrow :: proc(t: ^testing.T) {
 		instr_pack_arrow(&o,a)
 		testing.expect(t,instr_arrow(o)==a)
 		for scale in ([]f64{150/25.4,300/25.4}) {
-			m := instr_arrow_mask(instr_arrow_sections(o,a),scale,1800,500)
+			m,ok := instr_arrow_mask(&gpu,instr_arrow_sections(o,a),scale,1800,500)
+			if !testing.expect(t,ok) { return }
 			defer delete(m.pixels)
 			if !testing.expect(t,m.w > 2 && m.h > 1) { return }
 			last := u8(0)

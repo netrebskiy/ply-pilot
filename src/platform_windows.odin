@@ -99,7 +99,10 @@ platform_dialog_file :: proc(ctx: rawptr, is_save: bool, default_path: string, a
 	hwnd := windows.HWND(ctx)
 	filter := "Ply-Pilot Project (*.plyp)\x00*.plyp\x00All Files (*.*)\x00*.*\x00\x00"
 	caption := is_save ? "Save Ply-Pilot Project" : "Open Ply-Pilot Project"
-	if ext == "svg" {
+	if ext == "lbrn2" {
+		filter = "LightBurn (*.lbrn2)\x00*.lbrn2\x00\x00"
+		caption = "Export LightBurn"
+	} else if ext == "svg" {
 		filter = "SVG (*.svg)\x00*.svg\x00\x00"
 		caption = is_save ? "Export SVG" : "Import SVG artwork"
 	} else if ext == "dxf" {

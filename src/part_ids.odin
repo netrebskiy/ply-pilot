@@ -68,7 +68,7 @@ id_index :: proc(s: ^ID_Search) {
 		}
 		if path.closed { id_keep_fill(s,start) }
 	}
-	for piece in path_project(vs,include_originals=false,svg=true) {
+	for piece in path_project(vs,include_originals=false,clip_fills=true) {
 		append(&s.art,piece.curve)
 		if piece.target>=0 && piece.curve.layer==.Engrave { s.engraved[piece.target] = true }
 	}

@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>One move, three ways · Ply Pilot interaction study</title>
+<style>
+body{margin:0;color:var(--foreground,#20272f);font:14px/1.45 var(--font-sans,system-ui)}
+main{max-width:820px;margin:auto}
+header,footer,section{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+header{justify-content:space-between;margin:0 0 8px}
+small{font-size:12px;color:var(--muted-foreground,#526275)}
+svg{cursor:default;display:block;width:100%;background:#121c26;border-radius:8px;touch-action:none;user-select:none}
+svg text{font:13px ui-monospace,Consolas,monospace;fill:#b3c2cf}
+button,input{font:inherit;color:inherit;background:transparent;border:1px solid var(--border,#c0c7d0);border-radius:6px;padding:5px 10px}
+button{cursor:pointer;font-weight:500}button:disabled{opacity:.47;cursor:default}button:enabled:hover{background:var(--secondary,#e8f0f4)}
+button:focus-visible,input:focus-visible,svg:focus-visible{outline:2px solid #2d9cb7;outline-offset:2px}
+button#apply{color:#fff;background:#086860;border-color:#086860}
+input{width:68px;text-align:right;font:14px var(--font-mono,monospace);padding-left:4px}
+input[aria-invalid=true]{outline:2px solid #d95c36}
+#rail{cursor:grab}#rail:active{cursor:grabbing}
+#rail:hover use,#rail:active use{stroke:white;stroke-width:2.5}
+section{padding:11px 0 8px;border-bottom:1px solid var(--border,#c0c7d0)}
+label{display:flex;align-items:center;gap:6px}
+footer{margin-top:8px;justify-content:space-between}
+#status{font-size:13px;min-height:20px;font-variant-numeric:tabular-nums}
+#history{white-space:nowrap}p{margin:0 0 9px;font-size:13px}
+#position{font:13px var(--font-mono,monospace)}
+@media(max-width:510px){button,input{font-size:13px;padding:5px 7px}section{gap:6px}section>span{flex-basis:100%!important;height:0}#cancel{margin-left:auto}svg text{font-size:16px}}
+</style></head><body><main>
+<header><strong>Move a single rail</strong><span id="position"></span></header>
+<p>Drag the gold rail, pick a stop, or type a distance in ΔX. Each previews the same move. Press Enter to apply or Esc to cancel.</p>
+<svg viewBox="0 0 720 226" tabindex="0" aria-label="Horizontal rail. Use left or right arrows for a one millimeter preview, Shift for tenths.">
+<defs>
+<pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse" x="10"><circle cx="0.8" cy="0.8" r=".8" fill="#334554"/></pattern>
+<path id="profile" fill-rule="evenodd" d="M-73 -32 H-25 V-23 H-6 V-32 H73 Q83 -32 83 -22 V22 Q83 32 73 32 H-73 Q-83 32 -83 22 V-22 Q-83 -32 -73 -32 Z M-56 -8 a8 8 0 1 0 0 16 a8 8 0 1 0 0 -16 M56 -8 a8 8 0 1 0 0 16 a8 8 0 1 0 0 -16 M-9 0 a9 9 0 1 0 18 0 a9 9 0 1 0 -18 0"/>
+</defs>
+<rect width="720" height="226" fill="url(#grid)"/>
+<g id="ruler"></g>
+<path d="M40 115H680" stroke="#8293a4" stroke-dasharray="5 6"/>
+<g id="stops"></g>
+<g id="base"><use href="#profile" stroke="#b2c1cc" fill="none" stroke-dasharray="5 4"/></g>
+<g id="rail"><use href="#profile" fill="#e9b672" stroke="#ffdda3" stroke-width="1.5"/>
+<path d="M-80 21H80M-80 25H80" stroke="#a9703b" fill="none"/>
+<circle r="14" stroke="#715130" fill="none"/><path d="M-6 0H6M0 -6V6" stroke="#fff6e6"/>
+<rect x="-85" y="-35" width="170" height="70" fill="transparent"/></g>
+<g id="guide" pointer-events="none" stroke="#67e2d3" stroke-width="1.4"><path id="measure"/></g>
+<text id="value" x="360" y="206" text-anchor="middle" style="font-size:16px;fill:#71eadb"></text>
+</svg>
+<section><label>ΔX <input id="amount" inputmode="decimal" autocomplete="off" placeholder="0" aria-label="Relative movement in millimeters"> mm</label>
+<button data-stop="12.5">To X 12.5</button><button data-stop="30">To X 30</button>
+<span style="flex:1"></span><button id="cancel">Cancel</button><button id="apply">Apply</button></section>
+<footer><span id="status" role="status"></span><span id="history"><button id="undo">Undo</button> <button id="reset">Reset</button></span></footer>
+<small>One-dimensional study · fixed stops in mm · arrow keys nudge, Shift refines · drag releases into preview</small>
+</main>
+<script>
+const $=s=>document.querySelector(s),svg=$('svg'), amount=$('#amount'), historyX=[];
+let x=0, delta=0, source='', error='', grab=null;
+const screenX=mm=>170+10*mm, fmt=n=>Number(n.toFixed(4)).toString();
+function draw(){
+ const a=screenX(x),b=screenX(x+delta), active=!!source;
+ $('#rail').setAttribute('transform','translate('+b+' 115)');
+ $('#base').setAttribute('transform','translate('+a+' 115)');
+ $('#base').style.display=delta?'':'none';
+ $('#measure').setAttribute('d',delta?'M'+a+' 154V179m0 -7H'+b+'M'+b+' 154V179':'');
+ $('#position').textContent='Committed X '+fmt(x)+' mm';
+ $('#value').textContent=error||('X '+fmt(x+delta)+' mm'+(active?'   Δ '+(delta>0?'+':'')+fmt(delta)+' mm':''));
+ $('#value').style.fill=error?'#ffa887':'#71eadb';
+ $('#status').textContent=error?'Correct the value or cancel.':active?source+' · preview only':'No pending edit';
+ amount.setAttribute('aria-invalid',String(!!error));
+ if(source!=='Typed')amount.value=active?fmt(delta):'';
+ $('#apply').disabled=!!error||!delta;$('#cancel').disabled=!active;$('#undo').disabled=active||!historyX.length;
+}
+function preview(d,how){
+ d=Number(d.toFixed(4));
+ source=how;error=!Number.isFinite(d)?'Enter a complete number':Number((x+d).toFixed(4))< -8||Number((x+d).toFixed(4))>42?'Keep X between −8 and 42 mm':'';
+ if(!error)delta=d;
+ draw();
+}
+function release(){
+ const g=grab;grab=null;
+ if(g&&svg.hasPointerCapture(g.id))svg.releasePointerCapture(g.id);
+}
+function clearEdit(){release();delta=0;error=source='';draw()}
+function apply(){if(!error&&delta){historyX.push(x);x=Number((x+delta).toFixed(4));clearEdit()}}
+function undo(){if(!source&&historyX.length){x=historyX.pop();draw()}}
+function cursor(e){return new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse()).x}
+$('#rail').onpointerdown=e=>{
+ if(grab||e.button!==0)return;
+ svg.focus({preventScroll:true});svg.setPointerCapture(e.pointerId);
+ grab={id:e.pointerId,start:cursor(e),d:delta};
+};
+svg.onpointermove=e=>{
+ if(!grab||grab.id!==e.pointerId)return;
+ const d=grab.d+(cursor(e)-grab.start)/10;
+ preview(Math.round(Math.min(42-x,Math.max(-8-x,d))*10000)/10000,'Drag');
+};
+svg.onpointerup=e=>{if(grab&&grab.id===e.pointerId)release()};
+svg.onpointercancel=svg.onlostpointercapture=e=>{if(grab&&grab.id===e.pointerId)clearEdit()};
+amount.oninput=()=>{const t=amount.value.trim().replace(',','.');if(/\.\d{5}/.test(t)){source='Typed';error='Use at most four decimal places';draw();return}preview(/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(t)?Number(t):NaN,'Typed')};
+amount.onfocus=()=>amount.select();
+for(const el of document.querySelectorAll('[data-stop]'))el.onclick=()=>{preview(Number(el.dataset.stop)-x,'Stop');svg.focus({preventScroll:true})};
+$('#apply').onclick=()=>{apply();svg.focus({preventScroll:true})};$('#cancel').onclick=()=>{clearEdit();svg.focus({preventScroll:true})};$('#undo').onclick=undo;
+$('#reset').onclick=()=>{x=0;historyX.length=0;clearEdit()};
+document.addEventListener('keydown',e=>{
+ if(e.isComposing||e.altKey)return;
+ if(e.key==='Escape'){clearEdit();svg.focus({preventScroll:true})}
+ else if(e.key==='Enter'&&e.target.tagName!=='BUTTON'){e.preventDefault();apply();if(!error)svg.focus({preventScroll:true})}
+ else if(e.target!==amount&&(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();undo()}
+ else if(e.target===svg&&!e.ctrlKey&&!e.metaKey&&/^[0-9+.,-]$/.test(e.key)){e.preventDefault();amount.focus();amount.value=e.key;amount.oninput()}
+ else if(e.target===svg&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();preview(Number((delta+(e.key==='ArrowLeft'?-1:1)*(e.shiftKey ? 0.1 : 1)).toFixed(4)),'Nudge')}
+});
+window.addEventListener('blur',()=>{if(source||grab)clearEdit()});
+for(let i=-10;i<=50;i++){
+ const u=screenX(i);
+ $('#ruler').innerHTML+='<path stroke="#617684" d="M'+u+' 34v'+(i%5?5:11)+'"/>'+(i%5?'':'<text text-anchor="middle" x="'+u+'" y="25">'+i+'</text>');
+}
+for(const i of [12.5,30]){
+ const u=screenX(i);
+ $('#stops').innerHTML+='<path stroke="#67e2d3" stroke-dasharray="4 4" d="M'+u+' 55V156"/><path fill="#67e2d3" d="M'+u+' 60l-5 -8h10Z"/><text x="'+(u+8)+'" y="62" style="fill:#67e2d3">'+i+'</text>';
+}
+draw();
+</script></body></html>

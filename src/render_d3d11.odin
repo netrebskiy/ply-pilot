@@ -371,7 +371,7 @@ k3_finalize_frame_hash :: proc(k3: ^K3_Frame_List, vr: Rect) {
 Render_Scene_Params :: struct {
 	highlight_edge: u32, // One-based model edge. Zero disables the highlight.
 	disable_ao: bool,
-	print_background: enum { Studio, Paper, Transparent },
+	print_background: enum { Studio, Transparent },
 	tiles: []View_3D,
 	content: ^Layout_View,
 	effects: Instr_Effects,
@@ -1691,7 +1691,6 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	}
 	// Deep black canvas clear on 4x MSAA target
 	clear_col := [4]f32{0.035, 0.035, 0.043, 1.0}
-	if p.print_background == .Paper { clear_col = {1,1,1,1} }
 	if p.print_background == .Transparent { clear_col = {} }
 
 	r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, r.msaa_dsv)
@@ -2696,8 +2695,8 @@ render_k3_upload :: proc(r: ^D3D11_Renderer,k3: ^K3_Frame_List) -> bool {
 	return true
 }
 
-render_k3_pass :: proc(r: ^D3D11_Renderer, vr: Rect, k3: ^K3_Frame_List,timer: ^GPU_Timer) {
-	if !render_init_k3(r) || !render_ensure_k3_stencil(r) || !render_k3_upload(r,k3) { return }
+render_k3_pass :: proc(r: ^D3D11_Renderer, vr: Rect, k3: ^K3_Frame_List,timer: ^GPU_Timer) -> bool {
+	if !render_init_k3(r) || !render_ensure_k3_stencil(r) || !render_k3_upload(r,k3) { return false }
 	if len(k3.refs) != 0 {
 		if r.k3_refs.key != k3.ref_generation {
 			r.profile.ref_bytes += len(k3.refs)*size_of(K3_Ref)
@@ -2705,7 +2704,7 @@ render_k3_pass :: proc(r: ^D3D11_Renderer, vr: Rect, k3: ^K3_Frame_List,timer: ^
 		if r.k3_inverse.key != k3.pose_generation { r.profile.ref_bytes += len(k3.inverse)*size_of(K3_Placement) }
 		r.profile.vector_bytes += r.profile.ref_bytes
 		if render_scene_buffer(r,&r.k3_refs,k3.refs[:],k3.ref_generation) == nil ||
-		   render_scene_buffer(r,&r.k3_inverse,k3.inverse[:],k3.pose_generation) == nil { return }
+		   render_scene_buffer(r,&r.k3_inverse,k3.inverse[:],k3.pose_generation) == nil { return false }
 		r.ctx->VSSetShaderResources(1,1,&r.k3_refs.srv)
 		r.ctx->VSSetShaderResources(2,1,&r.k3_inverse.srv)
 	}
@@ -2817,6 +2816,7 @@ render_k3_pass :: proc(r: ^D3D11_Renderer, vr: Rect, k3: ^K3_Frame_List,timer: ^
 	r.ctx->OMSetRenderTargets(1,&r.msaa_rtv,nil)
 	empty: [3]^d3d11.IShaderResourceView
 	r.ctx->VSSetShaderResources(0,len(empty),&empty[0])
+	return true
 }
 
 render_bind_patches :: proc(r: ^D3D11_Renderer,e: Instr_Effects) {

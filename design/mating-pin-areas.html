@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pin and collar · step 32</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:var(--foreground,#18212c);font:14px/1.45 var(--font-sans,system-ui)}
+main{max-width:800px;margin:auto;container-type:inline-size}
+.layout{display:grid;grid-template-columns:1.22fr 1fr;align-items:center;gap:16px}
+figure{margin:0;background:#f5f3ed;border-radius:var(--radius,12px);overflow:hidden}
+svg{width:100%;display:block;font-family:system-ui,sans-serif;font-weight:600;font-size:13px;fill:#27333e}
+.piece{stroke:#43382b;stroke-width:1.4;stroke-linejoin:round}
+.wood{fill:#dec299}.pin{fill:#334250}.deck{fill:#ddd7c7}
+.line{stroke:#68727d;stroke-width:1.1;fill:none}
+.gap{fill:#fff}
+.mark{stroke:#ff5700;stroke-width:5;fill:none;stroke-linejoin:round}
+.fill{fill:#ff5700}
+.off{opacity:0}
+.tag circle{fill:#233341;stroke:white;stroke-width:1.4}.tag text{fill:white;text-anchor:middle;font-weight:750;font-size:13px}
+.small{font-size:11px;letter-spacing:1.4px;fill:#59626b}
+.choices{display:flex;flex-direction:column;gap:7px}
+button{cursor:pointer;font:inherit;color:inherit;background:transparent;border:1px solid var(--border,#ccd0d4);border-radius:9px;padding:7px 10px;text-align:left}
+button:hover{background:var(--secondary,#eceff2)}button:focus-visible{outline:2px solid #e96210}
+button[aria-pressed=true]{background:#ff740010;border-color:#ed731b}
+button span{font-weight:650;display:flex;align-items:center;gap:8px}
+button i{display:grid;place-items:center;font:700 13px system-ui;border-radius:50%;background:var(--secondary,#e7eaed);width:23px;height:23px}
+[aria-pressed=true] i{background:#ff6300;color:#171814}
+button b{margin-left:auto;visibility:hidden}button[aria-pressed=true] b{visibility:visible}
+button small{display:block;margin:3px 0 0 31px;font-size:12px;line-height:1.4}
+nav{display:flex;gap:5px;flex-wrap:wrap}nav button{font-weight:600;font-size:12px;flex:1 1 auto;text-align:center;padding:6px}
+p{margin:0} .hint{font-size:12px;opacity:.85}#selection{font-weight:650;font-size:13px}
+.gapbox{display:grid;grid-template-columns:1.25fr 1fr;align-items:center;gap:16px;margin-top:14px}
+.gapbox p{font-size:13px}.gapbox strong{display:block;margin-bottom:5px}
+@container(max-width:565px){.layout,.gapbox{grid-template-columns:1fr;gap:10px}.choices{display:grid;grid-template-columns:1fr 1fr}nav,.hint,#selection{grid-column:1/-1}button{padding:7px;font-size:12px}button small{margin-left:0;font-size:11px}.layout figure{max-width:390px;margin:auto}}
+</style></head><body><main>
+<div class="layout">
+<figure>
+<svg viewBox="0 0 390 490" role="img" aria-label="Exploded central section of the pin, collar and deck above a top view of the installed footprints. Orange marks the chosen surfaces.">
+<text x="16" y="23" class="small">EXPLODED SECTION</text>
+<g class="line" opacity=".55" stroke-dasharray="4 4"><path d="M143 92V216M227 92V216M118 153V251M252 153V251"/></g>
+<path class="piece pin" d="M75 40H295a18 18 0 0 1 18 18v2a18 18 0 0 1-18 18H227V119L210 114L185 120L161 114L143 119V78H75a18 18 0 0 1-18-18v-2a18 18 0 0 1 18-18Z"/>
+<text x="185" y="64" text-anchor="middle" fill="#fff">G8 · pin</text>
+<path class="piece wood" d="M118 156H143V194H118Z M227 156H252V194H227Z"/>
+<path class="piece deck" d="M20 228H110V266H20Z M260 228H370V266H260Z"/>
+<text x="65" y="252" text-anchor="middle">E12</text><text x="315" y="252" text-anchor="middle">Deck</text>
+<text x="265" y="171">G9 · collar</text>
+<g class="mark" data-id="A"><path d="M143 78V116M227 78V116M143 156V194M227 156V194"/></g>
+<g class="mark" data-id="B"><path d="M118 156V194M252 156V194M110 228V266M260 228V266"/></g>
+<g class="mark" data-id="C"><path d="M118 78H143M227 78H252M118 156H143M227 156H252"/></g>
+<g class="mark" data-id="D"><path d="M75 78H110M260 78H295M75 228H110M260 228H295"/></g>
+<g class="line"><path d="M143 97H51M239 78L264 110H305M92 78V128L66 154V202L92 228M252 181L283 206L260 248M283 206H322"/></g>
+<g class="tag"><circle cx="40" cy="97" r="12"/><text x="40" y="102">A</text><circle cx="316" cy="110" r="12"/><text x="316" y="115">C</text><circle cx="66" cy="174" r="12"/><text x="66" y="179">D</text><circle cx="333" cy="206" r="12"/><text x="333" y="211">B</text></g>
+<path d="M15 285H375" stroke="#d0cec6"/>
+<text x="16" y="305" class="small">TOP VIEW · PIN REMOVED</text>
+<g transform="translate(0 16)"><defs><clipPath id="disk"><circle cx="185" cy="383" r="67"/></clipPath><clipPath id="outside"><path clip-rule="evenodd" d="M16 311H375V455H16Z M110 383a75 75 0 1 0 150 0a75 75 0 1 0-150 0Z"/></clipPath></defs>
+<path class="piece deck" d="M21 300H350V466H21Z"/>
+<circle cx="185" cy="383" r="75" stroke="#544c42" fill="#fff"/>
+<circle cx="185" cy="383" r="67" class="piece wood"/>
+<rect x="143" y="364" width="84" height="38" rx="1" fill="#faf9f5" stroke="#544c42"/>
+<path class="fill" data-id="D" clip-path="url(#outside)" d="M75 364H295V402H75Z"/>
+<path class="fill" data-id="C" clip-path="url(#disk)" d="M75 364H143V402H75Z M227 364H295V402H227Z"/>
+<rect data-id="A" class="mark" x="143" y="364" width="84" height="38" style="stroke-width:4"/>
+<g data-id="B" class="mark" style="stroke-width:3"><circle cx="185" cy="383" r="67"/><circle cx="185" cy="383" r="75"/></g>
+<g class="tag"><circle cx="185" cy="383" r="11"/><text x="185" y="388">A</text><circle cx="130" cy="383" r="10"/><text x="130" y="388">C</text><circle cx="92" cy="383" r="10"/><text x="92" y="388">D</text><path class="line" d="M238 336L275 337"/><circle cx="286" cy="337" r="11"/><text x="286" y="342">B</text></g></g>
+</svg></figure>
+<section class="choices">
+<p class="hint">Step 32 uses A + B only. Toggle the letters to compare the surfaces.</p>
+<button data-toggle="A" aria-pressed="true"><span><i>A</i>Pin in collar<b>✓</b></span><small>Four flat slot walls and the band of pin inside them.</small></button>
+<button data-toggle="B" aria-pressed="true"><span><i>B</i>Collar in deck<b>✓</b></span><small>Outside of the round collar and inside of the deck hole.</small></button>
+<button data-toggle="C" aria-pressed="false"><span><i>C</i>Head on collar<b>✓</b></span><small>Inner shoulders and the two small areas under them on the collar.</small></button>
+<button data-toggle="D" aria-pressed="false"><span><i>D</i>Head on deck<b>✓</b></span><small>Outer shoulders and the two areas under them on the deck.</small></button>
+<nav><button data-set="AB">Fits only</button><button data-set="B">B only</button><button data-set="ABCD">All four</button></nav>
+<p id="selection" aria-live="polite"></p>
+</section></div>
+<div class="gapbox">
+<figure><svg viewBox="0 0 400 163" role="img" aria-label="Magnified section of the installed collar and deck showing the 0.200 millimeter radial air gap">
+<text x="15" y="21" class="small">B · SEATED DETAIL</text>
+<path class="piece wood" d="M14 75H164V146H14Z"/><path class="piece deck" d="M236 75H386V146H236Z"/>
+<path class="gap" d="M165 75H235V146H165Z"/>
+<path class="mark" data-id="B" d="M161 75V146M239 75V146" style="stroke-width:6"/>
+<path class="line" d="M164 71V48M236 71V48M164 56H236M172 52L164 56L172 60M228 52L236 56L228 60"/>
+<text x="200" y="44" text-anchor="middle" font-size="15">0.200 mm</text>
+<text x="86" y="115" text-anchor="middle">G9 · collar</text><text x="200" y="115" text-anchor="middle">Air</text><text x="312" y="115" text-anchor="middle">E12 · deck</text>
+</svg></figure>
+<div><strong>Collar clearance</strong><p id="gaptext"></p><p class="hint" style="margin-top:8px">Schematic based on step 32. The gap is enlarged and the pin shortened for clarity.</p></div></div>
+</main><script>
+let chosen=new Set('AB')
+function show(){
+ document.querySelectorAll('[data-id]').forEach(e=>e.classList.toggle('off',!chosen.has(e.dataset.id)))
+ document.querySelectorAll('[data-toggle]').forEach(e=>e.setAttribute('aria-pressed',chosen.has(e.dataset.toggle)))
+ document.querySelector('#selection').textContent='Showing '+([...chosen].sort().join(' + ')||'no highlights')
+ document.querySelector('#gaptext').textContent=chosen.has('B')?'Both curved walls are marked through 3.175 mm of depth. They guide the fit even though a narrow air gap separates them.':'Both curved walls stay clear. A rule requiring direct contact would skip this fit.'
+}
+document.querySelectorAll('button').forEach(e=>e.onclick=()=>{let k=e.dataset.toggle;if(k){if(chosen.has(k))chosen.delete(k);else chosen.add(k)}else chosen=new Set(e.dataset.set);show()})
+show()
+</script></body></html>

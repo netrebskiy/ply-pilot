@@ -1,6 +1,9 @@
 package main
 
 import "core:fmt"
+import "core:net"
+import "core:thread"
+import win "core:sys/windows"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -294,9 +297,27 @@ test_combined_sheet_export :: proc(t: ^testing.T) {
 	vector_space_recompute_ids(vs)
 	app_push_undo_snapshot(&app,true)
 	for cmd in ([]string{"place_part_ids","export_config new My Laser","export_config map scores 09",
-	                     "export_config map labels 07","export_config map artwork_cut T2","export_config map sheets 00","export_all_sheets ids_all.svg"}) {
+		"export_config map labels 07","export_config map artwork_cut T2","export_config map sheets 00","export_all_sheets ids_all.svg",
+		"export_config layer 00 kerf -0.075","export_config layer 00 tabsEnabled 1",
+		"export_config layer 00 limitMaxTabs 1","export_config layer 00 tabCountMax 6",
+		"export_config layer 04 tabsEnabled 1","export_config layer 04 tabsUseSpacing 0",
+		"export_config layer 04 tabCount 3","export_config layer 02 LPI 127",
+		"export_config layer 02 crossHatch 1","export_lightburn ids_all.lbrn2"}) {
 		if !testing.expect(t,headless_exec_line(&app,1,cmd),cmd) { return }
 	}
+	// An open cut mapped to Fill must leave the previous export intact.
+	testing.expect(t,headless_exec_line(&app,1,"export_config map artwork_cut 02"))
+	testing.expect(t,!app_execute_command(&app,Cmd_Export_Sheets{path="ids_all.lbrn2",format=.LightBurn}))
+	native,e := os.read_entire_file(app_resolve_out_path(&app,"ids_all.lbrn2"),context.temp_allocator)
+	if !testing.expect(t,e==nil) { return }
+	xml := string(native)
+	for token in ([]string{"<kerf Value=\"-0.075\"","<tabsUseSpacing Value=\"1\"","<tabCountMax Value=\"6\"",
+		"<tabsUseSpacing Value=\"0\"","<tabCount Value=\"3\"","<interval Value=\"0.2\"","<crossHatch Value=\"1\"",
+		"CutIndex=\"31\"","<doOutput Value=\"0\"","CutIndex=\"7\"","V35.138888889 261.050000000","V355.138888889 261.050000000"}) {
+		testing.expect(t,strings.contains(xml,token),token)
+	}
+	testing.expect(t,strings.count(xml,"<index Value=\"0\"")==1)
+	testing.expect(t,headless_exec_line(&app,1,"export_config map artwork_cut T2"))
 	data,err := os.read_entire_file(app_resolve_out_path(&app,"ids_all.svg"),context.temp_allocator)
 	if !testing.expect(t,err==nil) { return }
 	svg := string(data)
@@ -342,6 +363,7 @@ test_combined_sheet_export :: proc(t: ^testing.T) {
 	testing.expect(t,!app_execute_command(&app,Cmd_Export_Sheets{path="ids_all.svg"}))
 	unchanged,_ := os.read_entire_file(app_resolve_out_path(&app,"ids_all.svg"),context.temp_allocator)
 	testing.expect(t,string(unchanged)==svg)
+	testing.expect(t,strings.contains(app_get_status(&app),"sheet boundaries"))
 }
 
 @(test)
@@ -351,6 +373,9 @@ test_lightburn_settings :: proc(t: ^testing.T) {
 	s.presets,d.presets = make([dynamic]Export_Preset,context.temp_allocator),make([dynamic]Export_Preset,context.temp_allocator)
 	for i in 0..<32 {
 		p := Export_Preset{colors=LIGHTBURN_DEFAULT}
+		panel: Export_Panel
+		p.layers[2] = lb_layer(&panel,2)
+		p.layers[2][.kerf] = -0.075
 		p.colors[.Labels] = u8(31-i)
 		p.colors[.Scores] = u8(i)
 		p.count = copy(p.name[:],transmute([]u8)fmt.tprintf("Laser %d",i))
@@ -435,6 +460,19 @@ test_export_panel_controls :: proc(t: ^testing.T) {
 	click(t,&app,fmt.tprintf("cfg_%d",id))
 	click(t,&app,fmt.tprintf("preset_%d_0",id))
 	testing.expect(t,export_colors(&app.exports)==LIGHTBURN_DEFAULT)
+	click(t,&app,fmt.tprintf("layer_%d_0",id))
+	click(t,&app,fmt.tprintf("lb_%d_0_kerf",id))
+	ui_text_input_set(&app.exports.input,"-0.12")
+	app_process_keyboard(&app,{key_count=1,keys={0={vk=VK_RETURN}}})
+	_ = app_drain_commands(&app)
+	testing.expect(t,app.exports.selected==2 && lb_layer(&app.exports,0)[.kerf]==-0.12)
+	for cmd in ([]string{"export_config layer 00 fill 1","export_config map outlines 14",
+		"export_config new Copy","export_config map outlines 00","export_config layer 00 fill 0"}) {
+		testing.expect(t,headless_exec_line(&app,1,cmd),cmd)
+	}
+	layer := lb_layer(&app.exports,0)
+	testing.expect(t,layer[.kerf]==-0.12 && layer[.fill]==0)
+	testing.expect(t,app.exports.presets[1].layers[0][.fill]==1)
 }
 
 @(test)
@@ -497,4 +535,69 @@ test_instruction_export_panel :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t,false,"Expected a PNG export for the selected page")
+}
+
+@(test)
+test_lightburn_udp :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	Stub :: struct { socket: net.UDP_Socket, reply: string, valid: bool }
+	server :: proc(th: ^thread.Thread) {
+		s := cast(^Stub)th.data
+		for expected in ([2]string{"PING","LOADFILE:C:/Local path/Лист.lbrn2"}) {
+			buf: [256]u8
+			n,peer,e := net.recv_udp(s.socket,buf[:])
+			if e!=nil || string(buf[:n])!=expected { return }
+			reply := expected=="PING" ? "OK" : s.reply
+			if reply!="" { _,_ = net.send_udp(s.socket,transmute([]u8)reply,peer) }
+		}
+		s.valid = true
+	}
+	socket,err := net.make_bound_udp_socket(net.IP4_Loopback,39840)
+	if !testing.expect(t,err==nil) { return }
+	defer net.close(socket)
+	ms := i32(2000)
+	if !testing.expect(t,win.setsockopt(win.SOCKET(socket),win.SOL_SOCKET,win.SO_RCVTIMEO,&ms,4)==0) { return }
+	for reply in ([]string{"OK","!","?",""}) {
+		s := Stub{socket=socket,reply=reply}
+		th := thread.create(server)
+		th.data = &s
+		thread.start(th)
+		result := lb_send("C:/Local path/Лист.lbrn2",39840,300)
+		thread.join(th)
+		thread.destroy(th)
+		testing.expect(t,s.valid && (result=="")==(reply=="OK"),result)
+	}
+}
+
+@(test)
+test_lightburn_curves :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,1)) { return }
+	defer app_destroy(&app)
+	vs := &app.vector_space
+	proj := test_id_projection(vs,true,true)
+	test_id_copy(vs,proj,1,{20,20})
+	test_id_copy(vs,proj,1,{120,20},90)
+	// A bound fill extends past the left edge and covers a circular slot.
+	outer,_ := draw_construct({count=1,tool=.Rectangle,mode=1,layer=.Engrave,p={-20,-6}},{-5,6},{})
+	for &c in outer { c.group = 1 }
+	path_insert(vs,outer[:],false)
+	path_insert(vs,[]Draw_Curve{
+		{kind=.Cubic,layer=.Score,a={60,60},u={61,57},v={66,59},b={68,64}},
+		{kind=.Arc,layer=.Score,a={90,90},b={80,100},u={80,90},v={1.5707963267948966,0}},
+	},false)
+	vector_space_recompute_ids(vs)
+	if !testing.expect(t,headless_exec_line(&app,1,"export_lightburn curves.lbrn2")) { return }
+	data,e := os.read_entire_file(app_resolve_out_path(&app,"curves.lbrn2"),context.temp_allocator)
+	xml := string(data)
+	testing.expect(t,e==nil && strings.count(xml,"CutIndex=\"4\"")==2)
+	testing.expect(t,strings.count(xml,"Type=\"Path\" CutIndex=\"2\"")==2)
+	testing.expect(t,strings.count(xml,"Type=\"Ellipse\" CutIndex=\"2\"")==4)
+	testing.expect(t,strings.contains(xml,"V20.000000000 278.800000000") && strings.contains(xml,"V141.000000000 287.800000000"))
+	for token in ([]string{"V60.000000000 244.800000000c0x61.000000000c0y247.800000000",
+		"c1x66.000000000c1y245.800000000","B0 1B1 2B2 3B3 4","V80.000000000 204.800000000",
+		"135.000000000 282.800000000","<CutSetting type=\"Tool\">","<interval Value=\"0.1\""}) {
+		testing.expect(t,strings.contains(xml,token),token)
+	}
 }

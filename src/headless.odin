@@ -997,6 +997,10 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		return app_execute_command(app, Cmd_Set_Sheet_Rank{item_id = u32(iid), rank = u16(r)})
 
 	case "place_part_ids": return app_execute_command(app,Cmd_Place_IDs{})
+	case "export_lightburn":
+		return len(toks)==2 && app_execute_command(app,Cmd_Export_Sheets{format=.LightBurn,path=toks[1]})
+	case "send_to_lightburn":
+		return len(toks)==1 && app_execute_command(app,Cmd_Export_Sheets{format=.Send})
 	case "export_all_sheets":
 		return len(toks)==2 && app_execute_command(app,Cmd_Export_Sheets{path=toks[1]})
 	case "export_config":

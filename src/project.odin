@@ -1074,8 +1074,7 @@ export_job_run :: proc(data: rawptr) {
 		}
 		inks := svg_inks()
 		if job.mapped {
-			if len(job.vs.sheet_slots) == 0 { return }
-			inks = svg_inks(&job.colors)
+			if job.format == .SVG { inks = svg_inks(&job.colors) }
 			inks.label_ids = make(map[u32]bool,context.temp_allocator)
 			for &curve in job.vs.curves[text_start:] { inks.label_ids[curve.id] = true }
 		}
@@ -1107,7 +1106,7 @@ export_job_run :: proc(data: rawptr) {
 				// Export in path order, preserving each analytic stroke's direction.
 				append(&selected_curves,e^)
 			}
-			for piece in path_project(&job.vs,selection_export=job.selection_only,include_originals=false,svg=job.svg) {
+			for piece in path_project(&job.vs,selection_export=job.selection_only,include_originals=false,clip_fills=job.format!=.DXF) {
 				if job.selection_only && !art_selected(&all_curves[piece.source]) && (piece.target < 0 || !all[piece.target].selected) { continue }
 				if job.mapped && (piece.target < 0 || all[piece.target].host_sheet_id == FLAT_ITEM_NONE) { continue }
 				curve := piece.curve
@@ -1121,15 +1120,15 @@ export_job_run :: proc(data: rawptr) {
 			job.vs.contours.valid = false
 		}
 		ok: bool
-		if job.svg {
-			result, ok = export_vector_space_svg(&job.vs, context.temp_allocator,&inks)
-		} else {
-			result, ok = export_vector_space_dxf(&job.vs, context.temp_allocator)
+		switch job.format {
+		case .SVG: result,ok = export_vector_space_svg(&job.vs,context.temp_allocator,&inks)
+		case .DXF: result,ok = export_vector_space_dxf(&job.vs,context.temp_allocator)
+		case .LightBurn,.Send: result,ok = lb_write(job,inks.label_ids)
 		}
 		if !ok { return }
 	} else {
 		err: Project_Error
-		if job.svg {
+		if job.format == .SVG {
 			result, err = export_face_svg(&job.snap.model, job.face_id, context.temp_allocator)
 		} else {
 			result, err = export_face_dxf(&job.snap.model, job.face_id, context.temp_allocator)
@@ -1140,7 +1139,16 @@ export_job_run :: proc(data: rawptr) {
 		job.markup = strings.clone(result, job.vs.items.allocator)
 		job.ok = true
 	} else {
+		if job.format==.Send {
+			base := os.get_env("LOCALAPPDATA",context.temp_allocator)
+			if !filepath.is_abs(base) { return }
+			path,e := filepath.join({base,"PlyPilot","LightBurn",fmt.tprintf("Sheets-%d-%d.lbrn2",os.get_pid(),time.time_to_unix_nano(time.now()))},context.temp_allocator)
+			if e!=nil { return }
+			job.path = strings.clone(path,job.vs.items.allocator)
+			_ = os.make_directory_all(filepath.dir(path))
+		}
 		job.ok = project_write_atomic(job.path, transmute([]u8)result) == nil
+		if job.ok && job.format==.Send { job.failure = lb_send(job.path) }
 	}
 }
 
@@ -1161,11 +1169,16 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 		app_set_status(app, ok ? "Copied SVG" : "Copy SVG failed")
 	} else if ok {
 		app_set_last_export(app, job.path)
-		if job.mapped {
+		if job.format==.Send {
+			ok = job.failure==""
+			app_set_status(app,"%s · Saved %s",ok ? "LightBurn accepted project" : job.failure,job.path)
+		} else if job.mapped {
 			app_set_status(app,"Exported %d sheets · %d off-sheet items excluded · %s",len(job.vs.sheet_slots),job.excluded,job.path)
 		} else if job.print.warnings {
 			app_set_status(app,"Exported %s with warnings · Run Check publication for details · %s",job.print.png ? "PNG" : "PDF",job.path)
-		} else { app_set_status(app, "Exported %s -> %s", job.print.png ? "PNG" : job.print.page_count > 0 ? "PDF" : job.svg ? "SVG" : "DXF", job.path) }
+		} else { app_set_status(app, "Exported %s -> %s", job.print.png ? "PNG" : job.print.page_count > 0 ? "PDF" : job.format == .SVG ? "SVG" : "DXF", job.path) }
+	} else if job.failure!="" {
+		app_set_status(app,"Layer %02d · %s",job.bad_layer,job.failure)
 	} else if job.crossing > 0 {
 		app_set_status(app,"Export stopped: %d items cross sheet boundaries or leave their host sheet",job.crossing)
 	} else {
@@ -1191,18 +1204,19 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 	return ok
 }
 
-app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, selection_only: bool, clipboard := false,colors: ^Sheet_Colors = nil,place_ids := false) -> bool {
+app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, format: Export_Format, selection_only: bool, clipboard := false, mapped := false, place_ids := false) -> bool {
 	if app_is_loading(app) { return false }
 	if selection_only && app_selection(app).sel_cnt == 0 {
 		app_set_status(app, "Select vector items first")
 		return false
 	}
 	path := out_path
-	if colors != nil && len(app.vector_space.sheet_slots)==0 { app_set_status(app,"Add a sheet first"); return false }
-	if !clipboard && !place_ids && path == "" {
+	if mapped && len(app.vector_space.sheet_slots)==0 { app_set_status(app,"Add a sheet first"); return false }
+	file_export := !clipboard && !place_ids && format != .Send
+	if file_export && path == "" {
 		if app.headless { return false }
-		ext := svg ? "svg" : "dxf"
-		name := colors != nil ? "all_sheets" : selection_only ? "vector_selection" : "vector_sheet"
+		ext := format == .LightBurn ? "lbrn2" : format == .SVG ? "svg" : "dxf"
+		name := mapped ? "all_sheets" : selection_only ? "vector_selection" : "vector_sheet"
 		ok: bool
 		path, ok = platform_dialog_file(app.dialog_ctx, true, fmt.tprintf("%s.%s", name, ext), context.temp_allocator, ext)
 		if !ok {
@@ -1213,10 +1227,13 @@ app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, s
 	snap := app_get_snapshot(app)
 	if face_id != max(u32) && snap == nil { return false }
 	job := &app.export_job
-	job^ = Export_Job{in_flight = true, snap = snap, face_id = face_id, svg = svg, selection_only = selection_only, clipboard = clipboard}
-	if colors != nil { job.mapped,job.colors = true,colors^ }
+	job^ = Export_Job{in_flight = true, snap = snap, face_id = face_id, format = format, mapped = mapped, selection_only = selection_only, clipboard = clipboard}
+	if mapped {
+		job.colors = export_colors(&app.exports)
+		if format != .SVG { for &l,i in job.layers { l = lb_layer(&app.exports,u8(i)) } }
+	}
 	job.placement.active = place_ids
-	if !clipboard && !place_ids { job.path = strings.clone(app_resolve_out_path(app, path), app.allocator) }
+	if file_export { job.path = strings.clone(app_resolve_out_path(app, path), app.allocator) }
 	if face_id == max(u32) {
 		job.vs = app.vector_space
 		job.vs.generated = nil
@@ -1247,9 +1264,9 @@ app_start_export :: proc(app: ^App_State, face_id: u32, out_path: string, svg, s
 	if app.headless {
 		lane_run_inline(export_job_run, job)
 	} else {
-		kind := svg ? Job_Kind.Export_SVG : Job_Kind.Export_DXF
+		kind := format == .DXF ? Job_Kind.Export_DXF : Job_Kind.Export_SVG
 		if io_worker_dispatch(&app.io, Job_Request{kind = kind, proc_fn = export_job_run, user_data = job}) {
-			app_set_status(app, "%s", place_ids ? "Placing part IDs · Esc to cancel" : clipboard ? "Copying SVG" : fmt.tprintf("Exporting %s", path))
+			app_set_status(app, "%s", format==.Send ? "Sending to LightBurn..." : place_ids ? "Placing part IDs · Esc to cancel" : clipboard ? "Copying SVG" : fmt.tprintf("Exporting %s", path))
 			return true
 		}
 	}

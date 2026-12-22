@@ -367,7 +367,7 @@ path_preview_contours :: proc(app: ^App_State,slots: []int,edited: []Draw_Curve)
 	return ct
 }
 
-path_project :: proc(vs: ^Vector_Space_State,selection_export := false,profile: ^Profile_Sample = nil,include_originals := true,svg := false) -> []Path_Piece {
+path_project :: proc(vs: ^Vector_Space_State,selection_export := false,profile: ^Profile_Sample = nil,include_originals := true,clip_fills := false) -> []Path_Piece {
 	begin := timer_start()
 	defer { if profile != nil { profile.projection += timer_elapsed_ms(begin) } }
 	sources := artwork_sources(vs)
@@ -376,7 +376,7 @@ path_project :: proc(vs: ^Vector_Space_State,selection_export := false,profile: 
 	for src in sources {
 		if src==nil || len(src.curves)==0 { continue }
 		art := draw_collect(src)
-		pieces := path_project_curves(vs,art[:],selection_export,profile,include_originals,svg,&src.contours)
+		pieces := path_project_curves(vs,art[:],selection_export,profile,include_originals,clip_fills,&src.contours)
 		if sources[1]==nil || len(sources[1].curves)==0 { return pieces }
 		for &piece in pieces { piece.source+=base }
 		append(&out,..pieces)
@@ -445,7 +445,7 @@ path_near :: proc(vs: ^Vector_Space_State,p: Vec2_f64,radius: f64,editing := fal
 	return out[:]
 }
 
-path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_export: bool,profile: ^Profile_Sample,include_originals := true,svg := false,ct: ^Contour_Table=nil) -> []Path_Piece {
+path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_export: bool,profile: ^Profile_Sample,include_originals := true,clip_fills := false,ct: ^Contour_Table=nil) -> []Path_Piece {
 	if len(art) == 0 { return nil }
 	out := make([dynamic]Path_Piece,0,len(art),context.temp_allocator)
 	bounds := make([]BBox2_f64,len(art),context.temp_allocator)
@@ -454,7 +454,7 @@ path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_
 	}
 	// A closed engraving can cover a part even when no source edge touches it.
 	filled: []bool
-	if svg {
+	if clip_fills {
 		filled = make([]bool,len(art),context.temp_allocator)
 		for path in ct.paths {
 			order := ct.order[path.first:path.first+path.count]
@@ -528,11 +528,11 @@ path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_
 		if group in bound && draw_match(&part,group) { append(&near,..bound[group][:]) }
 		slice.sort(near[:])
 		clear(&edges)
-		if svg { for &f in fills { clear(&f) } }
+		if clip_fills { for &f in fills { clear(&f) } }
 		head := has_copies ? first[group] : 0
 		for i in near {
 			c := art[i]
-			if svg && selection_export && c.group != 0 && !export_part && !c.selected { continue }
+			if clip_fills && selection_export && c.group != 0 && !export_part && !c.selected { continue }
 			if len(edges) == 0 {
 				t := timer_start()
 				draw_contours(vs,&part,&edges,true)
@@ -543,8 +543,10 @@ path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_
 			}
 			if len(edges) == 0 { continue }
 			world := c.group == 0 ? c : draw_pose(vs,&part,c)
-			if svg && filled[i] {
+			if clip_fills && filled[i] {
 				batch := c.group != 0 ? 2 : int(selection_export && c.selected)
+				// Face tracing joins world-space edges to the ungrouped receiving mask.
+				world.group = 0
 				append(&fills[batch],world)
 				sources[batch] = i
 				continue
@@ -561,7 +563,7 @@ path_project_curves :: proc(vs: ^Vector_Space_State,art: []Draw_Curve,selection_
 				emit(vs,&out,{r,i,j,-1},art,export_part,head,next,profile)
 			}
 		}
-		if !svg { continue }
+		if !clip_fills { continue }
 		for &fill,k in fills {
 			if len(fill) == 0 { continue }
 			for r in svg_clip_engraving(fill[:],edges[:]) {

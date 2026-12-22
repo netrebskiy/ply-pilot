@@ -117,7 +117,8 @@ Cmd_Add_Sheet :: struct { size_mm: Vec2_f64, pos_mm: Vec2_f64, has_pos: bool }
 Cmd_Resize_Sheet :: struct { item_id: u32, size_mm: Vec2_f64 }
 Cmd_Set_Sheet_Rank :: struct { item_id: u32, rank: u16 }
 Cmd_Place_IDs :: struct {}
-Cmd_Export_Sheets :: struct { path: string }
+Export_Format :: enum { SVG, DXF, LightBurn, Send }
+Cmd_Export_Sheets :: struct { path: string, format: Export_Format }
 Cmd_Add_Label :: struct { parent_id: u32, text_height_mm: f64, anchor: Label_Anchor, ephemeral: bool }
 Cmd_Format_Text :: struct { content, family: string, mask, value: u8 }
 Cmd_Open_Font_Menu :: struct { query: string }
@@ -537,6 +538,10 @@ Async_Load_State :: struct {
 Export_Job :: struct {
 	placement: ID_Placement,
 	mapped: bool,
+	format: Export_Format,
+	layers: [30]LB_Layer,
+	failure: string,
+	bad_layer: u8,
 	colors: Sheet_Colors,
 	excluded, crossing: int,
 	settings: Export_Settings_IO,
@@ -545,7 +550,7 @@ Export_Job :: struct {
 	markup: string,
 	path: string,
 	face_id: u32,
-	svg, ok: bool,
+	ok: bool,
 	snap: ^Render_Snapshot,
 	vs: Vector_Space_State,
 }

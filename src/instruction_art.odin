@@ -526,42 +526,6 @@ instr_arrow_fill :: proc(a: Instr_Arrow) -> u32 {
 
 Arrow_Mask :: struct { x,y,w,h: int, pixels: []u8, color: u32 }
 
-instr_arrow_mask :: proc(sections: []Arrow_Section,scale: f64,width,height: int) -> (m: Arrow_Mask) {
-	lo,hi := Vec2_f64{f64(width),f64(height)},Vec2_f64{}
-	for s in sections {
-		for k in 0 ..< 2 {
-			lo[k] = min(lo[k],min(s.a[k],s.b[k])*scale)
-			hi[k] = max(hi[k],max(s.a[k],s.b[k])*scale)
-		}
-	}
-	m.x,m.y = max(0,int(lo.x)),max(0,int(lo.y))
-	m.w,m.h = min(width,int(math.ceil(hi.x)))-m.x,min(height,int(math.ceil(hi.y)))-m.y
-	if m.w <= 0 || m.h <= 0 { return {} }
-	m.pixels = make([]u8,m.w*m.h)
-	origin := Vec2_f64{f64(m.x),f64(m.y)}
-	for i in 1 ..< len(sections) {
-		l,r := sections[i-1],sections[i]
-		for tri in 0 ..< 2 {
-			a := (tri == 0 ? l.a : r.b)*scale-origin
-			b,c := l.b*scale-origin,r.a*scale-origin
-			u,v := b-a,c-a
-			det := u.x*v.y-u.y*v.x
-			if math.abs(det) < 1e-10 { continue }
-			for y in max(0,int(min(a.y,b.y,c.y))) ..< min(m.h,int(max(a.y,b.y,c.y))+1) {
-				for x in max(0,int(min(a.x,b.x,c.x))) ..< min(m.w,int(max(a.x,b.x,c.x))+1) {
-					q := Vec2_f64{f64(x)+0.5,f64(y)+0.5}-a
-					s,t := (q.x*v.y-q.y*v.x)/det,(u.x*q.y-u.y*q.x)/det
-					if s < -1e-8 || t < -1e-8 || s+t > 1.00000001 { continue }
-					alpha := f64(l.alpha)+f64(r.alpha-l.alpha)*clamp(tri == 0 ? t : 1-s,0,1)
-					k := y*m.w+x
-					m.pixels[k] = max(m.pixels[k],u8(math.round(alpha)))
-				}
-			}
-		}
-	}
-	return
-}
-
 // Arrow payloads stay in object coordinates. Arrange edits their page-space
 // cubic curves and only the resulting control points return to the document.
 instr_arrow_from_curve :: proc(o: Instr_Object,a: ^Instr_Arrow,c: Draw_Curve) {

@@ -268,35 +268,39 @@ draw_contours :: proc(vs: ^Vector_Space_State,it: ^Flat_Item, out: ^[dynamic]Dra
 			if Proj_Layer(lp.layer) == .Engrave { tag = 3 }
 			for len(styles^) < len(out^) { append(styles,tag) }
 		}
-		for seg in pp.segs[lp.seg_start:lp.seg_start+lp.seg_count] {
-			if radius > 0 && Proj_Seg_Kind(seg.kind) == .Line && snap_line_outside(local,seg.p0,seg.p1,radius+1e-8) { continue }
-			c := Draw_Curve{layer=Proj_Layer(lp.layer),a=flat_map_point_sheet_mm(pos,deg,b,seg.p0),b=flat_map_point_sheet_mm(pos,deg,b,seg.p1)}
-			switch Proj_Seg_Kind(seg.kind) {
-			case .Line:
-			case .Arc,.Circle:
-				c.u = flat_map_point_sheet_mm(pos,deg,b,seg.center)
-				if Proj_Seg_Kind(seg.kind) == .Circle {
-					c.kind = .Circle
-					c.a = c.u+Vec2_f64{seg.radius,0}
-					c.b,c.v.x = c.a,2*math.PI
-				} else {
-					c.kind = .Arc
-					c.v.x = seg.is_ccw != 0 ? -normalize_angle_2pi(seg.end_angle-seg.start_angle) : normalize_angle_2pi(seg.start_angle-seg.end_angle)
-				}
-			case .Cubic_Bezier:
-				c.kind = .Cubic
-				c.u,c.v = flat_map_point_sheet_mm(pos,deg,b,seg.c1),flat_map_point_sheet_mm(pos,deg,b,seg.c2)
-			case .Polyline:
-				for j in 0 ..< int(seg.pt_count) {
-					k := int(seg.pt_start)+j
-					c.b = flat_map_point_sheet_mm(pos,deg,b,{pp.pts_x[k],pp.pts_y[k]})
-					if j > 0 && draw_valid(c) { append(out,c) }
-					c.a = c.b
-				}
-				continue
+		draw_pool_loop(pp,lp,pos,deg,b,out,local,radius)
+	}
+}
+
+draw_pool_loop :: proc(pp: ^Proj_Pool,lp: Packed_Proj_Loop,pos: Vec2_f64,deg: f64,b: BBox2_f64,out: ^[dynamic]Draw_Curve,local := Vec2_f64{},radius := 0.0) {
+	for seg in pp.segs[lp.seg_start:lp.seg_start+lp.seg_count] {
+		if radius > 0 && Proj_Seg_Kind(seg.kind) == .Line && snap_line_outside(local,seg.p0,seg.p1,radius+1e-8) { continue }
+		c := Draw_Curve{layer=Proj_Layer(lp.layer),a=flat_map_point_sheet_mm(pos,deg,b,seg.p0),b=flat_map_point_sheet_mm(pos,deg,b,seg.p1)}
+		switch Proj_Seg_Kind(seg.kind) {
+		case .Line:
+		case .Arc,.Circle:
+			c.u = flat_map_point_sheet_mm(pos,deg,b,seg.center)
+			if Proj_Seg_Kind(seg.kind) == .Circle {
+				c.kind = .Circle
+				c.a = c.u+Vec2_f64{seg.radius,0}
+				c.b,c.v.x = c.a,2*math.PI
+			} else {
+				c.kind = .Arc
+				c.v.x = seg.is_ccw != 0 ? -normalize_angle_2pi(seg.end_angle-seg.start_angle) : normalize_angle_2pi(seg.start_angle-seg.end_angle)
 			}
-			if draw_valid(c) { append(out,c) }
+		case .Cubic_Bezier:
+			c.kind = .Cubic
+			c.u,c.v = flat_map_point_sheet_mm(pos,deg,b,seg.c1),flat_map_point_sheet_mm(pos,deg,b,seg.c2)
+		case .Polyline:
+			for j in 0 ..< int(seg.pt_count) {
+				k := int(seg.pt_start)+j
+				c.b = flat_map_point_sheet_mm(pos,deg,b,{pp.pts_x[k],pp.pts_y[k]})
+				if j > 0 && draw_valid(c) { append(out,c) }
+				c.a = c.b
+			}
+			continue
 		}
+		if draw_valid(c) { append(out,c) }
 	}
 }
 
@@ -3152,26 +3156,28 @@ svg_clip_engraving :: proc(ink,mask: []Draw_Curve) -> []Draw_Curve {
 	return out[:n]
 }
 
-draw_export_svg :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,src: ^Art_Geometry,box: BBox2_f64,inks: SVG_Inks) {
+draw_export_paths :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,src: ^Art_Geometry,box: BBox2_f64,inks: Sheet_Inks) {
 	if len(src.curves) == 0 { return }
 	contour_table_sync(src)
 	ct := &src.contours
 	for path in ct.paths {
 		order := ct.order[path.first:path.first+path.count]
-		emit :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,src: ^Art_Geometry,box: BBox2_f64,order: []int,closed: bool,it: ^Flat_Item,inks: SVG_Inks) {
+		emit :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,src: ^Art_Geometry,box: BBox2_f64,order: []int,closed: bool,it: ^Flat_Item,inks: Sheet_Inks) {
 			names := [Proj_Layer]string{.Cut="OUTER",.Score="SCORE",.Engrave="ENGRAVE"}
 			if inks.configured { names[.Cut] = "ARTWORK_CUT" }
+			first := &src.curves[order[0]/2]
+			role := operation_role(first.layer)
+			if role==.Scores && (inks.guides || inks.label_ids[first.id]) { role = .Labels }
 			for end,i in order {
 				c := art_to_draw(src,&src.curves[end/2])
 				if end%2 != 0 { c = draw_reverse(c) }
 				if it != nil { c = draw_pose(vs,it,c) }
+				if inks.lb!=nil { lb_add(inks.lb,c); continue }
 				c.a -= box.min
 				c.b -= box.min
 				c.u -= box.min
 				if c.kind == .Cubic { c.v -= box.min }
 				if i == 0 {
-					role := operation_role(c.layer)
-					if role == .Scores && inks.label_ids[src.curves[end/2].id] { role = .Labels }
 					fmt.sbprintf(sb,"  <path data-layer=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.2f\" d=\"M %.6f %.6f ",names[c.layer],inks.colors[role],c.layer == .Engrave ? 0.15 : 0.2,c.a.x,c.a.y)
 				}
 				switch c.kind {
@@ -3186,6 +3192,7 @@ draw_export_svg :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,src: ^Art_G
 					fmt.sbprintf(sb,"A %.6f %.6f 0 %d %d %.6f %.6f ",r,r,int(c.kind == .Arc && math.abs(c.v.x)>math.PI),int(c.v.x>0),c.b.x,c.b.y)
 				}
 			}
+			if inks.lb!=nil { lb_flush(inks.lb,role,closed); return }
 			if closed { fmt.sbprint(sb,"Z") }
 			fmt.sbprint(sb,"\" />\n")
 		}

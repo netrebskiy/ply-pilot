@@ -80,9 +80,9 @@ main :: proc() {
 		fusion()
 		fmt.println("Fusion checks passed.")
 		return
-	case "verify", "debug", "release", "test", "shaders", "tracy":
+	case "verify", "debug", "release", "release-only", "test", "shaders", "tracy":
 	case:
-		fmt.eprintln("Usage: build.bat [verify|debug|release|test|shaders|fusion|tracy]")
+		fmt.eprintln("Usage: build.bat [verify|debug|release|release-only|test|shaders|fusion|tracy]")
 		os.exit(1)
 	}
 	check(os.make_directory_all(".build/out"), ".build/out")
@@ -113,10 +113,10 @@ main :: proc() {
 			return
 		}
 		run("odin", "build", "src", "-out:build/PlyPilot.exe", "-resource:.build/PlyPilot.res", "-collection:ext=./ext",
-		    "-subsystem:windows", mode == "release" ? "-o:speed" : "-debug", "-vet", "-strict-style",
+		    "-subsystem:windows", (mode == "release" || mode == "release-only") ? "-o:speed" : "-debug", "-vet", "-strict-style",
 		    "-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=65536",
 		    "-extra-linker-flags:/delayload:d3d11.dll /delayload:comdlg32.dll delayimp.lib")
-		if mode == "debug" { return }
+		if mode == "debug" || mode == "release-only" { return }
 	}
 
 	run("odin", "test", "src", "-out:.build/unit_tests.exe", "-collection:ext=./ext", "-vet", "-strict-style",

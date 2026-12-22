@@ -3658,8 +3658,13 @@ vector_space_bbox_mm :: proc(vs: ^Vector_Space_State) -> (b: BBox2_f64, ok: bool
 	return b, init
 }
 
-// Export all Vector Space Flat_Items into a single multi-color SVG (Sheets, Parts, Labels in distinct colors/groups)
-export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.temp_allocator, style_map: ^SVG_Inks = nil) -> (svg: string, ok: bool) {
+pool_loop_role :: proc(lp: Packed_Proj_Loop) -> Sheet_Role {
+	if Proj_Layer(lp.layer)!=.Cut { return operation_role(Proj_Layer(lp.layer)) }
+	if lp.is_outer!=0 { return .Outlines }
+	return lp.is_slot&1!=0 ? .Slots : .Holes
+}
+
+export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.temp_allocator, style_map: ^Sheet_Inks = nil) -> (svg: string, ok: bool) {
 	inks := style_map == nil ? svg_inks() : style_map^
 	sheet_box, has := vector_space_bbox_mm(vs)
 	if !has {
@@ -3807,7 +3812,7 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 				if lp.is_outer != 0 {
 					fmt.sbprint(&sb, "      <path data-loop=\"outer\" d=\"")
 				} else {
-					fmt.sbprintf(&sb, "      <path data-loop=\"inner\" data-layer=\"%s\" stroke=\"%s\" d=\"", lp.is_slot & 1 != 0 ? "SLOT" : "DECORATIVE", inks.colors[lp.is_slot & 1 != 0 ? .Slots : .Holes])
+					fmt.sbprintf(&sb, "      <path data-loop=\"inner\" data-layer=\"%s\" stroke=\"%s\" d=\"", lp.is_slot & 1 != 0 ? "SLOT" : "DECORATIVE", inks.colors[pool_loop_role(lp)])
 				}
 				append_pool_loop_svg_d(&sb, pp, lp, pos, rot, pb, sheet_box)
 				fmt.sbprint(&sb, "\" />\n")
@@ -3885,11 +3890,11 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 	fmt.sbprint(&sb,"  <g id=\"labels\">\n")
 	guides := sheet_guide_art(vs)
 	guide_inks := inks
-	guide_inks.colors[.Scores] = inks.colors[.Labels]
-	draw_export_svg(&sb,vs,&guides,sheet_box,guide_inks)
+	guide_inks.guides = true
+	draw_export_paths(&sb,vs,&guides,sheet_box,guide_inks)
 	fmt.sbprint(&sb,"  </g>\n")
 	for src in artwork_sources(vs) {
-		if src!=nil { draw_export_svg(&sb,vs,src,sheet_box,inks) }
+		if src!=nil { draw_export_paths(&sb,vs,src,sheet_box,inks) }
 	}
 	fmt.sbprint(&sb, "</svg>\n")
 	return strings.to_string(sb), true
