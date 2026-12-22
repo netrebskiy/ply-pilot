@@ -1630,6 +1630,7 @@ app_destroy :: proc(app: ^App_State) {
 	delete(app.outliner_collapsed)
 	delete(app.outliner_vec_collapsed)
 	delete(app.parts_list.rows)
+	delete(app.parts_list.unlabeled)
 	delete(app.parts_list.next)
 	delete(app.list_heights_em)
 	delete(app.slot_targets)

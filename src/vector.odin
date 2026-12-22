@@ -2527,7 +2527,7 @@ vector_space_add_sheet :: proc(
 vector_space_add_label :: proc(
 	vs: ^Vector_Space_State,
 	parent_id: u32,
-	text_height_mm: f64 = 8.0,
+	text_height_mm: f64 = 0,
 	anchor: Label_Anchor = .Free,
 	local_pos_mm: Vec2_f64 = {0, 0},
 	ephemeral: bool = false,
@@ -2544,7 +2544,7 @@ vector_space_add_label :: proc(
 		kind           = .Label,
 		pos_mm         = local_pos_mm,
 		label_anchor   = anchor,
-		text_height_mm = max(f64(1.0), text_height_mm),
+		text_height_mm = text_height_mm > 0 ? max(f64(1.0), text_height_mm) : ID_HEIGHT,
 		ephemeral      = ephemeral,
 		host_sheet_id  = FLAT_ITEM_NONE,
 		arrival_t      = 1.0,

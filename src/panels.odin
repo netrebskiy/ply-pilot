@@ -334,6 +334,7 @@ Parts_List_Row :: struct {
 // current selection through those links without rebuilding or sorting on picks.
 Parts_List :: struct {
 	rows: [dynamic]Parts_List_Row,
+	unlabeled: [dynamic]Analysis_Part,
 	next: [dynamic]u32,
 	items: rawptr,
 	generation, revision: u64,
@@ -352,19 +353,21 @@ parts_list_selected :: proc(app: ^App_State, row: Parts_List_Row) -> bool {
 }
 
 parts_list_rows :: proc(app: ^App_State, snap: ^Render_Snapshot) -> []Parts_List_Row {
-	if snap == nil || len(snap.model.components) == 0 { return nil }
-	model := &snap.model
+	empty: BRP0_Model
+	model := snap != nil ? &snap.model : &empty
+	generation := snap != nil ? snap.generation : 0
 	vs, list := &app.vector_space, &app.parts_list
 	total := len(model.bodies)+len(vs.items)
 	if list.rows.allocator.procedure == nil {
 		list.rows = make([dynamic]Parts_List_Row,app.allocator)
+		list.unlabeled = make([dynamic]Analysis_Part,app.allocator)
 		list.next = make([dynamic]u32,app.allocator)
-	} else if list.generation == snap.generation && list.revision == vs.parts_revision &&
+	} else if list.generation == generation && list.revision == vs.parts_revision &&
 	          list.items == raw_data(vs.items) && len(list.next) == total {
 		return list.rows[:]
 	}
 	list.items = raw_data(vs.items)
-	list.revision, list.generation, list.bodies = vs.parts_revision, snap.generation, len(model.bodies)
+	list.revision, list.generation, list.bodies = vs.parts_revision, generation, len(model.bodies)
 	resize(&list.rows,len(model.components))
 	resize(&list.next,total)
 	rows := list.rows[:]
@@ -376,8 +379,16 @@ parts_list_rows :: proc(app: ^App_State, snap: ^Render_Snapshot) -> []Parts_List
 		row := &rows[body.component_idx]
 		list.next[bi], row.first_body = row.first_body, u32(bi+1)
 	}
+	clear(&list.unlabeled)
+	covered,_ := part_id_coverage(vs)
 	for &it,i in vs.items {
-		if it.ephemeral { continue }
+		if it.kind != .Part || it.ephemeral || it.missing { continue }
+		group := component_key(&it)
+		if !covered[group] {
+			append(&list.unlabeled,Analysis_Part{it.id,it.name_str_id})
+			covered[group] = true
+		}
+		if len(rows)==0 { continue }
 		if id := bom_component_id(vs, &it, model); id != max(u32) {
 			row := &rows[id]
 			if row.id_item == 0 && len(it.computed_id)>0 && it.computed_id[0]!='?' { row.id_item = u32(i+1) }
@@ -434,34 +445,72 @@ analysis_row :: proc(ui: ^UI_State,sc: ^UI_Box,key,name,detail: string,selected,
 	return
 }
 
+analysis_filter_parts :: proc(vs: ^Vector_Space_State,parts: []Analysis_Part,pattern: []Search_Letter) -> []Analysis_Part {
+	if len(pattern)==0 { return parts }
+	found := make([dynamic]Analysis_Part,context.temp_allocator)
+	for r in parts {
+		if search_contains(pattern,str_pool_get(&vs.str_pool,r.name_str_id)) { append(&found,r) }
+	}
+	return found[:]
+}
+
+analysis_part_list :: proc(app: ^App_State,panel: u32,key: string,parts: []Analysis_Part,empty: string,height,stride: f32) {
+	ui,vs := &app.ui,&app.vector_space
+	if len(parts)==0 {
+		ui_label(ui,fmt.tprintf("   %s###%s_empty_%d",empty,key,panel),true).pref_size[1] = ui_px(height)
+		return
+	}
+	sc,first,end := analysis_list(ui,fmt.tprintf("###%s_%d",key,panel),len(parts),height,stride)
+	for r in parts[first:end] {
+		i := vector_space_find_by_id(vs,r.id)
+		valid := i >= 0 && vs.items[i].kind == .Part && vs.items[i].name_str_id == r.name_str_id
+		name := str_pool_get(&vs.str_pool,r.name_str_id)
+		if name == "" { name = "Part" }
+		detail := valid ? fmt.tprintf("%s  #%d",vs.items[i].computed_id,r.id) : "Removed"
+		sig := analysis_row(ui,sc,fmt.tprintf("###%s_row_%d_%d",key,panel,r.id),name,detail,valid && vs.items[i].selected,valid)
+		if sig.pressed { app_push_command(app,Cmd_Select_Flat{r.id,ui.input.ctrl || ui.input.shift}) }
+	}
+	ui_skip_rows(ui,len(parts)-end,stride)
+	ui_pop_parent(ui)
+}
+
 app_build_analysis :: proc(app: ^App_State,panel: u32,snap: ^Render_Snapshot,pattern: []Search_Letter,height: f32) {
 	ui,vs,s := &app.ui,&app.vector_space,&app.analysis
 	rows := parts_list_rows(app,snap)
-	hits := s.hits[:]
+	labels := analysis_filter_parts(vs,app.parts_list.unlabeled[:],pattern)
+	hits := analysis_filter_parts(vs,s.hits[:],pattern)
 	if len(pattern)>0 {
 		missing := make([dynamic]Parts_List_Row,context.temp_allocator)
 		for r in rows {
 			if search_contains(pattern,brep_component_name(&snap.model,r.component)) { append(&missing,r) }
 		}
 		rows = missing[:]
-		found := make([dynamic]Interference_Row,context.temp_allocator)
-		for r in hits {
-			if search_contains(pattern,str_pool_get(&vs.str_pool,r.name_str_id)) { append(&found,r) }
-		}
-		hits = found[:]
 	}
 
 	title := fmt.tprintf("Missing arrangement parts (%d)",len(rows))
 	if ui_collapsible_section_header(ui,fmt.tprintf("analysis_missing_%d",panel),title,s.missing_collapsed).clicked {
 		s.missing_collapsed = !s.missing_collapsed
 	}
-	// Keep both headers reachable. Each expanded list can use the space
-	// left over when the other has fewer rows than half the panel.
+	// Reserve all three headers, then share space left by short lists equally.
 	stride := ui_em(ui,1.65).value
-	room := max(f32(0),height-ui_em(ui,1.5).value-ui_em(ui,1.75).value)
-	reserve := s.interference_collapsed ? f32(0) : min(room*0.5,stride*f32(max(1,len(hits))))
-	top := s.missing_collapsed ? f32(0) : min(room-reserve,stride*f32(max(1,len(rows))))
+	room := max(f32(0),height-2*ui_em(ui,1.5).value-ui_em(ui,1.75).value)
+	sizes := [3]f32{
+		s.missing_collapsed ? 0 : stride*f32(max(1,len(rows))),
+		s.labels_collapsed ? 0 : stride*f32(max(1,len(labels))),
+		s.interference_collapsed ? 0 : stride*f32(max(1,len(hits))),
+	}
+	sorted := sizes
+	slice.sort(sorted[:])
+	for want,i in sorted {
+		share := room/f32(len(sorted)-i)
+		if want >= share {
+			for &size in sizes { size = min(size,share) }
+			break
+		}
+		room -= want
+	}
 	if !s.missing_collapsed {
+		top := sizes[0]
 		if len(rows) == 0 {
 			msg := len(pattern)>0 ? "No matches" : snap == nil || len(snap.model.components) == 0 ? "No components" : "All parts arranged"
 			ui_label(ui,fmt.tprintf("   %s###missing_empty_%d",msg,panel),true).pref_size[1] = ui_px(top)
@@ -482,6 +531,15 @@ app_build_analysis :: proc(app: ^App_State,panel: u32,snap: ^Render_Snapshot,pat
 		}
 	}
 
+	title = fmt.tprintf("Parts with missing labels (%d)",len(labels))
+	if ui_collapsible_section_header(ui,fmt.tprintf("analysis_labels_%d",panel),title,s.labels_collapsed).clicked {
+		s.labels_collapsed = !s.labels_collapsed
+	}
+	if !s.labels_collapsed {
+		msg := len(pattern)>0 ? "No matches" : "No missing labels"
+		analysis_part_list(app,panel,"labels",labels,msg,sizes[1],stride)
+	}
+
 	bar := ui_make_box(ui,fmt.tprintf("###analysis_bar_%d",panel),{.Clip})
 	bar.pref_size = {ui_fill(),ui_em(ui,1.75,1)}
 	bar.child_layout_axis = .X
@@ -498,24 +556,10 @@ app_build_analysis :: proc(app: ^App_State,panel: u32,snap: ^Render_Snapshot,pat
 	}
 	ui_pop_parent(ui)
 	if s.interference_collapsed { return }
-	if len(hits) == 0 {
-		msg := !s.checked ? "Not checked yet" : len(pattern)>0 ? "No matches" : "No interference found"
-		if stale && len(pattern)==0 { msg = "No interference at last check" }
-		if s.pending { msg = "Checking parts..." }
-		_ = ui_label(ui,fmt.tprintf("   %s###interference_empty_%d",msg,panel),true,1.65)
-		return
-	}
-	sc,first,end := analysis_list(ui,fmt.tprintf("###interference_%d",panel),len(hits),room-top,stride)
-	for r in hits[first:end] {
-		i := vector_space_find_by_id(vs,r.id)
-		valid := i >= 0 && vs.items[i].kind == .Part && vs.items[i].name_str_id == r.name_str_id
-		name := str_pool_get(&vs.str_pool,r.name_str_id)
-		detail := valid ? fmt.tprintf("%s  #%d",vs.items[i].computed_id,r.id) : "Removed"
-		sig := analysis_row(ui,sc,fmt.tprintf("###interference_row_%d_%d",panel,r.id),name,detail,valid && vs.items[i].selected,valid)
-		if sig.pressed { app_push_command(app,Cmd_Select_Flat{r.id,ui.input.ctrl || ui.input.shift}) }
-	}
-	ui_skip_rows(ui,len(hits)-end,stride)
-	ui_pop_parent(ui)
+	msg := !s.checked ? "Not checked yet" : len(pattern)>0 ? "No matches" : "No interference found"
+	if stale && len(pattern)==0 { msg = "No interference at last check" }
+	if s.pending { msg = "Checking parts..." }
+	analysis_part_list(app,panel,"interference",hits,msg,sizes[2],stride)
 }
 
 instr_axis_guide :: proc(app: ^App_State, area: Rect) {

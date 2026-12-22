@@ -1005,11 +1005,11 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		if len(toks) < 2 { return false }
 		pid, ok0 := strconv.parse_int(toks[1])
 		if !ok0 || pid < 0 { return false }
-		th := f64(8.0)
+		th: f64
 		if len(toks) >= 3 {
-			if pth, ok1 := strconv.parse_f64(toks[2]); ok1 && pth > 0 { th = pth }
+			if pth, ok1 := strconv.parse_f64(toks[2]); ok1 { th = pth }
 		}
-		return app_execute_command(app, Cmd_Add_Label{parent_id = u32(pid), text_height_mm = th, anchor = .Free})
+		return app_execute_command(app, Cmd_Add_Label{parent_id = u32(pid), text_height_mm = th})
 
 	case "duplicate_flats":
 		return app_execute_command(app, Cmd_Duplicate_Selected_Flats{ephemeral = false})

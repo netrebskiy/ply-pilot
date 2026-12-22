@@ -618,7 +618,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Align Selected: Bottom", "A", Cmd_Align_Selected_Flats{mode = .Bottom}},
 		Palette_Item{"Align Selected: Center Horizontally", "A+E", Cmd_Align_Selected_Flats{mode = .Center_H}},
 		Palette_Item{"Align Selected: Center Vertically", "A+E", Cmd_Align_Selected_Flats{mode = .Center_V}},
-		Palette_Item{"Add Label to Selected Item", "Shift+B", Cmd_Add_Label{parent_id = FLAT_ITEM_NONE, text_height_mm = 8.0, anchor = .Free, ephemeral = false}},
+		Palette_Item{"Add Label to Selected Item", "Shift+B", Cmd_Add_Label{parent_id = FLAT_ITEM_NONE}},
 		Palette_Item{"Add Sheet (12x12\")", "", Cmd_Add_Sheet{size_mm = {DEFAULT_SHEET_MM, DEFAULT_SHEET_MM}}},
 		Palette_Item{"Delete Selected Vector Items", "X", Cmd_Delete_Selected_Flats{}},
 		Palette_Item{"Select All Parts", "", Cmd_Select_All_Parts{}},
@@ -2986,7 +2986,7 @@ app_route_stage_studio :: proc(app: ^App_State, ev: ^Input_Event, input: UI_Inpu
 			}
 			if pid == FLAT_ITEM_NONE { pid = app.vector_space.hovered_item }
 			if pid != FLAT_ITEM_NONE {
-				if app_execute_command(app, Cmd_Add_Label{parent_id = pid, text_height_mm = 8.0, anchor = .Free, ephemeral = true}) {
+				if app_execute_command(app, Cmd_Add_Label{parent_id = pid, ephemeral = true}) {
 					app_begin_vector_transform(app, input.mouse_pos, true)
 				}
 			}

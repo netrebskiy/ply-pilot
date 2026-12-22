@@ -960,8 +960,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 			app_set_status(app, "Add Label: select a Sheet or Part first")
 			return false
 		}
-		th := (c.text_height_mm > 0) ? c.text_height_mm : 8.0
-		lid, ok := vector_space_add_label(&app.vector_space, pid, th, c.anchor, {0, 0}, c.ephemeral)
+		lid, ok := vector_space_add_label(&app.vector_space, pid, c.text_height_mm, c.anchor, {0, 0}, c.ephemeral)
 		if !ok { return false }
 		for &it in app.vector_space.items {
 			it.prev_selected = it.selected

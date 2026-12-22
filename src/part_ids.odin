@@ -250,25 +250,32 @@ id_fallback :: proc(s: ^ID_Search,i: int,h: Vec2_f64,inside: bool) -> (ID_Candid
 	return {},false
 }
 
+// A live ID label on any linked copy covers the entire part group.
+part_id_coverage :: proc(vs: ^Vector_Space_State) -> (covered: map[u32]bool,duplicates: int) {
+	covered = make(map[u32]bool,context.temp_allocator)
+	for &it in vs.items {
+		if it.kind != .Label || it.name_str_id != 0 || it.ephemeral || it.missing { continue }
+		k := vector_space_find_by_id(vs,it.parent_id)
+		if k<0 || vs.items[k].kind != .Part || vs.items[k].missing { continue }
+		key := component_key(&vs.items[k])
+		if covered[key] { duplicates += 1 }
+		covered[key] = true
+	}
+	return
+}
+
 place_part_ids :: proc(job: ^Export_Job) {
 	vs,result := &job.vs,&job.placement
 	a := context.temp_allocator
 	Copy :: struct { group,rank,id: u32, i: int }
 	copies := make([dynamic]Copy,a)
-	covered := make(map[u32]bool,a)
+	covered,duplicates := part_id_coverage(vs)
+	result.duplicates = duplicates
 	for &it,i in vs.items {
-		if it.ephemeral || it.missing { continue }
-		if it.kind == .Part {
-			rank := max(u32)
-			if k := vector_space_find_by_id(vs,it.host_sheet_id); k>=0 && !it.overhang_warn { rank = u32(vs.items[k].sheet_rank) }
-			append(&copies,Copy{component_key(&it),rank,it.id,i})
-		} else if it.kind == .Label && it.name_str_id == 0 {
-			k := vector_space_find_by_id(vs,it.parent_id)
-			if k<0 || vs.items[k].kind != .Part || vs.items[k].missing { continue }
-			key := component_key(&vs.items[k])
-			if covered[key] { result.duplicates += 1 }
-			covered[key] = true
-		}
+		if it.kind != .Part || it.ephemeral || it.missing { continue }
+		rank := max(u32)
+		if k := vector_space_find_by_id(vs,it.host_sheet_id); k>=0 && !it.overhang_warn { rank = u32(vs.items[k].sheet_rank) }
+		append(&copies,Copy{component_key(&it),rank,it.id,i})
 	}
 	slice.sort_by(copies[:],proc(a,b: Copy) -> bool {
 		if a.group != b.group { return a.group < b.group }

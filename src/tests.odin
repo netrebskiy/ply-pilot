@@ -1743,8 +1743,9 @@ test_vector_space_sheet_ids_and_part_groups :: proc(t: ^testing.T) {
 	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[vector_space_find_by_id(&app.vector_space, p2_id)]), "AB2")
 
 	// Add Label to part 0 -> mirrors "AB1" with single-line open stroke paths (SVG has no trailing Z on label path)
-	testing.expect(t, app_execute_command(&app, Cmd_Add_Label{parent_id = p0_id, text_height_mm = 8.0, anchor = .Free}), "add label to p0")
+	testing.expect(t, app_execute_command(&app, Cmd_Add_Label{parent_id = p0_id}), "add label to p0")
 	plbl_idx := vector_space_find_by_id(&app.vector_space, app.vector_space.selected_item)
+	testing.expect_value(t, app.vector_space.items[plbl_idx].text_height_mm, f64(2.5))
 	testing.expect_value(t, flat_item_computed_id(&app.vector_space.items[plbl_idx]), "AB1")
 	plbl_proj := vector_space_get_label_proj(&app.vector_space, &app.vector_space.items[plbl_idx])
 	testing.expect(t, plbl_proj != nil && len(plbl_proj.loops) > 0 && plbl_proj.loops[0].is_open, "label uses open stroke loops")

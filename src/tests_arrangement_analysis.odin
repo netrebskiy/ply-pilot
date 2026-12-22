@@ -104,6 +104,10 @@ test_analysis_controls :: proc(t: ^testing.T) {
 	app_build_ui(&app,input,nil)
 	test_click_box(&app,input,fmt.tprintf("analysis_missing_%d",pid))
 	testing.expect(t,app.analysis.missing_collapsed && !app.analysis.interference_collapsed)
+	test_click_box(&app,input,fmt.tprintf("labels_row_%d_3",pid))
+	testing.expect(t,vs.items[2].selected)
+	test_click_box(&app,input,fmt.tprintf("analysis_labels_%d",pid))
+	testing.expect(t,app.analysis.labels_collapsed && !app.analysis.interference_collapsed)
 	test_click_box(&app,input,fmt.tprintf("analysis_interference_%d",pid))
 	testing.expect(t,app.analysis.interference_collapsed && !app.analysis.checked)
 	app.headless = false

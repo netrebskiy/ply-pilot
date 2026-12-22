@@ -100,7 +100,11 @@ test_part_id_placement :: proc(t: ^testing.T) {
 	vector_space_recompute_ids(vs)
 	app_push_undo_snapshot(&app,true)
 	n := len(vs.items)
+	_ = parts_list_rows(&app,nil)
+	testing.expect_value(t,len(app.parts_list.unlabeled),7)
 	if !testing.expect(t,headless_exec_line(&app,1,"place_part_ids") && len(vs.items)==n+7) { return }
+	_ = parts_list_rows(&app,nil)
+	testing.expect_value(t,len(app.parts_list.unlabeled),0)
 	for &it,j in vs.items[n:] {
 		parent := &vs.items[j+2]
 		testing.expect_value(t,it.parent_id,parent.id)
@@ -118,6 +122,8 @@ test_part_id_placement :: proc(t: ^testing.T) {
 	cursor := app.undo_cursor
 	testing.expect(t,app_execute_command(&app,Cmd_Place_IDs{}) && len(vs.items)==n+7 && app.undo_cursor==cursor)
 	testing.expect(t,app_execute_command(&app,Cmd_Undo{}) && len(vs.items)==n)
+	_ = parts_list_rows(&app,nil)
+	testing.expect_value(t,len(app.parts_list.unlabeled),7)
 	testing.expect(t,app_execute_command(&app,Cmd_Redo{}) && len(vs.items)==n+7)
 }
 

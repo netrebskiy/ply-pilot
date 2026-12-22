@@ -3,12 +3,12 @@ package main
 import "core:mem/virtual"
 import "core:slice"
 
-Interference_Row :: struct {
+Analysis_Part :: struct {
 	id, name_str_id: u32,
 }
 
 Interference_Part :: struct {
-	row: Interference_Row,
+	row: Analysis_Part,
 	proj_id, sheet_id: u32,
 	pos: Vec2_f64,
 	angle: f64,
@@ -18,14 +18,14 @@ Interference_Job :: struct {
 	revision: u64,
 	pool: Proj_Pool,
 	parts: [dynamic]Interference_Part,
-	results: [dynamic]Interference_Row,
+	results: [dynamic]Analysis_Part,
 }
 
 Arrangement_Analysis :: struct {
-	missing_collapsed, interference_collapsed: bool,
+	missing_collapsed, labels_collapsed, interference_collapsed: bool,
 	checked, pending: bool,
 	revision: u64,
-	hits: [dynamic]Interference_Row,
+	hits: [dynamic]Analysis_Part,
 	job: Interference_Job,
 }
 
@@ -107,7 +107,7 @@ interference_worker :: proc(data: rawptr) {
 		clear(&a)
 		if j := interference_neighbor(&vs,parts,tree,e,&a,&b); j >= 0 { hit[e.slot],hit[j] = true,true }
 	}
-	job.results = make([dynamic]Interference_Row,0,slice.count(hit,true),job.parts.allocator)
+	job.results = make([dynamic]Analysis_Part,0,slice.count(hit,true),job.parts.allocator)
 	for p,i in parts { if hit[i] { append(&job.results,p.row) } }
 }
 
