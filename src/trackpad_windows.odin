@@ -216,6 +216,12 @@ trackpad_over_view :: proc(win: ^Win32_Platform) -> bool {
 	       rect_contains(win.app.ui.design_rect,win.mouse_pos) && !win.app.ui.mouse_over_ui
 }
 
+// Only raw three-contact reports extend to the 2D canvases. Leave their
+// two-finger wheel handling independent of 3D Direct Manipulation.
+raw_pad_over_view :: proc(win: ^Win32_Platform) -> bool {
+	return trackpad_over_view(win) || (win.app != nil && canvas_under_pointer(win.app,win.mouse_pos))
+}
+
 raw_pad_register :: proc(hwnd: w.HWND) -> bool {
 	device := w.RAWINPUTDEVICE{usUsagePage=13,usUsage=5,dwFlags=w.RIDEV_DEVNOTIFY,hwndTarget=hwnd}
 	return w.RegisterRawInputDevices(&device,1,size_of(device)) != false
@@ -239,7 +245,7 @@ win32_raw_input :: proc(win: ^Win32_Platform, handle: w.HRAWINPUT) {
 	}
 	offset :: u32(size_of(w.RAWINPUTHEADER)+offset_of(w.RAWHID,bRawData))
 	if packet.header.dwType != w.RIM_TYPEHID || n < offset { return }
-	if !trackpad_over_view(win) { raw_pad_end(win); return }
+	if !raw_pad_over_view(win) { raw_pad_end(win); return }
 	p := &win.raw_pad
 	if p.device != device {
 		raw_pad_end(win)

@@ -709,23 +709,29 @@ inline double compute_planar_face_area_mm2(
         oy = dx * v[0] + dy * v[1] + dz * v[2];
     };
 
-    double signed_area = 0.0;
+    double area = 0.0;
     const uint32_t loop_end = std::min<uint32_t>(loop_start + loop_count, static_cast<uint32_t>(body.loops.size()));
     for (uint32_t li = loop_start; li < loop_end; ++li) {
         const BRP0_Loop& lp = body.loops[li];
+        // isOpposedToEdge refers to topology. The serialized curve can
+        // itself run backwards. Orient its whole integral by continuity.
+        double first_x = 0, first_y = 0, last_x = 0, last_y = 0, signed_area = 0;
+        auto connected = [](double x, double y, double a, double b) {
+            return std::hypot(x-a, y-b) <= 0.01;
+        };
         const uint32_t ce_end = std::min<uint32_t>(lp.coedge_start + lp.coedge_count, static_cast<uint32_t>(body.coedges.size()));
         for (uint32_t ci = lp.coedge_start; ci < ce_end; ++ci) {
             const BRP0_CoEdge& ce = body.coedges[ci];
-            if (ce.edge_id >= body.edges.size()) continue;
+            if (ce.edge_id >= body.edges.size()) return 0.0;
             const BRP0_Edge& e = body.edges[ce.edge_id];
             const bool opposed = (ce.is_opposed_to_edge != 0);
 
+            double x0 = 0, y0 = 0, x1 = 0, y1 = 0, integral = 0;
             switch (e.curve_type) {
             case CURVE_LINE: {
-                double x0, y0, x1, y1;
                 proj2(opposed ? e.p1 : e.p0, x0, y0);
                 proj2(opposed ? e.p0 : e.p1, x1, y1);
-                signed_area += 0.5 * (x0 * y1 - x1 * y0);
+                integral += 0.5 * (x0 * y1 - x1 * y0);
                 break;
             }
             case CURVE_ARC: {
@@ -750,15 +756,14 @@ inline double compute_planar_face_area_mm2(
                     e.p0[1] + e.radius * (au[1] * c1 + av[1] * s1),
                     e.p0[2] + e.radius * (au[2] * c1 + av[2] * s1),
                 };
-                double x0, y0, x1, y1;
                 proj2(sp, x0, y0);
                 proj2(ep, x1, y1);
-                signed_area += 0.5 * (x0 * y1 - x1 * y0);
-                const double delta = std::clamp(std::fabs(e.end_angle - e.start_angle), 0.0, 2.0 * PI_VAL);
+                integral += 0.5 * (x0 * y1 - x1 * y0);
+                const double delta = e.end_angle - e.start_angle;
                 const bool same_n = dot3(an, n) >= 0.0;
                 const bool is_ccw = (same_n != opposed);
                 const double seg = 0.5 * e.radius * e.radius * (delta - std::sin(delta));
-                signed_area += is_ccw ? seg : -seg;
+                integral += is_ccw ? seg : -seg;
                 break;
             }
             case CURVE_CIRCLE: {
@@ -767,7 +772,7 @@ inline double compute_planar_face_area_mm2(
                 const bool same_n = dot3(cn, n) >= 0.0;
                 const bool is_ccw = (same_n != opposed);
                 const double circ_a = PI_VAL * e.radius * e.radius;
-                signed_area += is_ccw ? circ_a : -circ_a;
+                integral += is_ccw ? circ_a : -circ_a;
                 break;
             }
             case CURVE_ELLIPSE: {
@@ -776,34 +781,52 @@ inline double compute_planar_face_area_mm2(
                 const bool same_n = dot3(en, n) >= 0.0;
                 const bool is_ccw = (same_n != opposed);
                 const double ell_a = PI_VAL * e.radius * e.minor_radius;
-                signed_area += is_ccw ? ell_a : -ell_a;
+                integral += is_ccw ? ell_a : -ell_a;
                 break;
             }
             case CURVE_NURBS: {
                 constexpr int N_SAMPLES = 24;
                 double prev3[3];
                 eval_nurbs_point_3d(body, e, opposed ? 1.0 : 0.0, prev3);
-                double x0, y0;
                 proj2(prev3, x0, y0);
+                double px = x0, py = y0;
                 for (int s = 1; s <= N_SAMPLES; ++s) {
                     const double frac = static_cast<double>(s) / static_cast<double>(N_SAMPLES);
                     const double t = opposed ? (1.0 - frac) : frac;
                     double cur3[3];
                     eval_nurbs_point_3d(body, e, t, cur3);
-                    double x1, y1;
                     proj2(cur3, x1, y1);
-                    signed_area += 0.5 * (x0 * y1 - x1 * y0);
-                    x0 = x1;
-                    y0 = y1;
+                    integral += 0.5 * (px * y1 - x1 * py);
+                    px = x1;
+                    py = y1;
                 }
                 break;
             }
             default:
-                break;
+                return 0.0;
             }
+            if (ci == lp.coedge_start) {
+                first_x = x0; first_y = y0;
+            } else {
+                if (!connected(last_x,last_y,x0,y0) && !connected(last_x,last_y,x1,y1)) {
+                    if (ci != lp.coedge_start + 1) return 0.0;
+                    std::swap(first_x,last_x);
+                    std::swap(first_y,last_y);
+                    signed_area = -signed_area;
+                }
+                if (!connected(last_x,last_y,x0,y0)) {
+                    if (!connected(last_x,last_y,x1,y1)) return 0.0;
+                    x1 = x0; y1 = y0;
+                    integral = -integral;
+                }
+            }
+            last_x = x1; last_y = y1;
+            signed_area += integral;
         }
+        if (!connected(first_x,first_y,last_x,last_y)) return 0.0;
+        area += lp.is_outer ? std::fabs(signed_area) : -std::fabs(signed_area);
     }
-    return std::fabs(signed_area);
+    return std::max(0.0, area);
 }
 
 // --- Core Disjoint-Slice Transform Kernel (Supports Proper + Mirrored Rigid Transforms) ---
@@ -1564,7 +1587,7 @@ inline std::vector<uint8_t> serialize_jobs_parallel(
 // --- Persistent Flat Binary Disk Cache for Extracted Components ---
 
 constexpr uint32_t COMP_CACHE_MAGIC = 0x43435050u; // "PPCC"
-constexpr uint32_t COMP_CACHE_VERSION = 3u;
+constexpr uint32_t COMP_CACHE_VERSION = 4u;
 constexpr size_t COMP_CACHE_MAX_BYTES = 256ull * 1024ull * 1024ull;
 
 inline bool write_pod_vec_cache(std::vector<uint8_t>& buf, const void* data, size_t count, size_t elem_size) {

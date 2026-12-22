@@ -147,15 +147,16 @@ instr_label :: proc(app: ^App_State,o: Instr_Object,text: string) {
 	clip := rect_intersect(c.rect,{r.x0-pad,r.y0-pad,r.x1+pad,r.y1+pad})
 	ink := art.ink | 0xff000000
 	if art.callout && text == "?" { ink = pack_rgba8(163,59,34,255) }
-	if !art.callout && app.renderer.initialized {
-		if app.k3.note_box.lines == 0 {
-			corners := instr_note_corners()
+	if (!art.callout || o.callout_paper) && app.renderer.initialized {
+		span := art.callout ? &app.k3.callout_box : &app.k3.note_box
+		if span.lines == 0 {
+			corners := instr_label_corners(art.callout)
 			edges: [4]Draw_Curve
 			for &edge,i in edges { edge = {kind=.Line,a=corners[i],b=corners[(i+1)%4]} }
-			app.k3.note_box = k3_pack_edges(&app.k3,edges[:])
+			span^ = k3_pack_edges(&app.k3,edges[:])
 		}
 		pose := instr_canvas_pose(c,o.pos+instr_object_half(o),o.angle,(o.scale == 0 ? 1 : o.scale)*(25.4/72))
-		append(&app.k3.draws,K3_Draw{op=.Fill,span=app.k3.note_box,pose=pose,cover=clip})
+		append(&app.k3.draws,K3_Draw{op=.Fill,span=span^,pose=pose,cover=clip})
 		k3_cover(&app.k3,clip,art.fill | 0xff000000)
 	}
 	instr_canvas_text(app,center+Vec2{f32(art.baseline.x),-f32(art.baseline.y)}*k,f32(art.size)*k,o.angle,text,ink,clip,art.callout)
@@ -256,69 +257,75 @@ Instr_Map_Fill :: struct { points: [3]Vec2_f64, page: u32 }
 MAP_FILL :: 0xffdfb33a
 MAP_TAB :: 0xff393633
 
-// Pack in first-use order. Keep each thumbnail and its bottom-right tab
-// together. A narrow offcut can share a row with the preceding sheet.
-instr_map_cells :: proc(paper: Vec2_f64,sheets: []Instr_Sheet) -> (extent: Vec2_f64) {
-	if len(sheets) == 0 { return }
+// Measure the sheet faces in Arrange millimeters. Tabs use page millimeters
+// and reserve space beside the face without changing its proportions.
+instr_measure_maps :: proc(paper: Vec2_f64,sheets: []Instr_Sheet) -> f64 {
 	width := instr_strip(paper)-8
-	pitch := (paper.y-8)/f64(len(sheets))
-	gap := min(1.5,pitch*0.08)
-	limit := min(width*1.1,pitch-gap)
-	h := min(6.5,limit*0.4)
-	for &sh in sheets { sh.tab = {sh.rank < 26 ? h : h*1.5,h} }
-	y := f64(4)
-	for first := 0; first < len(sheets); {
-		stop := first
-		ratio,fixed,height := f64(0),f64(0),limit
-		for stop < len(sheets) {
-			sh := sheets[stop]
-			r := sh.size.x/sh.size.y
-			w := fixed+sh.tab.x
-			fit := min(limit,(width-w)/(ratio+r))
-			// Allow a short row to shrink to accommodate a narrow neighbor.
-			// A second full sheet starts a new row instead.
-			if stop > first && fit < 0.55*min(limit,width) { break }
-			ratio,fixed,height = ratio+r,w+gap,fit
-			stop += 1
+	scale := max(f64)
+	for &sh in sheets {
+		sh.tab = {sh.rank < 26 ? 6.5 : 9.75,6.5}
+		scale = min(scale,(width-sh.tab.x)/sh.size.x,width*1.1/sh.size.y)
+	}
+	return scale
+}
+
+// Wrap in first-use order without resizing individual rows. The group
+// transform applies the bottom margin limit uniformly to the whole page.
+instr_map_cells :: proc(paper: Vec2_f64,sheets: []Instr_Sheet,scale: f64) -> (extent: Vec2_f64) {
+	right := instr_strip(paper)-4
+	gap :: 1.5
+	x,y := f64(4),f64(4)
+	for &sh in sheets {
+		sh.dim = sh.size*scale
+		w := sh.dim.x+sh.tab.x
+		if x > 4 && x+w > right {
+			x,y = 4,extent.y+gap
 		}
-		x := f64(4)
-		for &sh in sheets[first:stop] {
-			sh.corner = {x,y}
-			sh.dim = sh.size*(height/sh.size.y)
-			x += sh.dim.x+sh.tab.x+gap
-		}
-		extent.x = max(extent.x,x-gap)
-		extent.y = y+max(height,h)
-		y = extent.y+gap
-		first = stop
+		sh.corner = {x,y}
+		extent.x = max(extent.x,x+w)
+		extent.y = max(extent.y,y+max(sh.dim.y,sh.tab.y))
+		x += w+gap
 	}
 	return
 }
 
-instr_map :: proc(app: ^App_State,page: Instr_Object,out: ^[dynamic]Instr_Stroke,labels: ^[dynamic]Instr_Map_Label = nil,fills: ^[dynamic]Instr_Map_Fill = nil) {
+instr_map :: proc(app: ^App_State,page: Instr_Object,out: ^[dynamic]Instr_Stroke,labels: ^[dynamic]Instr_Map_Label = nil,fills: ^[dynamic]Instr_Map_Fill = nil,layers: ^[dynamic]Instr_Map_Layer = nil) {
 	if app.instr.maps_disabled { return }
 	m := instr_page_map(app,page)
-	for sh,j in m.sheets {
-		f := instr_map_frame(&app.instr,sh)
-		if f.hidden { continue }
+	// Cached contours stay with their page when the manual is renumbered.
+	// Stamp the current number only on the copies sent to the printer.
+	for &layer in instr_map_stack(&app.instr,m) {
+		sh,f := m.sheets[layer.index],layer.frame
+		start := len(out^)
 		end := f.no_outlines ? sh.line_start+4 : sh.line_end
 		for l in m.lines[sh.line_start:end] {
 			line := l
+			line.page = page.page
 			line.a,line.b = l.a*f.scale+f.translation,l.b*f.scale+f.translation
 			append(out,line)
 		}
-		if labels != nil && !f.no_tab { append(labels,instr_map_label(m.labels[j],f)) }
+		if labels != nil && !f.no_tab {
+			append(labels,Instr_Map_Label{page.page,layer.tab.min,layer.tab.max-layer.tab.min,layer.rank})
+		}
 		if fills != nil {
+			first := len(fills^)
 			for t in m.fills[sh.fill_start:sh.fill_end] {
 				tri := t
+				tri.page = page.page
 				for &v in tri.points { v = v*f.scale+f.translation }
 				append(fills,tri)
+			}
+			if layers != nil {
+				layer.page = page.page
+				layer.line_start,layer.line_end = start,len(out^)
+				layer.fill_start,layer.fill_end = first,len(fills^)
+				append(layers,layer)
 			}
 		}
 	}
 }
 
-instr_fill_part :: proc(out: ^[dynamic]Instr_Map_Fill,edges: []Stroke_Edge,page: u32,frame: [4]Vec2_f64) {
+instr_fill_part :: proc(out: ^[dynamic]Instr_Map_Fill,edges: []Stroke_Edge,frame: [4]Vec2_f64) {
 	if len(edges) == 0 { return }
 	vertices := make([dynamic]Marking_Vertex,context.temp_allocator)
 	plane := Fold_Patch{basis={u={1,0,0},v={0,1,0}}}
@@ -326,7 +333,7 @@ instr_fill_part :: proc(out: ^[dynamic]Instr_Map_Fill,edges: []Stroke_Edge,page:
 	for a,i in frame { cuts[i] = {a,frame[(i+1)%4]} }
 	marking_fill(&vertices,plane,cuts[:],edges)
 	for i := 0; i < len(vertices); i += 3 {
-		append(out,Instr_Map_Fill{{vertices[i].p.xy,vertices[i+1].p.xy,vertices[i+2].p.xy},page})
+		append(out,Instr_Map_Fill{points={vertices[i].p.xy,vertices[i+1].p.xy,vertices[i+2].p.xy}})
 	}
 }
 
@@ -349,10 +356,10 @@ instr_page_map :: proc(app: ^App_State,page: Instr_Object) -> ^Instr_Page_Map {
 		size,corner := entry.size,entry.corner
 		k := entry.dim.x/size.x
 		frame := [4]Vec2_f64{corner,corner+Vec2_f64{size.x*k,0},corner+size*k,corner+Vec2_f64{0,size.y*k}}
-		for a,i in frame { append(out,Instr_Stroke{a,frame[(i+1)%4],0.22,0xffb6aaa1,page.page}) }
+		for a,i in frame { append(out,Instr_Stroke{a,frame[(i+1)%4],0.22,0xffb6aaa1,0}) }
 		for slot := u.head[id]; slot != 0; slot = u.next[slot-1] {
 			it := &vs.items[slot-1]
-			ink := instr_map_ink(s,m,it.source_body_id)
+			ink := instr_map_ink(s,m,slot-1)
 			color,width := MAP_COLOR[ink],MAP_WIDTH[ink]
 			clear(&curves)
 			draw_contours(vs,it,&curves,true)
@@ -365,12 +372,12 @@ instr_page_map :: proc(app: ^App_State,page: Instr_Object) -> ^Instr_Page_Map {
 					q := corner+(rotate_vec2_cw_deg(p-pos-size*0.5,-angle)+size*0.5)*k
 					if i > 0 {
 						if ink == .Needed { append(&edges,Stroke_Edge{prev,q}) }
-						else { append(out,Instr_Stroke{prev,q,width,color,page.page}) }
+						else { append(out,Instr_Stroke{prev,q,width,color,0}) }
 					}
 					prev = q
 				}
 			}
-			instr_fill_part(&m.fills,edges[:],page.page,frame)
+			instr_fill_part(&m.fills,edges[:],frame)
 		}
 	}
 	return m
@@ -403,28 +410,10 @@ instr_pack_inset :: proc(o: ^Instr_Object,x: Instr_Inset) {
 }
 
 instr_selected_detail :: proc(s: ^Instr_State) -> ^Instr_Object {
-	if len(s.selected) != 1 { return nil }
-	for id in s.selected {
-		if id >> 32 == 0 { return nil }
-		for &o in s.objects {
-			if instr_object_id(o) == id && o.kind == .Inset { return &o }
-		}
+	if s.active_inset != 0 {
+		for &o in s.objects { if o.kind == .Inset && instr_object_id(o) == s.active_inset { return &o } }
 	}
 	return nil
-}
-
-instr_focus_detail :: proc(s: ^Instr_State) {
-	if o := instr_selected_detail(s); o != nil {
-		if s.preview_view != instr_object_id(o^) { s.preview_view = 0 }
-		parent := instr_inset(o^).parent
-		for v,i in s.views {
-			if v.id == parent {
-				s.active,s.anchor,s.assembly,s.rope_edit = i,i,false,0
-				break
-			}
-		}
-	}
-	if s.preview_view >> 32 != 0 && (len(s.selected) != 1 || !s.selected[s.preview_view]) { s.preview_view = 0 }
 }
 
 instr_camera_id :: proc(s: ^Instr_State,v: Instr_View) -> u64 {
@@ -466,7 +455,6 @@ instr_add_symbol :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 		view := instr_work_view(app)
 		x := Instr_Inset{camera=instr_viewport_camera(view,{}),parent=view.id}
 		instr_pack_inset(&o,x)
-		s.rope_edit,s.preview_view = 0,0
 	}
 	if c.keep && !instr_draft(s) {
 		v := s.views[s.active]
@@ -476,6 +464,7 @@ instr_add_symbol :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	s.next_object += 1
 	o.id = s.next_object
 	append(&s.objects,o)
+	if kind == .Inset { instr_activate(s,s.active,instr_object_id(o)) }
 	if !app.draw.parts_only || !instr_annotation(kind) {
 		clear(&s.selected)
 		s.selected[instr_object_id(o)] = true
@@ -640,11 +629,11 @@ instr_art_command :: proc(app: ^App_State,cmd: Cmd_Draw,projection: ^Vector_Spac
 			if cmd.tool == .Nodes { return true }
 			if !app_execute_command(app,Cmd_Instr{action=.Toggle_Rope_Edit}) { return false }
 			if !cmd.parts_only { return true }
-			s.rope_edit = 0
+			rope_clear_selection(s)
 		}
 		app.vec_lmb_down,app.ui.box_select.active = false,false
 		if cmd.tool == .Nodes {
-			s.rope_nodes,s.rope_edit = false,0
+			rope_clear_selection(s)
 			rope_only(s,-1)
 			s.board.dirty = true
 			vs := instr_art_space(app)

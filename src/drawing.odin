@@ -3170,7 +3170,9 @@ draw_export_svg :: proc(sb: ^strings.Builder,vs: ^Vector_Space_State,src: ^Art_G
 				c.u -= box.min
 				if c.kind == .Cubic { c.v -= box.min }
 				if i == 0 {
-					fmt.sbprintf(sb,"  <path data-layer=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.2f\" d=\"M %.6f %.6f ",names[c.layer],inks.colors[operation_role(c.layer)],c.layer == .Engrave ? 0.15 : 0.2,c.a.x,c.a.y)
+					role := operation_role(c.layer)
+					if role == .Scores && inks.label_ids[src.curves[end/2].id] { role = .Labels }
+					fmt.sbprintf(sb,"  <path data-layer=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"%.2f\" d=\"M %.6f %.6f ",names[c.layer],inks.colors[role],c.layer == .Engrave ? 0.15 : 0.2,c.a.x,c.a.y)
 				}
 				switch c.kind {
 				case .Line: fmt.sbprintf(sb,"L %.6f %.6f ",c.b.x,c.b.y)
@@ -3336,7 +3338,7 @@ k3_pack_curve_gpu :: proc(c: Draw_Curve, base_mm: Vec2_f64, anchor_pad: [2]f32, 
 }
 
 
-draw_preview_curve :: proc(app: ^App_State,vr: Rect,c: Draw_Curve,preview := false,offset := Vec2_f64{},preview_color: u32 = 0, space: ^Vector_Space_State = nil) {
+draw_preview_curve :: proc(app: ^App_State,vr: Rect,c: Draw_Curve,preview := false,offset := Vec2_f64{},preview_color: u32 = 0, space: ^Vector_Space_State = nil, depths: [2]f32 = {}) {
 	ui,vs := &app.ui,space
 	if vs == nil { vs = canvas_space(app) }
 	a,b := vector_mm_to_screen(vs,vr,c.a+offset),vector_mm_to_screen(vs,vr,c.b+offset)
@@ -3360,6 +3362,11 @@ draw_preview_curve :: proc(app: ^App_State,vr: Rect,c: Draw_Curve,preview := fal
 	curve.a,curve.b,curve.u = Vec2_f64(a),Vec2_f64(b),Vec2_f64(u)
 	if c.kind == .Cubic { curve.v = Vec2_f64(v) }
 	record := k3_pack_curve_gpu(curve,{},{0.75,0},col,0)
+	if depths != {} {
+		record.kind_flags |= 1<<31
+		record.anchor_pad = depths
+		o.depth_test = true
+	}
 	if c.kind == .Line { overlay_add(&o.lines,record) } else { overlay_add(&o.curves,record) }
 	if !preview && (space != nil || app.draw.tool != .Off && app.draw.tool != .Contours && app.draw.tool != .Profile) && c.group == 0 && !c.warp_output {
 		o.filter = space != nil || app.draw.tool == .Nodes ? u32(app.draw.mode) : 1
@@ -3753,14 +3760,18 @@ draw_edit_overlay :: proc(app: ^App_State,vr: Rect,projection: ^Vector_Space_Sta
 	live := app.vec_transform_active || app.vec_align.active || app.vec_pattern.active || app.inspector_edit.previewing
 	box := app.ui.box_select
 	boxing := box.active && box.in_vector == (projection == nil)
-	if projection != nil { live = app.instr.edit.rope }
+	depths: [][2]f32
+	if projection != nil {
+		live = app.instr.edit.rope
+		depths = rope_overlay_depths(app,vr)
+	}
 	need_art := boxing || (!live && rect_contains(vr,input.mouse_pos) && !app.ui.mouse_over_ui && app.palette.kind == .None)
 	if !need_art {
-		for &ac in vs.curves {
+		for &ac,i in vs.curves {
 			if ac.group != 0 { continue }
 			c := art_to_draw(vs,&ac)
 			if projection == nil && live && c.nodes != 0 { draw_preview_curve(app,vr,c,true,{},pack_rgba8(142,155,175,100)) }
-			draw_preview_curve(app,vr,path_preview(c,s.preview),space=vs)
+			draw_preview_curve(app,vr,path_preview(c,s.preview),space=vs,depths=projection != nil ? depths[i] : [2]f32{})
 		}
 	} else {
 		art := draw_collect(vs)
@@ -3776,8 +3787,8 @@ draw_edit_overlay :: proc(app: ^App_State,vr: Rect,projection: ^Vector_Space_Sta
 		for c,i in art {
 			if c.group != 0 { continue }
 			if projection == nil && live && c.nodes != 0 { draw_preview_curve(app,vr,c,true,{},pack_rgba8(142,155,175,100)) }
-			draw_preview_curve(app,vr,path_preview(c,s.preview),space=vs)
-			if i == hover && node < 0 { draw_preview_curve(app,vr,c,true,{},pack_rgba8(255,193,82,255),vs) }
+			draw_preview_curve(app,vr,path_preview(c,s.preview),space=vs,depths=projection != nil ? depths[i] : [2]f32{})
+			if i == hover && node < 0 { draw_preview_curve(app,vr,c,true,{},pack_rgba8(255,193,82,255),vs,projection != nil ? depths[i] : [2]f32{}) }
 		}
 		if hover >= 0 && node >= 0 {
 			pixel := vector_mm_to_screen(vs,vr,draw_points(art[hover])[node])

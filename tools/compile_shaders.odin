@@ -39,6 +39,7 @@ main :: proc() {
 	compile("mesh_vs_blob", BREP_MESH_SHADER_HLSL, "vs_main", "vs_5_0")
 	compile("mesh_ps_blob", BREP_MESH_SHADER_HLSL, "ps_main", "ps_5_0")
 	compile("pick_vs_blob", BREP_PICK_SHADER_HLSL, "vs_main", "vs_5_0")
+	compile("crossing_ps_blob", BREP_PICK_SHADER_HLSL, "ps_crossing", "ps_5_0")
 	compile("pick_ps_blob", BREP_PICK_SHADER_HLSL, "ps_main", "ps_5_0")
 	compile("edge_vs_blob", BREP_EDGE_SHADER_HLSL, "vs_main", "vs_5_0")
 	compile("edge_ps_blob", BREP_EDGE_SHADER_HLSL, "ps_main", "ps_5_0")

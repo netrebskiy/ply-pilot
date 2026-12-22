@@ -240,7 +240,7 @@ instr_import_svg :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 		}
 		if page := instr_page(s,instr_host(s,center)); page != nil {
 			size := instr_paper(page.format)
-			left := s.manual_maps || s.maps_disabled ? f64(4) : instr_strip(size)
+			left := s.manual_maps || s.maps_disabled ? f64(4) : instr_strip(size,s.map_percent)
 			center.x = clamp(center.x,page.pos.x+left+g.size.x/2,page.pos.x+size.x-4-g.size.x/2)
 			center.y = clamp(center.y,page.pos.y+4+g.size.y/2,page.pos.y+size.y-4-g.size.y/2)
 		}
@@ -284,7 +284,7 @@ instr_vector_begin :: proc(app: ^App_State) {
 		clear(&k.svg_entries)
 		clear(&k.ribbons)
 		clear(&k.lettering)
-		k.note_box = {}
+		k.note_box,k.callout_box = {},{}
 		clear(&k.dirty)
 		instr_reset_map_refs(k)
 		k.full_upload = true

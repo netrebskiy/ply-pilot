@@ -171,7 +171,8 @@ profile_record :: proc(app: ^App_State, input: UI_Input, reuse: bool) {
 	if s.event == "" {
 		if input.mouse_left_up { s.event = "Release" }
 		else if input.mouse_left_dn { s.event = "Press" }
-		else if input.mouse_right_dn || input.focus_lost { s.event = "Cancel" }
+		else if input.focus_lost { s.event = "Cancel" }
+		else if app.design_orbiting { s.event = "Orbit" }
 		else if input.key_count > 0 && input.keys[0].vk == VK_ESCAPE { s.event = "Escape" }
 		else if app.vec_transform_active { s.event = "Drag" }
 	}

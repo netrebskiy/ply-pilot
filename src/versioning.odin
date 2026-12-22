@@ -30,32 +30,32 @@ Version_Meta :: struct #align(8) {
 }
 #assert(size_of(Version_Meta) % 8 == 0)
 
-Version_Items_SoA :: struct {
-	id:              [dynamic]u32,
-	parent_id:       [dynamic]u32,
-	proj_id:         [dynamic]u32,
-	prev_proj_id:    [dynamic]u32,
-	pending_proj_id: [dynamic]u32,
-	token_str_id:    [dynamic]u32,
-	name_str_id:     [dynamic]u32,
-	source_body_id:  [dynamic]u32,
-	source_face_id:  [dynamic]u32,
-	source_comp_idx: [dynamic]u32,
-	qty:             [dynamic]u32,
-	part_group_id:   [dynamic]u32,
-	sheet_rank:      [dynamic]u16,
-	kind:            [dynamic]u8,
-	flags:           [dynamic]u8,
-	diff_kind:       [dynamic]u8,
-	label_anchor:    [dynamic]u8,
-	pos_x:           [dynamic]f64,
-	pos_y:           [dynamic]f64,
-	rot_deg:         [dynamic]f64,
-	size_x:          [dynamic]f64,
-	size_y:          [dynamic]f64,
-	delta_w_mm:      [dynamic]f64,
-	delta_h_mm:      [dynamic]f64,
-	text_height_mm:  [dynamic]f64,
+Legacy_Columns :: struct {
+	id:              []u32,
+	parent_id:       []u32,
+	proj_id:         []u32,
+	prev_proj_id:    []u32,
+	pending_proj_id: []u32,
+	token_str_id:    []u32,
+	name_str_id:     []u32,
+	source_body_id:  []u32,
+	source_face_id:  []u32,
+	source_comp_idx: []u32,
+	qty:             []u32,
+	part_group_id:   []u32,
+	sheet_rank:      []u16,
+	kind:            []u8,
+	flags:           []u8,
+	diff_kind:       []u8,
+	label_anchor:    []u8,
+	pos_x:           []f64,
+	pos_y:           []f64,
+	rot_deg:         []f64,
+	size_x:          []f64,
+	size_y:          []f64,
+	delta_w_mm:      []f64,
+	delta_h_mm:      []f64,
+	text_height_mm:  []f64,
 }
 
 Version_Store :: struct {
@@ -74,59 +74,10 @@ Version_Store :: struct {
 	metas:           [dynamic]Version_Meta,
 	item_starts:     [dynamic]u32,
 	item_counts:     [dynamic]u32,
-	// Contiguous shared SoA item columns across all versions
-	items:           Version_Items_SoA,
-}
-
-version_items_soa_init :: proc(it: ^Version_Items_SoA, allocator: mem.Allocator) {
-	it^ = Version_Items_SoA{
-		id              = make([dynamic]u32, 0, 32, allocator),
-		parent_id       = make([dynamic]u32, 0, 32, allocator),
-		proj_id         = make([dynamic]u32, 0, 32, allocator),
-		prev_proj_id    = make([dynamic]u32, 0, 32, allocator),
-		pending_proj_id = make([dynamic]u32, 0, 32, allocator),
-		token_str_id    = make([dynamic]u32, 0, 32, allocator),
-		name_str_id     = make([dynamic]u32, 0, 32, allocator),
-		source_body_id  = make([dynamic]u32, 0, 32, allocator),
-		source_face_id  = make([dynamic]u32, 0, 32, allocator),
-		source_comp_idx = make([dynamic]u32, 0, 32, allocator),
-		qty             = make([dynamic]u32, 0, 32, allocator),
-		part_group_id   = make([dynamic]u32, 0, 32, allocator),
-		sheet_rank      = make([dynamic]u16, 0, 32, allocator),
-		kind            = make([dynamic]u8, 0, 32, allocator),
-		flags           = make([dynamic]u8, 0, 32, allocator),
-		diff_kind       = make([dynamic]u8, 0, 32, allocator),
-		label_anchor    = make([dynamic]u8, 0, 32, allocator),
-		pos_x           = make([dynamic]f64, 0, 32, allocator),
-		pos_y           = make([dynamic]f64, 0, 32, allocator),
-		rot_deg         = make([dynamic]f64, 0, 32, allocator),
-		size_x          = make([dynamic]f64, 0, 32, allocator),
-		size_y          = make([dynamic]f64, 0, 32, allocator),
-		delta_w_mm      = make([dynamic]f64, 0, 32, allocator),
-		delta_h_mm      = make([dynamic]f64, 0, 32, allocator),
-		text_height_mm  = make([dynamic]f64, 0, 32, allocator),
-	}
-}
-
-version_items_soa_destroy :: proc(it: ^Version_Items_SoA) {
-	delete(it.id); delete(it.parent_id); delete(it.proj_id); delete(it.prev_proj_id)
-	delete(it.pending_proj_id); delete(it.token_str_id); delete(it.name_str_id)
-	delete(it.source_body_id); delete(it.source_face_id); delete(it.source_comp_idx)
-	delete(it.qty); delete(it.part_group_id); delete(it.sheet_rank)
-	delete(it.kind); delete(it.flags); delete(it.diff_kind); delete(it.label_anchor)
-	delete(it.pos_x); delete(it.pos_y); delete(it.rot_deg)
-	delete(it.size_x); delete(it.size_y); delete(it.delta_w_mm); delete(it.delta_h_mm); delete(it.text_height_mm)
-	it^ = Version_Items_SoA{}
-}
-
-version_items_soa_clear :: proc(it: ^Version_Items_SoA) {
-	clear(&it.id); clear(&it.parent_id); clear(&it.proj_id); clear(&it.prev_proj_id)
-	clear(&it.pending_proj_id); clear(&it.token_str_id); clear(&it.name_str_id)
-	clear(&it.source_body_id); clear(&it.source_face_id); clear(&it.source_comp_idx)
-	clear(&it.qty); clear(&it.part_group_id); clear(&it.sheet_rank)
-	clear(&it.kind); clear(&it.flags); clear(&it.diff_kind); clear(&it.label_anchor)
-	clear(&it.pos_x); clear(&it.pos_y); clear(&it.rot_deg)
-	clear(&it.size_x); clear(&it.size_y); clear(&it.delta_w_mm); clear(&it.delta_h_mm); clear(&it.text_height_mm)
+	// Ordered references preserve each workspace, including artwork slots.
+	refs: [dynamic]u32,
+	rows: [dynamic]Packed_Flat_Item,
+	index: map[u64]u32,
 }
 
 soa_clone_dyn :: proc(dst, src: ^[dynamic]$T) {
@@ -134,15 +85,6 @@ soa_clone_dyn :: proc(dst, src: ^[dynamic]$T) {
 		resize(dst, len(src^))
 		copy(dst^[:], src^[:])
 	}
-}
-
-soa_erase_range :: proc(arr: ^[dynamic]$T, start, count: int) {
-	if count <= 0 || start < 0 || start + count > len(arr^) { return }
-	tail := len(arr^) - (start + count)
-	if tail > 0 {
-		mem.copy(&arr^[start], &arr^[start + count], tail * size_of(T))
-	}
-	resize(arr, len(arr^) - count)
 }
 
 version_store_init :: proc(vstore: ^Version_Store, allocator := context.allocator) {
@@ -160,7 +102,9 @@ version_store_init :: proc(vstore: ^Version_Store, allocator := context.allocato
 		item_starts     = make([dynamic]u32, 0, 16, allocator),
 		item_counts     = make([dynamic]u32, 0, 16, allocator),
 	}
-	version_items_soa_init(&vstore.items, allocator)
+	vstore.refs = make([dynamic]u32,allocator)
+	vstore.rows = make([dynamic]Packed_Flat_Item,allocator)
+	vstore.index = make(map[u64]u32,allocator)
 }
 
 version_store_destroy :: proc(vstore: ^Version_Store) {
@@ -175,7 +119,9 @@ version_store_destroy :: proc(vstore: ^Version_Store) {
 	delete(vstore.metas)
 	delete(vstore.item_starts)
 	delete(vstore.item_counts)
-	version_items_soa_destroy(&vstore.items)
+	delete(vstore.refs)
+	delete(vstore.rows)
+	delete(vstore.index)
 	vstore^ = Version_Store{}
 }
 
@@ -193,7 +139,9 @@ version_store_clear :: proc(vstore: ^Version_Store) {
 	clear(&vstore.metas)
 	clear(&vstore.item_starts)
 	clear(&vstore.item_counts)
-	version_items_soa_clear(&vstore.items)
+	clear(&vstore.refs)
+	clear(&vstore.rows)
+	clear(&vstore.index)
 }
 
 version_store_clone :: proc(src: ^Version_Store, allocator := context.allocator) -> Version_Store {
@@ -213,31 +161,9 @@ version_store_clone :: proc(src: ^Version_Store, allocator := context.allocator)
 	soa_clone_dyn(&dst.item_starts, &src.item_starts)
 	soa_clone_dyn(&dst.item_counts, &src.item_counts)
 
-	soa_clone_dyn(&dst.items.id, &src.items.id)
-	soa_clone_dyn(&dst.items.parent_id, &src.items.parent_id)
-	soa_clone_dyn(&dst.items.proj_id, &src.items.proj_id)
-	soa_clone_dyn(&dst.items.prev_proj_id, &src.items.prev_proj_id)
-	soa_clone_dyn(&dst.items.pending_proj_id, &src.items.pending_proj_id)
-	soa_clone_dyn(&dst.items.token_str_id, &src.items.token_str_id)
-	soa_clone_dyn(&dst.items.name_str_id, &src.items.name_str_id)
-	soa_clone_dyn(&dst.items.source_body_id, &src.items.source_body_id)
-	soa_clone_dyn(&dst.items.source_face_id, &src.items.source_face_id)
-	soa_clone_dyn(&dst.items.source_comp_idx, &src.items.source_comp_idx)
-	soa_clone_dyn(&dst.items.qty, &src.items.qty)
-	soa_clone_dyn(&dst.items.part_group_id, &src.items.part_group_id)
-	soa_clone_dyn(&dst.items.sheet_rank, &src.items.sheet_rank)
-	soa_clone_dyn(&dst.items.kind, &src.items.kind)
-	soa_clone_dyn(&dst.items.flags, &src.items.flags)
-	soa_clone_dyn(&dst.items.diff_kind, &src.items.diff_kind)
-	soa_clone_dyn(&dst.items.label_anchor, &src.items.label_anchor)
-	soa_clone_dyn(&dst.items.pos_x, &src.items.pos_x)
-	soa_clone_dyn(&dst.items.pos_y, &src.items.pos_y)
-	soa_clone_dyn(&dst.items.rot_deg, &src.items.rot_deg)
-	soa_clone_dyn(&dst.items.size_x, &src.items.size_x)
-	soa_clone_dyn(&dst.items.size_y, &src.items.size_y)
-	soa_clone_dyn(&dst.items.delta_w_mm, &src.items.delta_w_mm)
-	soa_clone_dyn(&dst.items.delta_h_mm, &src.items.delta_h_mm)
-	soa_clone_dyn(&dst.items.text_height_mm, &src.items.text_height_mm)
+	soa_clone_dyn(&dst.refs,&src.refs)
+	soa_clone_dyn(&dst.rows,&src.rows)
+	for h,id in src.index { dst.index[h] = id }
 	return dst
 }
 
@@ -257,10 +183,14 @@ version_store_append :: proc(
 	label: string,
 	timestamp_unix: i64,
 ) -> u32 {
+	if vstore.next_version_id == max(u32) || len(vstore.refs)+vector_space_total_count(vs) > int(max(u32)) {
+		log_msg(.Error,"Cannot append version %d with %d references",vstore.next_version_id,len(vstore.refs))
+		return 0
+	}
 	vstore.next_version_id += 1
 	new_id := vstore.next_version_id
 	label_id := str_pool_intern(&vs.str_pool, label)
-	start := u32(len(vstore.items.id))
+	start := u32(len(vstore.refs))
 	count := u32(vector_space_total_count(vs))
 
 	m_copy := meta
@@ -271,31 +201,7 @@ version_store_append :: proc(
 	for i in 0 ..< int(count) {
 		p := pack_workspace_item(vs, i)
 		h = hash_bytes_simd((^[size_of(Packed_Flat_Item)]u8)(&p)[:], h)
-		append(&vstore.items.id, p.id)
-		append(&vstore.items.parent_id, p.parent_id)
-		append(&vstore.items.proj_id, p.proj_id)
-		append(&vstore.items.prev_proj_id, p.prev_proj_id)
-		append(&vstore.items.pending_proj_id, p.pending_proj_id)
-		append(&vstore.items.token_str_id, p.token_str_id)
-		append(&vstore.items.name_str_id, p.name_str_id)
-		append(&vstore.items.source_body_id, p.source_body_id)
-		append(&vstore.items.source_face_id, p.source_face_id)
-		append(&vstore.items.source_comp_idx, p.source_comp_idx)
-		append(&vstore.items.qty, p.qty)
-		append(&vstore.items.part_group_id, p.part_group_id)
-		append(&vstore.items.sheet_rank, p.sheet_rank)
-		append(&vstore.items.kind, p.kind)
-		append(&vstore.items.flags, p.flags)
-		append(&vstore.items.diff_kind, p.diff_kind)
-		append(&vstore.items.label_anchor, p.label_anchor)
-		append(&vstore.items.pos_x, p.pos_mm.x)
-		append(&vstore.items.pos_y, p.pos_mm.y)
-		append(&vstore.items.rot_deg, p.rot_deg)
-		append(&vstore.items.size_x, p.size_mm.x)
-		append(&vstore.items.size_y, p.size_mm.y)
-		append(&vstore.items.delta_w_mm, p.delta_w_mm)
-		append(&vstore.items.delta_h_mm, p.delta_h_mm)
-		append(&vstore.items.text_height_mm, p.text_height_mm)
+		append(&vstore.refs,history_intern(vstore,p))
 	}
 
 	append(&vstore.ids, new_id)
@@ -318,18 +224,30 @@ version_store_extract_items :: proc(vstore: ^Version_Store, slot: int, vs: ^Vect
 	clear(&vs.curves)
 	clear(&vs.art_nodes)
 	contour_table_clear(&vs.contours)
-	if slot < 0 || slot >= len(vstore.ids) {
-		return
-	}
 	start := int(vstore.item_starts[slot])
 	count := int(vstore.item_counts[slot])
-	if start < 0 || count < 0 || start + count > len(vstore.items.id) {
-		return
-	}
 	reserve(&vs.items, count)
-	it_soa := &vstore.items
-	for idx in start ..< start + count {
-		p := Packed_Flat_Item{
+	for id in vstore.refs[start:start+count] { restore_workspace_item(vs,vstore.rows[id]) }
+}
+
+history_intern :: proc(v: ^Version_Store, item: Packed_Flat_Item) -> u32 {
+	p := item
+	data := (^[size_of(p)]u8)(&p)[:]
+	h := hash_bytes_simd(data)
+	for {
+		id,found := v.index[h]
+		if !found { break }
+		if mem.compare(data,(^[size_of(p)]u8)(&v.rows[id])[:]) == 0 { return id }
+		h += 1
+	}
+	id := u32(len(v.rows))
+	append(&v.rows,p)
+	v.index[h] = id
+	return id
+}
+
+legacy_row :: proc(it_soa: ^Legacy_Columns,idx: int) -> Packed_Flat_Item {
+	return Packed_Flat_Item{
 			pos_mm          = {it_soa.pos_x[idx], it_soa.pos_y[idx]},
 			rot_deg         = it_soa.rot_deg[idx],
 			size_mm         = {it_soa.size_x[idx], it_soa.size_y[idx]},
@@ -354,8 +272,6 @@ version_store_extract_items :: proc(vstore: ^Version_Store, slot: int, vs: ^Vect
 			diff_kind       = it_soa.diff_kind[idx],
 			label_anchor    = it_soa.label_anchor[idx],
 		}
-		restore_workspace_item(vs, p)
-	}
 }
 
 version_store_delete :: proc(vstore: ^Version_Store, version_id: u32) -> bool {
@@ -366,32 +282,18 @@ version_store_delete :: proc(vstore: ^Version_Store, version_id: u32) -> bool {
 	start := int(vstore.item_starts[slot])
 	count := int(vstore.item_counts[slot])
 
-	soa_erase_range(&vstore.items.id, start, count)
-	soa_erase_range(&vstore.items.parent_id, start, count)
-	soa_erase_range(&vstore.items.proj_id, start, count)
-	soa_erase_range(&vstore.items.prev_proj_id, start, count)
-	soa_erase_range(&vstore.items.pending_proj_id, start, count)
-	soa_erase_range(&vstore.items.token_str_id, start, count)
-	soa_erase_range(&vstore.items.name_str_id, start, count)
-	soa_erase_range(&vstore.items.source_body_id, start, count)
-	soa_erase_range(&vstore.items.source_face_id, start, count)
-	soa_erase_range(&vstore.items.source_comp_idx, start, count)
-	soa_erase_range(&vstore.items.qty, start, count)
-	soa_erase_range(&vstore.items.part_group_id, start, count)
-	soa_erase_range(&vstore.items.sheet_rank, start, count)
-	soa_erase_range(&vstore.items.kind, start, count)
-	soa_erase_range(&vstore.items.flags, start, count)
-	soa_erase_range(&vstore.items.diff_kind, start, count)
-	soa_erase_range(&vstore.items.label_anchor, start, count)
-	soa_erase_range(&vstore.items.pos_x, start, count)
-	soa_erase_range(&vstore.items.pos_y, start, count)
-	soa_erase_range(&vstore.items.rot_deg, start, count)
-	soa_erase_range(&vstore.items.size_x, start, count)
-	soa_erase_range(&vstore.items.size_y, start, count)
-	soa_erase_range(&vstore.items.delta_w_mm, start, count)
-	soa_erase_range(&vstore.items.delta_h_mm, start, count)
-	soa_erase_range(&vstore.items.text_height_mm, start, count)
-
+	copy(vstore.refs[start:],vstore.refs[start+count:])
+	resize(&vstore.refs,len(vstore.refs)-count)
+	old := vstore.rows
+	vstore.rows = make([dynamic]Packed_Flat_Item,vstore.allocator)
+	clear(&vstore.index)
+	remap := make([]u32,len(old),context.temp_allocator)
+	for &id in vstore.refs {
+		if remap[id] == 0 { remap[id] = history_intern(vstore,old[id])+1 }
+		id = remap[id]-1
+	}
+	delete(old)
+	for &parent in vstore.parent_ids { if parent == version_id { parent = vstore.parent_ids[slot] } }
 	ordered_remove(&vstore.ids, slot)
 	ordered_remove(&vstore.parent_ids, slot)
 	ordered_remove(&vstore.timestamps_unix, slot)
@@ -417,9 +319,12 @@ version_store_mark_proj_refs :: proc(vstore: ^Version_Store, id_to_slot: []i32, 
 	if vstore == nil || len(marks) == 0 {
 		return
 	}
-	simd_mark_u32_refs(vstore.items.proj_id[:], id_to_slot, marks)
-	simd_mark_u32_refs(vstore.items.prev_proj_id[:], id_to_slot, marks)
-	simd_mark_u32_refs(vstore.items.pending_proj_id[:], id_to_slot, marks)
+	for &p in vstore.rows {
+		if p.kind != u8(Flat_Item_Kind.Part) { continue }
+		for id in ([3]u32{p.proj_id,p.prev_proj_id,p.pending_proj_id}) {
+			if int(id) < len(id_to_slot) && id_to_slot[id] >= 0 { marks[id_to_slot[id]] = 1 }
+		}
+	}
 }
 
 version_store_uses_blob :: proc(vstore: ^Version_Store, blob_id: u32) -> bool {
@@ -435,7 +340,7 @@ PLYS_MAGIC      :: u32(0x53594C50) // "PLYS"
 PLYS_VERSION    :: u32(3)
 PLYP_MAGIC      :: u32(0x50594C50) // "PLYP"
 PLYP_VERSION_V1 :: u32(1)
-PLYP_VERSION    :: u32(3)
+PLYP_VERSION    :: u32(4)
 
 PLYP_FLAG_HAS_CURR_BRP0 :: u32(1 << 0)
 PLYP_FLAG_HAS_PREV_BRP0 :: u32(1 << 1)
@@ -562,18 +467,22 @@ bin_read_align8 :: proc(r: ^Bin_Reader) {
 	r.pos = align_up_int(r.pos, 8)
 }
 
-bin_read_dyn_slice :: proc(r: ^Bin_Reader, dst: ^[dynamic]$T, count: int) -> bool {
-	if count < 0 { return false }
-	byte_len := count * size_of(T)
-	if r.pos < 0 || r.pos > len(r.data) || byte_len > len(r.data) - r.pos {
-		return false
-	}
-	resize(dst, count)
-	if byte_len > 0 {
-		mem.copy(raw_data(dst^), &r.data[r.pos], byte_len)
-		r.pos += byte_len
-	}
+// Borrow a typed section of the mapped file for the duration of the import.
+bin_read_view :: proc(r: ^Bin_Reader,dst: ^[]$T,count: int) -> bool {
+	if count < 0 || r.pos > len(r.data) || count > (len(r.data)-r.pos)/size_of(T) { return false }
+	ptr := raw_data(r.data[r.pos:])
+	if uintptr(ptr)%align_of(T) != 0 { return false }
+	dst^ = ([^]T)(ptr)[:count]
+	r.pos += count*size_of(T)
 	bin_read_align8(r)
+	return true
+}
+
+bin_read_dyn_slice :: proc(r: ^Bin_Reader, dst: ^[dynamic]$T, count: int) -> bool {
+	values: []T
+	if !bin_read_view(r,&values,count) { return false }
+	resize(dst,count)
+	copy(dst^[:],values)
 	return true
 }
 
@@ -1051,7 +960,8 @@ plyp2_build_copy_plan :: proc(
 	cursor := align_up_int(size_of(PLYP2_Header), 8)
 
 	// 1. String_Pool section
-	sp := inp.str_pool
+	sp,pp,valid := project_save_pools(inp,allocator)
+	if !valid { return {},0,nil }
 	sp_off := cursor
 	sp_hdr := new(PLYP2_String_Pool_Hdr, allocator)
 	sp_hdr^ = PLYP2_String_Pool_Hdr{
@@ -1067,7 +977,6 @@ plyp2_build_copy_plan :: proc(
 	sp_size := cursor - sp_off
 
 	// 2. Proj_Pool section (unique component projections serialized once)
-	pp := inp.proj_pool
 	pp_off := cursor
 	pp_hdr := new(PLYP2_Proj_Pool_Hdr, allocator)
 	pp_hdr^ = PLYP2_Proj_Pool_Hdr{
@@ -1120,7 +1029,7 @@ plyp2_build_copy_plan :: proc(
 		next_version_id = vs.next_version_id,
 		active_id       = vs.active_id,
 		version_count   = u32(len(vs.ids)),
-		total_items     = u32(len(vs.items.id)),
+		total_items     = u32(len(vs.refs)),
 	}
 	append(&task_list, PLYP2_Copy_Task{dst_offset = cursor, src = ver_hdr, size = size_of(PLYP2_Versions_Hdr)})
 	cursor += align_up_int(size_of(PLYP2_Versions_Hdr), 8)
@@ -1136,31 +1045,8 @@ plyp2_build_copy_plan :: proc(
 	plyp2_plan_slice(&task_list, &cursor, vs.item_starts[:])
 	plyp2_plan_slice(&task_list, &cursor, vs.item_counts[:])
 
-	plyp2_plan_slice(&task_list, &cursor, vs.items.id[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.parent_id[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.proj_id[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.prev_proj_id[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.pending_proj_id[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.token_str_id[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.name_str_id[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.source_body_id[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.source_face_id[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.source_comp_idx[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.qty[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.part_group_id[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.sheet_rank[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.kind[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.flags[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.diff_kind[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.label_anchor[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.pos_x[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.pos_y[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.rot_deg[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.size_x[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.size_y[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.delta_w_mm[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.delta_h_mm[:])
-	plyp2_plan_slice(&task_list, &cursor, vs.items.text_height_mm[:])
+	plyp2_plan_slice(&task_list,&cursor,vs.refs[:])
+	plyp2_plan_slice(&task_list,&cursor,vs.rows[:])
 	ver_size := cursor - ver_off
 
 	// 5. Deduplicated B-Rep blobs
@@ -1253,8 +1139,8 @@ plyp2_blob_views :: proc(raw: []u8, hdr: PLYP2_Header, out: ^[dynamic]BRep_Blob_
 	for i in 0 ..< int(hdr.blob_count) {
 		d: PLYP2_Blob_Desc
 		mem.copy(&d,&bsec[i*size_of(d)],size_of(d))
-		if d.label_len > 4096 || d.label_offset > hdr.blobs_size || u64(d.label_len) > hdr.blobs_size-d.label_offset ||
-		   d.data_size == 0 || d.data_offset > hdr.blobs_size || d.data_size > hdr.blobs_size-d.data_offset || d.data_size > remaining { return false }
+		if d.label_offset < u64(desc_bytes) || d.data_offset < d.label_offset || d.data_offset-d.label_offset < u64(d.label_len) ||
+		   d.label_len > 4096 || d.data_size == 0 || d.data_offset > hdr.blobs_size || d.data_size > hdr.blobs_size-d.data_offset || d.data_size > remaining { return false }
 		remaining -= d.data_size
 		append(out,BRep_Blob_Entry{id=d.id,hash=d.hash,label=string(bsec[d.label_offset:][:d.label_len]),bytes=bsec[d.data_offset:][:d.data_size]})
 	}
@@ -1266,6 +1152,8 @@ plyp_parse_and_unpack :: proc(
 	vs: ^Vector_Space_State,
 	vstore: ^Version_Store,
 	allocator := context.allocator,
+	failure: ^BRP0_Load_Error = nil,
+	strict := false,
 ) -> (res: PLYP_Unpack_Result, ok: bool) {
 	if len(raw) < 8 {
 		return {}, false
@@ -1273,21 +1161,18 @@ plyp_parse_and_unpack :: proc(
 	magic := (cast(^u32)raw_data(raw))^
 	ver := (cast(^u32)(&raw[4]))^
 	if magic != PLYP_MAGIC {
+		if failure != nil { failure^ = .Bad_Magic }
 		return {}, false
 	}
-
-	res.blobs = make([dynamic]BRep_Blob_Entry, 0, 4, allocator)
 
 	if ver == PLYP_VERSION_V1 {
 		v1, ok1 := plyp_parse_project_v1(raw)
 		if !ok1 {
-			delete(res.blobs)
 			return {}, false
 		}
 		res.is_v1 = true
 		legacy_meta: Scene_Meta
 		if !scene_deserialize_v1_v3(v1.scene_bytes, vs, &legacy_meta, context.temp_allocator) {
-			delete(res.blobs)
 			return {}, false
 		}
 		res.meta = Version_Meta{
@@ -1305,12 +1190,11 @@ plyp_parse_and_unpack :: proc(
 			if legacy_meta.selected_parts[i] { res.meta.selected_bits[i >> 3] |= u8(1) << u8(i & 7) }
 			if legacy_meta.hidden_parts[i] { res.meta.hidden_bits[i >> 3] |= u8(1) << u8(i & 7) }
 		}
-		next_bid: u32 = 0
+		res.blobs = make([dynamic]BRep_Blob_Entry,0,1,allocator)
 		if v1.has_curr {
-			next_bid += 1
-			res.curr_blob_id = next_bid
+			res.curr_blob_id = 1
 			append(&res.blobs, BRep_Blob_Entry{
-				id    = next_bid,
+				id    = res.curr_blob_id,
 				hash  = hash_bytes_simd(v1.curr_brp0),
 				label = v1.curr_label,
 				bytes = v1.curr_brp0,
@@ -1320,8 +1204,7 @@ plyp_parse_and_unpack :: proc(
 		return res, true
 	}
 
-	if (ver != 2 && ver != PLYP_VERSION) || len(raw) < size_of(PLYP2_Header) {
-		delete(res.blobs)
+	if (ver != 2 && ver != 3 && ver != PLYP_VERSION) || len(raw) < size_of(PLYP2_Header) {
 		return {}, false
 	}
 
@@ -1330,64 +1213,75 @@ plyp_parse_and_unpack :: proc(
 	check_range :: proc(total: int, off, sz: u64) -> bool {
 		return off <= u64(total) && sz <= u64(total) - off
 	}
-	if !check_range(len(raw), hdr.string_pool_offset, hdr.string_pool_size) ||
-	   !check_range(len(raw), hdr.proj_pool_offset, hdr.proj_pool_size) ||
-	   !check_range(len(raw), hdr.scene_offset, hdr.scene_size) ||
-	   !check_range(len(raw), hdr.versions_offset, hdr.versions_size) ||
-	   !check_range(len(raw), hdr.blobs_offset, hdr.blobs_size) {
-		delete(res.blobs)
-		return {}, false
+	end_offset := u64(size_of(hdr))
+	sections := [?]struct {off,size: u64, err: BRP0_Load_Error}{
+		{hdr.string_pool_offset,hdr.string_pool_size,.Invalid_String_Pool},
+		{hdr.proj_pool_offset,hdr.proj_pool_size,.Invalid_Projection_Pool},
+		{hdr.scene_offset,hdr.scene_size,.Invalid_Scene_Record},
+		{hdr.versions_offset,hdr.versions_size,.Invalid_History},
+		{hdr.blobs_offset,hdr.blobs_size,.Invalid_Model_Table},
+	}
+	for sec in sections {
+		if !check_range(len(raw),sec.off,sec.size) || sec.off < end_offset || sec.off%8 != 0 {
+			log_msg(.Error,"%v offset %d size %d outside project (%d bytes, previous end %d)",sec.err,sec.off,sec.size,len(raw),end_offset)
+			if failure != nil { failure^ = sec.err }
+			return {},false
+		}
+		end_offset = sec.off+sec.size
 	}
 
+	if failure != nil { failure^ = .Invalid_Project_Layout }
 	if hdr.flags & PLYP_FLAG_LAYOUT != 0 {
-		offset := hdr.blobs_offset + hdr.blobs_size
-		if check_range(len(raw), offset, size_of(PLYP_Layout)) {
-			mem.copy(&res.layout, &raw[offset], size_of(PLYP_Layout))
-		}
+		if !check_range(len(raw),end_offset,size_of(PLYP_Layout)) { return {},false }
+		mem.copy(&res.layout,&raw[end_offset],size_of(PLYP_Layout))
+		end_offset += size_of(PLYP_Layout)
 	}
+	if failure != nil { failure^ = .Invalid_Studio_Data }
 	if hdr.flags & PLYP_FLAG_STUDIOS != 0 {
-		offset := hdr.blobs_offset + hdr.blobs_size
-		if hdr.flags & PLYP_FLAG_LAYOUT != 0 { offset += size_of(PLYP_Layout) }
-		offset = (offset + 7) & ~u64(7)
-		if !check_range(len(raw), offset, size_of(PLYP_Studios)) {
-			delete(res.blobs)
-			return {}, false
-		}
+		offset := (end_offset + 7) & ~u64(7)
+		if !check_range(len(raw),offset,size_of(PLYP_Studios)) { return {},false }
 		mem.copy(&res.studios, &raw[offset], size_of(PLYP_Studios))
 		if !studio_validate(&res.studios) {
-			delete(res.blobs)
 			return {}, false
 		}
 	}
 
+	if failure != nil { failure^ = .Invalid_String_Pool }
 	// 1. String_Pool
 	{
 		sr := Bin_Reader{data = raw[hdr.string_pool_offset : hdr.string_pool_offset + hdr.string_pool_size]}
 		shdr, ok_sh := bin_read_val(&sr, PLYP2_String_Pool_Hdr)
-		if !ok_sh || shdr.str_count > 1_000_000 || shdr.bytes_len > 64 * 1024 * 1024 {
-			delete(res.blobs)
-			return {}, false
-		}
+		if !ok_sh { return {},false }
 		bin_read_align8(&sr)
 		str_pool_clear(&vs.str_pool)
 		if !bin_read_dyn_slice(&sr, &vs.str_pool.hashes, int(shdr.str_count)) ||
 		   !bin_read_dyn_slice(&sr, &vs.str_pool.offsets, int(shdr.str_count)) ||
 		   !bin_read_dyn_slice(&sr, &vs.str_pool.lengths, int(shdr.str_count)) ||
 		   !bin_read_dyn_slice(&sr, &vs.str_pool.bytes, int(shdr.bytes_len)) {
-			delete(res.blobs)
 			return {}, false
 		}
-		str_pool_rebuild_index(&vs.str_pool)
+		end := 0
+		for off,i in vs.str_pool.offsets {
+			n := int(vs.str_pool.lengths[i])
+			if n == 0 { continue }
+			if int(off) < end || int(off)+n > len(vs.str_pool.bytes) {
+				log_msg(.Error,"String %d offset %d exceeds pool size %d",i+1,off,len(vs.str_pool.bytes))
+				return {},false
+			}
+			end = int(off)+n
+			if hash_bytes_simd(vs.str_pool.bytes[off:end]) != vs.str_pool.hashes[i] {
+				log_msg(.Error,"Pool entry %d at %d failed checksum",i+1,off)
+				return {},false
+			}
+		}
 	}
 
+	if failure != nil { failure^ = .Invalid_Projection_Pool }
 	// 2. Proj_Pool
 	{
 		pr := Bin_Reader{data = raw[hdr.proj_pool_offset : hdr.proj_pool_offset + hdr.proj_pool_size]}
 		phdr, ok_ph := bin_read_val(&pr, PLYP2_Proj_Pool_Hdr)
-		if !ok_ph || phdr.proj_count > 1_000_000 || phdr.loop_count > 4_000_000 || phdr.seg_count > 16_000_000 || phdr.pt_count > 32_000_000 {
-			delete(res.blobs)
-			return {}, false
-		}
+		if !ok_ph || phdr.proj_count > u32(max(i32)) { return {},false }
 		bin_read_align8(&pr)
 		proj_pool_clear(&vs.proj_pool)
 		vs.proj_pool.next_id = phdr.next_id
@@ -1406,50 +1300,51 @@ plyp_parse_and_unpack :: proc(
 		   !bin_read_dyn_slice(&pr, &vs.proj_pool.segs, sc) ||
 		   !bin_read_dyn_slice(&pr, &vs.proj_pool.pts_x, ptc) ||
 		   !bin_read_dyn_slice(&pr, &vs.proj_pool.pts_y, ptc) {
-			delete(res.blobs)
 			return {}, false
 		}
-		proj_pool_rebuild_id_map(&vs.proj_pool)
+		pp := &vs.proj_pool
+		if pp.next_id > 16_000_000 { return {},false }
+		for id,i in pp.ids {
+			if id == 0 || id > pp.next_id || int(pp.loop_start[i])+int(pp.loop_count[i]) > lc { return {},false }
+		}
+		for &l in pp.loops { if int(l.seg_start)+int(l.seg_count) > sc { return {},false } }
+		for &seg in pp.segs { if int(seg.pt_start)+int(seg.pt_count) > ptc { return {},false } }
+		proj_pool_rebuild_id_map(pp)
+		for id,i in pp.ids { if pp.id_to_slot[id] != i32(i) { return {},false } }
 	}
 
+	if failure != nil { failure^ = .Invalid_Scene_Record }
 	// 3. Current Scene
 	{
 		scr := Bin_Reader{data = raw[hdr.scene_offset : hdr.scene_offset + hdr.scene_size]}
 		shdr, ok_sc := bin_read_val(&scr, PLYP2_Scene_Hdr)
 		if !ok_sc || shdr.item_count > 4_000_000 || int(shdr.meta.reserved_mode) > 3 {
-			delete(res.blobs)
 			return {}, false
 		}
 		bin_read_align8(&scr)
-		// Validate the complete section before reserving the expanded scene.
-		// Decode directly from the file without another scene-sized scratch array.
-		count := int(shdr.item_count)
-		if scr.pos > len(scr.data) || count > (len(scr.data)-scr.pos)/size_of(Packed_Flat_Item) {
-			delete(res.blobs)
-			return {}, false
-		}
+		items: []Packed_Flat_Item
+		if !bin_read_view(&scr,&items,int(shdr.item_count)) { return {},false }
 		clear(&vs.items)
 		clear(&vs.curves)
 		clear(&vs.art_nodes)
 		contour_table_clear(&vs.contours)
-		for _ in 0 ..< count {
-			p,ok_item := bin_read_val(&scr,Packed_Flat_Item)
+		for &p in items {
 			alignment := p.label_anchor & TEXT_ALIGN_MASK
-			if !ok_item || (ver == 3 && p.kind == PACKED_ART) || !draw_record_valid(p) || p.diff_kind > 4 ||
+			if (strict && p.kind == PACKED_OVERLAY) || !project_item_refs(&vs.proj_pool,p) || (ver >= 3 && p.kind == PACKED_ART) || !draw_record_valid(p) || p.diff_kind > 4 ||
 			   (p.label_anchor & LABEL_OPERATION_MASK != 0 && p.kind != u8(Flat_Item_Kind.Label)) ||
 			   (p.label_anchor &~ (TEXT_ALIGN_MASK | LABEL_OPERATION_MASK)) > u8(Label_Anchor.Bottom_Right) ||
 			   alignment > TEXT_RIGHT || (alignment != 0 && p.kind != u8(Flat_Item_Kind.Label)) {
-				delete(res.blobs)
 				return {}, false
 			}
 			restore_workspace_item(vs, p)
 		}
-		if ver == 3 && shdr.art_count != 0 {
-			if shdr.art_count > 4_000_000-shdr.item_count || !art_read_snapshot(vs,&scr,int(shdr.art_count)) {
-				delete(res.blobs)
+		if ver >= 3 && shdr.art_count != 0 {
+			if shdr.art_count > 4_000_000-shdr.item_count || !art_read_snapshot(vs,&scr,int(shdr.art_count),strict) {
+				if failure != nil { failure^ = .Invalid_Artwork }
 				return {}, false
 			}
 		}
+		if scr.pos != len(scr.data) { return {},false }
 		vs.next_item_id = shdr.meta.next_item_id
 		vs.next_part_group_id = shdr.meta.next_part_group_id
 		vs.selected_item = shdr.meta.selected_item
@@ -1459,12 +1354,12 @@ plyp_parse_and_unpack :: proc(
 		res.meta = shdr.meta
 	}
 
+	if failure != nil { failure^ = .Invalid_History }
 	// 4. Version_Store
 	{
 		vr := Bin_Reader{data = raw[hdr.versions_offset : hdr.versions_offset + hdr.versions_size]}
 		vhdr, ok_vh := bin_read_val(&vr, PLYP2_Versions_Hdr)
-		if !ok_vh || vhdr.version_count > 65536 || vhdr.total_items > 4_000_000 {
-			delete(res.blobs)
+		if !ok_vh || vhdr.version_count != hdr.version_count {
 			return {}, false
 		}
 		bin_read_align8(&vr)
@@ -1483,42 +1378,121 @@ plyp_parse_and_unpack :: proc(
 		   !bin_read_dyn_slice(&vr, &vstore.prev_blob_ids, vc) ||
 		   !bin_read_dyn_slice(&vr, &vstore.metas, vc) ||
 		   !bin_read_dyn_slice(&vr, &vstore.item_starts, vc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.item_counts, vc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.id, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.parent_id, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.proj_id, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.prev_proj_id, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.pending_proj_id, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.token_str_id, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.name_str_id, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.source_body_id, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.source_face_id, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.source_comp_idx, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.qty, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.part_group_id, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.sheet_rank, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.kind, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.flags, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.diff_kind, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.label_anchor, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.pos_x, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.pos_y, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.rot_deg, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.size_x, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.size_y, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.delta_w_mm, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.delta_h_mm, tc) ||
-		   !bin_read_dyn_slice(&vr, &vstore.items.text_height_mm, tc) {
-			delete(res.blobs)
-			return {}, false
+		   !bin_read_dyn_slice(&vr, &vstore.item_counts, vc) {
+			return {},false
+		}
+		end := 0
+		known := make(map[u32]bool,context.temp_allocator)
+		known[0] = true
+		for n,i in vstore.item_counts {
+			id := vstore.ids[i]
+			if known[id] || id > vhdr.next_version_id || (ver >= 4 && !known[vstore.parent_ids[i]]) {
+				log_msg(.Error,"Invalid history ID %d or parent %d",id,vstore.parent_ids[i])
+				return {},false
+			}
+			known[id] = true
+			if int(vstore.item_starts[i]) != end || n > 4_000_000 || vstore.metas[i].reserved_mode > 3 {
+				return {},false
+			}
+			end += int(n)
+		}
+		if end != tc || !known[vhdr.active_id] || hdr.active_version_id != vhdr.active_id {
+			log_msg(.Error,"History active %d, expected %d references, found %d",vhdr.active_id,tc,end)
+			return {},false
+		}
+		if ver >= 4 {
+			if !bin_read_dyn_slice(&vr,&vstore.refs,tc) { return {},false }
+			n := (len(vr.data)-vr.pos)/size_of(Packed_Flat_Item)
+			rows: []Packed_Flat_Item
+			if n > tc || !bin_read_view(&vr,&rows,n) || vr.pos != len(vr.data) { return {},false }
+			for id,i in vstore.refs {
+				if int(id) >= n {
+					log_msg(.Error,"History reference %d points to row %d of %d",i,id,n)
+					return {},false
+				}
+			}
+			reserve(&vstore.rows,n)
+			for &row,i in rows {
+				// Duplicate rows would change the meaning of subsequent references.
+				if history_intern(vstore,row) != u32(i) { return {},false }
+			}
+		} else {
+			cols: Legacy_Columns
+			if !bin_read_view(&vr, &cols.id, tc) ||
+			   !bin_read_view(&vr, &cols.parent_id, tc) ||
+			   !bin_read_view(&vr, &cols.proj_id, tc) ||
+			   !bin_read_view(&vr, &cols.prev_proj_id, tc) ||
+			   !bin_read_view(&vr, &cols.pending_proj_id, tc) ||
+			   !bin_read_view(&vr, &cols.token_str_id, tc) ||
+			   !bin_read_view(&vr, &cols.name_str_id, tc) ||
+			   !bin_read_view(&vr, &cols.source_body_id, tc) ||
+			   !bin_read_view(&vr, &cols.source_face_id, tc) ||
+			   !bin_read_view(&vr, &cols.source_comp_idx, tc) ||
+			   !bin_read_view(&vr, &cols.qty, tc) ||
+			   !bin_read_view(&vr, &cols.part_group_id, tc) ||
+			   !bin_read_view(&vr, &cols.sheet_rank, tc) ||
+			   !bin_read_view(&vr, &cols.kind, tc) ||
+			   !bin_read_view(&vr, &cols.flags, tc) ||
+			   !bin_read_view(&vr, &cols.diff_kind, tc) ||
+			   !bin_read_view(&vr, &cols.label_anchor, tc) ||
+			   !bin_read_view(&vr, &cols.pos_x, tc) ||
+			   !bin_read_view(&vr, &cols.pos_y, tc) ||
+			   !bin_read_view(&vr, &cols.rot_deg, tc) ||
+			   !bin_read_view(&vr, &cols.size_x, tc) ||
+			   !bin_read_view(&vr, &cols.size_y, tc) ||
+			   !bin_read_view(&vr, &cols.delta_w_mm, tc) ||
+			   !bin_read_view(&vr, &cols.delta_h_mm, tc) ||
+			   !bin_read_view(&vr, &cols.text_height_mm, tc) {
+				return {}, false
+			}
+			reserve(&vstore.refs,tc)
+			for i in 0 ..< tc { append(&vstore.refs,history_intern(vstore,legacy_row(&cols,i))) }
 		}
 	}
 
-	if !plyp2_blob_views(raw, hdr, &res.blobs) {
-		delete(res.blobs)
-		return {}, false
+	for &p,i in vstore.rows {
+		if !draw_record_valid(p) || p.diff_kind > 4 || !project_item_refs(&vs.proj_pool,p) {
+			log_msg(.Error,"Invalid historical item %d at row %d (kind %d)",p.id,i,p.kind)
+			return {},false
+		}
 	}
+	if failure != nil { failure^ = .Invalid_Model_Table }
+	blobs := make([dynamic]BRep_Blob_Entry,0,4,allocator)
+	defer if !ok { delete(blobs) }
+	if !plyp2_blob_views(raw,hdr,&blobs) { return {},false }
 
+	models := make(map[u32]bool,context.temp_allocator)
+	models[0] = true
+	for b in blobs {
+		if models[b.id] { return {},false }
+		models[b.id] = true
+	}
+	if !models[hdr.curr_blob_id] { return {},false }
+	for id,i in vstore.ids {
+		if !models[vstore.curr_blob_ids[i]] || !models[vstore.prev_blob_ids[i]] {
+			log_msg(.Error,"Missing model for version %d",id)
+			return {},false
+		}
+	}
+	sp := &vs.str_pool
+	marks := make([]bool,len(sp.hashes),context.temp_allocator)
+	if !project_trace_pool(sp,vstore,res.meta,nil,vs,marks) {
+		if failure != nil { failure^ = .Invalid_Pool_Reference }
+		return {},false
+	}
+	// No undo entries exist yet. Drop abandoned legacy payloads before
+	// the first UI snapshot, keeping IDs embedded in older records stable.
+	cursor := 0
+	for keep,i in marks {
+		if !keep { sp.lengths[i],sp.hashes[i],sp.offsets[i] = 0,0,0; continue }
+		n,off := int(sp.lengths[i]),int(sp.offsets[i])
+		if cursor != off { copy(sp.bytes[cursor:cursor+n],sp.bytes[off:off+n]) }
+		sp.offsets[i] = u32(cursor)
+		cursor += n
+	}
+	resize(&sp.bytes,cursor)
+	str_pool_rebuild_index(sp)
+	res.blobs = blobs
 	res.curr_blob_id = hdr.curr_blob_id
 	vector_space_recompute_ids(vs)
 	return res, true
@@ -1559,35 +1533,63 @@ art_snapshot :: proc(vs: ^Vector_Space_State,allocator: mem.Allocator) -> Packed
 	return out
 }
 
-art_read_snapshot :: proc(vs: ^Vector_Space_State,r: ^Bin_Reader,n: int) -> bool {
+// Only the loader can recover older saves with an endpoint per curve end.
+art_read_snapshot :: proc(vs: ^Vector_Space_State,r: ^Bin_Reader,n: int,strict: bool) -> bool {
 	info,ok := bin_read_val(r,[2]u32)
-	if !ok || info.x > 2*u32(n) || info.y == max(u32) || !bin_read_dyn_slice(r,&vs.art_nodes,int(info.x)) { return false }
-	if n > (len(r.data)-r.pos)/size_of(Packed_Art_Edge) { return false }
-	vs.next_node_id = info.y
-	ids := make(map[u32]bool,len(vs.art_nodes),context.temp_allocator)
-	for node in vs.art_nodes {
-		if node.id == 0 || node.id > info.y || ids[node.id] { return false }
-		ids[node.id] = true
+	if !ok || info.x > 2*u32(n) || info.y == max(u32) { return false }
+	nodes: []Art_Node
+	edges: []Packed_Art_Edge
+	if !bin_read_view(r,&nodes,int(info.x)) || !bin_read_view(r,&edges,n) { return false }
+
+	// A cross-model version restore used to save expanded endpoints with
+	// the previous path table. Recover only exact copies of the same ID.
+	ids := make(map[u32]u32,len(nodes),context.temp_allocator)
+	expanded := false
+	for node,i in nodes {
+		if node.id == 0 || node.id > info.y { return false }
+		if first,found := ids[node.id]; found {
+			if strict || len(nodes) != 2*n || nodes[first].position != node.position { return false }
+			expanded = true
+		} else {
+			ids[node.id] = u32(i)
+		}
 	}
+	vs.next_node_id = info.y
+	resize(&vs.art_nodes,len(nodes))
+	copy(vs.art_nodes[:],nodes)
 	resize(&vs.curves,n)
 	seen := make([]bool,n,context.temp_allocator)
 	start,prev,path_id := u32(0),u32(0),u32(0)
 	closed := false
-	for i in 0 ..< n {
-		e,valid := bin_read_val(r,Packed_Art_Edge)
-		if !valid || int(e.slot) >= n || seen[e.slot] || e.ends.x >= info.x || e.ends.y >= info.x ||
+	for &e,i in edges {
+		if int(e.slot) >= n || seen[e.slot] || e.ends.x >= info.x || e.ends.y >= info.x ||
 		   e.kind > u8(max(Draw_Kind)) || e.layer > u8(max(Proj_Layer)) || e.flags > 15 { return false }
+		if expanded && e.ends != ([2]u32{2*e.slot,2*e.slot+1}) { return false }
 		seen[e.slot] = true
 		side := (e.flags>>1)&1
+		a,b := nodes[e.ends[side]].id,nodes[e.ends[side~1]].id
 		if e.flags&4 != 0 {
 			if i > 0 && closed && prev != start { return false }
-			start,path_id,closed = e.ends[side],e.path_id,e.flags&8 != 0
-		} else if i == 0 || path_id != e.path_id || prev != e.ends[side] || closed != (e.flags&8 != 0) { return false }
-		prev = e.ends[side~1]
-		edge := &vs.curves[e.slot]
-		edge^ = {ends=e.ends,u=e.u,v=e.v,id=e.id,parent_id=e.parent,group=e.group,compound=e.compound,
-		         island=e.island,kind=Draw_Kind(e.kind),layer=Proj_Layer(e.layer),flags=e.flags&1}
-		if !draw_valid(art_to_draw(vs,edge),stored=true) { return false }
+			start,path_id,closed = a,e.path_id,e.flags&8 != 0
+		} else if i == 0 || path_id != e.path_id || prev != a || closed != (e.flags&8 != 0) { return false }
+		prev = b
+		curve := Draw_Curve{a=nodes[e.ends.x].position,b=nodes[e.ends.y].position,u=e.u,v=e.v,kind=Draw_Kind(e.kind)}
+		if !draw_valid(curve,stored=true) { return false }
+		vs.curves[e.slot] = {ends=e.ends,u=e.u,v=e.v,id=e.id,parent_id=e.parent,group=e.group,compound=e.compound,
+		                     island=e.island,kind=curve.kind,layer=Proj_Layer(e.layer),flags=e.flags&1}
 	}
-	return !closed || prev == start
+	if closed && prev != start { return false }
+	if expanded {
+		contour_table_sync(vs)
+		log_msg(.Info,"Restored %d shared artwork nodes from %d endpoints",len(vs.art_nodes),len(nodes))
+	}
+	return true
+}
+
+project_item_refs :: proc(pp: ^Proj_Pool,p: Packed_Flat_Item) -> bool {
+	if p.kind != u8(Flat_Item_Kind.Part) { return true }
+	for id in ([3]u32{p.proj_id,p.prev_proj_id,p.pending_proj_id}) {
+		if id != 0 && proj_pool_slot(pp,id) < 0 { return false }
+	}
+	return true
 }

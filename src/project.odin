@@ -399,6 +399,11 @@ pack_undo_item :: proc(vs: ^Vector_Space_State,i: int) -> Packed_Flat_Item {
 
 app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,baseline: []Packed_Flat_Item = nil,pose: [2]int = {},node_edit := false) {
 	defer clear(&app.pending_undo_deltas)
+	if instr_rank_sheets(app) {
+		// A local placement can renumber sheets outside its undo range.
+		app.undo_synced = false
+		for &item,i in baseline { item = pack_undo_item(&app.vector_space,i) }
+	}
 	// Discard redo tail if branching from an earlier history point
 	prune := len(app.undo_stack) >= MAX_UNDO_ENTRIES && len(app.undo_stack[1].slots) == 0 && len(app.undo_stack[1].deltas) == 0
 	if app.undo_cursor + 1 < len(app.undo_stack) {
@@ -577,6 +582,7 @@ app_dispatch_history :: proc(app: ^App_State, cb: ^BRep_Blob_Entry, slot: int) -
 		clear(&st.result_vs.curves)
 		for item in app_undo_items(app, st.undo_target-1) { restore_workspace_item(&st.result_vs, item) }
 	} else {
+		st.result_vs.next_node_id = app.vector_space.next_node_id
 		version_store_extract_items(&app.versions, slot, &st.result_vs)
 	}
 	if !worker_pool_dispatch(&app.pool, Job_Request{kind = .Restore_Version, proc_fn = spmd_async_load_job, user_data = st}) {
@@ -972,6 +978,9 @@ spmd_async_load_job :: proc(user_data: rawptr) {
 			}
 
 		case .Restore_Version:
+			// History stores endpoints per curve. Rebuild shared nodes and paths
+			// together before publishing a different model's artwork.
+			if st.undo_target == 0 { contour_table_sync(&st.result_vs) }
 			ok_snaps := true
 			if len(st.input_buf) > 0 {
 				s, lerr := snapshot_alloc_raw_only(st.input_buf, st.generation, label, st.allocator, borrow = true)
@@ -1056,6 +1065,7 @@ export_job_run :: proc(data: rawptr) {
 		vector_update_part_ids(&job.vs)
 		// Expand editable sources once on the private snapshot, before clipping,
 		// sheet filtering, selection and linked placement replication.
+		text_start := len(job.vs.curves)
 		append_text_art(&job.vs,&job.vs)
 		job.vs.label_count = 0
 		if job.placement.active {
@@ -1066,6 +1076,8 @@ export_job_run :: proc(data: rawptr) {
 		if job.mapped {
 			if len(job.vs.sheet_slots) == 0 { return }
 			inks = svg_inks(&job.colors)
+			inks.label_ids = make(map[u32]bool,context.temp_allocator)
+			for &curve in job.vs.curves[text_start:] { inks.label_ids[curve.id] = true }
 		}
 		// Resolve world poses before dropping unselected parents from the snapshot.
 		all := job.vs.items
@@ -1151,6 +1163,8 @@ app_finish_export :: proc(app: ^App_State) -> bool {
 		app_set_last_export(app, job.path)
 		if job.mapped {
 			app_set_status(app,"Exported %d sheets · %d off-sheet items excluded · %s",len(job.vs.sheet_slots),job.excluded,job.path)
+		} else if job.print.warnings {
+			app_set_status(app,"Exported %s with warnings · Run Check publication for details · %s",job.print.png ? "PNG" : "PDF",job.path)
 		} else { app_set_status(app, "Exported %s -> %s", job.print.png ? "PNG" : job.print.page_count > 0 ? "PDF" : job.svg ? "SVG" : "DXF", job.path) }
 	} else if job.crossing > 0 {
 		app_set_status(app,"Export stopped: %d items cross sheet boundaries or leave their host sheet",job.crossing)
@@ -1253,8 +1267,16 @@ project_write_bytes :: proc(f: ^os.File, data: []u8) -> os.Error {
 	return nil
 }
 
-project_stream :: proc(f: ^os.File, input: ^PLYP2_Serialize_Input) -> os.Error {
+Project_Plan :: struct {
+	header: PLYP2_Header,
+	size: int,
+	tasks: []PLYP2_Copy_Task,
+}
+
+project_stream :: proc(f: ^os.File, input: ^PLYP2_Serialize_Input,plan: ^Project_Plan = nil) -> os.Error {
 	hdr, total, tasks := plyp2_build_copy_plan(input)
+	if total == 0 { return os.General_Error.Invalid_File }
+	if plan != nil { plan^ = {hdr,total,tasks} }
 	if err := project_write_bytes(f, (^[size_of(hdr)]u8)(&hdr)[:]); err != nil { return err }
 	pos := size_of(hdr)
 	zeros: [8]u8
@@ -1269,28 +1291,57 @@ project_stream :: proc(f: ^os.File, input: ^PLYP2_Serialize_Input) -> os.Error {
 	return nil
 }
 
-// Verify the bytes actually staged for replacement against the immutable
-// model hashes, including history-only models that the renderer never reads.
-project_verify_models :: proc(path: string, expected: []BRep_Blob_Entry) -> bool {
+// Use the actual decoder. Staged files must never require legacy artwork repair.
+project_validate_file :: proc(path: string,plan: ^Project_Plan = nil) -> BRP0_Load_Error {
 	view := project_map(path)
 	defer project_unmap(view)
-	hdr: PLYP2_Header
-	if len(view.data) < size_of(hdr) { return false }
-	mem.copy(&hdr,raw_data(view.data),size_of(hdr))
-	if hdr.magic != PLYP_MAGIC || hdr.version != PLYP_VERSION || int(hdr.blob_count) != len(expected) { return false }
-	blobs := make([dynamic]BRep_Blob_Entry,0,len(expected),context.temp_allocator)
-	if !plyp2_blob_views(view.data,hdr,&blobs) { return false }
-	for b,i in blobs {
-		src := expected[i]
-		if b.id != src.id || len(b.bytes) != len(src.bytes) || b.hash != src.hash || hash_bytes_simd(b.bytes) != src.hash {
-			log_msg(.Error,"Project model %d failed verification",src.id)
-			return false
+	vs: Vector_Space_State
+	vector_space_init(&vs,context.allocator)
+	defer vector_space_destroy(&vs)
+	versions: Version_Store
+	version_store_init(&versions)
+	defer version_store_destroy(&versions)
+	failure := BRP0_Load_Error.Invalid_Project_Data
+	res,ok := plyp_parse_and_unpack(view.data,&vs,&versions,context.allocator,&failure,plan != nil)
+	if !ok { return failure }
+	defer delete(res.blobs)
+	if plan != nil {
+		// Even structurally valid data could be a lost page or a stale record.
+		if len(view.data) != plan.size || mem.compare(view.data[:size_of(plan.header)],(^[size_of(plan.header)]u8)(&plan.header)[:]) != 0 {
+			return .Invalid_Project_Data
+		}
+		for task in plan.tasks {
+			if mem.compare(view.data[task.dst_offset:][:task.size],([^]u8)(task.src)[:task.size]) != 0 {
+				log_msg(.Error,"Staged data changed at offset %d (%d bytes)",task.dst_offset,task.size)
+				return .Staged_Data_Mismatch
+			}
 		}
 	}
-	return true
+	for b in res.blobs {
+		if hash_bytes_simd(b.bytes) != b.hash {
+			log_msg(.Error,"Model %d checksum mismatch",b.id)
+			return .Model_Checksum_Mismatch
+		}
+		if res.is_v1 { continue }
+		_,err := brep_load_from_bytes(b.bytes)
+		if err != .None { log_msg(.Error,"Model %d invalid: %v",b.id,err); return err }
+	}
+	return .None
 }
 
-project_write_atomic :: proc(path: string, data: []u8, input: ^PLYP2_Serialize_Input = nil) -> os.Error {
+// Publish a backup only from a readable destination. A corrupt destination
+// must not displace the last valid backup.
+project_backup :: proc(path,tmp: string) -> os.Error {
+	if !os.exists(path) || project_validate_file(path) != .None { return nil }
+	stage := fmt.tprintf("%s.previous",tmp)
+	defer _ = os.remove(stage)
+	if os.link(path,stage) != nil {
+		if err := os.copy_file(stage,path); err != nil { return err }
+	}
+	return os.rename(stage,fmt.tprintf("%s.bak",path))
+}
+
+project_write_atomic :: proc(path: string, data: []u8, input: ^PLYP2_Serialize_Input = nil,detail: ^BRP0_Load_Error = nil) -> os.Error {
 	dir := filepath.dir(path)
 	if len(dir) == 0 { dir = "." }
 	if dir != "." { _ = os.make_directory_all(dir) }
@@ -1299,14 +1350,24 @@ project_write_atomic :: proc(path: string, data: []u8, input: ^PLYP2_Serialize_I
 	tmp := strings.clone(os.name(f), context.temp_allocator)
 	stage := "write"
 	werr: os.Error
-	if input != nil { werr = project_stream(f, input) }
-	else { werr = project_write_bytes(f, data) }
+	plan: Project_Plan
+	if input != nil {
+		werr = project_stream(f,input,&plan)
+		if werr == os.General_Error.Invalid_File && detail != nil { detail^ = .Invalid_Pool_Reference }
+	} else { werr = project_write_bytes(f, data) }
 	if werr == nil { stage = "flush"; werr = os.flush(f) }
 	cerr := os.close(f)
 	if werr == nil { stage = "close"; werr = cerr }
-	if werr == nil && input != nil && !project_verify_models(tmp,input.blobs) {
-		stage = "model verification"
-		werr = os.General_Error.Invalid_File
+	if werr == nil && input != nil {
+		failure := project_validate_file(tmp,&plan)
+		if failure != .None {
+			if detail != nil { detail^ = failure }
+			stage = fmt.tprintf("project verification (%v)",failure)
+			werr = os.General_Error.Invalid_File
+		} else {
+			stage = "backup"
+			werr = project_backup(path,tmp)
+		}
 	}
 	if werr == nil { stage = "replace"; werr = os.rename(tmp, path) }
 	if werr != nil {
@@ -1320,12 +1381,13 @@ spmd_async_save_project_job :: proc(user_data: rawptr) {
 	st := cast(^Async_Save_State)user_data
 	if lane_idx() != 0 { return }
 	path := string(st.path_buf[:st.path_len])
-	werr := project_write_atomic(path, nil, &st.ser_input)
+	detail: BRP0_Load_Error
+	werr := project_write_atomic(path, nil, &st.ser_input,&detail)
 	st.result_ok = werr == nil
 	if st.result_ok {
 		if st.remember_path { app_save_last_project_path(path) }
 	} else {
-		msg := werr == os.General_Error.Invalid_File ? "Model verification failed. Original file preserved." : fmt.tprintf("%v", werr)
+		msg := detail != .None ? fmt.tprintf("Project verification failed (%v). Original preserved.",detail) : fmt.tprintf("%v", werr)
 		st.err_msg_len = copy(st.err_msg_buf[:], transmute([]u8)msg)
 	}
 	intrinsics.atomic_store_explicit(&st.done, true, .Release)
@@ -1364,7 +1426,7 @@ app_consume_async_save :: proc(app: ^App_State) {
 		app_set_status(app, "Saved project v%d -> %s", saved_ver, path)
 	} else {
 		app_rollback_save(app, saved_ver, parent)
-		app_set_status(app, "Failed to save '%s': %s", path, err_msg)
+		app_set_status(app, "Save failed (%s) %s", err_msg,path)
 		if app.close_state == .Requested { app.close_state = .Save_Failed }
 	}
 	app_prune_unused_resources(app)
@@ -1463,8 +1525,9 @@ project_read :: proc(path: string, vs: ^Vector_Space_State, versions: ^Version_S
 	view := project_map(path)
 	if view.data == nil { return {}, .Buffer_Too_Small }
 	defer project_unmap(view)
-	res,ok := plyp_parse_and_unpack(view.data,vs,versions,allocator)
-	if !ok { return {}, .Bad_Magic }
+	failure := BRP0_Load_Error.Invalid_Project_Data
+	res,ok := plyp_parse_and_unpack(view.data,vs,versions,allocator,&failure)
+	if !ok { log_msg(.Error,"Project open failed (%v): %s",failure,path); return {}, failure }
 	for &b,i in res.blobs {
 		data,err := mem.alloc_bytes(len(b.bytes),8,allocator)
 		if err != .None {
@@ -1475,6 +1538,12 @@ project_read :: proc(path: string, vs: ^Vector_Space_State, versions: ^Version_S
 		copy(data,b.bytes)
 		b.bytes = data
 		b.label = strings.clone(b.label,allocator)
+		if _,model_err := brep_load_from_bytes(data); model_err != .None {
+			log_msg(.Error,"Project model %d failed validation: %v",b.id,model_err)
+			project_free_blobs(res.blobs[:i+1],allocator)
+			delete(res.blobs)
+			return {},model_err
+		}
 		if hash_bytes_simd(data) != b.hash {
 			log_msg(.Error,"Project model %d failed its stored checksum in %s",b.id,path)
 			project_free_blobs(res.blobs[:i+1],allocator)
@@ -1514,6 +1583,8 @@ app_commit_loaded_project :: proc(
 	app.curr_blob_id = curr_blob_id
 
 	app.vector_space,vs^ = vs^,app.vector_space
+	clear(&app.analysis.hits)
+	app.analysis.checked = false
 	clear(&app.outliner_vec_collapsed)
 	outliner_destroy(&app.outliner)
 	app.k3.temporary = true
@@ -1699,17 +1770,13 @@ app_consume_async_load :: proc(app: ^App_State) {
 			if old_curr != nil { snapshot_destroy(old_curr, app.allocator) }
 			app.curr_blob_id = curr_bid
 
-			clear(&app.vector_space.items)
-			clear(&app.vector_space.curves)
-
-			for it in st.result_vs.items {
-				append(&app.vector_space.items, it)
-			}
-			clear(&app.vector_space.art_nodes)
-			append(&app.vector_space.art_nodes,..st.result_vs.art_nodes[:])
-			for c in st.result_vs.curves {
-				append(&app.vector_space.curves, c)
-			}
+			// Equal curve counts do not imply equal connectivity. Retire the
+			// previous contour table with its own curves and node references.
+			vs := &app.vector_space
+			vs.items,st.result_vs.items = st.result_vs.items,vs.items
+			vs.art,st.result_vs.art = st.result_vs.art,vs.art
+			vs.revision = st.result_vs.revision
+			vs.contours.generation = st.result_vs.contours.generation + 1
 			app.versions.active_id = ver_id
 			project_refresh_targets(&app.vector_space,snap,&meta)
 			app_apply_version_meta(app, meta)
@@ -1775,7 +1842,7 @@ app_ready_to_close :: proc(app: ^App_State) -> bool {
 }
 
 app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
-	if !app.headless && app_is_loading(app) {
+	if app.async_save.in_flight || (!app.headless && app_is_loading(app)) {
 		app_set_status(app, "Busy: background save/load in progress")
 		return false
 	}
@@ -1807,6 +1874,10 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 	// Create a new .Manual_Save version entry before packing
 	parent := app.versions.active_id
 	ver_id := app_create_version_entry(app, .Manual_Save, "Saved project")
+	if ver_id == 0 {
+		app_set_status(app,"History full (%d references, version %d)",len(app.versions.refs),app.versions.next_version_id)
+		return false
+	}
 	if len(app.undo_stack) == 0 || app.undo_cursor < 0 {
 		app_push_undo_snapshot(app, false)
 	}
@@ -1877,9 +1948,10 @@ app_save_project :: proc(app: ^App_State, c: Cmd_Save_Project) -> bool {
 		curr_blob_id = app.curr_blob_id,
 		blobs        = blob_list[:],
 	}
-	if werr := project_write_atomic(full_path, nil, &ser_in); werr != nil {
+	detail: BRP0_Load_Error
+	if werr := project_write_atomic(full_path, nil, &ser_in,&detail); werr != nil {
 		app_rollback_save(app, ver_id, parent)
-		app_set_status(app, "Failed to save '%s': %v", full_path, werr)
+		app_set_status(app, "Save failed (%v) %v: %s", werr,detail,full_path)
 		return false
 	}
 	app_set_project_path(app, full_path)
@@ -1897,9 +1969,11 @@ project_refresh_targets :: proc(vs: ^Vector_Space_State,snap: ^Render_Snapshot,m
 	for it,i in vs.items { saved[i] = it.proj_id }
 	effect_restore_sources(vs)
 	legacy := false
+	tip_origin := false
 	if vs.effect_id!=0 {
 		data := str_pool_get(&vs.str_pool,vs.effect_id)
-		legacy = !strings.has_prefix(data,"PFX3")
+		tip_origin = strings.has_prefix(data,"PFX3")
+		legacy = !tip_origin && !strings.has_prefix(data,"PFX4")
 	}
 	changed := legacy
 	// Merge compatible manual overrides on older copies before evaluating
@@ -1930,10 +2004,41 @@ project_refresh_targets :: proc(vs: ^Vector_Space_State,snap: ^Render_Snapshot,m
 		}
 	}
 	for &it,i in vs.items { it.proj_id = saved[i] }
+	// A legacy model update could leave assignments on corners that no
+	// longer exist. Refresh only the editable targets, never the saved shape.
+	if !effect_verify(vs) {
+		d := effect_read(vs,vs.effect_id)
+		effect_collect(vs,&d,effect_sources(vs))
+		counted := make(map[Joint_Target]bool,context.temp_allocator)
+		for &e in d.sets { e.count = 0 }
+		for c in d.corners {
+			if e := effect_find(&d,c.owner); e != nil && effect_count_target(e,c,&counted) { e.count += 1 }
+		}
+		old := vs.effect_id
+		effect_save(vs,&d)
+		if len(d.sets) > 0 && effect_verify(vs) {
+			log_msg(.Warn,"Refreshed stale effect targets for pool entry %d",old)
+			mem.copy(&meta.selected_bits[4],&vs.effect_id,4)
+		} else { vs.effect_id = old; return }
+	}
+	// Older projects store the evaluated contour as well as the parameters.
+	// Rebuild only components with tab ribs, keeping all joint assignments.
+	if tip_origin {
+		d := effect_read(vs,vs.effect_id)
+		affected := make(map[u32]bool,context.temp_allocator)
+		for c in d.corners {
+			if abs(c.flank)!=1 || c.owner==0 || c.excluded { continue }
+			if e := effect_find(&d,c.owner); e!=nil && e.enabled && e.crush { affected[c.key.group] = true }
+		}
+		if len(affected)>0 && effect_evaluate(vs,&d,affected=affected) {
+			mem.copy(&meta.selected_bits[4],&vs.effect_id,4)
+		}
+		return
+	}
 }
 
 app_load_project :: proc(app: ^App_State, c: Cmd_Load_Project) -> bool {
-	if !app.headless && app_is_loading(app) {
+	if app.async_save.in_flight || (!app.headless && app_is_loading(app)) {
 		app_set_status(app, "Busy: background save/load in progress")
 		return false
 	}

@@ -95,7 +95,12 @@ measure_instruction_scene :: proc(t: ^testing.T) {
 	_ = app_execute_command(&a,Cmd_Select_Part{body_id=0})
 	pixels := make([]u8,960*540*4)
 	defer delete(pixels)
-	for mode in ([]string{"orbit-off","orbit-on","part","visibility","rope","long-rope"}) {
+	for mode in ([]string{"orbit-off","orbit-on","part","visibility","rope","long-rope","duplicate-rope"}) {
+		if mode == "duplicate-rope" {
+			// Leave the long rope stationary while duplicating a single span.
+			run(&a,{action=.Rope})
+			run(&a,{action=.Duplicate_Objects,keep=true})
+		}
 		if mode == "rope" { run(&a,{action=.Rope}) }
 		if mode == "long-rope" {
 			run(&a,{action=.Knot,id=3})
@@ -135,7 +140,7 @@ measure_instruction_scene :: proc(t: ^testing.T) {
 	}
 	for dpi in ([]int{150,300,600}) {
 		start := timer_start()
-		ok := app_execute_command(&a,Cmd_Instr_PDF{path=fmt.tprintf("profile-%d.pdf",dpi),dpi=dpi,strict=true})
+		ok := app_execute_command(&a,Cmd_Instr_PDF{path=fmt.tprintf("profile-%d.pdf",dpi),dpi=dpi})
 		fmt.printf("PDF %d DPI %.2f ms ok=%v\n",dpi,timer_elapsed_ms(start),ok)
 	}
 }
@@ -235,6 +240,207 @@ when #config(INSTRUCTION_PROFILE,false) {
 				fmt.printf("1000 arrows y=%.0f selected=%v build median %.3f ms, draws %d, UI %d B, vectors %d B\n",
 					y,selected,cpu[10],p.vector_draws,p.ui_bytes,p.vector_bytes+p.stroke_bytes)
 			}
+		}
+	}
+}
+
+// Run against an existing assembly in memory. Only the destination is drawn.
+when #config(INSTRUCTION_PROFILE,false) {
+	@(test)
+	profile_step_copy_project :: proc(t: ^testing.T) {
+		path := os.get_env("PLY_PROFILE_COPY",context.temp_allocator)
+		if path == "" { return }
+		a: App_State
+		if !app_init(&a,true,1) { return }
+		defer app_destroy(&a)
+		defer free_all(context.temp_allocator)
+		if !testing.expect(t,app_execute_command(&a,Cmd_Load_Project{path=path})) { return }
+		_ = app_execute_command(&a,Cmd_Switch_Studio{.Instructions})
+		s,r := &a.instr,&a.renderer
+		if instr_draft(s) { _ = app_execute_command(&a,Cmd_Instr{action=.New_Step}) }
+		_ = app_execute_command(&a,Cmd_Instr{action=.Duplicate})
+		dest := s.active-1
+		_ = app_execute_command(&a,Cmd_Instr{action=.Select,id=s.views[dest].id})
+		_ = app_execute_command(&a,Cmd_Select_Part{0,false})
+		_ = app_execute_command(&a,Cmd_Select_Part{1,true})
+		if !testing.expect(t,render_init_headless(r,960,540)) { return }
+		pixels := make([]u8,960*540*4)
+		defer delete(pixels)
+		area := Rect{0,0,960,540}
+		fmt.printf("Project %d bodies, %d selected, %d views, %d details\n",len(s.keys),app_selected_part_count(&a),len(s.views),len(s.details))
+		for i in 0 ..< 4 {
+			free_all(context.temp_allocator)
+			_ = app_execute_command(&a,Cmd_Instr{action=.Color,text=i%2 == 0 ? "113399" : "aa5533"})
+			start := timer_start()
+			_ = app_execute_command(&a,Cmd_Instr{action=.Copy_Selected})
+			elapsed := timer_elapsed_ms(start)
+			scene := app_build_render_params(&a,nil,&a.ui.draw_list)
+			scene.canvas = area
+			scene.tiles = []View_3D{instr_tile(&a,dest,area)}
+			render_draw_frame(r,&scene)
+			if !render_read_image(r,"","",pixels) { return }
+			fmt.printf("Copy with history %.3f ms, destination frame scene %d bytes, ropes %d bytes\n",elapsed,r.profile.scene_bytes,r.profile.rope_bytes)
+		}
+	}
+}
+
+when #config(INSTRUCTION_PROFILE,false) {
+	@(test)
+	profile_step_geometry :: proc(t: ^testing.T) {
+		for n in ([]int{2,10000}) {
+			a: App_State
+			if !testing.expect(t,app_init(&a,true,0,nil,nil,".build/out",context.allocator)) { return }
+			defer app_destroy(&a)
+			defer free_all(context.temp_allocator)
+			b: BRP0_Builder
+			brep_builder_init(&b,context.temp_allocator)
+			for i in 0..<n {
+				brep_append_plate_body(&b,"Plate",{60*f64(i%100),60*f64(i/100),0},36,42,6,6,{},4)
+			}
+			if !testing.expect(t,app_execute_command(&a,Cmd_Ingest_Buffer{brep_builder_serialize(&b,context.temp_allocator),"plates"})) { return }
+			_ = app_execute_command(&a,Cmd_Switch_Studio{.Instructions})
+			_ = app_execute_command(&a,Cmd_Instr{action=.New_Step})
+			_ = app_execute_command(&a,Cmd_Instr{action=.Top})
+			_ = app_execute_command(&a,Cmd_Select_Part{0,false})
+			r,s := &a.renderer,&a.instr
+			if !testing.expect(t,render_init_headless(r,960,540)) { return }
+			area := Rect{0,0,960,540}
+			a.ui.has_design_rect,a.ui.design_rect = true,area
+			cam := instr_camera(s,instr_work_view(&a))
+			cam.target,cam.distance = {48,21,0},100
+			vp,_,_,_ := camera_view_proj(instr_viewport_camera(instr_work_view(&a),area),960.0/540)
+			origin := camera_project_point(vp,area,{0,0,6})
+			dest := camera_project_point(vp,area,{96,42,6})
+			other := camera_project_point(vp,area,{60,42,6})
+			edge := camera_project_point(vp,area,{78,0,6})
+			pixels := make([]u8,960*540*4)
+			defer delete(pixels)
+			scene := app_build_render_params(&a,nil,&a.ui.draw_list)
+			render_draw_frame(r,&scene)
+			for mode in ([]Instr_Mode{.Rotate,.Move}) {
+				_ = instr_edit_begin(&a,{mode=mode})
+				instr_edit_key(&a,{vk='C'})
+				if mode == .Move { instr_edit_input(&a,{mouse_pos=origin,mouse_left_dn=true}) }
+				pick,submit,total: [32]f64
+				upload := 0
+				for i in -4..<len(total) {
+					free_all(context.temp_allocator)
+					k3_frame_begin(&a.k3,a.allocator)
+					ui_begin_frame(&a.ui,{viewport_w=960,viewport_h=540})
+					a.ui.has_design_rect,a.ui.design_rect = true,area
+					r.profile.scene_bytes = 0
+					start := timer_start()
+					p := mode == .Move ? (i&1 == 0 ? dest : other)+Vec2{0,1} : edge+Vec2{f32(i&1),-1}
+					instr_edit_input(&a,{mouse_pos=p})
+					if r.pick_pending {
+						_,_ = render_read_pick(r,false)
+						instr_edit_input(&a,{mouse_pos=p})
+					}
+					resolved := timer_elapsed_ms(start)
+					if !testing.expect(t,s.edit.feature.found && (mode == .Rotate || s.edit.modified),fmt.tprintf("%v %v %v",mode,p,s.edit.pick)) { return }
+					upload = r.profile.scene_bytes
+					instr_axis_guide(&a,area)
+					scene = app_build_render_params(&a,nil,&a.ui.draw_list)
+					render_draw_frame(r,&scene)
+					sent := timer_elapsed_ms(start)
+					upload += r.profile.scene_bytes
+					if !render_read_image(r,"","",pixels) { testing.expect(t,false); return }
+					if i >= 0 { pick[i],submit[i],total[i] = resolved,sent,timer_elapsed_ms(start) }
+				}
+				slice.sort(pick[:])
+				slice.sort(submit[:])
+				slice.sort(total[:])
+				fmt.printf("%v n=%d software=%v pick+resolve %.3f submit %.3f frame median/p95 %.3f/%.3f ms coedges=%d overrides=%d indices=%d upload=%d B\n",
+					mode,n,r.software,pick[16],submit[16],total[16],total[30],s.edit.feature.visited,len(s.edit.overrides),r.mesh_index_count,upload)
+				instr_edit_end(s,false)
+			}
+		}
+	}
+}
+
+when #config(INSTRUCTION_PROFILE,false) {
+	@(test)
+	profile_instance_move :: proc(t: ^testing.T) {
+		for counts in ([][3]int{{4,0,0},{4,9996,0},{4,9996,1},{10000,0,0}}) {
+			a: App_State
+			if !testing.expect(t,app_init(&a,true,0,nil,nil,".build/out",context.allocator)) { return }
+			defer app_destroy(&a)
+			defer free_all(context.temp_allocator)
+			raw := instance_move_sample(counts[0],counts[1],counts[2]!=0)
+			if !testing.expect(t,app_execute_command(&a,Cmd_Ingest_Buffer{raw,"linked"})) { return }
+			_ = app_execute_command(&a,Cmd_Switch_Studio{.Instructions})
+			_ = app_execute_command(&a,Cmd_Instr{action=.New_Step})
+			_ = app_execute_command(&a,Cmd_Select_Part{0,false})
+			r,s := &a.renderer,&a.instr
+			if !testing.expect(t,render_init_headless(r,960,540)) { return }
+			area := Rect{0,0,960,540}
+			a.ui.has_design_rect,a.ui.design_rect = true,area
+			cam := instr_camera(s,instr_work_view(&a))
+			cam.target,cam.distance = {48,48,0},145
+			pixels := make([]u8,960*540*4)
+			defer delete(pixels)
+			scene := app_build_render_params(&a,nil,&a.ui.draw_list)
+			render_draw_frame(r,&scene)
+			setup := timer_start()
+			_ = instr_edit_begin(&a,{mode=.Move})
+			begin := timer_elapsed_ms(setup)
+			instr_edit_key(&a,{vk='G'})
+			expand := timer_elapsed_ms(setup)-begin
+			edit,submit,total: [32]f64
+			for i in -6..<len(total) {
+				free_all(context.temp_allocator)
+				k3_frame_begin(&a.k3,a.allocator)
+				ui_begin_frame(&a.ui,{viewport_w=960,viewport_h=540})
+				a.ui.has_design_rect,a.ui.design_rect = true,area
+				start := timer_start()
+				instr_edit_input(&a,{mouse_pos={f32(20+i),12}})
+				moved := timer_elapsed_ms(start)
+				scene = app_build_render_params(&a,nil,&a.ui.draw_list)
+				render_draw_frame(r,&scene)
+				sent := timer_elapsed_ms(start)
+				if !render_read_image(r,"","",pixels) { testing.expect(t,false); return }
+				if i >= 0 { edit[i],submit[i],total[i] = moved,sent,timer_elapsed_ms(start) }
+			}
+			slice.sort(edit[:])
+			slice.sort(submit[:])
+			slice.sort(total[:])
+			fmt.printf("GG bodies=%d affected=%d scatter=%d software=%v G %.4f expand %.4f edit median/p95 %.4f/%.4f submit %.3f frame median/p95 %.3f/%.3f ms indices=%d scene upload=%d B\n",
+				len(s.keys),len(s.edit.overrides),counts[2],r.software,begin,expand,edit[16],edit[30],submit[16],total[16],total[30],r.mesh_index_count,r.profile.scene_bytes)
+			instr_edit_end(s,false)
+		}
+	}
+}
+
+when #config(CALLOUT_PROFILE,false) {
+	@(test)
+	profile_auto_callouts :: proc(t: ^testing.T) {
+		a: App_State
+		if !testing.expect(t,app_init(&a,true,0,nil,nil,".build/out",context.allocator)) { return }
+		defer app_destroy(&a)
+		defer free_all(context.temp_allocator)
+		for cmd in ([]Command{Cmd_Ingest_Buffer{instance_move_sample(10000,0),"brackets"},Cmd_Select_All_Parts{},Cmd_Send_Flat{}}) {
+			if !testing.expect(t,app_execute_command(&a,cmd)) { return }
+		}
+		vs := &a.vector_space
+		for &it in vs.items { if it.kind == .Part { it.pos_mm = {12,12} } }
+		vector_space_recompute_ids(vs)
+		for cmd in ([]Command{Cmd_Switch_Studio{.Instructions},Cmd_Instr{action=.Deselect},Cmd_Instr{action=.Frame},Cmd_Instr{action=.New_Step}}) {
+			if !testing.expect(t,app_execute_command(&a,cmd)) { return }
+		}
+		// A loose frame can grow beyond the paper for the sparse measurement.
+		for scale in ([2]f64{1,5000}) {
+			a.instr.views[0].page = 0
+			a.instr.views[0].scale = scale
+			for run in 0..<2 {
+				free_all(context.temp_allocator)
+				profile_surfaces,profile_triangles,profile_mask_triangles = 0,0,0
+				start := timer_start()
+				ok := app_execute_command(&a,Cmd_Instr{action=.Auto_Callouts})
+				ms := timer_elapsed_ms(start)
+				testing.expect(t,ok)
+				fmt.printf("scale %v run %d %.3f ms, %d surfaces %d anchor triangles %d mask triangles, %s\n",scale,run,ms,profile_surfaces,profile_triangles,profile_mask_triangles,string(a.last_status[:a.last_status_len]))
+			}
+			testing.expect(t,app_execute_command(&a,Cmd_Undo{}))
 		}
 	}
 }

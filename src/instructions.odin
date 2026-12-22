@@ -9,7 +9,7 @@ import "core:slice"
 studio_allows_view :: proc(studio: Studio_Kind, kind: View_Kind) -> bool {
 	#partial switch kind {
 	case .Step_3D, .Instructions_Canvas: return studio == .Instructions
-	case .Design_Space, .Vector_Space, .Joint_Features, .Export: return studio == .Arrange
+	case .Design_Space, .Vector_Space, .Joint_Features: return studio == .Arrange
 	}
 	return true
 }
@@ -18,6 +18,7 @@ studio_activate :: proc(app: ^App_State, studio: Studio_Kind) {
 	if app.instr.edit.rope || app.instr.edit.canvas { app.gesture = {} }
 	app.instr.rope_press = {}
 	instr_edit_end(&app.instr,false)
+	app.instr.highlight_mode,app.instr.highlight_hover = .Off,0
 	if app.studio != studio {
 		app.draw,app.instr.board.inactive_draw = app.instr.board.inactive_draw,app.draw
 	}
@@ -79,6 +80,7 @@ studio_key :: proc(scan: u32) -> u32 {
 	case scan >= 44 && scan <= 47: return u32(keys[scan-29])
 	case scan == 21: return 'Y'
 	case scan == 38: return 'L'
+	case scan == 48: return 'B'
 	case scan == 49: return 'N'
 	case scan == 57: return VK_SPACE
 	}
@@ -168,7 +170,11 @@ instr_drop_override :: proc(s: ^Instr_State,i: int) {
 }
 
 Instr_State :: struct {
+	leader: int,
 	joints: Joint_Results,
+	highlight_mode: Highlight_Mode,
+	highlight_color,highlight_hover: u32,
+	mating_preview: []int, // Negative entries indicate authored steps.
 	inactive_selection: [dynamic]bool,
 	inactive_face: u32,
 	selection_generation: u64,
@@ -184,6 +190,9 @@ Instr_State :: struct {
 	next_object: u32,
 	details: [dynamic]Instr_Detail,
 	rope_edit: int,
+	rope_ids: map[u64]bool,
+	next_rope, active_inset: u64,
+	copy_visibility: bool,
 	controls,segments: map[int]bool,
 	rope_press: Rope_Press,
 	knots: [dynamic]Rope_Knot,
@@ -192,6 +201,7 @@ Instr_State :: struct {
 	frame_bounds: [dynamic]Rect,
 	rope_nodes: bool,
 	manual_maps,maps_disabled: bool,
+	map_percent: f32,
 	map_styles: [dynamic]Instr_Map_Style,
 	usage: Instr_Usage,
 
@@ -208,6 +218,7 @@ Instr_State :: struct {
 	plate_items: rawptr,
 	keys: [dynamic]u64,
 	body_index: map[u64]int,
+	next_instance: [dynamic]u32,
 	generation: u64,
 	active, anchor: int,
 	next_id, pages, prefix: u32,
@@ -235,7 +246,8 @@ Instr_Object :: struct #align(8) {
 	format: Instr_Format,
 	grid: Instr_Grid,
 	layout_locked: bool,
-	_pad: [3]u8,
+	callout_paper: bool, // formerly reserved, zero for existing annotations
+	_pad: [2]u8,
 	id: u32,
 	pos: Vec2_f64,
 	scale, angle: f64,
@@ -290,7 +302,7 @@ instr_grid :: proc(grid: Instr_Grid, size: Vec2_f64) -> (cols,rows: int) {
 instr_cell :: proc(s: ^Instr_State,page: Instr_Object, grid: Instr_Grid, slot: int, v: ^Instr_View) {
 	size := instr_paper(page.format)
 	cols,rows := instr_grid(grid,size)
-	left := s.manual_maps || s.maps_disabled ? f64(0) : instr_strip(size)
+	left := s.manual_maps || s.maps_disabled ? f64(0) : instr_strip(size,s.map_percent)
 	size.x -= left
 	cell := size/Vec2_f64{f64(cols),f64(rows)}
 	scale := min((cell.x-20)/180,(cell.y-16)/(v.square != 0 ? 180 : 84))
@@ -409,6 +421,10 @@ instr_fade :: proc(ui: ^UI_State,first: int,opacity: f32) {
 	}
 }
 
+INSTR_STEP_EM :: 14
+INSTR_STEP_X :: 6
+INSTR_STEP_Y :: 20
+
 instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 	ui,s := &app.ui,&app.instr
 	c := &s.board
@@ -422,7 +438,7 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 	if app.renderer.initialized { instr_vector_begin(app) }
 	preview := s.edit.offset
 	carried: []bool
-	if preview != {} { carried = instr_moving_pages(s) }
+	if preview != {} { carried = instr_selected_pages(s) }
 	border :: proc(ui: ^UI_State, clip,r: Rect, col: u32, w: u32, fill: u32 = 0, radius: f32 = 0) {
 		ui_push_quad(&ui.draw_list,{rect={r.x0,r.y0,r.x1,r.y1},clip_rect={clip.x0,clip.y0,clip.x1,clip.y1},color=fill,border_color=col,flags_border=w<<20,corner_radius=radius})
 	}
@@ -437,6 +453,12 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 	}
 	labels := ui.draw_list.count
 	strips := make([dynamic]Rect,context.temp_allocator)
+	map_percent := s.map_percent
+	if app.inspector_edit.scrub_field == .Map_Size {
+		map_percent += f32(app.inspector_edit.scrub_delta)
+	} else if app.inspector_edit.field == .Map_Size {
+		if cmd,ok := app_inspector_command(app).(Cmd_Instr); ok { map_percent = cmd.delta.x }
+	}
 	for o in s.objects {
 		if o.kind != .Page { continue }
 		pt := o.pos
@@ -447,30 +469,22 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 		if !s.maps_disabled && instr_box_hit(area,r) && app_get_snapshot(app) != nil {
 			instr_resolve_maps(app)
 			m := &s.usage.pages[o.page]
-			for &sh,j in m.sheets {
-				f := instr_map_frame(s,sh)
-				if f.hidden { continue }
-				origin := pt
-				selected := s.selected[sh.key]
-				if selected && !instr_carried(carried,o.page) { origin += preview }
-				box := instr_map_rect(c,f,origin)
+			delta := instr_carried(carried,o.page) ? Vec2_f64{} : preview
+			stack := instr_map_stack(s,m,map_percent,delta,c.zoom)
+			shadow := make([dynamic]BBox2_f64,context.temp_allocator)
+			for layer,j in stack {
+				box := instr_map_rect(c,layer.frame,pt)
 				if !instr_box_hit(area,box) { continue }
 				append(&strips,box)
-				instr_draw_map(app,m,&sh,f,origin)
-				if selected && !editing && !app.draw.parts_only { border(ui,area,{box.x0-3,box.y0-3,box.x1+3,box.y1+3},accent,2) }
-				if f.no_tab { continue }
-				label := instr_map_label(m.labels[j],f)
-				buf: [2]u8
-				text := sheet_rank_to_str(label.rank,&buf)
-				tab := instr_position(c,label.at+origin,Vec2(label.size))
-				// Keep letters legible when fitting a spread. Grow into the
-				// margin only, never across a neighboring sheet.
-				room := min(f32(sh.dim.y*f.scale)*c.zoom,12)
-				if j+1 == len(m.labels) || m.sheets[j+1].corner.y > m.sheets[j].corner.y {
-					h := min(room,(r.x0+c.zoom*f32(instr_strip(size)+6)-tab.x0)*f32(label.size.y/label.size.x))
-					tab.y0 = min(tab.y0,tab.y1-h)
-					tab.x1 = max(tab.x1,tab.x0+h*f32(label.size.x/label.size.y))
+				instr_map_shadow(stack,j,&shadow)
+				instr_draw_map(app,m,layer,pt,shadow[:])
+				if s.selected[m.sheets[layer.index].key] && !editing && !app.draw.parts_only {
+					border(ui,area,{box.x0-3,box.y0-3,box.x1+3,box.y1+3},accent,2)
 				}
+				if layer.frame.no_tab { continue }
+				buf: [2]u8
+				text := sheet_rank_to_str(layer.rank,&buf)
+				tab := instr_map_box(c,layer.tab,pt)
 				if app.renderer.initialized {
 					append(&app.k3.draws,K3_Draw{op=.Tint,cover=tab,color=ui_apply_alpha(MAP_TAB,1-app.k3.cb.copy_alpha)})
 					if rect_height(tab) < 5 { continue }
@@ -500,8 +514,16 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 		if editing {
 			dim_tile(ui,area,r,v.page)
 		} else if s.selected[u64(v.id)] {
-			border(ui,area,r,accent,i == s.active ? 3 : 1)
+			border(ui,area,r,accent,2)
 		} else { border(ui,area,r,ui_apply_alpha(muted,rect_contains(r,ui.input.mouse_pos) ? 0.32 : 0.8),1) }
+		if !instr_draft(s) && i == s.active {
+			border(ui,area,{r.x0-4,r.y0-4,r.x1+4,r.y1+4},0xff289cef,2)
+		}
+		if i < len(s.mating_preview) {
+			n := s.mating_preview[i]
+			text := n < 0 ? "Authored" : fmt.tprintf("%d joints",n)
+			instr_canvas_text(app,{r.x0+5,r.y1-6},14,0,text,0xff903500,rect_intersect(area,r))
+		}
 		if number := instr_number(s,i); number.step != 0 && c.zoom > 0.44 {
 			ink := v.page == 0 ? ui_theme_color(ui,.Text) : u32(0xff262626)
 			scale := c.zoom*f32(25.4/72)
@@ -514,7 +536,8 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 	}
 	instr_links(app,strips[:])
 	arrow_slot := 0
-	for base,index in s.objects {
+	for i in 0 ..< len(s.objects)+instr_stationary_count(s) {
+		base,index := instr_preview_object(s,i)
 		if base.kind == .Page { continue }
 		o := base
 		if instr_preview_placement(&s.edit) && s.selected[instr_object_id(o)] { instr_place_object(s.edit.placement,&o) }
@@ -581,22 +604,31 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 
 Instr_Action :: enum {
 	Ghost_Installed, Ghost_Moved, Clear_Ghosts, Checkmark, Cross, Inset, Automatic_Maps, Preview_Maps, Draw_Rope, Toggle_Rope_Edit, Rope_Controls, Knot, Extrude, Insert_Knot, Delete_Knots, Dissolve, Toggle_Closed, Handle_Type, Insert_After, Used, Xray, Contacts, Features, Clear_Contacts, Rope, Rope_Point, Select_Rope, Edit_Rope, Remove_Rope,
-	New_Step, Duplicate, Select, All, Hide, Show, Ghost, Reset, Match, Frame,
+	New_Step, Duplicate, Select, All, Hide, Show, Ghost, Ghost_Unchanged, Reset, Match, Frame,
 	Orbit, Turntable, Pan, Zoom, Begin, Finish, Cancel, Add_Page, Place, Paginate,
 	Move, Move_Object, Fit, Box, Note, Arrow, Arrow_Point, Arrow_Fade, Assembly, Cycle,
 	Color, Material, Reset_Appearance, Begin_Note, Begin_Color, Begin_Engraving,
 	Commit_Camera, Match_Framing, Match_Camera, Reset_Roll, Front, Right, Top, Isometric, Reverse,
-	Select_Only, Delete, Insert, Clear_Selection, Renumber,
+	Select_Only, Delete, Insert, Clear_Selection, Renumber, Number_Pages,
 	Select_Object, Page_Format, Reflow, Layout_Lock, Edit_Note, Preflight, Cancel_Print,
 	Transform, Start_Edit, Accept_Edit, Cancel_Edit, Reset_Pose,
 	Detect_Joints, Normal, Reverse_Normal, Joint_Offset, Tree_Select, Tree_Toggle,
 	Isolate, Show_All, Reset_Position, Reset_Rotation, Reset_Scale, Visible, Invert, Deselect, Same_Component, Same_Thickness, Same_Sheet,
 	Fade, Toggle_Rope, Rope_Color, Engraving, Restore_Camera, Align_Face, Toggle_Arrow_Edit, Transform_Arrows, Begin_Arrow_Color, Arrow_Color, Arrow_Width,
 	Detail_Width, Detail_Shadow, Detail_Shape,
-	Import_SVG, Callout, Select_Map, Map_Scale, Map_Tab, Map_Outlines, Reset_Map, Restore_Maps, Disable_Maps, Enable_Maps, Delete_Maps,
+	Activate_Step, Activate_Inset, Copy_Selected, Copy_Backward, Copy_Forward, Toggle_Copy_Visibility,
+	Import_SVG, Callout, Select_Map, Map_Scale, Map_Tab, Map_Outlines, Reset_Map, Restore_Maps, Disable_Maps, Enable_Maps, Delete_Maps, Xray_Intensity, Auto_Callouts, Map_Size, Preview_Contacts, All_Contacts, Selected_Contacts, Combine_Callouts,
+	Highlight_Faces, Paint_Highlights, End_Highlights, Highlight_Color, Toggle_Highlight, Paint_Highlight, Remove_Highlight, Recolor_Highlights,
+	Ungroup_Callouts, Select_Leader, Offset_Leader, Reset_Leader, Remove_Leader,
+	Duplicate_Objects,
 }
 
 Cmd_Instr :: struct {
+	relative: bool,
+	reference: u32, // picked occurrence + 1, zero uses the selection
+	world: bool,
+	displacement,axis_point: Vec3_f64,
+	degrees: f64,
 	graphic: ^Instr_SVG_Data,
 	curve_edit: ^Cmd_Draw,
 	action: Instr_Action,
@@ -618,10 +650,12 @@ Cmd_Instr :: struct {
 
 instr_init :: proc(app: ^App_State) {
 	s := &app.instr
+	s.map_percent = 100
 	instr_usage_init(&s.usage,app.allocator)
 	s.inactive_selection = make([dynamic]bool,app.allocator)
 	s.override_index = make(map[[2]u64]int,app.allocator)
 	s.selected = make(map[u64]bool,app.allocator)
+	s.rope_ids = make(map[u64]bool,app.allocator)
 	s.details = make([dynamic]Instr_Detail,app.allocator)
 	s.map_styles = make([dynamic]Instr_Map_Style,app.allocator)
 	s.knots = make([dynamic]Rope_Knot,app.allocator)
@@ -634,6 +668,7 @@ instr_init :: proc(app: ^App_State) {
 	s.labels = make(map[u32]Instr_Number,app.allocator)
 	s.overrides = make([dynamic]Instr_Override, app.allocator)
 	s.keys = make([dynamic]u64, app.allocator)
+	s.next_instance = make([dynamic]u32,app.allocator)
 	s.body_index = make(map[u64]int,app.allocator)
 	s.plates = make([dynamic]Instr_Plate_GPU, app.allocator)
 	s.score_swaps = make([dynamic]Score_Line_Swap, app.allocator)
@@ -665,26 +700,34 @@ instr_destroy :: proc(s: ^Instr_State) {
 	delete(s.labels)
 	delete(s.overrides)
 	delete(s.selected)
+	delete(s.rope_ids)
 	delete(s.plates)
 	delete(s.score_swaps)
 	delete(s.keys)
+	delete(s.next_instance)
 	delete(s.body_index)
+	delete(s.mating_preview)
 	joint_clear(&s.joints)
 }
 
 instr_clear :: proc(s: ^Instr_State) {
+	s.leader = 0
+	instr_end_mating_preview(s)
 	instr_edit_end(s,false)
 	instr_clear_maps(&s.usage)
 	s.touching = false
 	clear(&s.override_index)
 	clear(&s.details)
 	clear(&s.map_styles)
+	s.map_percent = 100
 	clear(&s.knots)
 	s.indexed = -1
 	s.manual_maps,s.maps_disabled,s.rope_nodes,s.usage.valid,s.usage.mapped = false,false,false,false,false
-	s.rope_edit = 0; rope_only(s,-1)
+	rope_clear_selection(s)
+	s.active_inset,s.next_rope = 0,0
 	clear(&s.objects)
 	s.assembly, s.editing_note, s.editing_color, s.material_open = false,false,false,false
+	s.highlight_mode,s.highlight_hover = .Off,0
 	s.board.dirty = true
 	clear(&s.views)
 	clear(&s.labels)
@@ -712,8 +755,19 @@ instr_prepare :: proc(app: ^App_State, snap: ^Render_Snapshot) {
 	occurrences := make(map[u64]u64,context.temp_allocator)
 	clear(&s.body_index)
 	resize(&s.keys, len(m.bodies))
+	resize(&s.next_instance,len(m.bodies))
+	first := make([]u32,len(m.components),context.temp_allocator)
 	resize(&s.plates, len(m.bodies))
 	for b, i in m.bodies {
+		// Circular chains let any selected occurrence enumerate just its family.
+		s.next_instance[i] = u32(i)
+		if ci := b.component_idx; int(ci) < len(first) && !brep_body_is_flat_only(m,u32(i)) {
+			if first[ci] == 0 { first[ci] = u32(i+1) }
+			else {
+				head := first[ci]-1
+				s.next_instance[i],s.next_instance[head] = s.next_instance[head],u32(i)
+			}
+		}
 		key := hash_bytes_simd(transmute([]u8)brep_body_name(m,i))
 		node := b.node_idx
 		for depth := 0; int(node) < len(m.nodes) && depth < len(m.nodes); depth += 1 {
@@ -884,9 +938,6 @@ instr_number_text :: proc(n: Instr_Number) -> string {
 
 instr_select :: proc(s: ^Instr_State, index: int, add, span: bool) {
 	if index < 0 || index >= len(s.views) { return }
-	s.assembly = false
-	if s.preview_view != u64(s.views[index].id) { s.preview_view = 0 }
-	s.rope_edit = 0; rope_only(s,-1)
 	if !add { clear(&s.selected) }
 	if span {
 		for i in min(index,s.anchor) ..= max(index,s.anchor) { s.selected[u64(s.views[i].id)] = true }
@@ -895,14 +946,10 @@ instr_select :: proc(s: ^Instr_State, index: int, add, span: bool) {
 		id := u64(s.views[index].id)
 		if add && s.selected[id] {
 			delete_key(&s.selected,id)
-			if index == s.active {
-				for v,i in s.views { if s.selected[u64(v.id)] { s.active = i; break } }
-			}
 			return
 		}
 		s.selected[id] = true
 	}
-	s.active = index
 }
 
 instr_tiles :: proc(app: ^App_State, p: ^Render_Scene_Params) {
@@ -913,7 +960,7 @@ instr_tiles :: proc(app: ^App_State, p: ^Render_Scene_Params) {
 	origin := canvas_screen({c.rect.x0,c.rect.y0},c.pan,c.zoom,{})
 	p.grid = {origin.x,origin.y,canvas_dot_step(c.zoom)}
 	carried: []bool
-	if s.edit.offset != {} { carried = instr_moving_pages(s) }
+	if s.edit.offset != {} { carried = instr_selected_pages(s) }
 	paper := make([dynamic]Rect,context.temp_allocator)
 	for o in s.objects {
 		if o.kind != .Page { continue }
@@ -934,7 +981,8 @@ instr_tiles :: proc(app: ^App_State, p: ^Render_Scene_Params) {
 
 		append(&out,instr_tile(app,i,area,true,p.content != nil))
 	}
-	for base,index in s.objects {
+	for i in 0 ..< len(s.objects)+instr_stationary_count(s) {
+		base,index := instr_preview_object(s,i)
 		if base.kind != .Inset { continue }
 		o := base
 		if instr_preview_placement(&s.edit) && s.selected[instr_object_id(o)] { instr_place_object(s.edit.placement,&o) }
@@ -998,7 +1046,31 @@ instr_view_camera :: proc(app: ^App_State,p: ^Render_Scene_Params,index: int,pre
 	}
 	p.cam = instr_viewport_camera(view,index < 0 ? p.design_rect : Rect{})
 	p.selected_face, p.hovered_face = max(u32), max(u32)
+	if index<0 && preview && s.highlight_mode!=.Off && s.highlight_hover!=0 { p.hovered_face = s.highlight_hover-1 }
 	if index < 0 && s.edit.picking_normal { p.hovered_face = s.edit.face }
+}
+
+instr_display_pose :: proc(s: ^Instr_State,view: u32,key: u64,preview: bool) -> Instr_Override {
+	if preview && s.edit.bodies != nil {
+		if pending,ok := s.edit.overrides[{key,u64(view)}]; ok { return pending }
+	}
+	o,_ := instr_override(s,view,key)
+	return o
+}
+
+instr_gpu_pose :: proc(o: Instr_Override,b: BBox_f64) -> (pose: Instr_Pose_GPU) {
+	pose.rotation.w = 1
+	if o.rotation != 0 || o.move != {} || o.stretch != {} {
+		pose.pivot.xyz = Vec3((b.min+b.max)*0.5)
+		pose.offset.xyz = Vec3(o.move)
+		if q := o.rotation; q != 0 { pose.rotation = {f32(q.x),f32(q.y),f32(q.z),f32(q.w)} }
+		if o.stretch != {} {
+			pose.sx.xyz,pose.sy.xyz,pose.sz.xyz = Vec3(o.stretch[0]),Vec3(o.stretch[1]),Vec3(o.stretch[2])
+		}
+	}
+	pose.offset.w = f32(o.color & 0xffffff)
+	pose.pivot.w = f32(u32(o.material) | (o.color != 0 ? u32(8) : 0))
+	return
 }
 
 instr_appearance :: proc(app: ^App_State,p: ^Render_Scene_Params,index: int,preview: bool,view: Instr_View) {
@@ -1006,7 +1078,7 @@ instr_appearance :: proc(app: ^App_State,p: ^Render_Scene_Params,index: int,prev
 	p.poses = make([]Instr_Pose_GPU,len(s.keys),context.temp_allocator)
 	tint: u32
 	live := false
-	if preview && s.editing_color && s.color_action == .Color && (index < 0 || !instr_draft(s) && instr_target(s,index)) {
+	if preview && s.editing_color && s.color_action == .Color && (index < 0 || !instr_draft(s) && index == s.active) {
 		tint,live = instr_color(ui_text_input_str(&s.note))
 	}
 	for key, i in s.keys {
@@ -1014,32 +1086,16 @@ instr_appearance :: proc(app: ^App_State,p: ^Render_Scene_Params,index: int,prev
 			p.curr_body_flags[i] = BODY_FLAG_HIDDEN
 			continue
 		}
-		pose := &p.poses[i]
-		pose.rotation.w = 1
-		o,_ := instr_override(s,view.id,key)
-		if preview && s.edit.bodies != nil {
-			if pending,ok := s.edit.overrides[{key,u64(view.id)}]; ok { o = pending }
-		}
-		if o.rotation != 0 || o.move != {} || o.stretch != {} {
-			b := p.curr_snap.body_fit[i].fit
-			for j in 0 ..< 3 {
-				pose.pivot[j] = f32((b.min[j]+b.max[j])*0.5)
-				pose.offset[j] += f32(o.move[j])
-			}
-			if q := o.rotation; q != 0 { pose.rotation = {f32(q.x),f32(q.y),f32(q.z),f32(q.w)} }
-		if o.stretch != {} {
-				for j in 0 ..< 3 {
-					pose.sx[j],pose.sy[j],pose.sz[j] = f32(o.stretch[0][j]),f32(o.stretch[1][j]),f32(o.stretch[2][j])
-				}
-			}
-		}
+		o := instr_display_pose(s,view.id,key,preview)
 		if live && app.selected_parts[i] { o.color = tint }
 		p.curr_body_flags[i] = o.visibility & (BODY_FLAG_HIDDEN | 1024)
-		// Both spare W lanes hold exact integers. Keep CPU and GPU pose stride unchanged.
-		pose.offset.w = f32(o.color & 0xffffff)
-		pose.pivot.w = f32(u32(o.material) | (o.color != 0 ? u32(8) : 0))
+		p.poses[i] = instr_gpu_pose(o,p.curr_snap.body_fit[i].fit)
 		// Separate edge selection from Arrange's full-surface selection mask.
 		if index < 0 && app.selected_parts[i] { p.curr_body_flags[i] |= 2048 }
+	}
+	// Outline affected copies without changing the selection or saved visibility.
+	if index < 0 && preview {
+		for member in s.edit.instances { p.curr_body_flags[member.body] |= 2048 }
 	}
 	instr_effects(app,p,view.id,preview,index < 0 && preview)
 }
@@ -1107,7 +1163,16 @@ instr_selection :: proc(app: ^App_State, snap: ^Render_Snapshot, action: Instr_A
 		if related { yes = yes && (app.selected_parts[i] || groups[group(s,snap,action,hosts,i)]) }
 		app.selected_parts[i] = yes
 	}
-	app_set_status(app,"Selected %d visible parts",app_selected_part_count(app))
+	if !related && !instr_draft(s) && !app.draw.parts_only {
+		for d in s.details {
+			if d.kind != .Rope || d.view != s.views[s.active].id { continue }
+			id := rope_id(d)
+			if rope_hidden(d) || action == .Invert && s.rope_ids[id] { delete_key(&s.rope_ids,id) }
+			else { s.rope_ids[id] = true }
+		}
+		rope_rebind(s,rope_focus_id(s))
+	}
+	app_set_status(app,"Selected %d objects",app_selected_part_count(app)+len(s.rope_ids))
 	return true
 }
 
@@ -1137,6 +1202,7 @@ instr_directions :: proc(app: ^App_State, snap: ^Render_Snapshot) -> (axes: []Ve
 }
 
 instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
+	if c.action == .Cancel { app.joint_job.resume_view = 0 }
 	s := &app.instr
 	s.changed = false
 	snap := app_get_snapshot(app)
@@ -1156,10 +1222,19 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	case .Draw_Rope,.Rope,.Edit_Rope,.Select_Rope,.Toggle_Rope_Edit,.Rope_Controls:
 		if !rope_editing(app) && (app.draw.tool == .Nodes || app.draw.parts_only) { _ = instr_art_command(app,{action=.Tool,tool=.Off}) }
 	}
-	layout_edit := s.edit.canvas
+	#partial switch c.action {
+	case .Select_Object,.Select,.Box,.All,.Clear_Selection,.Select_Only,.Select_Map,.Start_Edit,.Callout,.Combine_Callouts:
+		s.leader = 0
+	}
+	defer if s.leader > 0 && instr_selected_callout(s) < 0 { s.leader = 0 }
+	layout_edit := s.edit.canvas && !s.edit.leader_drag
+	focus := rope_focus_id(s)
+	defer if s.changed && focus != 0 && s.rope_ids[focus] && rope_focus_id(s) != focus { rope_rebind(s,focus) }
 	defer {
 		if s.changed {
-			if c.action != .Transform_Arrows && c.action != .Map_Scale && c.action != .Map_Tab &&
+			if s.highlight_mode!=.Off { s.edit.pick_requested = false }
+			instr_end_mating_preview(s)
+			if c.action != .Number_Pages && c.action != .Transform_Arrows && c.action != .Map_Size && c.action != .Map_Scale && c.action != .Map_Tab &&
 			   c.action != .Map_Outlines && c.action != .Reset_Map && c.action != .Restore_Maps { s.board.dirty = true }
 			#partial switch c.action {
 			case .New_Step,.Insert_After,.Duplicate,.Move,.Move_Object,.Insert,.Place,.Paginate,.Reflow,.Transform,.Accept_Edit:
@@ -1170,16 +1245,34 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 				if (c.action != .Transform || c.canvas) && (c.action != .Accept_Edit || layout_edit) { s.indexed = -1 }
 			}
 			#partial switch c.action {
-			case .New_Step:
+			case .New_Step,.Used,.Automatic_Maps,.Delete_Maps:
+				s.usage.ranks_dirty = true
 				s.usage.mapped = false
 			case .Insert_After,.Duplicate,.Delete,.Insert:
 				s.usage.valid,s.usage.mapped = false,false
-			case .Place,.Paginate,.Reflow,.Page_Format,.Used,.Add_Page:
+			case .Place,.Paginate,.Reflow,.Page_Format,.Add_Page:
 				s.usage.mapped = false
 			}
 		}
 	}
 	switch c.action {
+	case .Activate_Step:
+		for v,i in s.views {
+			if v.id == c.id || c.id == 0 && s.selected[u64(v.id)] { instr_activate(s,i); return true }
+		}
+		return false
+	case .Activate_Inset:
+		if int(c.id) >= len(s.objects) || s.objects[c.id].kind != .Inset { return false }
+		o := s.objects[c.id]
+		for v,i in s.views {
+			if v.id == instr_inset(o).parent { instr_activate(s,i,instr_object_id(o)); return true }
+		}
+		return false
+	case .Toggle_Copy_Visibility:
+		s.copy_visibility = !s.copy_visibility
+		app_set_status(app,"Copy visibility · %s",s.copy_visibility ? "On" : "Off")
+	case .Copy_Selected,.Copy_Backward,.Copy_Forward:
+		return instr_propagate(app,c.action)
 	case .Engraving:
 		color,ok := instr_color(c.text)
 		if !ok || app_selected_part_count(app) == 0 { return false }
@@ -1199,10 +1292,15 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		}
 		instr_plate_inks(s)
 		s.changed = true
-	case .Callout: return instr_add_callouts(app)
+	case .Combine_Callouts: return instr_combine_callouts(app)
+	case .Ungroup_Callouts: return instr_ungroup_callouts(app)
+	case .Select_Leader: return instr_select_leader(app,c)
+	case .Offset_Leader,.Reset_Leader,.Remove_Leader:
+		return instr_edit_leader(app,c.action,{c.displacement.x,c.displacement.y})
+	case .Callout,.Auto_Callouts: return instr_add_callouts(app,c.action == .Auto_Callouts)
 	case .Disable_Maps,.Enable_Maps,.Delete_Maps:
 		instr_set_maps(s,c.action)
-	case .Select_Map,.Map_Scale,.Map_Tab,.Map_Outlines,.Reset_Map,.Restore_Maps:
+	case .Select_Map,.Map_Size,.Map_Scale,.Map_Tab,.Map_Outlines,.Reset_Map,.Restore_Maps:
 		return instr_map_command(app,c)
 	case .Preview_Maps, .Automatic_Maps:
 		if s.maps_disabled {
@@ -1252,7 +1350,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		} else if int(c.id) < len(s.keys) { append(&ids,c.id) }
 		if len(ids) == 0 { return false }
 		if c.action == .Tree_Select {
-			s.rope_edit = 0
+			if s.rope_nodes { s.rope_nodes = false; rope_only(s,-1) }
 			if !c.add && !c.span { app_clear_part_selection(app) }
 			select_all := !c.add
 			for id in ids { if !app.selected_parts[id] { select_all = true } }
@@ -1261,7 +1359,9 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			return true
 		}
 		// A body eye targets the row even while a rope is active.
-		rope := s.rope_edit
+		rope,selection := s.rope_edit,s.rope_ids
+		s.rope_ids = nil
+		defer s.rope_ids = selection
 		s.rope_edit = 0
 		defer s.rope_edit = rope
 		old := make([]bool,len(app.selected_parts),context.temp_allocator)
@@ -1276,29 +1376,50 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		return instr_apply(app,{action=hide ? .Hide : .Show})
 	case .Visible, .Invert, .Deselect, .Same_Component, .Same_Thickness, .Same_Sheet:
 		return instr_selection(app,snap,c.action)
-	case .Ghost_Installed,.Ghost_Moved,.Clear_Ghosts,.Used,.Xray,.Fade,.Toggle_Rope,.Rope_Color,.Contacts,.Features,.Clear_Contacts,.Rope,.Rope_Point,.Select_Rope,.Edit_Rope,.Remove_Rope:
+	case .Ghost_Installed,.Ghost_Moved,.Clear_Ghosts,.Used,.Xray,.Xray_Intensity,.Fade,.Toggle_Rope,.Rope_Color,.Rope,.Rope_Point,.Select_Rope,.Edit_Rope,.Remove_Rope:
 		return instr_detail_command(app,c)
+	case .Highlight_Faces,.Paint_Highlights,.End_Highlights,.Highlight_Color,.Toggle_Highlight,.Paint_Highlight,.Remove_Highlight,.Recolor_Highlights:
+		return instr_highlight_command(app,c)
+	case .Contacts,.Features,.Clear_Contacts,.Preview_Contacts,.All_Contacts,.Selected_Contacts: return instr_mating(app,c.action)
 	case .Detect_Joints: return joint_detect(app,JOINT_DEFAULT_CLEARANCE,true)
 	case .Normal, .Reverse_Normal, .Joint_Offset:
 		move := c
 		move.action,move.mode = .Transform,.Move
 		move.axis = c.action == .Normal ? 4 : c.action == .Reverse_Normal ? 5 : 6
 		return instr_transform(app,move)
+	case .Duplicate_Objects:
+		if !instr_duplicate_begin(app,c) { return false }
+		if c.keep { return true }
+		// Headless placement uses the same move solver and commit as Shift+D.
+		if !instr_transform(app,{mode=.Move,canvas=c.canvas,delta=c.delta}) {
+			instr_edit_end(s,false)
+			return false
+		}
+		return instr_apply(app,{action=.Accept_Edit})
 	case .Start_Edit: return instr_edit_begin(app,c)
 	case .Transform: return instr_transform(app,c)
 	case .Accept_Edit, .Cancel_Edit:
 		if s.edit.mode == .None { return false }
-		s.changed = c.action == .Accept_Edit && s.edit.valid && s.edit.modified
+		if s.edit.leader_drag {
+			delta := s.edit.leader_delta
+			instr_edit_end(s,false)
+			if c.action == .Cancel_Edit || delta == {} { return true }
+			return instr_edit_leader(app,.Offset_Leader,delta)
+		}
+		s.changed = c.action == .Accept_Edit && s.edit.valid && (s.edit.modified || len(s.edit.copies) > 0)
+		if s.changed && len(s.edit.copies) > 0 { instr_duplicate_commit(app) }
 		if s.changed && s.edit.drawing {
 			app_clear_part_selection(app)
 			d := Instr_Detail{kind=.Rope,view=s.views[s.active].id,key=u64(len(s.knots)),face=2,radius=1}
+			rope_assign_id(s,&d)
+			s.rope_ids[rope_id(d)] = true
 			append(&s.knots,..s.edit.path[:])
 			append(&s.details,d)
 			s.rope_edit,s.rope_nodes = len(s.details),true
 			app.draw.mode = 1
 			rope_only(s,3)
 		}
-		if s.changed && s.edit.rope {
+		if s.changed && s.edit.rope && len(s.edit.copies) == 0 {
 			if len(s.edit.touched) == 0 || s.edit.extruding { rope_store(s,s.rope_edit-1,s.edit.path[:]) }
 			else {
 				path := rope_path(s,s.details[s.rope_edit-1])
@@ -1309,7 +1430,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		}
 		if s.changed && s.edit.canvas {
 			if s.edit.insert { s.usage.valid,s.usage.mapped = false,false }
-			s.changed = false
+			s.changed = len(s.edit.copies) > 0
 			if s.edit.mode != .Move || s.edit.placement.delta.angle_deg != 0 { instr_place_commit(s,s.edit.placement) }
 			if s.edit.mode == .Move && !instr_move_selection(s,s.edit.offset,s.edit.insert,s.edit.before) { return false }
 		}
@@ -1322,8 +1443,10 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		for i := len(s.overrides)-1; i >= 0; i -= 1 {
 			if s.overrides[i].view == 0 { instr_drop_override(s,i); s.changed = true }
 		}
-		s.rope_edit = 0; rope_only(s,-1)
+		rope_clear_selection(s)
+		s.active_inset = 0
 		s.assembly = true
+		s.highlight_mode = .Off
 		s.preview_view = 0
 		s.draft_camera = app.camera
 	case .New_Step, .Insert_After, .Duplicate:
@@ -1334,9 +1457,9 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		s.next_id += 1
 		v.id,v.step,v.square = s.next_id,s.next_id,1
 		if c.action == .New_Step { instr_prepend_page(app,&v,source) } else { instr_place_new(s,&v) }
-		s.rope_edit = 0
 		for i in 0 ..< len(s.details) {
 			d := s.details[i]
+			if c.action == .Insert_After && d.kind == .Patch && d.radius == AUTO_MATING { continue }
 			if source != 0 && d.view == source && (c.action == .Duplicate || d.kind == .Rope || c.action == .Insert_After && d.kind != .Used) {
 				d.view = v.id
 				if d.kind == .Rope {
@@ -1387,6 +1510,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			}
 		}
 		if len(s.labels) != 0 { _ = instr_import_labels(s) }
+		instr_activate(s,at)
 		instr_select(s,at,false,false)
 		r := instr_position(&s.board,v.pos,instr_size(v))
 		if s.board.zoom > 0 && !rect_contains(s.board.rect,rect_center(r)) {
@@ -1396,12 +1520,10 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	case .Cycle:
 		if len(s.views) == 0 { return false }
 		inc := c.delta.x < 0 ? -1 : 1
-		instr_select(s,clamp(s.active+inc,0,len(s.views)-1),false,false)
+		instr_activate(s,clamp(s.active+inc,0,len(s.views)-1))
 	case .Select_Object:
 		if int(c.id) >= len(s.objects) || app.draw.parts_only && instr_annotation(s.objects[c.id].kind) { return false }
-		s.rope_edit = 0
 		id := instr_object_id(s.objects[c.id])
-		defer instr_focus_detail(s)
 		if c.keep && s.selected[id] && !c.add { return true }
 		if !c.add { clear(&s.selected) }
 		if s.selected[id] { delete_key(&s.selected,id) }
@@ -1410,8 +1532,6 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		for v,i in s.views {
 			if v.id != c.id { continue }
 			if c.keep && s.selected[u64(v.id)] && !c.add && !c.span {
-				if s.active != i { s.preview_view,s.rope_edit = 0,0 }
-				s.active,s.assembly = i,false
 				return true
 			}
 			instr_select(s,i,c.add,c.span)
@@ -1420,7 +1540,6 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		return false
 	case .All:
 		clear(&s.selected)
-		s.assembly = false
 		for v in s.views { s.selected[u64(v.id)] = true }
 	case .Select_Only:
 		if len(s.views) == 0 { return false }
@@ -1428,8 +1547,8 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	case .Fit: instr_canvas_fit(s)
 	case .Clear_Selection:
 		clear(&s.selected)
-		if s.preview_view >> 32 != 0 { s.preview_view = 0 }
 	case .Delete:
+		if s.leader > 0 { return instr_edit_leader(app,.Remove_Leader,{}) }
 		maps := 0
 		for key in s.selected {
 			if !instr_is_map(key) { continue }
@@ -1449,8 +1568,12 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		return instr_delete_selection(s)
 	case .Renumber:
 		instr_renumber(s)
+	case .Number_Pages:
+		count := instr_number_pages(s)
+		s.changed = count > 0
+		if s.changed { app_set_status(app,"Renumbered %d pages by step order",count) }
+		else { app_set_status(app,"No page numbers changed") }
 	case .Box:
-		defer instr_focus_detail(s)
 		if !c.add && !c.keep { clear(&s.selected) }
 		if !s.maps_disabled && !app.draw.parts_only {
 			instr_resolve_maps(app)
@@ -1468,9 +1591,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			if box_select_matches(c.area,instr_position(&s.board,v.pos,instr_size(v)),c.span) {
 				if c.keep { delete_key(&s.selected,u64(v.id)); continue }
 				s.selected[u64(v.id)] = true
-				if s.active != i { s.preview_view = 0 }
-				s.active,s.anchor,s.assembly = i,i,false
-				s.rope_edit = 0; rope_only(s,-1)
+				s.anchor = i
 			}
 		}
 		for o in s.objects {
@@ -1526,7 +1647,6 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		if o.kind == .Arrow && c.keep && !app.draw.parts_only {
 			clear(&s.selected)
 			s.selected[instr_object_id(o)] = true
-			s.rope_edit = 0
 		}
 		s.changed = true
 	case .Edit_Note:
@@ -1538,7 +1658,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	case .Cancel_Print:
 		return instr_cancel_print(app)
 	case .Preflight:
-		return instr_preflight(app,false)
+		return instr_preflight(app) != .Unavailable
 	case .Add_Page:
 		instr_add_page(s,{f64(c.delta.x),f64(c.delta.y)})
 	case .Page_Format, .Layout_Lock, .Reflow:
@@ -1577,55 +1697,58 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		}
 		ui_text_input_set(&s.note,label)
 		s.note.mark = 0
-	case .Hide, .Show, .Ghost, .Reset, .Color, .Material, .Reset_Appearance, .Isolate, .Show_All:
-		if instr_has_rope(s) && (c.action == .Hide || c.action == .Show) {
-			d := &s.details[s.rope_edit-1]
-			s.changed = rope_hidden(d^) != (c.action == .Hide)
-			if s.changed { d.face ~= ROPE_HIDDEN }
-			if rope_hidden(d^) { s.rope_nodes = false; rope_only(s,-1) }
-			return true
-		}
-		if c.action == .Show_All && !instr_draft(s) {
-			for &d in s.details {
-				if d.kind == .Rope && d.view == s.views[s.active].id && rope_hidden(d) { d.face &~= ROPE_HIDDEN; s.changed = true }
+	case .Hide, .Show, .Ghost, .Ghost_Unchanged, .Reset, .Color, .Material, .Reset_Appearance, .Isolate, .Show_All:
+		if c.action == .Ghost_Unchanged && (instr_draft(s) || s.active == 0) { return true }
+		if c.action == .Isolate && len(s.rope_ids) == 0 && app_selected_part_count(app) == 0 { return true }
+		if !instr_draft(s) && (c.action == .Hide || c.action == .Show || c.action == .Show_All || c.action == .Isolate || c.action == .Reset) {
+			hide := c.action == .Hide || c.action == .Isolate
+			for &d,i in s.details {
+				if d.kind != .Rope || d.view != s.views[s.active].id || rope_hidden(d) == hide { continue }
+				if c.action != .Show_All && rope_selected(s,d) == (c.action == .Isolate) { continue }
+				d.face ~= ROPE_HIDDEN
+				s.changed = true
+				if hide && i+1 == s.rope_edit { s.rope_nodes = false; rope_only(s,-1) }
 			}
 		}
-		if c.action == .Isolate && app_selected_part_count(app) == 0 { return true }
 		color,valid := instr_color(c.text)
 		if c.action == .Color && !valid { return false }
 		if c.action == .Material && c.id > u32(Instr_Material.Metal) { return false }
 		draft := instr_draft(s)
-		for i in 0 ..< (draft ? 1 : len(s.views)) {
-			if !draft && !instr_target(s,i) { continue }
-			v := draft ? instr_work_view(app) : s.views[i]
-			for key,j in s.keys {
-				if brep_body_is_flat_only(&snap.model,u32(j)) { continue }
-				if c.action == .Isolate {
-					if app.selected_parts[j] { continue }
-				} else if c.action != .Show_All && !app.selected_parts[j] { continue }
-				old,k := instr_override(s,v.id,key)
-				o := old
-				#partial switch c.action {
-				case .Hide, .Isolate: o.visibility = BODY_FLAG_HIDDEN
-				case .Show_All: o.visibility = 0
-				case .Show: o.visibility = 1
-				case .Ghost: o.visibility = 1024
-				case .Reset: o.visibility = 0
-				case .Color: o.color = color
-				case .Material: o.material = Instr_Material(c.id)
-				case .Reset_Appearance: o.color,o.material = 0,.Auto
+		v := instr_work_view(app)
+		for key,j in s.keys {
+			if brep_body_is_flat_only(&snap.model,u32(j)) { continue }
+			if c.action == .Isolate {
+				if app.selected_parts[j] { continue }
+			} else if c.action != .Show_All && c.action != .Ghost_Unchanged && !app.selected_parts[j] { continue }
+			old,k := instr_override(s,v.id,key)
+			o := old
+			#partial switch c.action {
+			case .Hide, .Isolate: o.visibility = BODY_FLAG_HIDDEN
+			case .Show_All: o.visibility = 0
+			case .Show: o.visibility = 1
+			case .Ghost, .Ghost_Unchanged:
+				if c.action == .Ghost_Unchanged {
+					if o.visibility == BODY_FLAG_HIDDEN || o.visibility == 1024 { continue }
+					prev,_ := instr_override(s,s.views[s.active-1].id,key)
+					if prev.visibility == BODY_FLAG_HIDDEN || prev.move != o.move || prev.stretch != o.stretch ||
+					   prev.rotation != o.rotation && prev.rotation != -o.rotation ||
+					   prev.color != o.color || prev.material != o.material { continue }
 				}
-				if old == o { continue }
-				if k < 0 { instr_append_override(s,o) }
-				else if instr_empty_override(o) { instr_drop_override(s,k) }
-				else { s.overrides[k] = o }
-				if !draft && (old.visibility == BODY_FLAG_HIDDEN) != (o.visibility == BODY_FLAG_HIDDEN) {
-					s.usage.mapped = false
-					if len(s.selected) > 1 { s.usage.valid = false }
-					else if s.usage.valid { instr_update_use(s,j) }
-				}
-				s.changed = true
+				o.visibility = 1024
+			case .Reset: o.visibility = 0
+			case .Color: o.color = color
+			case .Material: o.material = Instr_Material(c.id)
+			case .Reset_Appearance: o.color,o.material = 0,.Auto
 			}
+			if old == o { continue }
+			if k < 0 { instr_append_override(s,o) }
+			else if instr_empty_override(o) { instr_drop_override(s,k) }
+			else { s.overrides[k] = o }
+			if !draft && (old.visibility == BODY_FLAG_HIDDEN) != (o.visibility == BODY_FLAG_HIDDEN) {
+				s.usage.mapped = false
+				if s.usage.valid { instr_update_use(s,j) }
+			}
+			s.changed = true
 		}
 	case .Begin:
 		s.draft_before = instr_work_view(app).camera
@@ -1637,7 +1760,6 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			if instr_draft(s) { s.draft_camera = s.draft_before }
 			else { s.preview_view,s.preview_camera = instr_camera_id(s,s.views[s.active]),s.draft_before }
 		}
-		s.changed = instr_draft(s) && instr_work_view(app).camera != s.draft_before
 		s.dragging,s.touching = false,false
 	case .Commit_Camera:
 		if instr_draft(s) { return false }
@@ -1659,10 +1781,8 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		return view_navigate(app,c.action,c.delta,true)
 	case .Restore_Camera:
 		if !instr_draft(s) { s.preview_view = 0; return true }
-		old := s.draft_camera
 		s.draft_camera = camera_default()
 		camera_fit_bbox(&s.draft_camera,snap.fit_bounds,app.ui.design_rect)
-		s.changed = old != s.draft_camera
 	case .Match, .Match_Framing, .Match_Camera, .Align_Face, .Reset_Roll, .Front, .Right, .Top, .Isometric, .Reverse, .Frame:
 		draft := instr_draft(s)
 		if draft && (c.action == .Match || c.action == .Match_Framing || c.action == .Match_Camera) {
@@ -1694,7 +1814,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 				s.preview_view,s.preview_camera = instr_camera_id(s,work),work.camera
 			} else {
 				if draft { s.draft_camera = cam^ }
-				if !s.dragging && old != cam^ { s.changed = true }
+				if matching && old != cam^ { s.changed = true }
 			}
 		}
 	}
@@ -1708,6 +1828,7 @@ Instr_Record :: struct {
 	draft_camera: Orbit_Camera,
 	active_id: u32,
 	knots, map_styles: u32,
+	map_percent: f32, // Previously unused zero bytes in Version_Meta.
 }
 #assert(8+size_of(Instr_Record) <= INLINE_BODY_FLAGS/8)
 
@@ -1781,7 +1902,7 @@ instr_verify :: proc(s: ^Instr_State) -> bool {
 }
 
 instr_has_data :: proc(s: ^Instr_State) -> bool {
-	return s.maps_disabled || s.next_id != 0 || len(s.details) != 0 || len(s.objects) != 0 || len(s.overrides) != 0 || s.draft_camera.distance > 0
+	return s.maps_disabled || s.map_percent != 100 || s.next_id != 0 || len(s.details) != 0 || len(s.objects) != 0 || len(s.overrides) != 0 || s.draft_camera.distance > 0
 }
 
 instr_capture :: proc(app: ^App_State, meta: ^Version_Meta) {
@@ -1791,6 +1912,7 @@ instr_capture :: proc(app: ^App_State, meta: ^Version_Meta) {
 	objects := s.objects[:]
 	sp := &app.vector_space.str_pool
 	rec := Instr_Record{
+		map_percent = s.map_percent,
 		map_styles = str_pool_intern(sp,string(mem.slice_to_bytes(s.map_styles[:]))),
 		knots = str_pool_intern(sp,string(mem.slice_to_bytes(s.knots[:]))),
 		magic = s.manual_maps ? 0x43534e49 : 0x44534e49, next_id = s.next_id, pages = s.pages, finalized = (s.assembly ? 2 : 0) | (s.maps_disabled ? 4 : 0),
@@ -1798,9 +1920,10 @@ instr_capture :: proc(app: ^App_State, meta: ^Version_Meta) {
 		parts = str_pool_intern(sp,string(mem.slice_to_bytes(s.details[:]))),
 		objects = str_pool_intern(sp,string(mem.slice_to_bytes(objects))),
 		views = str_pool_intern(sp,string(mem.slice_to_bytes(views))),
-		overrides = str_pool_intern(sp,string(mem.slice_to_bytes(overrides))),
+		overrides = instr_pack_overrides(sp,overrides),
 	}
 	if len(s.map_styles) > 0 { rec.magic = s.manual_maps ? 0x45534e49 : 0x46534e49 }
+	rec.magic |= INSTR_BLOCKS
 	if len(views) > 0 { rec.active_id = views[s.active].id }
 	mem.copy(&meta.selected_bits[8],&rec,size_of(rec))
 }
@@ -1815,7 +1938,26 @@ instr_read_array :: proc(sp: ^String_Pool, id: u32, dst: ^[dynamic]$T) -> bool {
 
 instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 	s := &app.instr
-	rope,editing := s.rope_edit,s.rope_nodes
+	editing := s.rope_nodes
+	brush := s.highlight_mode
+	focus := rope_focus_id(s)
+	selected_ropes := make([dynamic]u64,context.temp_allocator)
+	if app.restoring_undo { for id in s.rope_ids { append(&selected_ropes,id) } }
+	// Keep navigation independent of the document snapshots used for undo.
+	keep_camera := app.restoring_undo && app.studio == .Instructions
+	previous: Instr_View
+	previous_id: u64
+	if keep_camera {
+		previous = instr_work_view(app)
+		previous_id = instr_camera_id(s,previous)
+	}
+	defer if keep_camera {
+		if previous.id == 0 && instr_draft(s) { s.draft_camera = previous.camera }
+		else if !instr_draft(s) && previous_id == instr_camera_id(s,s.views[s.active]) {
+			s.preview_view,s.preview_camera = previous_id,previous.camera
+			s.highlight_mode = brush
+		}
+	}
 	segments := make([dynamic]int,context.temp_allocator)
 	controls := make([dynamic]int,context.temp_allocator)
 	was_assembly,old_count := s.assembly,len(s.views)
@@ -1835,10 +1977,13 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 	if !app.restoring_undo {
 		instr_reset_board(s)
 		s.selection_generation = 0
+		s.copy_visibility = false
 	}
 	if meta.external_masks == 0 { return }
 	rec: Instr_Record
 	mem.copy(&rec,&meta.selected_bits[8],size_of(rec))
+	blocked := rec.magic & INSTR_BLOCKS != 0
+	rec.magic &~= INSTR_BLOCKS
 	if rec.magic != 0x31534e49 && rec.magic != 0x32534e49 && rec.magic != 0x33534e49 && rec.magic != 0x34534e49 && rec.magic != 0x35534e49 && rec.magic != 0x36534e49 && rec.magic != 0x37534e49 && rec.magic != 0x38534e49 && rec.magic != 0x39534e49 && rec.magic != 0x41534e49 && rec.magic != 0x42534e49 && rec.magic != 0x43534e49 && rec.magic != 0x44534e49 && rec.magic != 0x45534e49 && rec.magic != 0x46534e49 { return }
 	s.manual_maps = rec.magic < 0x39534e49 || rec.magic == 0x41534e49 || rec.magic == 0x43534e49 || rec.magic == 0x45534e49
 	sp := &app.vector_space.str_pool
@@ -1869,6 +2014,8 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 		for o in old {
 			append(&s.overrides,Instr_Override{move=o.move,rotation=o.rotation,key=o.key,view=o.view,visibility=o.visibility,color=o.color,material=o.material})
 		}
+	} else if blocked {
+		if !instr_override_blocks(sp,rec.overrides,&s.overrides,nil) { instr_clear(s); return }
 	} else if !instr_read_array(sp,rec.overrides,&s.overrides) { instr_clear(s); return }
 	if rec.magic >= 0x34534e49 {
 		if !instr_read_array(sp,rec.objects,&s.objects) { instr_clear(s); return }
@@ -1886,6 +2033,7 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 	if rec.magic >= 0x35534e49 && rec.draft_camera.distance > 0 { s.draft_camera = rec.draft_camera }
 	else if len(s.views) > 0 { s.draft_camera = s.views[0].camera }
 	for &o,i in s.objects {
+		if o.kind == .Callout && !instr_callout_valid(sp,instr_callout(o)) { instr_clear(s); return }
 		if o.kind == .SVG && !instr_svg_blob_valid(sp,o) { instr_clear(s); return }
 		if rec.magic < 0x38534e49 {
 			o.id = u32(i+1)
@@ -1909,6 +2057,7 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 	} else {
 		for &d in s.details { if d.kind == .Rope { rope_import(s,&d) } }
 	}
+	if !rope_migrate_ids(s) { instr_clear(s); return }
 	order := instr_import_labels(s)
 	if rec.magic < 0x36534e49 {
 		legacy := make([dynamic]Instr_Part,context.temp_allocator)
@@ -1924,24 +2073,30 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 		}
 	}
 	s.maps_disabled = rec.finalized & 4 != 0
+	if rec.map_percent >= 10 && rec.map_percent <= 500 { s.map_percent = rec.map_percent }
 	if len(s.views) == 0 { s.assembly = rec.finalized & 2 != 0; return }
 	found := false
 	for v,i in s.views {
 		if ids[u64(v.id)] { s.selected[u64(v.id)] = true }
 		if v.id == active { s.active,s.anchor,found = i,i,true }
 	}
+	if found && previous_id >> 32 != 0 {
+		for o in s.objects {
+			if o.kind == .Inset && instr_object_id(o) == previous_id { s.active_inset = previous_id; break }
+		}
+	}
 	if !found {
 		for v,i in s.views { if v.id == rec.active_id { s.active,s.anchor = i,i; break } }
 		if len(s.selected) == 0 { instr_select(s,s.active,false,false) }
 	}
-	// Selecting the saved step above resets assembly mode. Restore it last.
 	s.assembly = rec.finalized & 2 != 0
 	// Camera undo must keep the user on the illustration they just edited.
-	if found && old_count == len(s.views) {
-		s.assembly = was_assembly
-		s.rope_edit = rope
+	if found {
+		if old_count == len(s.views) { s.assembly = was_assembly }
+		for id in selected_ropes { s.rope_ids[id] = true }
+		rope_rebind(s,focus)
 		if instr_has_rope(s) {
-			d := s.details[rope-1]
+			d := s.details[s.rope_edit-1]
 			s.rope_nodes = editing && !rope_hidden(d)
 			for id in segments {
 				if s.rope_nodes && id < rope_spans(rope_path(s,d),rope_closed(d)) { s.segments[id] = true }
@@ -1975,12 +2130,42 @@ instr_ink_field :: proc(app: ^App_State,panel: u32) {
 	insp_color_picker(app,panel,"Engraving",.Engraving,value,value == 0)
 }
 
-instr_appearance_options :: proc(app: ^App_State,panel: u32,parts,faded,xray: int) {
-	ui := &app.ui
+instr_appearance_options :: proc(app: ^App_State,panel: u32,parts: int) {
+	ui,s := &app.ui,&app.instr
+	faded,xray,first_xray := 0,0,0
+	mixed := false
+	for d,k in s.details {
+		if d.view != s.views[s.active].id { continue }
+		if d.kind == .Rope {
+			if !rope_selected(s,d) { continue }
+			if d.face & ROPE_FADE != 0 { faded += 1 }
+			if d.face & ROPE_XRAY == 0 { continue }
+		} else {
+			if d.kind != .Fade && d.kind != .Xray { continue }
+			i,ok := s.body_index[d.key]
+			if !ok || !app.selected_parts[i] { continue }
+			if d.kind == .Fade { faded += 1; continue }
+		}
+		if xray == 0 { first_xray = k }
+		else if xray_intensity(d) != xray_intensity(s.details[first_xray]) { mixed = true }
+		xray += 1
+	}
 	for action,j in ([2]Instr_Action{.Fade,.Xray}) {
 		n := j == 0 ? faded : xray
 		label := j == 0 ? "Fade" : "X-ray highlight"
+		inline_value := action == .Xray && xray > 0
+		if inline_value {
+			row := ui_make_box(ui,fmt.tprintf("###xray_%d",panel),{})
+			row.child_layout_axis,row.gap = .X,2
+			row.pref_size = {ui_pct(1,0),ui_em(ui,1.65)}
+			ui_push_parent(ui,row)
+			label = ""
+		}
 		if insp_checkbox(ui,fmt.tprintf("###part_option_%d_%d",panel,j),n == parts,n > 0 && n < parts,label) { app_push_command(app,Cmd_Instr{action=action,keep=true,add=n != parts}) }
+		if inline_value {
+			insp_field_row(app,panel,u32(first_xray),.Xray_Intensity,"X-ray intensity (%)",mixed_value=mixed)
+			ui_pop_parent(ui)
+		}
 	}
 }
 
@@ -1991,17 +2176,34 @@ instr_panel :: proc(app: ^App_State, panel: u32) {
 		_ = ui_text_input_box(ui,"instr_note",&s.note,"","Type text, Tab to confirm","",true,ui_em(ui,1.9,1))
 		return
 	}
+	if s.highlight_mode!=.Off && !instr_draft(s) {
+		paint := s.highlight_mode==.Paint
+		ui_section_header(ui,"highlight_prop",paint ? "PAINT HIGHLIGHTS" : "HIGHLIGHT FACES","")
+		color := s.highlight_color==0 ? u32(0xff570a) : s.highlight_color
+		insp_color_picker(app,panel,"Highlight color",.Highlight_Color,color,false)
+		_ = ui_label(ui,paint ? "Click to paint or add" : "Click to add or remove",true)
+		_ = ui_label(ui,"Ctrl+click removes · Esc finishes",true)
+		return
+	}
 	if instr_has_rope(s) {
+		if total := len(s.rope_ids)+app_selected_part_count(app); total > 1 && !s.rope_nodes {
+			ui_section_header(ui,"mixed","STEP 3D","")
+			_ = ui_label(ui,fmt.tprintf("%d selected objects",total))
+			instr_appearance_options(app,panel,total)
+			return
+		}
 		d := s.details[s.rope_edit-1]
 		ui_section_header(ui,"rope","3D ROPE","")
 		insp_field_row(app,panel,u32(s.rope_edit),.Rope_Diameter,"Diameter")
+		insp_field_row(app,panel,u32(s.rope_edit),.Rope_Start,"Geometry Start (%)")
+		insp_field_row(app,panel,u32(s.rope_edit),.Rope_End,"Geometry End (%)")
 		color := d.color == 0 ? u32(0xce8a42) : d.color
 		insp_color_picker(app,panel,"Color",.Rope_Color,color,false,u32(s.rope_edit))
-		instr_appearance_options(app,panel,1,int(d.face & ROPE_FADE != 0),int(d.face & ROPE_XRAY != 0))
+		instr_appearance_options(app,panel,len(s.rope_ids)+app_selected_part_count(app))
 		_ = ui_label(ui,s.rope_nodes ? "Edit · Spline controls" : "Object · Whole curve",true)
 		return
 	}
-	if instr_map_inspector(app) { return }
+	if instr_map_inspector(app,panel) { return }
 	if marks := instr_marks(s); len(marks) == 1 && len(s.selected) == 1 {
 		o := s.objects[marks[0]]
 		if o.kind == .Inset {
@@ -2024,8 +2226,20 @@ instr_panel :: proc(app: ^App_State, panel: u32) {
 		if o.kind == .Callout {
 			instr_resolve_maps(app)
 			ui_section_header(ui,"callout","PART CALLOUT","")
-			insp_kv_row(ui,"###part_id","Part ID",instr_part_label(app,instr_callout(o).key))
-			_ = ui_label(ui,"G · Move label    S · Scale",true)
+			link := instr_callout(o)
+			insp_kv_row(ui,"###part_id","Part ID",instr_callout_text(app,link))
+			count := instr_dot_count(&app.vector_space.str_pool,link)
+			insp_kv_row(ui,"###part_targets","Parts",fmt.tprintf("%d",count))
+			if x,ok := instr_leader_at(&app.vector_space.str_pool,link,s.leader); ok {
+				d := x.offset+s.edit.leader_delta
+				insp_kv_row(ui,"###leader","Leader",fmt.tprintf("%d of %d",s.leader,count))
+				insp_kv_row(ui,"###offset","Offset",fmt.tprintf("%.2f, %.2f mm",d.x,d.y))
+				if count > 1 { _ = ui_label(ui,"X · Remove leader",true) }
+			} else {
+				_ = ui_label(ui,"G · Move label    S · Scale",true)
+				_ = ui_label(ui,"Drag a dot to offset it",true)
+				if count > 1 { _ = ui_label(ui,"Space · Ungroup callouts",true) }
+			}
 			return
 		}
 		if o.kind == .SVG {
@@ -2052,51 +2266,36 @@ instr_panel :: proc(app: ^App_State, panel: u32) {
 			size := instr_paper(o.format)
 			insp_kv_row(ui,fmt.tprintf("###page_size_%d",panel),fmt.tprintf("Page %d",o.page),fmt.tprintf("%.1f × %.1f mm",size.x,size.y))
 			insp_kv_row(ui,fmt.tprintf("###page_lock_%d",panel),"Layout",o.layout_locked ? "Locked" : "Unlocked")
+			if !s.maps_disabled { insp_field_row(app,panel,0,.Map_Size,"All maps (%)") }
 			return
 		}
 	}
-	views,parts := 0,app_selected_part_count(app)
-	for _,i in s.views { if instr_target(s,i) { views += 1 } }
+	parts := app_selected_part_count(app)
 	draft := instr_draft(s)
-	scope := draft ? "Base view" : fmt.tprintf("%d %s",views,views == 1 ? "view" : "views")
-	if draft { views = 1 }
+	scope := draft ? "Base view" : "Active step"
 	_ = ui_label(ui,fmt.tprintf("%s   ·   %d %s###summary_%d",scope,parts,parts == 1 ? "part" : "parts",panel))
-	if views == 0 || parts == 0 {
-		_ = ui_label(ui,views == 0 ? "Create a step to style parts" : "Select parts in Step 3D",true)
+	if parts == 0 {
+		if !s.maps_disabled { insp_field_row(app,panel,0,.Map_Size,"All maps (%)") }
+		_ = ui_label(ui,"Select parts in Step 3D",true)
 		return
 	}
 	instr_prepare(app,app_get_snapshot(app))
 	first: Instr_Override
 	mixed_color,mixed_material := false,false
-	count := 0
+	view := instr_work_view(app)
+	have := false
 	for key,i in s.keys {
 		if !app.selected_parts[i] { continue }
-		for j in 0 ..< (draft ? 1 : len(s.views)) {
-			if !draft && !instr_target(s,j) { continue }
-			v := draft ? instr_work_view(app) : s.views[j]
-			o,_ := instr_override(s,v.id,key)
-			if count == 0 { first = o }
-			mixed_color = mixed_color || first.color != o.color
-			mixed_material = mixed_material || first.material != o.material
-			count += 1
-		}
+		o,_ := instr_override(s,view.id,key)
+		if !have { first,have = o,true }
+		mixed_color = mixed_color || first.color != o.color
+		mixed_material = mixed_material || first.material != o.material
 	}
-	if count != views*parts {
-		_ = ui_label(ui,fmt.tprintf("%d of %d applicable",count,views*parts),true)
-	}
-	if count == 0 { return }
+	if !have { return }
 	insp_color_picker(app,panel,"Part color",.Color,first.color,mixed_color)
 	instr_ink_field(app,panel)
 	if !draft {
-		if views > 1 { _ = ui_label(ui,"Active step",true) }
-		faded,xray := 0,0
-		for d in s.details {
-			if d.view != s.views[s.active].id || d.kind != .Fade && d.kind != .Xray { continue }
-			i,ok := s.body_index[d.key]
-			if !ok || !app.selected_parts[i] { continue }
-			if d.kind == .Fade { faded += 1 } else { xray += 1 }
-		}
-		instr_appearance_options(app,panel,parts,faded,xray)
+		instr_appearance_options(app,panel,parts)
 	}
 	material,_ := insp_value(ui,fmt.tprintf("###material_%d",panel),"Material",mixed_material ? "Mixed" : fmt.tprintf("%v",first.material),menu=true)
 	if material.clicked {
@@ -2124,13 +2323,14 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 	s := &app.instr
 	if ev.vk == VK_ESCAPE {
 		if s.prefix != 0 { s.prefix = 0; return true }
+		if s.leader != 0 { s.leader = 0; return true }
 
 		if !s.dragging && instr_has_rope(s) && !instr_canvas_active(app,node,mouse) {
 			if s.rope_nodes {
 				rope_only(s,-1)
 				app.draw.mode = 1
 				app.design_lmb_down,app.ui.box_select.active = false,false
-			} else { s.rope_edit = 0 }
+			} else { app_clear_part_selection(app) }
 			return true
 		}
 		s.material_open = false
@@ -2182,6 +2382,18 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 		}
 		return true
 	}
+	if !ev.ctrl && !ev.shift && s.prefix == 0 && ev.vk == 'D' {
+		s.prefix = 'D'
+		app_set_status(app,"Copy · S Selected · B Before · F After · V Visibility %s",s.copy_visibility ? "On" : "Off")
+		return true
+	}
+	if ev.shift && !ev.ctrl && ev.vk == 'D' && s.prefix == 0 {
+		if !ev.repeated {
+			app_push_command(app,Cmd_Instr{action=.Duplicate_Objects,canvas=canvas,keep=true,delta={mouse.x,mouse.y,0}})
+			_ = app_drain_commands(app)
+		}
+		return true
+	}
 	if ev.shift && !ev.ctrl && ev.vk == 'E' {
 		s.prefix = 0
 		app_push_command(app,Cmd_Instr{action=.New_Step})
@@ -2190,7 +2402,15 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 	if s.prefix != 0 {
 		prefix := s.prefix
 		s.prefix = 0
-		if prefix == 'G' {
+		if prefix == 'D' {
+			switch ev.vk {
+			case 'S': cmd.action = .Copy_Selected
+			case 'B': cmd.action = .Copy_Backward
+			case 'F': cmd.action = .Copy_Forward
+			case 'V': cmd.action = .Toggle_Copy_Visibility
+			case: return true
+			}
+		} else if prefix == 'G' {
 			switch ev.vk {
 			case 'C': cmd.action = .Same_Component
 			case 'T': cmd.action = .Same_Thickness
@@ -2206,6 +2426,7 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 			case 'D': cmd.action = .Hide
 			case 'S': cmd.action = .Show
 			case 'G': cmd.action = .Ghost
+			case 'F': cmd.action = .Ghost_Unchanged
 			case 'R': cmd.action = .Reset
 			case: return true
 			}
@@ -2232,7 +2453,7 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 			if !canvas {
 				if s.rope_edit == 0 || s.rope_nodes { return true }
 				cmd.action = .Remove_Rope
-			} else { cmd.action = .Delete }
+			} else { cmd.action = s.leader > 0 ? .Remove_Leader : .Delete }
 		case 'V','C':
 			s.prefix = ev.vk
 			return true
@@ -2273,6 +2494,18 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 Instr_Mode :: enum { None, Move, Rotate, Align, Spacing, Scale, Reset }
 
 Instr_Edit :: struct {
+	leader_drag: bool,
+	leader_delta: Vec2_f64,
+	instances: [dynamic]Instr_Instance,
+	copies: []int, // Source indices in details (3D) or objects (canvas).
+	was_editing_rope: bool,
+	reference: u32,
+	pick: enum { None, Axis, Locked, Origin, Destination },
+	feature: Instr_Feature,
+	pick_mouse,request_mouse: Vec2,
+	pick_requested: bool,
+	markers: [32]Vec2,
+	marker_count: int,
 	rope, dragging_handle: bool,
 	align: Vec_Align_State,
 	snap_origin,snap_target: Vec3_f64,
@@ -2337,17 +2570,24 @@ instr_valid_stretch :: proc(o: Instr_Override) -> bool {
 }
 
 // Occurrences have baked positions. Recover the corresponding front face's frame.
-instr_local_axes :: proc(snap: ^Render_Snapshot, idx: int) -> [3]Vec3_f64 {
+instr_local_axes :: proc(snap: ^Render_Snapshot, idx: int,display_fallback := false) -> [3]Vec3_f64 {
 	m := &snap.model
 	body := m.bodies[idx]
 	if int(body.component_idx) < len(snap.comp_analysis) {
 		fid := snap.comp_analysis[body.component_idx].default_front_face
 		if int(fid) < len(m.faces) && int(m.faces[fid].body_id) < len(m.bodies) {
 			owner := m.bodies[m.faces[fid].body_id]
-			if owner.face_count == body.face_count && fid >= owner.face_start && fid-owner.face_start < body.face_count {
+			if (!display_fallback || owner.component_idx == body.component_idx) && owner.face_count == body.face_count && fid >= owner.face_start && fid-owner.face_start < body.face_count {
 				f := m.faces[body.face_start+(fid-owner.face_start)]
 				if basis,ok := planar_basis_from_face(f); ok && f.surface_type == 0 { return {basis.u,basis.v,basis.n} }
 			}
+		}
+	}
+	// A folded display can have different topology from its flat pattern.
+	if display_fallback {
+		for f in m.faces[body.face_start:][:body.face_count] {
+			if f.surface_type != 0 { continue }
+			if basis,ok := planar_basis_from_face(f); ok { return {basis.u,basis.v,basis.n} }
 		}
 	}
 	return {{1,0,0},{0,1,0},{0,0,1}}
@@ -2399,6 +2639,7 @@ instr_object_half :: proc(o: Instr_Object) -> Vec2_f64 {
 instr_edit_restore :: proc(s: ^Instr_State) {
 	if s.edit.rope {
 		e := &s.edit
+		if len(e.copies) > 0 { rope_copy_move(s,{}); return }
 		if e.dissolving { return }
 		src := e.extruding ? e.source[:] : rope_path(s,s.details[s.rope_edit-1])
 		if len(e.touched) == 0 { copy(e.path[:],src) }
@@ -2416,6 +2657,8 @@ instr_edit_restore :: proc(s: ^Instr_State) {
 instr_edit_end :: proc(s: ^Instr_State, commit: bool) {
 	e := &s.edit
 	if e.mode == .None { return }
+	if !commit && e.was_editing_rope { s.rope_nodes = true }
+	if len(e.copies) > 0 { delete(e.copies,e.allocator) }
 	if !commit && e.canvas { instr_edit_restore(s) }
 	if e.rope || e.drawing { delete(e.path); delete(e.source); delete(e.touched) }
 	if e.bodies != nil {
@@ -2427,27 +2670,26 @@ instr_edit_end :: proc(s: ^Instr_State, commit: bool) {
 		}
 		delete(e.overrides)
 		delete(e.bodies)
+		delete(e.instances)
 	}
 	e^ = {}
 }
 
 instr_edit_begin :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
+	app.instr.highlight_mode = .Off
 	s := &app.instr
 	if c.mode == .None || c.mode == .Reset { return false }
 	count := 0
-	page_selected := false
+	pages: []bool
+	map_selected := false
 	if c.canvas {
 		count = len(s.selected)
 		for id in s.selected {
-			if instr_is_map(id) {
-				if c.mode != .Move { app_set_status(app,"Use the Inspector to size sheet maps"); return false }
-				page_selected = true
-			}
+			if instr_is_map(id) { map_selected = true; break }
 		}
-		for i in instr_marks(s) {
-			if s.objects[i].kind == .Page { page_selected = true; break }
-		}
-		if page_selected && c.mode != .Move { return false }
+		if map_selected && c.mode != .Move { app_set_status(app,"Use the Inspector to size sheet maps"); return false }
+		pages = instr_selected_pages(s)
+		if pages != nil && c.mode != .Move { return false }
 	} else if instr_has_rope(s) {
 		if rope_hidden(s.details[s.rope_edit-1]) { return false }
 		if s.rope_nodes && len(s.controls) == 0 && !c.span { app_set_status(app,"Select spline controls or press Tab for the whole rope"); return false }
@@ -2487,8 +2729,8 @@ instr_edit_begin :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		return true
 	}
 	if c.canvas {
-		e.page_selected = page_selected
-		instr_mark_moving(s)
+		e.page_selected = map_selected || pages != nil
+		instr_mark_moving(s,pages)
 		if c.mode != .Move { e.placement.ref = instr_reference(s) }
 		b := e.placement.ref
 		canvas_gesture_begin(&app.gesture,canvas_world({s.board.rect.x0,s.board.rect.y0},s.board.pan,s.board.zoom,e.start),(b.min+b.max)*0.5)
@@ -2515,10 +2757,22 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	d := f64(c.delta.x)
 	if (c.mode == .Spacing || c.mode == .Scale) && (d <= 0 || d > 1000) { return false }
 	s.changed = false
+	if c.relative && (int(c.reference) > len(s.keys) || c.mode != .Move || c.canvas || instr_has_rope(s) || instr_draft(s)) { return false }
+	if c.world && c.canvas { return false }
 	if c.canvas { return instr_canvas_transform(s,c,app.vec_snap) }
 	Target :: struct { idx, slot: int, pos, half: Vec3_f64, o: Instr_Override }
-	draft := len(s.views) == 0 || s.assembly
 	rope := instr_has_rope(s)
+	if c.world {
+		if rope || c.axis != 0 || c.trackball || (c.mode != .Move && c.mode != .Rotate) { return false }
+		for v in ([3]Vec3_f64{c.displacement,c.axis_point,c.direction}) {
+			for a in v { if !(math.abs(a) <= 1e15) { return false } }
+		}
+		if c.mode == .Rotate {
+			if !(math.abs(c.degrees) <= 1e7) || c.direction == {} { return false }
+			d = math.mod(c.degrees,360)
+			if d == 0 { return true }
+		}
+	}
 	if rope && (c.axis == 4 || c.axis == 5 || c.mode == .Reset) { return false }
 	joint_dir := c.direction
 	if c.axis == 6 && joint_dir == {} {
@@ -2540,6 +2794,18 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			}
 		}
 	}
+	instances := s.edit.instances[:]
+	if c.relative {
+		if s.edit.mode == .None { instances = instr_instances(app,snap,bodies,context.temp_allocator)[:] }
+		if len(instances) == 0 { return false }
+		if c.individual && (c.axis == 4 || c.axis == 5) {
+			for member in instances {
+				if s.plates[member.body].origin.w <= 0 { return false }
+			}
+		}
+		// Only the reference is needed to solve the ordinary move constraint.
+		bodies = bodies[:1]
+	}
 	count := len(bodies)
 	path,original: []Rope_Knot
 	closed := false
@@ -2549,7 +2815,8 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		detail := s.details[s.rope_edit-1]
 		original,closed = rope_path(s,detail),rope_closed(detail)
 		if s.edit.extruding { original = s.edit.source[:] }
-		if s.edit.rope { path = s.edit.path[:] }
+		if len(s.edit.copies) > 0 { path = original }
+		else if s.edit.rope { path = s.edit.path[:] }
 		else {
 			path = make([]Rope_Knot,len(original),context.temp_allocator)
 			copy(path,original)
@@ -2557,6 +2824,11 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		for index in 0 ..< (len(s.edit.touched) == 0 ? len(path) : len(s.edit.touched)) {
 			i := len(s.edit.touched) == 0 ? index : s.edit.touched[index]
 			base := 3*i
+			if len(s.edit.copies) > 0 {
+				// One anchor suffices to solve the common translation.
+				append(&controls,0)
+				break
+			}
 			if s.edit.sag {
 				if i == s.edit.span { append(&controls,base+1) }
 				if i == (s.edit.span+1)%len(path) { append(&controls,base+2) }
@@ -2571,17 +2843,8 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		count = len(controls)
 	}
 	targets := make([]Target,count,context.temp_allocator)
-	first,last := 0,len(s.views)
-	if draft || rope { last = 1 }
-	else if len(s.selected)==0 || len(s.selected)==1 && s.selected[u64(s.views[s.active].id)] {
-		first,last = s.active,s.active+1
-	}
-	for vi in first ..< last {
+	{
 		view := instr_work_view(app)
-		if !draft && !rope {
-			if !instr_target(s,vi) { continue }
-			if vi != s.active { view = s.views[vi] }
-		}
 		if view.roll != 0 { camera_free_orbit(&view.camera,0,0,f32(view.roll)) }
 		right,up,fwd := camera_basis(view.camera)
 		x := Vec3_f64{f64(right.x),f64(right.y),f64(right.z)}
@@ -2603,7 +2866,7 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 				if !app.selected_parts[i] || i >= len(snap.body_fit) || !snap.body_fit[i].valid { continue }
 				key := s.keys[i]
 				t.o,t.slot = instr_override(s,view.id,key)
-				if t.o.visibility == BODY_FLAG_HIDDEN && c.mode != .Reset { continue }
+				if !c.relative && t.o.visibility == BODY_FLAG_HIDDEN && c.mode != .Reset { continue }
 				b := instr_pose_bounds(snap.body_fit[i].fit,t.o)
 				t.pos,t.half = (b.min+b.max)*0.5,(b.max-b.min)*0.5
 			}
@@ -2615,7 +2878,7 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			targets[n] = t
 			n += 1
 		}
-		if n == 0 || n == 1 && (c.mode == .Align || c.mode == .Spacing) { continue }
+		if n == 0 || n == 1 && (c.mode == .Align || c.mode == .Spacing) { return true }
 		center /= f64(n)
 		if rope {
 			anchors := 0
@@ -2628,7 +2891,7 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		}
 		axes := [3]Vec3_f64{{1,0,0},{0,1,0},{0,0,1}}
 		if c.local && c.axis > 0 && c.axis <= 3 && !rope {
-			axes = instr_local_axes(snap,targets[0].idx)
+			axes = instr_local_axes(snap,targets[0].idx,c.relative)
 			for &basis in axes { basis = instr_rotate(targets[0].o,basis) }
 			dir = axes[c.axis-1]
 		}
@@ -2648,7 +2911,7 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			d = k < 0.01 ? -f64(c.delta.y) : (dx*f64(c.delta.x)+dy*f64(c.delta.y))/k
 			if c.snap_move { d = math.round(d) }
 			shift = dir*d
-			if draft || rope || vi == s.active { s.edit.preview_mm = f32(d) }
+			s.edit.preview_mm = f32(d)
 		}
 		// Screen edits move along camera right/down only. World-axis and
 		// trackball transforms still use the full 3D basis.
@@ -2666,12 +2929,43 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 				center += Vec3_f64(right)*offset.x-Vec3_f64(up)*offset.y
 			}
 		}
+		if c.world {
+			if c.mode == .Move { shift = c.displacement }
+			else {
+				unit,ok := normalize64(c.direction)
+				if !ok { return false }
+				dir,center = unit,c.axis_point
+			}
+		}
 		if rope && s.edit.rim.found { shift = s.edit.rim.center-center }
 		if projected && app.vec_snap.stage == .Target && app.vec_snap.found {
 			shift = s.edit.snap_target-s.edit.snap_origin
 		}
-		if s.edit.mode != .None && (draft || rope || vi == s.active) {
+		if c.relative {
+			// The ordinary move solver above owns mouse projection, snapping
+			// and constraints. Transport its displacement between posed frames.
+			if c.axis >= 4 { shift = dir*(c.axis == 5 ? -d : d) }
+			if s.edit.mode != .None {
+				center = targets[0].pos
+				if c.reference != 0 {
+					i := c.reference-1
+					o,_ := instr_override(s,view.id,s.keys[i])
+					b := snap.body_fit[i].fit
+					center = (b.min+b.max)*0.5+o.move
+				}
+			}
+		}
+		if s.edit.mode != .None {
 			s.edit.pivot,s.edit.guide,s.edit.guide_axes = center,dir,axes
+		}
+		if c.relative {
+			instr_move_instances(s,view.id,instances,c,shift)
+			return true
+		}
+		if rope && len(s.edit.copies) > 0 {
+			rope_copy_move(s,shift)
+			s.changed = true
+			return rope_valid(s.edit.path[:])
 		}
 		angle := d*math.PI/180
 		q := linalg.quaternion_angle_axis_f64(angle,dir)
@@ -2721,7 +3015,8 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 				path[t.idx/3].p[t.idx%3] = p
 			} else {
 				o := t.o
-				o.move += p-t.pos
+				if c.world && c.mode == .Move { o.move += shift }
+				else { o.move += p-t.pos }
 				if c.mode == .Rotate && (d != 0 || c.trackball) {
 					o.rotation = o.rotation == 0 ? q : linalg.normalize(q*o.rotation)
 				}
@@ -2744,10 +3039,7 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 					}
 				}
 				if o == t.o { continue }
-				if s.edit.bodies != nil { s.edit.overrides[{o.key,u64(o.view)}] = o }
-				else if t.slot < 0 { instr_append_override(s,o) }
-				else { s.overrides[t.slot] = o }
-				s.changed = true
+				instr_store_pose(s,o,t.slot)
 			}
 		}
 	}
@@ -2790,9 +3082,14 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 
 instr_edit_key :: proc(app: ^App_State, ev: UI_Key_Event) {
 	e := &app.instr.edit
+	if e.leader_drag {
+		if ev.vk == VK_ESCAPE { _ = app_execute_command(app,Cmd_Instr{action=.Cancel_Edit}) }
+		return
+	}
 	if e.canvas { _ = canvas_key(app,ev); return }
 	if ev.vk == VK_ESCAPE { _ = app_execute_command(app,Cmd_Instr{action=.Cancel_Edit}); return }
 	if e.confirm { return }
+	if e.pick != .None && e.pick != .Locked { return }
 	if e.drawing && ev.vk == 'E' && e.phase == 1 { e.phase = 2; return }
 	if ev.vk == VK_RETURN || ev.vk == VK_SPACE {
 		e.confirm = true
@@ -2801,6 +3098,22 @@ instr_edit_key :: proc(app: ^App_State, ev: UI_Key_Event) {
 	if e.dissolving || e.drawing { return }
 	key := ev.scan == 0 ? ev.vk : studio_key(ev.scan)
 	if ev.scan == 21 || key == 'Y' { key = 'V' }
+	if e.pick == .Locked { transform_number_key(&e.input,ev); return }
+	if !e.rope && e.mode == .Move && key == 'G' && !ev.repeated && !ev.ctrl && !ev.alt && !ev.shift &&
+	   e.input.len == 0 && ev.char_rune == 0 && e.instances == nil {
+		if instr_draft(&app.instr) { app_set_status(app,"Open an instruction step to move linked instances"); return }
+		e.instances = instr_instances(app,app_get_snapshot(app),e.bodies[:],e.allocator)
+		e.hold = false
+		return
+	}
+	if !e.rope && key == 'C' && !ev.ctrl && !ev.alt && !ev.repeated && e.input.len == 0 &&
+	   (e.mode == .Move || e.mode == .Rotate) {
+		instr_edit_restore(&app.instr)
+		e.pick = e.mode == .Move ? .Origin : .Axis
+		e.hold,e.modified,e.valid,e.axis,e.direction = false,false,true,0,{}
+		e.local,e.plane,e.trackball,e.picking_normal,e.face_lock,e.individual,e.awaiting_joint = false,false,false,false,false,false,false
+		return
+	}
 	if e.rope && app.instr.rope_nodes && key == 'C' && e.input.len == 0 && !ev.ctrl && !ev.repeated &&
 	   (e.mode == .Move || e.mode == .Rotate) && !e.sag && !e.extruding {
 		app.vec_snap,app.vec_mode_key = {stage=.Origin},0
@@ -2836,8 +3149,9 @@ instr_edit_key :: proc(app: ^App_State, ev: UI_Key_Event) {
 		return
 	}
 	if !ev.ctrl && e.input.len == 0 && ev.char_rune == 0 {
-		if e.mode == .Move && (key == 'N' || key == 'D') {
+		if e.mode == .Move && !ev.repeated && (key == 'D' || key == 'N' && e.instances == nil) {
 			instr_edit_restore(&app.instr)
+			e.rim = {}
 			e.picking_normal,e.face,e.hold,e.axis,e.direction = true,max(u32),false,0,{}
 			e.local,e.plane,e.face_lock,e.awaiting_joint = false,false,false,false
 			return
@@ -2881,9 +3195,21 @@ instr_edit_input :: proc(app: ^App_State, event: UI_Input) {
 	s := &app.instr
 	e := &s.edit
 	if e.mode == .None { return }
-	if e.canvas { canvas_transform_input(app,input); return }
-	if input.focus_lost || input.mouse_right_dn {
+	if e.canvas && !e.leader_drag { canvas_transform_input(app,input); return }
+	if input.focus_lost {
 		_ = app_execute_command(app,Cmd_Instr{action=.Cancel_Edit})
+		return
+	}
+	if right_mouse_gesture(input) { return }
+	if e.leader_drag {
+		d := input.mouse_pos-e.start
+		if e.modified || canvas_drag_started(d) {
+			e.modified = true
+			e.leader_delta = Vec2_f64(d)/f64(max(s.board.zoom,0.001))
+		}
+		if input.mouse_left_up || !input.mouse_left && !input.mouse_left_dn {
+			_ = app_execute_command(app,Cmd_Instr{action=.Accept_Edit})
+		}
 		return
 	}
 	if e.dissolving {
@@ -2898,19 +3224,22 @@ instr_edit_input :: proc(app: ^App_State, event: UI_Input) {
 		}
 		if e.drawing { rope_place(app,input); return }
 	}
+	if e.pick != .None && e.pick != .Locked {
+		instr_pick_input(app,input)
+		return
+	}
 	if e.picking_normal {
+		fid,_,waiting := instr_pick_surface(app,input.mouse_pos,.Normal,!input.mouse_left_dn)
+		if waiting { return }
 		e.face = max(u32)
-		dr := app.ui.design_rect
-		if !rect_contains(dr,input.mouse_pos) || !app.renderer.initialized { return }
-		rp := app_build_render_params(app,nil,nil)
-		fid,hit := render_pick_face(&app.renderer,rp.curr_snap,rp.cam,dr,i32(input.mouse_pos.x),i32(input.mouse_pos.y),rp.curr_body_flags,!input.mouse_left_dn,rp.poses)
-		if app.renderer.pick_pending { app.needs_redraw = true }
-		if !hit { return }
-		dir,ok := instr_face_direction(rp.curr_snap,s,instr_work_view(app),fid,app.renderer.pick_normal)
+		if fid == max(u32) { return }
+		snap := app_get_snapshot(app)
+		dir,ok := instr_face_direction(snap,s,instr_work_view(app),fid,app.renderer.pick_normal)
 		if !ok { return }
 		e.face = fid
 		if !input.mouse_left_dn { return }
 		e.picking_normal,e.face_lock,e.axis,e.direction,e.start = false,true,6,dir,input.mouse_pos
+		e.reference = snap.model.faces[fid].body_id+1
 		e.distance,e.confirm,e.awaiting_joint = 0,false,false
 		input.mouse_left_dn = false
 	}
@@ -2935,6 +3264,8 @@ instr_edit_input :: proc(app: ^App_State, event: UI_Input) {
 	}
 	delta := input.mouse_pos-e.start
 	cmd := Cmd_Instr{action=.Transform,canvas=e.canvas,mode=e.mode,axis=e.axis,individual=e.individual,direction=e.direction,local=e.local,plane=e.plane,trackball=e.trackball}
+	cmd.relative = e.instances != nil
+	if e.face_lock { cmd.reference = e.reference }
 	d: Vec2
 	cam := instr_viewport_camera(instr_work_view(app),app.ui.design_rect)
 	d = delta/(max(rect_height(app.ui.design_rect),1)/(2*camera_ortho_half_height(cam)))
@@ -2977,22 +3308,26 @@ instr_edit_input :: proc(app: ^App_State, event: UI_Input) {
 		_,_,f := camera_basis(instr_work_view(app).camera)
 		cmd.axis,cmd.direction,cmd.delta = 6,Vec3_f64(f),{cmd.delta.y,0,0}
 	}
-	instr_edit_restore(s)
+	if len(e.copies) == 0 { instr_edit_restore(s) }
 	e.valid,e.modified = true,false
+	cmd.degrees = f64(cmd.delta.x)
 	if e.input.len != 0 {
-		value,ok := parse_length_mm(ui_text_input_str(&e.input),f64(cmd.delta.x))
+		value,ok := parse_length_mm(ui_text_input_str(&e.input),cmd.degrees)
+		cmd.degrees = value
 		e.valid = ok && math.abs(value) <= 1e7
 		if e.valid { cmd.delta = {f32(value),0,0} }
+	}
+	if e.pick == .Locked {
+		cmd.world,cmd.axis_point,cmd.direction = true,e.feature.point,e.feature.dir
 	}
 	if e.valid {
 		e.preview_mm = cmd.delta.x
 		if e.mode == .Move && e.axis > 0 && !e.plane && e.input.len == 0 && (e.axis <= 3 || e.face_lock) {
 			cmd.pointer_move,cmd.snap_move,cmd.delta = true,input.shift,{d.x,d.y,0}
 		}
-		e.rim = {}
-		if e.rope && app.vec_snap.stage == .Off && e.mode == .Move && !e.sag && cmd.axis == 0 && e.input.len == 0 && rope_anchor(s) >= 0 {
+		if projected && app.vec_snap.stage == .Off && e.mode == .Move && !e.sag && cmd.axis == 0 && e.input.len == 0 && rope_anchor(s) >= 0 {
 			e.rim = rope_pick(app,input)
-		}
+		} else { e.rim,e.pick_requested = {},false }
 		e.valid = instr_transform(app,cmd)
 		e.modified = s.changed || e.insert
 		s.changed = false
@@ -3002,4 +3337,37 @@ instr_edit_input :: proc(app: ^App_State, event: UI_Input) {
 		e.confirm = false
 		if e.valid { _ = app_execute_command(app,Cmd_Instr{action=.Accept_Edit}) }
 	}
+}
+
+// A change to one override interns one block and a short directory.
+INSTR_BLOCKS :: u32(1 << 31)
+OVERRIDES_PER_BLOCK :: 32
+
+instr_pack_overrides :: proc(sp: ^String_Pool,items: []Instr_Override) -> u32 {
+	ids := make([]u32,(len(items)+OVERRIDES_PER_BLOCK-1)/OVERRIDES_PER_BLOCK,context.temp_allocator)
+	for &id,i in ids {
+		start := i*OVERRIDES_PER_BLOCK
+		id = str_pool_intern(sp,string(mem.slice_to_bytes(items[start:min(len(items),start+OVERRIDES_PER_BLOCK)])))
+	}
+	return str_pool_intern(sp,string(mem.slice_to_bytes(ids)))
+}
+
+instr_override_blocks :: proc(sp: ^String_Pool,id: u32,dst: ^[dynamic]Instr_Override,marks: []bool) -> bool {
+	dir := str_pool_get(sp,id)
+	if len(dir)%4 != 0 || (id != 0 && len(dir) == 0) { return false }
+	for i := 0; i < len(dir); i += 4 {
+		key: u32
+		mem.copy(&key,raw_data(dir[i:]),4)
+		data := str_pool_get(sp,key)
+		n := len(data)/size_of(Instr_Override)
+		if n == 0 || n > OVERRIDES_PER_BLOCK || len(data)%size_of(Instr_Override) != 0 ||
+		   (i+4 < len(dir) && n != OVERRIDES_PER_BLOCK) { return false }
+		if marks != nil { marks[key-1] = true }
+		if dst != nil {
+			start := len(dst^)
+			resize(dst,start+n)
+			mem.copy(&dst^[start],raw_data(data),len(data))
+		}
+	}
+	return true
 }

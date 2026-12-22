@@ -94,13 +94,24 @@ canvas_dot_step :: proc(zoom: f32) -> f32 {
 
 CANVAS_EDIT_ALPHA :: 1.0/3.0
 CANVAS_PARTS_ALPHA :: 0.15
+CANVAS_TOUCH_PAN_GAIN :: 10.0
+
+canvas_under_pointer :: proc(app: ^App_State,pos: Vec2) -> bool {
+	if app.ui.mouse_over_ui { return false }
+	if app.studio == .Instructions {
+		return app.instr.board.zoom > 0 && rect_contains(app.instr.board.rect,pos)
+	}
+	return app.ui.has_vector_rect && rect_contains(app.ui.vector_rect,pos)
+}
 
 app_canvas_navigation :: proc(app: ^App_State,input: UI_Input,text_editing: bool) {
 	instructions := app.studio == .Instructions
-	area := instructions ? app.instr.board.rect : app.ui.vector_rect
 	if input.focus_lost { app.vec_panning = false; return }
 	if instructions && app.instr.board.zoom > 0 || app.ui.has_vector_rect {
-		in_vec := rect_contains(area, input.mouse_pos) && !app.ui.mouse_over_ui
+		in_vec := canvas_under_pointer(app,input.mouse_pos)
+		if in_vec && !app.eagle.active && input.touch_pan != {} {
+			_ = app_execute_command(app, Cmd_Pan_Zoom_Vector{dpan_px = input.touch_pan * CANVAS_TOUCH_PAN_GAIN})
+		}
 		w_select := !instructions && app.draw.tool == .Off && input.w_held && !text_editing && !app.vec_transform_active && !app.vec_align.active && !app.vec_pattern.active
 		if !app.eagle.active && !w_select && in_vec && input.mouse_wheel != 0 && (!app.vec_pattern.active || input.ctrl) {
 			_ = app_execute_command(app, Cmd_Pan_Zoom_Vector{wheel_delta = input.mouse_wheel, has_zoom_pos = true, zoom_pos = input.mouse_pos})
@@ -125,11 +136,12 @@ app_canvas_pointer :: proc(app: ^App_State,input: UI_Input,panel: u32 = 0) {
 	instructions := app.studio == .Instructions
 	board := &app.instr.board
 	overlay_open := app_is_overlay_modal(app) || app.palette.kind != .None || app.ui.drag_tab.active
-	if instructions && (input.focus_lost || input.mouse_right_dn || overlay_open || app_is_vec_modal(app)) {
+	if instructions && (input.focus_lost || overlay_open || app_is_vec_modal(app)) {
 		app.vec_lmb_down = false
 		if app.ui.box_select.in_vector { app.ui.box_select = {} }
 		return
 	}
+	if right_mouse_gesture(input) { return }
 	text_editing := app_is_text_editing(app)
 	vec_modal_active := app_is_vec_modal(app)
 	// --- 2D Vector Space Selection Controls (LMB = Pick / Box-Select, Ctrl/Shift+LMB = Additive, Ctrl+Box = Deselect) ---
@@ -142,25 +154,27 @@ app_canvas_pointer :: proc(app: ^App_State,input: UI_Input,panel: u32 = 0) {
 			rope_only(&app.instr,-1)
 		}
 		nodes := app.draw.tool == .Nodes
-		if input.focus_lost || input.mouse_right_dn {
+		drawing := !instructions && !nodes && app.draw.tool != .Off && app.draw.tool != .Prefix && !text_editing
+		if input.focus_lost {
 			app.vec_lmb_down = false
 			if app.ui.box_select.in_vector { app.ui.box_select = {} }
-			if nodes || app.draw.tool == .Off { return }
+			if drawing {
+				app_push_command(app,Cmd_Draw{action=.Tool,tool=.Nodes})
+			}
+			return
 		}
 		if !instructions && app.draw.tool == .Off && in_vec && (input.mouse_left_dbl || input.mouse_left_dn) {
 			app.vector_space.hovered_item = app_pick_vector_item(&app.vector_space,vr,input.mouse_pos,&app.vector_cache)
 		}
-		if !instructions && !nodes && app.draw.tool != .Off && app.draw.tool != .Prefix && !text_editing {
+		if drawing {
 			down := in_vec && input.mouse_left_dn
 			start := app.draw.down
-			if input.mouse_right_dn || input.focus_lost {
-				app_push_command(app,Cmd_Draw{action=.Tool,tool=.Nodes})
-			} else if down {
+			if down {
 				start = vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
 				app_push_command(app,Cmd_Draw{action=.Begin,p=start,constrain=input.shift,free=input.ctrl})
 			}
 			if app.draw.tool == .Trim && app.draw.mode == 1 && app.draw.pressed && !down &&
-			   (input.mouse_left || input.mouse_left_up) && !input.focus_lost && !input.mouse_right_dn {
+			   (input.mouse_left || input.mouse_left_up) {
 				p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
 				if app.draw.pending_revision != app.vector_space.revision {
 					trim_reset(&app.trim)
@@ -169,7 +183,7 @@ app_canvas_pointer :: proc(app: ^App_State,input: UI_Input,panel: u32 = 0) {
 					trim_sample(app,start,p)
 				}
 			}
-			if input.mouse_left_up && (down || app.draw.pressed) && !input.focus_lost && !input.mouse_right_dn {
+			if input.mouse_left_up && (down || app.draw.pressed) {
 				p := vector_screen_to_mm(&app.vector_space,vr,input.mouse_pos)
 				d := p-start
 				if draw_len(d)*f64(app.vector_space.zoom) < 3 { d = {} }
@@ -188,7 +202,7 @@ app_canvas_pointer :: proc(app: ^App_State,input: UI_Input,panel: u32 = 0) {
 			} else if idx,part := arrange_pick_artwork(app,p); idx >= 0 {
 				_ = app_execute_command(app,Cmd_Draw{action=part >= 0 ? .Frame_Source : .Connected,index=idx,additive=input.shift})
 			}
-		} else if in_vec && input.mouse_left_dn {
+		} else if in_vec && (input.mouse_left_dn || instructions && input.mouse_left_dbl) {
 			if instructions && !nodes {
 				app_push_command(app,Cmd_Focus_Panel{panel_id=panel})
 				if instr_pick_canvas(app,input) { app.vec_lmb_down = false; return }
@@ -295,8 +309,8 @@ canvas_key :: proc(app: ^App_State,ev: UI_Key_Event) -> bool {
 	switch ev.vk {
 	case VK_ESCAPE: canvas_finish(app,false)
 	case VK_SPACE,VK_RETURN:
-		if ev.vk == VK_SPACE && !e.canvas { canvas_finish(app,false) }
-		else if g.vec_snap.stage == .Off || g.vec_snap.stage == .Pivot {
+		if ev.vk == VK_SPACE && !e.canvas { return true }
+		if g.vec_snap.stage == .Off || g.vec_snap.stage == .Pivot {
 			if !e.canvas && g.entry.len == 0 { canvas_finish(app,true) }
 			else { g.accept = true }
 		}
@@ -378,7 +392,8 @@ canvas_released :: proc(g: ^Canvas_Gesture,input: UI_Input) -> bool {
 
 canvas_transform_input :: proc(app: ^App_State,input: UI_Input) {
 	g,e := &app.gesture,&app.instr.edit
-	if input.mouse_right_dn || input.focus_lost { canvas_finish(app,false); return }
+	if input.focus_lost { canvas_finish(app,false); return }
+	if right_mouse_gesture(input) { return }
 	apply := canvas_released(g,input) || g.accept || input.mouse_left_dn ||
 	         !e.canvas && app.draw.dragging && input.mouse_left_up
 	// A keyboard confirmation accepts the displayed alignment even if E
@@ -411,7 +426,7 @@ canvas_transform_input :: proc(app: ^App_State,input: UI_Input) {
 			app_end_rot_edge_align(app)
 			app.preview.gpu_active = resume
 		}
-		navigating := app.vec_panning || (!app.eagle.active && input.mouse_wheel != 0)
+		navigating := app.vec_panning || (!app.eagle.active && (input.mouse_wheel != 0 || input.touch_pan != {}))
 		app_update_vector_transform(app,input.mouse_pos,input.shift || g.vec_snap.stage == .Pivot,navigating,free=input.ctrl)
 	}
 	if apply { canvas_finish(app,true) }

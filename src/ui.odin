@@ -542,7 +542,7 @@ view_kind_title :: proc(kind: View_Kind) -> string {
 	case .Step_3D: return "Step 3D"
 	case .Instructions_Canvas: return "Canvas"
 	case .BOM:
-		return "Parts List"
+		return "Arrangement Analysis"
 	case .Profiler:
 		return "Debug Profiler"
 	}
@@ -568,7 +568,7 @@ view_kind_from_name :: proc(name: string) -> (View_Kind, bool) {
 		return .Export_Log, true
 	case "versions", "version", "history", "versions_inspector":
 		return .Versions, true
-	case "parts_list", "bom", "components":
+	case "arrangement_analysis", "parts_list", "bom", "components":
 		return .BOM, true
 	case "profiler", "debug_profiler":
 		return .Profiler, true
@@ -2429,11 +2429,8 @@ panel_tree_init_default :: proc(pt: ^Panel_Tree, studio: Studio_Kind = .Arrange)
 		pt.focused = vector_id
 	}
 	pt.nodes[inspector_id].tabs[1] = Panel_Tab{view_id = panel_next_view_id(pt), kind = .Versions}
-	pt.nodes[inspector_id].tab_count = 2
-	if studio == .Arrange {
-		pt.nodes[inspector_id].tabs[2] = Panel_Tab{view_id = panel_next_view_id(pt), kind = .Joint_Features}
-		pt.nodes[inspector_id].tab_count = 3
-	}
+	pt.nodes[inspector_id].tabs[2] = Panel_Tab{view_id = panel_next_view_id(pt), kind = studio == .Arrange ? .Joint_Features : .Export}
+	pt.nodes[inspector_id].tab_count = 3
 	pt.root = root_id
 	pt.zoom_root = PANEL_NULL
 }

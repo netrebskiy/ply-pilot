@@ -131,6 +131,12 @@ pattern_hints :: proc(app: ^App_State,h: ^Shortcut_Bar) {
 
 instruction_edit_hints :: proc(app: ^App_State,h: ^Shortcut_Bar) {
 	e := &app.instr.edit
+	defer if e.instances != nil { h.title = fmt.tprintf("Instance-relative · %d parts · %s",len(e.instances),h.title) }
+	if e.pick != .None && e.pick != .Locked {
+		h.title = e.pick == .Axis ? "Select rotation axis" : e.pick == .Origin ? "Select first point" : "Select second point"
+		hints(h,{"LMB",e.pick == .Axis ? "Edge or center" : "Vertex"},{"Esc","Cancel"})
+		return
+	}
 	if e.picking_normal {
 		h.title = "Movement normal"
 		hints(h,{"LMB","Pick face"},{"Esc","Cancel"})
@@ -171,12 +177,23 @@ instruction_edit_hints :: proc(app: ^App_State,h: ^Shortcut_Bar) {
 		if e.mode == .Rotate { hints(h,{"C","Pivot"},{"Shift","15° steps"}) }
 		if e.mode == .Align { hints(h,{"E","Center"}) }
 	}
+	if e.pick == .Locked {
+		if value == "" { value = fmt.tprintf("%.2f°",e.preview_mm) }
+		h.title = fmt.tprintf("Rotate around axis  %s",value)
+		hints(h,{"Enter","Apply"},{"Shift","15° steps"})
+		return
+	}
+	if !e.rope && e.mode == .Rotate { hints(h,{"C","Pick axis"}) }
+	if !e.rope && e.mode == .Move {
+		if e.instances == nil && !instr_draft(&app.instr) { hints(h,{"G","Instance-relative"}) }
+		hints(h,{"C","Point to point"})
+	}
 	if !e.rope && e.mode == .Move { hints(h,{"F","Cycle normal/joints"},{"Shift+F","Individual"}) }
 	if e.input.len == 0 {
 		hints(h,{"X/V/Z","Axis"})
 		if !e.rope { hints(h,{"Repeat","Local axis"}) }
 		if e.mode == .Rotate { hints(h,{"R","Trackball"}) }
-		if e.mode == .Move { hints(h,{"N","Face normal"}) }
+		if e.mode == .Move { hints(h,{"D","Face normal"}) }
 		if e.mode == .Move || e.mode == .Scale { hints(h,{"Shift+axis","Plane"}) }
 	}
 	if e.rope && app.instr.rope_nodes && e.axis == 0 && (e.mode == .Move || e.mode == .Rotate || e.mode == .Align) { return }
@@ -230,6 +247,9 @@ draw_hints :: proc(app: ^App_State,h: ^Shortcut_Bar) {
 instruction_hints :: proc(app: ^App_State,h: ^Shortcut_Bar,canvas: bool) {
 	s := &app.instr
 	switch s.prefix {
+	case 'D':
+		h.title = "Copy objects"
+		hints(h,{"S","Selected steps"},{"B","Earlier steps"},{"F","Later steps"},{"V",s.copy_visibility ? "Visibility on" : "Visibility off"},{"Esc","Cancel"})
 	case 'H':
 		h.title = "Handle type"
 		hints(h,{"A","Auto"},{"L","Aligned"},{"F","Free"},{"V","Vector"},{"Esc","Cancel"})
@@ -238,7 +258,9 @@ instruction_hints :: proc(app: ^App_State,h: ^Shortcut_Bar,canvas: bool) {
 		hints(h,{"C","Same component"},{"T","Same thickness"},{"S","Same sheet"},{"V","Invert"},{"A","All visible"},{"Esc","Cancel"})
 	case 'V':
 		h.title = "Visibility"
-		hints(h,{"E","Isolate"},{"A","Show all"},{"D","Hide"},{"S","Show"},{"G","Ghost"},{"R","Reset"},{"Esc","Cancel"})
+		hints(h,{"E","Isolate"},{"A","Show all"},{"D","Hide"},{"S","Show"},{"G","Ghost"})
+		if app.studio == .Instructions && !instr_draft(s) && s.active > 0 { hints(h,{"F","Ghost unchanged"}) }
+		hints(h,{"R","Reset"},{"Esc","Cancel"})
 	case 'C':
 		h.title = "Camera"
 		if app.studio == .Instructions && !instr_draft(s) { hints(h,{"C","Commit"},{"S","Framing"},{"D","Camera"}) }
@@ -248,15 +270,16 @@ instruction_hints :: proc(app: ^App_State,h: ^Shortcut_Bar,canvas: bool) {
 			hints(h,{"Release","Place"},{"Esc","Cancel"})
 			return
 		}
+		if !canvas && instr_has_rope(s) { hints(h,{"Shift+D","Duplicate rope"}) }
 		if !canvas && instr_has_rope(s) && s.rope_nodes {
 			edit_mode_hints(app,h)
 			hints(h,{"Tab","Object"},{"G","Move"},{"R","Rotate"},{"S","Scale"},{"A","Align"},{"E","Extend"},{"V","Handles"},{"Ctrl+click","Insert"},{"Ctrl+drag","Depth"},{"X","Delete"},{"Ctrl+X","Dissolve"},{"F","Join"},{"Alt+C","Toggle closed"})
 			return
 		}
-		hints(h,{"G","Move"},{"R","Rotate"},{"A","Align"},{"S","Scale"},{"Shift+S","Spacing"},{"C","Camera"},{"V","Visibility"},{"Shift+G","Select"})
+		hints(h,{"G","Move"},{"R","Rotate"},{"A","Align"},{"S","Scale"},{"Shift+S","Spacing"},{"C","Camera"},{"V","Visibility"},{"D","Copy"},{"Shift+G","Select"})
 		if !canvas && instr_has_rope(s) { hints(h,{"Tab","Edit spline"}) }
 		if canvas { hints(h,{"Tab","Edit"},{"Shift+1/2/3","Modes"}) }
-		if canvas { hints(h,{"X","Delete"},{"Shift+Q","Paginate"},{"T","Duplicate"}) }
+		if canvas { hints(h,{"X","Delete"},{"Shift+Q","Paginate"},{"Shift+D","Duplicate artwork"},{"T","Duplicate step"}) }
 		hints(h,{"Shift+F","Fit"},{"Space","Commands"})
 	}
 }
@@ -342,6 +365,12 @@ resolve_shortcuts :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 		in_3d := ui.has_design_rect && rect_contains(ui.design_rect,mouse)
 		if app.studio == .Instructions {
 			canvas := instr_canvas_active(app,node,mouse)
+			if app.instr.highlight_mode!=.Off && !canvas {
+				paint := app.instr.highlight_mode==.Paint
+				h.title = paint ? "Paint highlights" : "Highlight faces"
+				hints(h,{"LMB",paint ? "Paint or add" : "Toggle"},{"Ctrl+LMB","Remove"},{"RMB","Orbit"},{"Ctrl+Z","Undo"},{"Esc","Finish"})
+				return
+			}
 			if canvas { h.title = app.draw.parts_only ? "Canvas layout" : "Canvas" }
 			else if in_3d { h.title = app.draw.parts_only ? "Step 3D parts" : "Step 3D" }
 			if canvas && app.draw.tool == .Nodes { draw_hints(app,h) } else { instruction_hints(app,h,canvas) }

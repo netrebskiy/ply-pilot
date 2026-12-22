@@ -295,6 +295,9 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Artwork Mode", "Shift+2", Cmd_Draw{action=.Tool,tool=.Nodes}},
 		Palette_Item{app.studio == .Instructions ? "Layout Mode" : "Part Mode", "Shift+3", Cmd_Draw{action=.Tool,tool=.Off,parts_only=true}},
 	)
+	export_target,_,found_export := panel_find_view(app.panels,.Export)
+	if !found_export { export_target,_,_ = panel_find_view(app.panels,.Inspector) }
+	append(&items,Palette_Item{"Export Panel","",Cmd_Open_View{panel_id=export_target,view_kind=.Export}})
 	parts := app_selected_part_count(app)
 	for mode in Scroll_Mode {
 		if mode == app.scroll_mode { continue }
@@ -314,14 +317,20 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		if app_get_snapshot(app) == nil { return items[:] }
 		s := &app.instr
 		append(&items,
-			Palette_Item{"Select visible parts","Ctrl+A",Cmd_Instr{action=.Visible}},
-			Palette_Item{"Invert visible part selection","Ctrl+Shift+A",Cmd_Instr{action=.Invert}},
+			Palette_Item{"Select visible objects","Ctrl+A",Cmd_Instr{action=.Visible}},
+			Palette_Item{"Invert visible object selection","Ctrl+Shift+A",Cmd_Instr{action=.Invert}},
 			Palette_Item{"Detect assembly joints","",Cmd_Instr{action=.Detect_Joints}},
 		)
-		append(&items,Palette_Item{"Show all parts","V A",Cmd_Instr{action=.Show_All}})
+		append(&items,Palette_Item{"Show all objects","V A",Cmd_Instr{action=.Show_All}})
+		if !instr_draft(s) && s.active > 0 {
+			append(&items,Palette_Item{"Ghost unchanged parts","V F",Cmd_Instr{action=.Ghost_Unchanged}})
+		}
+		if parts > 0 || instr_has_rope(s) {
+			append(&items,Palette_Item{"Isolate selected objects","V E",Cmd_Instr{action=.Isolate}},
+				Palette_Item{"Deselect objects","Alt+A",Cmd_Instr{action=.Deselect}})
+		}
 		if parts > 0 {
-			append(&items,Palette_Item{"Isolate selected parts","V E",Cmd_Instr{action=.Isolate}},
-				Palette_Item{"Reset position","Alt+G",Cmd_Instr{action=.Reset_Position}},
+			append(&items,Palette_Item{"Reset position","Alt+G",Cmd_Instr{action=.Reset_Position}},
 				Palette_Item{"Reset rotation","Alt+R",Cmd_Instr{action=.Reset_Rotation}},
 				Palette_Item{"Reset scale","Alt+S",Cmd_Instr{action=.Reset_Scale}})
 		}
@@ -329,7 +338,6 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			m := app.ui.input.mouse_pos
 			append(&items,Palette_Item{"Move along plate normal","G F",Cmd_Instr{action=.Start_Edit,mode=.Move,axis=4,delta={m.x,m.y,0}}})
 			append(&items,
-				Palette_Item{"Deselect parts","Alt+A",Cmd_Instr{action=.Deselect}},
 				Palette_Item{"Select same component","Shift+G C",Cmd_Instr{action=.Same_Component}},
 				Palette_Item{"Select same plate thickness","Shift+G T",Cmd_Instr{action=.Same_Thickness}},
 				Palette_Item{"Select parts on same sheet","Shift+G S",Cmd_Instr{action=.Same_Sheet}},
@@ -346,6 +354,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			Palette_Item{"New step","Shift+E",Cmd_Instr{action=.New_Step}},
 			Palette_Item{"Duplicate step","T",Cmd_Instr{action=.Duplicate}},
 		)
+		marks := instr_marks(s)
 		maps := 0
 		for id in s.selected { if instr_is_map(id) { maps += 1 } }
 		for canvas in ([]bool{true,false}) {
@@ -353,6 +362,11 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			if canvas { n = len(s.selected) }
 			else { n = rope_editing(app) ? len(s.controls) : instr_has_rope(s) ? 1 : parts }
 			if n == 0 { continue }
+			if canvas && instr_can_copy_art(s,marks) || !canvas && instr_has_rope(s) {
+				m := app.ui.input.mouse_pos
+				append(&items,Palette_Item{canvas ? "Duplicate canvas objects" : "Duplicate 3D ropes","Shift+D",
+				       Cmd_Instr{action=.Duplicate_Objects,canvas=canvas,keep=true,delta={m.x,m.y,0}}})
+			}
 			for mode in ([]Instr_Mode{.Move,.Rotate,.Align,.Scale,.Spacing}) {
 				if canvas && maps > 0 && mode != .Move { continue }
 				if n < 2 && (mode == .Align || mode == .Spacing) { continue }
@@ -363,6 +377,22 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			}
 		}
 		if parts > 0 { append(&items,Palette_Item{"Reset part poses","Shift+R",Cmd_Instr{action=.Reset_Pose}}) }
+		if len(s.views) > 0 {
+			append(&items,Palette_Item{"Activate Step","",Cmd_Instr{action=.Activate_Step}},
+			       Palette_Item{"Add part ID callouts on first appearance","",Cmd_Instr{action=.Auto_Callouts}})
+			for v in s.views {
+				if s.selected[u64(v.id)] {
+					append(&items,Palette_Item{"Highlight mating areas on selected steps","",Cmd_Instr{action=.Selected_Contacts}})
+					break
+				}
+			}
+			for o,i in s.objects {
+				if o.kind == .Inset && s.selected[instr_object_id(o)] {
+					append(&items,Palette_Item{"Activate detail view","",Cmd_Instr{action=.Activate_Inset,id=u32(i)}})
+					break
+				}
+			}
+		}
 		if len(s.views) > 0 && !s.assembly {
 			for v in s.views {
 				if s.selected[u64(v.id)] && v.page != 0 {
@@ -383,6 +413,10 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 				if v.page == 0 { append(&items,Palette_Item{"Paginate loose views","Shift+Q",Cmd_Instr{action=.Paginate}}); break }
 			}
 			append(&items,
+				Palette_Item{"Copy objects to selected steps","D S",Cmd_Instr{action=.Copy_Selected}},
+				Palette_Item{"Copy objects to previous steps","D B",Cmd_Instr{action=.Copy_Backward}},
+				Palette_Item{"Copy objects to following steps","D F",Cmd_Instr{action=.Copy_Forward}},
+				Palette_Item{s.copy_visibility ? "Copy visibility · On" : "Copy visibility · Off","D V",Cmd_Instr{action=.Toggle_Copy_Visibility}},
 				Palette_Item{instr_selected_detail(s) != nil ? "Commit detail view camera" : "Commit camera to selected steps","C C",Cmd_Instr{action=.Commit_Camera}},
 				Palette_Item{"Match orientation","",Cmd_Instr{action=.Match}},
 				Palette_Item{"Match framing","C S",Cmd_Instr{action=.Match_Framing}},
@@ -401,10 +435,13 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 				Palette_Item{"Isometric view","C 4",Cmd_Instr{action=.Isometric}},
 				Palette_Item{"Reverse view","C 5",Cmd_Instr{action=.Reverse}},
 			)
+			if parts > 0 || instr_has_rope(s) {
+				append(&items,
+					Palette_Item{"Hide selected objects","V D",Cmd_Instr{action=.Hide}},
+					Palette_Item{"Show selected objects","V S",Cmd_Instr{action=.Show}})
+			}
 			if parts > 0 {
 				append(&items,
-					Palette_Item{"Hide parts","V D",Cmd_Instr{action=.Hide}},
-					Palette_Item{"Show parts","V S",Cmd_Instr{action=.Show}},
 					Palette_Item{"Ghost parts","V G",Cmd_Instr{action=.Ghost}},
 					Palette_Item{"Reset visibility","V R",Cmd_Instr{action=.Reset}},
 					Palette_Item{"Set part color","",Cmd_Instr{action=.Begin_Color}},
@@ -420,7 +457,17 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 				Palette_Item{"Add detail view from current camera","",Cmd_Instr{action=.Inset,keep=true}},
 				Palette_Item{"Add checkmark","",Cmd_Instr{action=.Checkmark,keep=true}},
 				Palette_Item{"Add incorrect mark","",Cmd_Instr{action=.Cross,keep=true}},
+				Palette_Item{"Edit highlighted faces","",Cmd_Instr{action=.Highlight_Faces}},
+				Palette_Item{"Paint highlight color","",Cmd_Instr{action=.Paint_Highlights}},
+				Palette_Item{"Highlight mating areas","",Cmd_Instr{action=.Contacts}},
+				Palette_Item{len(s.mating_preview)>0 ? "Close mating preview" : "Preview mating areas across all steps","",Cmd_Instr{action=.Preview_Contacts}},
+				Palette_Item{"Highlight mating areas across all steps","",Cmd_Instr{action=.All_Contacts}},
+				Palette_Item{"Highlight whole mating faces","",Cmd_Instr{action=.Features}},
 				Palette_Item{"Clear connection highlights","",Cmd_Instr{action=.Clear_Contacts}})
+			if s.highlight_mode!=.Off {
+				append(&items,Palette_Item{"Finish editing highlights","Esc",Cmd_Instr{action=.End_Highlights}},
+				       Palette_Item{"Recolor all highlights in step","",Cmd_Instr{action=.Recolor_Highlights}})
+			}
 			if instr_has_rope(s) {
 				append(&items,Palette_Item{s.rope_nodes ? "Exit spline Edit" : "Edit selected spline","Tab",Cmd_Instr{action=.Toggle_Rope_Edit}})
 				if !s.rope_nodes { append(&items,Palette_Item{"Remove selected rope","X",Cmd_Instr{action=.Remove_Rope}}) }
@@ -447,12 +494,26 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 					Palette_Item{"Ghost installed position","",Cmd_Instr{action=.Ghost_Installed}},
 					Palette_Item{"Ghost moved position","",Cmd_Instr{action=.Ghost_Moved}},
 					Palette_Item{"Clear ghost positions","",Cmd_Instr{action=.Clear_Ghosts}},
-					Palette_Item{"Toggle X-ray highlight","",Cmd_Instr{action=.Xray}},
-					Palette_Item{"Highlight mating areas","",Cmd_Instr{action=.Contacts}},
-					Palette_Item{"Highlight whole mating faces","",Cmd_Instr{action=.Features}})
+					Palette_Item{"Toggle X-ray highlight","",Cmd_Instr{action=.Xray}})
 			}
 		}
-		marks := instr_marks(s)
+		if len(marks) == 1 && len(s.selected) == 1 && s.objects[marks[0]].kind == .Callout {
+			link := instr_callout(s.objects[marks[0]])
+			if link.extra != 0 {
+				append(&items,Palette_Item{"Ungroup part ID callouts","",Cmd_Instr{action=.Ungroup_Callouts}})
+				next := 1+s.leader%instr_dot_count(&app.vector_space.str_pool,link)
+				append(&items,Palette_Item{"Select next callout leader","",Cmd_Instr{action=.Select_Leader,id=u32(next)}})
+				if s.leader > 0 { append(&items,Palette_Item{"Remove selected leader","X",Cmd_Instr{action=.Remove_Leader}}) }
+			}
+			if s.leader > 0 || link.extra == 0 {
+				append(&items,Palette_Item{"Reset leader endpoint","",Cmd_Instr{action=.Reset_Leader}})
+			}
+		}
+		if len(marks) >= 2 && len(marks) == len(s.selected) {
+			labels := true
+			for i in marks { if s.objects[i].kind != .Callout { labels = false; break } }
+			if labels { append(&items,Palette_Item{"Combine matching part ID callouts","",Cmd_Instr{action=.Combine_Callouts}}) }
+		}
 		if s.maps_disabled {
 			append(&items,Palette_Item{"Enable sheet maps","",Cmd_Instr{action=.Enable_Maps}})
 		} else {
@@ -465,24 +526,21 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			append(&items,Palette_Item{"Delete all sheet maps","",Cmd_Instr{action=.Delete_Maps}})
 		}
 		if maps > 0 { append(&items,Palette_Item{"Reset selected sheet maps","",Cmd_Instr{action=.Reset_Map}}) }
-		if len(s.selected) > 0 { append(&items,Palette_Item{maps == len(s.selected) ? "Hide selected sheet maps" : "Delete selected canvas elements","X",Cmd_Instr{action=.Delete}}) }
+		if len(s.selected) > 0 && s.leader == 0 { append(&items,Palette_Item{maps == len(s.selected) ? "Hide selected sheet maps" : "Delete selected canvas elements","X",Cmd_Instr{action=.Delete}}) }
 		if len(s.labels) > 0 { append(&items,Palette_Item{"Renumber steps","",Cmd_Instr{action=.Renumber}}) }
+		if s.pages > 1 { append(&items,Palette_Item{"Number pages by step order","",Cmd_Instr{action=.Number_Pages}}) }
 		if app.export_job.print.page_count > 0 {
 			append(&items,Palette_Item{"Cancel publication","",Cmd_Instr{action=.Cancel_Print}})
 		} else if s.pages > 0 {
-			append(&items,Palette_Item{"Check publication","",Cmd_Instr{action=.Preflight}},
-				Palette_Item{"Export draft PDF with warnings · 150 DPI...","",Cmd_Instr_PDF{dpi=150}})
-			pages := 0
-			for i in marks { if s.objects[i].kind == .Page { pages += 1 } }
-			for dpi in ([]int{300,150,600}) {
-				append(&items,Palette_Item{fmt.tprintf("Export PDF · all pages · %d DPI...",dpi),"",Cmd_Instr_PDF{dpi=dpi,strict=true}})
+			append(&items,Palette_Item{"Check publication","",Cmd_Instr{action=.Preflight}})
+			pages,page := instr_export_pages(s)
+			for dpi in INSTR_EXPORT_DPI {
+				append(&items,Palette_Item{fmt.tprintf("Export PDF · all pages · %d DPI...",dpi),"",Cmd_Instr_PDF{dpi=dpi}})
 				if pages > 0 {
-					append(&items,Palette_Item{fmt.tprintf("Export PDF · selected pages · %d DPI...",dpi),"",Cmd_Instr_PDF{dpi=dpi,selected=true,strict=true}})
+					append(&items,Palette_Item{fmt.tprintf("Export PDF · selected pages · %d DPI...",dpi),"",Cmd_Instr_PDF{dpi=dpi,selected=true}})
 				}
-				if pages == 1 || (pages == 0 && s.pages == 1) {
-					page := u32(1)
-					for i in marks { if s.objects[i].kind == .Page { page = s.objects[i].page } }
-					append(&items,Palette_Item{fmt.tprintf("Export PNG · page %d · %d DPI...",page,dpi),"",Cmd_Instr_PNG{dpi=dpi,page=page,strict=true}})
+				if page != 0 {
+					append(&items,Palette_Item{fmt.tprintf("Export PNG · page %d · %d DPI...",page,dpi),"",Cmd_Instr_PNG{dpi=dpi,page=page}})
 				}
 			}
 		}
@@ -511,12 +569,9 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 	}
 	joint_target,_,found_joints := panel_find_view(app.panels,.Joint_Features)
 	if !found_joints { joint_target,_,_ = panel_find_view(app.panels,.Inspector) }
-	export_target,_,found_export := panel_find_view(app.panels,.Export)
-	if !found_export { export_target,_,_ = panel_find_view(app.panels,.Inspector) }
 	append(&items,
 		Palette_Item{"Place Part ID Labels","",Cmd_Place_IDs{}},
 		Palette_Item{"Joint Features","",Cmd_Open_View{panel_id=joint_target,view_kind=.Joint_Features}},
-		Palette_Item{"Export Panel","",Cmd_Open_View{panel_id=export_target,view_kind=.Export}},
 		Palette_Item{"Undo", "Ctrl+Z", Cmd_Undo{}},
 		Palette_Item{"Redo", "Ctrl+Shift+Z", Cmd_Redo{}},
 		Palette_Item{"New Project", "Ctrl+G", Cmd_New_Project{}},
@@ -1758,28 +1813,23 @@ pattern_max_count_for_axis :: proc(app: ^App_State, other_count: int) -> int {
 
 app_pattern_recalc_axis_step :: proc(app: ^App_State, axis: u8) {
 	p := &app.vec_pattern
-	if axis == 0 {
-		ext := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_1)
-		if p.has_typed_1 {
-			step_mag := p.distribute_mode \
-				? (p.typed_val_1_mm / f64(max(p.count_1 - 1, 1))) \
-				: (ext + p.typed_val_1_mm)
-			p.step_1_mm = p.dir_1 * step_mag
-			p.gap_1_mm = step_mag - ext
-		} else {
-			p.gap_1_mm = math.hypot(p.step_1_mm.x, p.step_1_mm.y) - ext
-		}
+	dir := axis == 0 ? p.dir_1 : p.dir_2
+	step := axis == 0 ? &p.step_1_mm : &p.step_2_mm
+	extent := pattern_axis_extent_mm(p.base_bbox_mm, dir)
+	typed := axis == 0 ? p.has_typed_1 : p.has_typed_2
+	mag: f64
+	if typed {
+		value := axis == 0 ? p.typed_val_1_mm : p.typed_val_2_mm
+		count := axis == 0 ? p.count_1 : p.count_2
+		mag = p.distribute_mode ? value / f64(max(count-1,1)) : extent + value
+		step^ = dir * mag
 	} else {
-		ext := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_2)
-		if p.has_typed_2 {
-			step_mag := p.distribute_mode \
-				? (p.typed_val_2_mm / f64(max(p.count_2 - 1, 1))) \
-				: (ext + p.typed_val_2_mm)
-			p.step_2_mm = p.dir_2 * step_mag
-			p.gap_2_mm = step_mag - ext
-		} else {
-			p.gap_2_mm = math.hypot(p.step_2_mm.x, p.step_2_mm.y) - ext
-		}
+		mag = draw_len(step^)
+	}
+	if axis == 0 {
+		p.gap_1_mm = mag - extent
+	} else {
+		p.gap_2_mm = mag - extent
 	}
 }
 
@@ -1828,118 +1878,64 @@ app_update_vector_pattern :: proc(app: ^App_State, mouse_pos: Vec2, alt_held: bo
 	cur_mm := vector_screen_to_mm(&app.vector_space, vr, mouse_pos)
 	raw := cur_mm - p.axis_start_mm
 	zoom := max(f64(app.vector_space.zoom), 0.01)
-	dist_px := math.hypot(raw.x, raw.y) * zoom
+	first := p.active_axis == 0
+	dir := first ? p.dir_1 : p.dir_2
+	locked := first ? p.dir_1_locked : p.dir_2_locked
+	typed := first ? p.has_typed_1 : p.has_typed_2
+	count := first ? p.count_1 : p.count_2
+	step := first ? p.step_1_mm : p.step_2_mm
 
-	if p.active_axis == 0 {
-		dir := p.dir_1
-		step_mag := math.hypot(p.step_1_mm.x, p.step_1_mm.y)
-		if dist_px >= 6.0 {
-			if alt_held {
-				ang := math.atan2(raw.y, raw.x)
-				step_rad := 15.0 * (math.PI / 180.0)
-				snapped := math.round(ang / step_rad) * step_rad
-				dir = {math.cos(snapped), math.sin(snapped)}
-				p.dir_1_locked = true
-			} else if !p.dir_1_locked {
-				if math.abs(raw.x) >= math.abs(raw.y) {
-					dir = {(raw.x >= 0) ? 1.0 : -1.0, 0.0}
-				} else {
-					dir = {0.0, (raw.y >= 0) ? 1.0 : -1.0}
-				}
-			}
-			ext := pattern_axis_extent_mm(p.base_bbox_mm, dir)
-			if !p.has_typed_1 {
-				mag_mm := max(0.0, raw.x * dir.x + raw.y * dir.y)
-				if p.distribute_mode {
-					step_mag = mag_mm / f64(max(p.count_1 - 1, 1))
-				} else {
-					step_mag = mag_mm
-					if math.abs(step_mag - ext) * zoom <= 6.0 {
-						step_mag = ext
-					}
-				}
-			}
-		}
-		p.dir_1 = dir
-		if p.has_typed_1 {
-			app_pattern_recalc_axis_step(app, 0)
+	drag := draw_len(raw) * zoom >= 6
+	if alt_held && drag {
+		increment := math.PI / 12
+		angle := math.round(draw_angle(raw) / increment) * increment
+		dir = {math.cos(angle), math.sin(angle)}
+		locked = true
+	} else if !locked && first && drag {
+		if math.abs(raw.x) >= math.abs(raw.y) {
+			dir = {raw.x >= 0 ? 1 : -1, 0}
 		} else {
-			ext := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_1)
-			p.step_1_mm = p.dir_1 * step_mag
-			p.gap_1_mm = step_mag - ext
+			dir = {0, raw.y >= 0 ? 1 : -1}
 		}
-		if !p.dir_2_locked {
-			perp := Vec2_f64{-p.dir_1.y, p.dir_1.x}
-			if p.dir_2.x * perp.x + p.dir_2.y * perp.y < 0 {
-				perp = -perp
-			}
-			p.dir_2 = perp
-			if p.rectangular {
-				sm2 := math.hypot(p.step_2_mm.x, p.step_2_mm.y)
-				p.step_2_mm = p.dir_2 * sm2
-				p.gap_2_mm = sm2 - pattern_axis_extent_mm(p.base_bbox_mm, p.dir_2)
-			}
-		}
+	} else if !locked && !first {
+		// An unlocked second axis only responds to perpendicular motion.
+		perp := draw_perp(p.dir_1)
+		d := draw_dot(raw, perp)
+		drag = math.abs(d) * zoom >= 6
+		if drag { dir = d >= 0 ? perp : -perp }
+	}
+
+	if first {
+		p.dir_1, p.dir_1_locked = dir, locked
 	} else {
-		dir := p.dir_2
-		step_mag := math.hypot(p.step_2_mm.x, p.step_2_mm.y)
-		if alt_held && dist_px >= 6.0 {
-			ang := math.atan2(raw.y, raw.x)
-			step_rad := 15.0 * (math.PI / 180.0)
-			snapped := math.round(ang / step_rad) * step_rad
-			dir = {math.cos(snapped), math.sin(snapped)}
-			p.dir_2_locked = true
-			ext := pattern_axis_extent_mm(p.base_bbox_mm, dir)
-			if !p.has_typed_2 {
-				mag_mm := max(0.0, raw.x * dir.x + raw.y * dir.y)
-				if p.distribute_mode {
-					step_mag = mag_mm / f64(max(p.count_2 - 1, 1))
-				} else {
-					step_mag = mag_mm
-					if math.abs(step_mag - ext) * zoom <= 6.0 {
-						step_mag = ext
-					}
-				}
-			}
-		} else if p.dir_2_locked {
-			if dist_px >= 6.0 && !p.has_typed_2 {
-				ext := pattern_axis_extent_mm(p.base_bbox_mm, dir)
-				mag_mm := max(0.0, raw.x * dir.x + raw.y * dir.y)
-				if p.distribute_mode {
-					step_mag = mag_mm / f64(max(p.count_2 - 1, 1))
-				} else {
-					step_mag = mag_mm
-					if math.abs(step_mag - ext) * zoom <= 6.0 {
-						step_mag = ext
-					}
-				}
-			}
-		} else {
-			perp := Vec2_f64{-p.dir_1.y, p.dir_1.x}
-			proj := raw.x * perp.x + raw.y * perp.y
-			if math.abs(proj) * zoom >= 6.0 {
-				dir = (proj >= 0) ? perp : -perp
-				ext := pattern_axis_extent_mm(p.base_bbox_mm, dir)
-				if !p.has_typed_2 {
-					mag_mm := math.abs(proj)
-					if p.distribute_mode {
-						step_mag = mag_mm / f64(max(p.count_2 - 1, 1))
-					} else {
-						step_mag = mag_mm
-						if math.abs(step_mag - ext) * zoom <= 6.0 {
-							step_mag = ext
-						}
-					}
-				}
+		p.dir_2, p.dir_2_locked = dir, locked
+	}
+	if typed {
+		app_pattern_recalc_axis_step(app, p.active_axis)
+	} else {
+		extent := pattern_axis_extent_mm(p.base_bbox_mm, dir)
+		mag := draw_len(step)
+		if drag {
+			mag = max(0.0, draw_dot(raw,dir))
+			if p.distribute_mode {
+				mag /= f64(max(count-1,1))
+			} else if math.abs(mag-extent)*zoom <= 6 {
+				mag = extent
 			}
 		}
-		p.dir_2 = dir
-		if p.has_typed_2 {
-			app_pattern_recalc_axis_step(app, 1)
+		if first {
+			p.step_1_mm, p.gap_1_mm = dir*mag, mag-extent
 		} else {
-			ext := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_2)
-			p.step_2_mm = p.dir_2 * step_mag
-			p.gap_2_mm = step_mag - ext
+			p.step_2_mm, p.gap_2_mm = dir*mag, mag-extent
+		}
+	}
+	if first && !p.dir_2_locked {
+		perp := draw_perp(dir)
+		p.dir_2 = draw_dot(p.dir_2,perp) < 0 ? -perp : perp
+		if p.rectangular {
+			mag := draw_len(p.step_2_mm)
+			p.step_2_mm = p.dir_2 * mag
+			p.gap_2_mm = mag - pattern_axis_extent_mm(p.base_bbox_mm, p.dir_2)
 		}
 	}
 }
@@ -1994,8 +1990,7 @@ app_pattern_adjust_count :: proc(app: ^App_State, delta: int) {
 app_pattern_toggle_distribute :: proc(app: ^App_State) {
 	if !app.vec_pattern.active { return }
 	p := &app.vec_pattern
-	was_dist := p.distribute_mode
-	p.distribute_mode = !was_dist
+	p.distribute_mode = !p.distribute_mode
 	if p.has_typed_1 {
 		ext1 := pattern_axis_extent_mm(p.base_bbox_mm, p.dir_1)
 		if p.distribute_mode {
@@ -2098,7 +2093,7 @@ inspector_number :: proc(it: ^Flat_Item, field: Inspector_Field) -> (f64, bool) 
 }
 
 insp_instruction_length :: proc(field: Inspector_Field) -> bool {
-	return field == .Detail_Width || field == .Arrow_Width || field == .Rope_Diameter
+	return field == .Detail_Width || field == .Arrow_Width || field == .Rope_Diameter || field == .Rope_Start || field == .Rope_End || field == .Xray_Intensity || field == .Map_Size
 }
 
 inspector_numeric :: proc(field: Inspector_Field) -> bool {
@@ -2119,6 +2114,18 @@ app_inspector_begin_edit :: proc(app: ^App_State, field: Inspector_Field, item_i
 }
 
 insp_length_command :: proc(field: Inspector_Field,id: u32,value: f64) -> Command {
+	if field == .Map_Size {
+		if !(value >= 10 && value <= 500) { return nil }
+		return Cmd_Instr{action=.Map_Size,delta={f32(value),0,0}}
+	}
+	if field == .Xray_Intensity {
+		if !(value >= 0 && value <= 200) { return nil }
+		return Cmd_Instr{action=.Xray_Intensity,delta={f32(value),0,0}}
+	}
+	if field == .Rope_Start || field == .Rope_End {
+		if !(value >= 0 && value <= 100) { return nil }
+		return Cmd_Instr{action=.Rope_Point,id=field == .Rope_Start ? 5 : 6,delta={f32(value),0,0}}
+	}
 	if field == .Detail_Width {
 		if !(value >= 0 && value <= 100) { return nil }
 		return Cmd_Instr{action=.Detail_Width,id=id,delta={f32(value),0,0}}
@@ -2136,17 +2143,22 @@ app_inspector_command :: proc(app: ^App_State) -> Command {
 	if insp_instruction_length(ed.field) {
 		s,id := &app.instr,ed.item_id
 		old: f64
-		if ed.field == .Detail_Width {
-			if int(id) >= len(s.objects) || instr_selected_detail(s) != &s.objects[id] { return nil }
+		if ed.field == .Map_Size {
+			old = f64(s.map_percent)
+		} else if ed.field == .Xray_Intensity {
+			if int(id) >= len(s.details) || !xray_target(app,int(id)) { return nil }
+			old = xray_intensity(s.details[id])
+		} else if ed.field == .Detail_Width {
+			if int(id) >= len(s.objects) || s.objects[id].kind != .Inset || !s.selected[instr_object_id(s.objects[id])] { return nil }
 			old = f64(instr_inset(s.objects[id]).width)
 		} else if ed.field == .Arrow_Width {
 			if int(id) >= len(s.objects) || s.objects[id].kind != .Arrow || !s.selected[instr_object_id(s.objects[id])] { return nil }
 			old = instr_arrow(s.objects[id]).width
 		} else {
 			if !instr_has_rope(s) || s.rope_edit != int(id) { return nil }
-			old = 2*s.details[id-1].radius
+			old = rope_property(s.details[id-1],ed.field)
 		}
-		if txt == fmt.tprintf("%.2f",old) { return nil }
+		if ed.field != .Xray_Intensity && txt == fmt.tprintf("%.2f",old) { return nil }
 		value,valid := parse_length_mm(txt,old)
 		if !valid { return nil }
 		return insp_length_command(ed.field,id,value)
@@ -2183,7 +2195,7 @@ app_inspector_command :: proc(app: ^App_State) -> Command {
 	}
 
 	switch ed.field {
-	case .None, .Arrow_Width, .Rope_Diameter, .Detail_Width:
+	case .None, .Arrow_Width, .Rope_Diameter, .Rope_Start, .Rope_End, .Detail_Width, .Xray_Intensity, .Map_Size:
 	case .Pos_X, .Pos_Y, .Rot_Deg, .Sheet_W, .Sheet_H, .Label_Height:
 		if !it.selected || txt == "$" { return nil }
 		// Accepting the displayed value must preserve any hidden precision.
@@ -2471,8 +2483,24 @@ app_route_stage_text :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Ev
 app_route_stage_modal :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Event, focused_node: ^Panel_Node, input: UI_Input) -> bool {
 	if ev.consumed || ev.kind != .Key { return false }
 	ke := &ev.key
+	if modal == .None && ke.vk == VK_ESCAPE && (app.design_lmb_down || app.vec_lmb_down || app.instr.rope_press.active) {
+		app.design_lmb_down,app.vec_lmb_down = false,false
+		app.ui.box_select,app.instr.rope_press = {},{}
+		input_event_consume(ev)
+		return true
+	}
+	if app.joint_job.resume_view != 0 && ke.vk == VK_ESCAPE {
+		app.joint_job.resume_view = 0
+		app_set_status(app,"Mating highlights canceled")
+		return true
+	}
 	if app.export_job.placement.active && ke.vk == VK_ESCAPE {
 		cancel_part_ids(&app.export_job)
+		input_event_consume(ev)
+		return true
+	}
+	if modal==.None && app.studio==.Instructions && app.instr.highlight_mode!=.Off && ke.vk==VK_ESCAPE {
+		app_push_command(app,Cmd_Instr{action=.End_Highlights})
 		input_event_consume(ev)
 		return true
 	}
@@ -2718,7 +2746,7 @@ app_route_stage_modal :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_E
 			if !ke.ctrl && !ke.alt { app.vec_pattern.alternate_flip = !app.vec_pattern.alternate_flip }
 		case VK_RETURN:
 			app_confirm_vector_pattern(app)
-		case VK_ESCAPE, VK_SPACE:
+		case VK_ESCAPE:
 			app_cancel_vector_pattern(app)
 		case VK_TAB:
 			if ke.shift && app.vec_pattern.rectangular {
@@ -2838,11 +2866,7 @@ app_route_stage_studio :: proc(app: ^App_State, ev: ^Input_Event, input: UI_Inpu
 			return true
 		}
 		if ke.vk == VK_ESCAPE {
-			if app.vec_lmb_down {
-				app.vec_lmb_down, app.ui.box_select.active = false, false
-				input_event_consume(ev)
-				return true
-			} else if (app.draw.tool == .Nodes || app.draw.tool == .Off) && warp_suspended(canvas_space(app)) >= 0 {
+			if (app.draw.tool == .Nodes || app.draw.tool == .Off) && warp_suspended(canvas_space(app)) >= 0 {
 				_ = app_execute_command(app, Cmd_Warp{action = .Resume})
 				input_event_consume(ev)
 				return true
@@ -3018,7 +3042,7 @@ app_route_stage_studio :: proc(app: ^App_State, ev: ^Input_Event, input: UI_Inpu
 app_route_input_events :: proc(app: ^App_State, q: ^Input_Queue, input: UI_Input) {
 	focused_node: ^Panel_Node = panel_is_leaf(app.panels, app.panels.focused) ? &app.panels.nodes[app.panels.focused] : nil
 
-	if input.focus_lost || input.mouse_left_dn || input.mouse_right_dn {
+	if input.focus_lost || input.mouse_left_dn {
 		app.draw_pending, app.visual_mode, app.auto_select_pending = false, false, false
 		app.instr.prefix = 0
 	}
@@ -3082,7 +3106,7 @@ canvas_mode_key :: proc(app: ^App_State,ke: UI_Key_Event,spline := false) -> boo
 		if spline {
 			if nodes != app.instr.rope_nodes { _ = app_execute_command(app,Cmd_Instr{action=.Toggle_Rope_Edit}) }
 			if ke.vk != '3' { return true }
-			app.instr.rope_edit = 0
+			rope_clear_selection(&app.instr)
 		}
 		_ = app_execute_command(app,Cmd_Draw{action=.Tool,tool=nodes ? .Nodes : .Off,parts_only=ke.vk == '3'})
 	}

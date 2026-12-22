@@ -225,6 +225,17 @@ test_ui_layout_and_2px_max_rounding :: proc(t: ^testing.T) {
 	}
 }
 
+test_click_box :: proc(a: ^App_State, input: UI_Input, key: string) {
+	ev := input
+	ev.mouse_pos = rect_center(ui_box_lookup_or_create(&a.ui,fnv64a_str(key)).rect)
+	ev.mouse_left,ev.mouse_left_dn = true,true
+	app_build_ui(a,ev,nil)
+	ev.mouse_left,ev.mouse_left_dn,ev.mouse_left_up = false,false,true
+	app_build_ui(a,ev,nil)
+	_ = app_drain_commands(a)
+	app_build_ui(a,input,nil)
+}
+
 @(test)
 test_arrange_workspace :: proc(t: ^testing.T) {
 	app: App_State
@@ -249,16 +260,6 @@ test_arrange_workspace :: proc(t: ^testing.T) {
 		}
 	}
 
-	click :: proc(a: ^App_State, input: UI_Input, key: string) {
-		ev := input
-		ev.mouse_pos = rect_center(ui_box_lookup_or_create(&a.ui,fnv64a_str(key)).rect)
-		ev.mouse_left,ev.mouse_left_dn = true,true
-		app_build_ui(a,ev,nil)
-		ev.mouse_left,ev.mouse_left_dn,ev.mouse_left_up = false,false,true
-		app_build_ui(a,ev,nil)
-		_ = app_drain_commands(a)
-		app_build_ui(a,input,nil)
-	}
 	pid := pt.focused
 	plus := fmt.tprintf("tadd_%d",pid)
 	open_from_keyboard :: proc(a: ^App_State, input: UI_Input) {
@@ -276,13 +277,13 @@ test_arrange_workspace :: proc(t: ^testing.T) {
 	key_popup := ui_box_lookup_or_create(&app.ui,fnv64a_str("unified_palette")).rect
 	testing.expect(t,app_execute_command(&app,Cmd_Open_Palette{kind=.None}))
 	app_build_ui(&app,input,nil)
-	click(&app,input,plus)
+	test_click_box(&app,input,plus)
 	testing.expect_value(t,app.palette.kind,Palette_Kind.Add_Tab)
 	popup := ui_box_lookup_or_create(&app.ui,fnv64a_str("unified_palette"))
 	testing.expect_value(t,popup.rect,key_popup)
 	testing.expect_value(t,popup.rect.y0,app.palette.anchor.y1)
 	testing.expect_value(t,popup.rect.x0,app.palette.anchor.x0)
-	click(&app,input,"pal_row_0")
+	test_click_box(&app,input,"pal_row_0")
 	testing.expect_value(t,app.palette.kind,Palette_Kind.None)
 	testing.expect_value(t,pt.nodes[pid].tab_count,2)
 	testing.expect_value(t,pt.nodes[pid].tabs[1].kind,View_Kind.Design_Space)
@@ -295,13 +296,13 @@ test_arrange_workspace :: proc(t: ^testing.T) {
 	testing.expect_value(t,popup.rect.y1,app.palette.anchor.y0)
 	testing.expect(t,popup.rect.y0 >= 0 && popup.rect.x1 <= input.viewport_w)
 	// Dismissing a popup must not close a tab or trigger the underlying button.
-	click(&app,input,fmt.tprintf("tzoom_%d",pid))
+	test_click_box(&app,input,fmt.tprintf("tzoom_%d",pid))
 	testing.expect_value(t,app.palette.kind,Palette_Kind.None)
 	testing.expect_value(t,pt.zoom_root,PANEL_NULL)
 	custom := plyp_pack_layout(pt)
-	click(&app,input,"studio_picker")
+	test_click_box(&app,input,"studio_picker")
 	testing.expect_value(t,app.palette.kind,Palette_Kind.Studio)
-	click(&app,input,"pal_row_1")
+	test_click_box(&app,input,"pal_row_1")
 	testing.expect_value(t,app.studio,Studio_Kind.Instructions)
 	testing.expect_value(t,panel_leaf_count(app.panels),4)
 	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Arrange}))
@@ -412,7 +413,7 @@ test_panel_tree_and_box_select_and_hide_arranged :: proc(t: ^testing.T) {
 	app_begin_vector_transform(&app, {100, 100})
 	app.vector_space.items[pidx].pos_mm += {25, 15}
 	app_cancel_vector_transform(&app)
-	testing.expect(t, math.abs(app.vector_space.items[pidx].pos_mm.x - orig.x) < 1e-6, "RMB/Esc restores original position")
+	testing.expect(t, math.abs(app.vector_space.items[pidx].pos_mm.x - orig.x) < 1e-6, "Cancel restores original position")
 }
 
 @(test)
@@ -3292,23 +3293,28 @@ test_bom_hover_press_and_frame :: proc(t: ^testing.T) {
 		testing.expect(t, rect_contains(vr, vector_mm_to_screen(vs, vr, b.min)))
 		testing.expect(t, rect_contains(vr, vector_mm_to_screen(vs, vr, b.max)))
 	}
-	model := &app_get_snapshot(&app).model
-	rows := parts_list_rows(&app, model)
+	snap := app_get_snapshot(&app)
+	rows := parts_list_rows(&app,snap)
 	testing.expect_value(t, len(rows), 4)
 	for row in rows { testing.expect(t, row.component != 0) }
 	testing.expect(t, rows[0].component == 2 && rows[0].missing == 2)
 	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {-450, 30}}))
-	rows = parts_list_rows(&app, model)
+	rows = parts_list_rows(&app,snap)
 	testing.expect(t, rows[1].component == 2 && rows[1].id_item > 0 && vs.items[rows[1].id_item-1].computed_id == "A1" && rows[1].missing == 1)
 	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {-50, 0}}))
-	rows = parts_list_rows(&app, model)
+	rows = parts_list_rows(&app,snap)
 	testing.expect(t, rows[0].component == 2 && rows[0].missing == 2, "Overhang does not count")
 	testing.expect(t, app_execute_command(&app, Cmd_Translate_Selected_Flats{delta_mm = {50, 0}}))
-	for copies in 2 ..= 3 {
+	for _ in 2 ..= 3 {
 		testing.expect(t, app_execute_command(&app, Cmd_Duplicate_Selected_Flats{}))
-		rows = parts_list_rows(&app, model)
-		testing.expect(t, rows[3].component == 2 && rows[3].missing == 2-copies)
+		rows = parts_list_rows(&app,snap)
+		testing.expect_value(t,len(rows),3)
+		for r in rows { testing.expect(t,r.component != 2 && r.missing > 0) }
 	}
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
+	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
+	rows = parts_list_rows(&app,snap)
+	testing.expect(t,len(rows) == 4 && rows[1].component == 2 && rows[1].missing == 1)
 }
 
 @(test)
@@ -3524,12 +3530,14 @@ test_vector_align_mode_and_center_submode :: proc(t: ^testing.T) {
 	testing.expect(t, math.abs(app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)].pos_mm.y - 40.0) < 1e-5, "undo restored p0.y")
 	testing.expect(t, math.abs(app.vector_space.items[vector_space_find_by_id(&app.vector_space, id1)].pos_mm.y - 120.0) < 1e-5, "undo restored p1.y")
 
-	// RMB cancel while holding A restores origins and suppresses until A is released
+	// Only Escape cancels the alignment while A is held.
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, a_held = true})
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x + 30, vr_center.y}, a_held = true})
 	testing.expect_value(t, app.vec_align.mode, Align_Mode.Right)
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = {vr_center.x + 30, vr_center.y}, a_held = true, mouse_right_dn = true})
-	testing.expect(t, !app.vec_align.active && app.vec_align.suppressed_until_up, "RMB cancels & suppresses while A held")
+	testing.expect(t, app.vec_align.active && app.vec_align.mode == .Right)
+	app_gui_frame(&app, {viewport_w=1400,viewport_h=800,dt=0.016,mouse_pos=vr_center,a_held=true,key_count=1,keys={0={vk=VK_ESCAPE}}})
+	testing.expect(t, !app.vec_align.active && app.vec_align.suppressed_until_up, "Escape suppresses alignment while A is held")
 	testing.expect(t, math.abs(app.vector_space.items[vector_space_find_by_id(&app.vector_space, id0)].pos_mm.x - 35.0) < 1e-5, "cancel restored p0.x")
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = vr_center, a_held = false})
 	testing.expect(t, !app.vec_align.suppressed_until_up, "releasing A clears suppression")
@@ -3662,6 +3670,8 @@ test_vector_pattern_linear_and_rectangular_ux :: proc(t: ^testing.T) {
 	// 4. Alt direction persists after Alt release, and T/Tab defaults Axis 2 perpendicular to Axis 1
 	app_gui_frame(&app, in_t)
 	testing.expect(t, app.vec_pattern.active, "re-enter pattern")
+	app_gui_frame(&app,{viewport_w=1400,viewport_h=800,dt=0.016,mouse_pos=vr_center,mouse_right_dn=true})
+	testing.expect(t,app.vec_pattern.active)
 	a30 := 30.0 * math.PI / 180.0
 	pos30 := Vec2{vr_center.x + f32(100.0 * math.cos(a30)), vr_center.y + f32(100.0 * math.sin(a30))}
 	app_gui_frame(&app, UI_Input{viewport_w = 1400, viewport_h = 800, dt = 0.016, mouse_pos = pos30, alt = true})
@@ -4730,6 +4740,55 @@ test_rotate_edge_align_submode :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_orbit_during_edits :: proc(t: ^testing.T) {
+	a: App_State
+	if !testing.expect(t,app_init(&a,true,0,nil,nil)) { return }
+	defer app_destroy(&a)
+	defer free_all(context.temp_allocator)
+	testing.expect(t,app_execute_command(&a,Cmd_Load_Sample{"cabinet_v1"}))
+	for steps in ([]bool{false,true}) {
+		if steps {
+			testing.expect(t,app_execute_command(&a,Cmd_Switch_Studio{.Instructions}))
+			testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.New_Step}))
+			testing.expect(t,app_execute_command(&a,Cmd_Select_Part{0,false}))
+		} else {
+			testing.expect(t,app_execute_command(&a,Cmd_Draw{action=.Tool,tool=.Line}))
+		}
+		frame := UI_Input{viewport_w=1400,viewport_h=800,dt=0.016}
+		app_gui_frame(&a,frame)
+		if !testing.expect(t,a.ui.has_design_rect) { return }
+		p := rect_center(a.ui.design_rect)
+		if steps {
+			testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Start_Edit,mode=.Move,delta={p.x-20,p.y,0}}))
+			instr_edit_input(&a,{mouse_pos=p})
+			testing.expect(t,a.instr.edit.modified)
+		}
+		preview := a.instr.edit.preview_mm
+		before := steps ? instr_work_view(&a).camera : a.camera
+		cursor := a.undo_cursor
+		frame.mouse_pos,frame.mouse_right,frame.mouse_right_dn = p,true,true
+		app_gui_frame(&a,frame)
+		testing.expect(t,a.design_orbiting)
+		frame.mouse_right_dn,frame.mouse_delta = false,{25,10}
+		frame.mouse_pos += frame.mouse_delta
+		app_gui_frame(&a,frame)
+		frame.mouse_right,frame.mouse_right_up,frame.mouse_delta = false,true,{}
+		app_gui_frame(&a,frame)
+		testing.expect(t,!a.design_orbiting && a.undo_cursor == cursor)
+		if steps {
+			testing.expect(t,instr_work_view(&a).camera != before && a.instr.views[0].camera == before)
+			testing.expect(t,a.instr.edit.mode == .Move && a.instr.edit.modified && a.instr.edit.preview_mm == preview)
+		} else {
+			testing.expect(t,a.camera != before && a.draw.tool == .Line)
+		}
+		frame.mouse_right_up,frame.key_count,frame.keys[0].vk = false,1,VK_ESCAPE
+		app_gui_frame(&a,frame)
+		testing.expect(t,steps ? a.instr.edit.mode == .None : a.draw.tool == .Nodes)
+		testing.expect(t,a.undo_cursor == cursor)
+	}
+}
+
+@(test)
 test_free_orbit_camera :: proc(t: ^testing.T) {
 	cam := camera_default()
 	// Multi-axis 3-DOF free orbit past +-90 deg pitch + roll
@@ -4840,8 +4899,11 @@ test_instructions_canvas_pointer :: proc(t: ^testing.T) {
 	testing.expect(t,s.views[0].pos == start && s.edit.mode == .None)
 	app.ui.input = {mouse_pos={460,240},mouse_left_dn=true,mouse_left=true}
 	pump(&app)
-	app.ui.input = {mouse_pos={340,400},mouse_right_dn=true}
+	app.ui.input = {mouse_pos={340,400},mouse_right_dn=true,mouse_left=true}
 	pump(&app)
+	testing.expect(t,app.vec_lmb_down)
+	app_process_keyboard(&app,{mouse_pos={340,400},key_count=1,keys={0={vk=VK_ESCAPE}}})
+	testing.expect(t,!app.vec_lmb_down)
 	testing.expect(t,!app.vec_transform_active && s.views[0].pos == start && s.edit.mode == .None)
 	local := Vec2{180,140}
 	anchor := canvas_world({},c.pan,c.zoom,local)
@@ -5094,7 +5156,7 @@ test_compute_pool_ring_cancel_and_dual_scratch :: proc(t: ^testing.T) {
 @(test)
 test_io_worker_serial_order_and_overlap :: proc(t: ^testing.T) {
 	io: IO_Worker
-	if !testing.expect(t, io_worker_init(&io)) { return }
+	io_worker_init(&io)
 	defer io_worker_destroy(&io)
 
 	IO_Step :: struct {

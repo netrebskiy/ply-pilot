@@ -242,22 +242,14 @@ vector_tree_parents :: proc(vs: ^Vector_Space_State,rows: []Vector_Tree_Row) {
 }
 
 // Keep scroll extent exact while creating widgets only for visible rows.
-Vector_Row_Window :: struct {
-	y, stride, height: f32,
-	skipped: int,
-}
-
-vector_flush_skipped :: proc(ui: ^UI_State, window: ^Vector_Row_Window) {
-	if window.skipped == 0 { return }
-	gap := ui_make_box(ui, "", {})
-	gap.pref_size[1] = ui_px(f32(window.skipped)*window.stride - ui_current_parent(ui).gap, 1)
-	window.skipped = 0
+ui_skip_rows :: proc(ui: ^UI_State,count: int,stride: f32) {
+	if count > 0 { ui_make_box(ui,"",{}).pref_size[1] = ui_px(f32(count)*stride) }
 }
 
 app_emit_vec_outliner :: proc(app: ^App_State,panel_id: u32,sc: ^UI_Box,rows: []Outliner_Row,searching: bool,item_hit: ^bool) {
 	vs,ui := &app.vector_space,&app.ui
 	first,end := outliner_window(ui,sc,len(rows))
-	defer outliner_gap(ui,len(rows)-end)
+	defer ui_skip_rows(ui,len(rows)-end,ui_em(ui,OUTLINE_EM).value)
 	for k in first..<end {
 		idx,depth := rows[k].index,rows[k].depth
 		it := &vs.items[idx]
@@ -343,7 +335,7 @@ Parts_List_Row :: struct {
 Parts_List :: struct {
 	rows: [dynamic]Parts_List_Row,
 	next: [dynamic]u32,
-	items, components: rawptr,
+	items: rawptr,
 	generation, revision: u64,
 	bodies: int,
 }
@@ -359,21 +351,20 @@ parts_list_selected :: proc(app: ^App_State, row: Parts_List_Row) -> bool {
 	return false
 }
 
-parts_list_rows :: proc(app: ^App_State, model: ^BRP0_Model) -> []Parts_List_Row {
+parts_list_rows :: proc(app: ^App_State, snap: ^Render_Snapshot) -> []Parts_List_Row {
+	if snap == nil || len(snap.model.components) == 0 { return nil }
+	model := &snap.model
 	vs, list := &app.vector_space, &app.parts_list
-	generation := u64(0)
-	if snap := app_get_snapshot(app); snap != nil { generation = snap.generation }
 	total := len(model.bodies)+len(vs.items)
 	if list.rows.allocator.procedure == nil {
 		list.rows = make([dynamic]Parts_List_Row,app.allocator)
 		list.next = make([dynamic]u32,app.allocator)
-	} else if list.revision == vs.parts_revision && list.generation == generation &&
-	          list.items == raw_data(vs.items) && list.components == raw_data(model.components) &&
-	          list.bodies == len(model.bodies) && len(list.next) == total {
+	} else if list.generation == snap.generation && list.revision == vs.parts_revision &&
+	          list.items == raw_data(vs.items) && len(list.next) == total {
 		return list.rows[:]
 	}
-	list.items, list.components = raw_data(vs.items), raw_data(model.components)
-	list.revision, list.generation, list.bodies = vs.parts_revision, generation, len(model.bodies)
+	list.items = raw_data(vs.items)
+	list.revision, list.generation, list.bodies = vs.parts_revision, snap.generation, len(model.bodies)
 	resize(&list.rows,len(model.components))
 	resize(&list.next,total)
 	rows := list.rows[:]
@@ -389,14 +380,14 @@ parts_list_rows :: proc(app: ^App_State, model: ^BRP0_Model) -> []Parts_List_Row
 		if it.ephemeral { continue }
 		if id := bom_component_id(vs, &it, model); id != max(u32) {
 			row := &rows[id]
-			if row.id_item == 0 && it.computed_id != "" { row.id_item = u32(i+1) }
+			if row.id_item == 0 && len(it.computed_id)>0 && it.computed_id[0]!='?' { row.id_item = u32(i+1) }
 			if it.host_sheet_id != FLAT_ITEM_NONE && !it.overhang_warn { row.missing -= 1 }
 			list.next[list.bodies+i], row.first_item = row.first_item, u32(i+1)
 		}
 	}
 	n := 0
 	for comp, ci in model.components {
-		if comp.flags & BRP0_COMP_FLAG_LEAF == 0 { continue }
+		if comp.flags & BRP0_COMP_FLAG_LEAF == 0 || rows[ci].missing <= 0 { continue }
 		rows[n] = rows[ci]
 		n += 1
 	}
@@ -408,94 +399,181 @@ parts_list_rows :: proc(app: ^App_State, model: ^BRP0_Model) -> []Parts_List_Row
 	return list.rows[:]
 }
 
-app_build_bom :: proc(app: ^App_State, panel: u32, model: ^BRP0_Model, query: string, width: f32) {
-	ui := &app.ui
-	rows := parts_list_rows(app, model)
-	pattern := search_pattern(query)
-
-	// Leave space for the component name even in a narrow dock.
-	id_width := min(ui_em(ui, 4).value, width*0.14)
-	qty_width := min(ui_em(ui, 5.5).value, width*0.26)
-	sc := ui_make_box(ui, fmt.tprintf("###bom_%d", panel), {.Clip, .Scroll_Y, .Allow_Overflow_Y})
-	sc.pref_size = {ui_fill(), ui_fill()}
+analysis_list :: proc(ui: ^UI_State,key: string,count: int,height,stride: f32) -> (sc: ^UI_Box,first,end: int) {
+	sc = ui_make_box(ui,key,{.Clip,.Scroll_Y,.Allow_Overflow_Y})
+	sc.pref_size = {ui_fill(),ui_px(height,0)}
 	sc.child_layout_axis = .Y
-	_ = ui_signal_from_box(ui, sc)
-	ui_push_parent(ui, sc)
-	defer ui_pop_parent(ui)
-	// Filter before indexing the scroll range. Row keys still use component IDs.
-	if query != "" {
-		filtered := make([dynamic]Parts_List_Row,context.temp_allocator)
+	_ = ui_signal_from_box(ui,sc)
+	ui_push_parent(ui,sc)
+	first = clamp(int(sc.view_off_y/stride)-1,0,count-1)
+	end = clamp(int((sc.view_off_y+height)/stride)+2,first+1,count)
+	ui_skip_rows(ui,first,stride)
+	return
+}
+
+analysis_row :: proc(ui: ^UI_State,sc: ^UI_Box,key,name,detail: string,selected,enabled: bool) -> (sig: UI_Signal) {
+	row := ui_make_box(ui,key,{.Clip,.Draw_Background})
+	row.pref_size = {ui_pct(1,1),ui_em(ui,1.65,1)}
+	row.child_layout_axis = .X
+	row.padding.x = math.round(ui.font_size*0.6)
+	row.bg_color = selected ? ui_theme_color(ui,.Selected) : 0
+	if enabled {
+		row.flags += {.Clickable,.Draw_Hot_Effects,.Draw_Active_Effects}
+		row.hot_bg_color = ui_theme_color(ui,.Button_Hot)
+		if rect_contains(sc.rect,ui.input.mouse_pos) || ui.active_key == row.key {
+			sig = ui_signal_from_box(ui,row)
+		}
+	}
+	ui_push_parent(ui,row)
+	label := ui_label(ui,fmt.tprintf("%s%s_name",name,key),!enabled,1.65)
+	label.pref_size[0] = ui_fill()
+	label.flags += {.Clip}
+	value := ui_label(ui,fmt.tprintf("%s%s_value",detail,key),true,1.65)
+	if enabled { value.text_color = ui_theme_color(ui,.Warning) }
+	ui_pop_parent(ui)
+	return
+}
+
+app_build_analysis :: proc(app: ^App_State,panel: u32,snap: ^Render_Snapshot,pattern: []Search_Letter,height: f32) {
+	ui,vs,s := &app.ui,&app.vector_space,&app.analysis
+	rows := parts_list_rows(app,snap)
+	hits := s.hits[:]
+	if len(pattern)>0 {
+		missing := make([dynamic]Parts_List_Row,context.temp_allocator)
 		for r in rows {
-			if search_contains(pattern,brep_component_name(model,r.component)) { append(&filtered,r) }
+			if search_contains(pattern,brep_component_name(&snap.model,r.component)) { append(&missing,r) }
 		}
-		rows = filtered[:]
-	}
-	stride := ui_em(ui,1.65).value+sc.gap
-	height := rect_height(sc.rect)
-	if height <= 0 { height = ui.input.viewport_h }
-	first := clamp(int(sc.view_off_y/stride)-1,0,len(rows))
-	end := clamp(int((sc.view_off_y+height)/stride)+2,first+1,len(rows)+1)
-	win := Vector_Row_Window{stride=stride,skipped=first}
-	vector_flush_skipped(ui,&win)
-	defer {
-		win.skipped = len(rows)+1-end
-		vector_flush_skipped(ui,&win)
-	}
-	for index in first ..< end {
-		header := index == 0
-		part := Parts_List_Row{component = -1}
-		if !header { part = rows[index-1] }
-		ci := part.component
-		i := ci+1
-		cells := [4]string{"Component", "ID", "Original", "Arranged"}
-		if !header {
-			name := brep_component_name(model, ci)
-			original := int(model.components[ci].visible_qty)
-			id := part.id_item > 0 ? app.vector_space.items[part.id_item-1].computed_id : "-"
-			cells = {name, id, fmt.tprintf("%d", original), fmt.tprintf("%d", original-part.missing)}
+		rows = missing[:]
+		found := make([dynamic]Interference_Row,context.temp_allocator)
+		for r in hits {
+			if search_contains(pattern,str_pool_get(&vs.str_pool,r.name_str_id)) { append(&found,r) }
 		}
-		row := ui_make_box(ui, fmt.tprintf("###bom_row_%d_%d", panel, i), {.Clip, .Draw_Background})
-		row.pref_size = {ui_pct(1, 1), ui_em(ui, 1.65, 1)}
-		row.child_layout_axis = .X
-		if !header {
-			row.flags += {.Clickable, .Draw_Hot_Effects, .Draw_Active_Effects}
-			row.bg_color = parts_list_selected(app,part) ? ui_theme_color(ui, .Selected) : 0
-			row.hot_bg_color = ui_theme_color(ui, .Button_Hot)
-			if rect_contains(sc.rect, ui.input.mouse_pos) || ui.active_key == row.key {
-				sig := ui_signal_from_box(ui, row)
-				if sig.hovering { app.bom_hover = u32(i) }
-				if sig.pressed { app_push_command(app, Cmd_Select_Component{u32(ci)}) }
+		hits = found[:]
+	}
+
+	title := fmt.tprintf("Missing arrangement parts (%d)",len(rows))
+	if ui_collapsible_section_header(ui,fmt.tprintf("analysis_missing_%d",panel),title,s.missing_collapsed).clicked {
+		s.missing_collapsed = !s.missing_collapsed
+	}
+	// Keep both headers reachable. Each expanded list can use the space
+	// left over when the other has fewer rows than half the panel.
+	stride := ui_em(ui,1.65).value
+	room := max(f32(0),height-ui_em(ui,1.5).value-ui_em(ui,1.75).value)
+	reserve := s.interference_collapsed ? f32(0) : min(room*0.5,stride*f32(max(1,len(hits))))
+	top := s.missing_collapsed ? f32(0) : min(room-reserve,stride*f32(max(1,len(rows))))
+	if !s.missing_collapsed {
+		if len(rows) == 0 {
+			msg := len(pattern)>0 ? "No matches" : snap == nil || len(snap.model.components) == 0 ? "No components" : "All parts arranged"
+			ui_label(ui,fmt.tprintf("   %s###missing_empty_%d",msg,panel),true).pref_size[1] = ui_px(top)
+		} else {
+			sc,first,end := analysis_list(ui,fmt.tprintf("###bom_%d",panel),len(rows),top,stride)
+			for part in rows[first:end] {
+				ci := part.component
+				name := brep_component_name(&snap.model,ci)
+				if part.id_item > 0 { name = fmt.tprintf("%s  %s",vs.items[part.id_item-1].computed_id,name) }
+				qty := int(snap.model.components[ci].visible_qty)
+				sig := analysis_row(ui,sc,fmt.tprintf("###bom_row_%d_%d",panel,ci+1),name,
+				                    fmt.tprintf("%d of %d placed",qty-part.missing,qty),parts_list_selected(app,part),true)
+				if sig.hovering { app.bom_hover = u32(ci+1) }
+				if sig.pressed { app_push_command(app,Cmd_Select_Component{u32(ci)}) }
 			}
+			ui_skip_rows(ui,len(rows)-end,stride)
+			ui_pop_parent(ui)
 		}
-		ui_push_parent(ui, row)
-		for value, col in cells {
-			cell := ui_label(ui, fmt.tprintf("%s###bom_cell_%d_%d_%d", value, panel, i, col), header, 1.65)
-			cell.flags += {.Clip}
-			if part.missing > 0 { cell.text_color = ui_theme_color(ui, .Danger) }
-			cell.pref_size[0] = col == 0 ? ui_fill() : ui_px(col == 1 ? id_width : qty_width)
-			cell.text_align_center = col != 0
-		}
-		ui_pop_parent(ui)
 	}
+
+	bar := ui_make_box(ui,fmt.tprintf("###analysis_bar_%d",panel),{.Clip})
+	bar.pref_size = {ui_fill(),ui_em(ui,1.75,1)}
+	bar.child_layout_axis = .X
+	ui_push_parent(ui,bar)
+	title = s.checked ? fmt.tprintf("Interfering parts (%d)",len(hits)) : "Interfering parts"
+	header := ui_collapsible_section_header(ui,fmt.tprintf("analysis_interference_%d",panel),title,s.interference_collapsed)
+	header.box.pref_size = {ui_fill(),ui_pct(1,1)}
+	if header.clicked { s.interference_collapsed = !s.interference_collapsed }
+	stale := s.checked && s.revision != vs.revision
+	check := ui_button(ui,fmt.tprintf("%s###analysis_check_%d",s.pending ? "Checking..." : stale ? "Recheck" : "Check",panel),accent=true)
+	if check.clicked && !s.pending {
+		s.interference_collapsed = false
+		app_push_command(app,Cmd_Check_Interference{})
+	}
+	ui_pop_parent(ui)
+	if s.interference_collapsed { return }
+	if len(hits) == 0 {
+		msg := !s.checked ? "Not checked yet" : len(pattern)>0 ? "No matches" : "No interference found"
+		if stale && len(pattern)==0 { msg = "No interference at last check" }
+		if s.pending { msg = "Checking parts..." }
+		_ = ui_label(ui,fmt.tprintf("   %s###interference_empty_%d",msg,panel),true,1.65)
+		return
+	}
+	sc,first,end := analysis_list(ui,fmt.tprintf("###interference_%d",panel),len(hits),room-top,stride)
+	for r in hits[first:end] {
+		i := vector_space_find_by_id(vs,r.id)
+		valid := i >= 0 && vs.items[i].kind == .Part && vs.items[i].name_str_id == r.name_str_id
+		name := str_pool_get(&vs.str_pool,r.name_str_id)
+		detail := valid ? fmt.tprintf("%s  #%d",vs.items[i].computed_id,r.id) : "Removed"
+		sig := analysis_row(ui,sc,fmt.tprintf("###interference_row_%d_%d",panel,r.id),name,detail,valid && vs.items[i].selected,valid)
+		if sig.pressed { app_push_command(app,Cmd_Select_Flat{r.id,ui.input.ctrl || ui.input.shift}) }
+	}
+	ui_skip_rows(ui,len(hits)-end,stride)
+	ui_pop_parent(ui)
 }
 
 instr_axis_guide :: proc(app: ^App_State, area: Rect) {
 	e := &app.instr.edit
-	if e.canvas || e.mode == .None || e.axis == 0 || e.picking_normal || rect_height(area) <= 0 || rect_width(area) <= 0 { return }
+	if e.canvas || e.mode == .None || e.axis == 0 && e.pick == .None || e.picking_normal || rect_height(area) <= 0 || rect_width(area) <= 0 { return }
 	ui := &app.ui
 	cam := instr_viewport_camera(instr_work_view(app),area)
 	vp,_,_,_ := camera_view_proj(cam,rect_width(area)/rect_height(area))
-	a := camera_project_point(vp,area,Vec3(e.pivot))
+	pivot,guide,axis := e.pivot,e.guide,e.axis
+	if e.pick != .None {
+		blue := pack_rgba8(43,145,255,255)
+		marker :: proc(app: ^App_State,area: Rect,p: Vec2,r: f32,color: u32) {
+			overlay_add(&vector_overlay(app,area).curves,{ab={p.x+r,p.y,p.x+r,p.y},uv={p.x,p.y,2*math.PI,0},
+				anchor_pad={1,0},color=color,kind_flags=2})
+		}
+		if e.pick == .Origin || e.pick == .Destination {
+			if rect_contains(area,e.pick_mouse) && ui.font_size > 0 {
+				label := e.pick == .Origin ? "Select first point" : "Select second point"
+				w,h := ui_measure_text(&ui.font,label).x+12,ui.font_size+8
+				x := max(area.x0,min(e.pick_mouse.x+12,area.x1-w))
+				y := e.pick_mouse.y+20
+				if y+h > area.y1 { y = e.pick_mouse.y-h-16 }
+				ui_push_quad(&ui.draw_list,{rect={x,y,x+w,y+h},clip_rect={area.x0,area.y0,area.x1,area.y1},color=pack_rgba8(30,38,51,235)})
+				ui_emit_text(ui,label,{x+6,y+4},pack_rgba8(255,255,255,255),area)
+			}
+			for pt in e.markers[:e.marker_count] {
+				marker(app,area,pt,4,pack_rgba8(45,54,64,255))
+				marker(app,area,pt,2.5,pack_rgba8(255,255,255,255))
+			}
+			dest := camera_project_point(vp,area,Vec3(e.feature.point))
+			if e.pick == .Destination {
+				from := camera_project_point(vp,area,Vec3(e.snap_origin))
+				marker(app,area,from,5,blue)
+				if e.feature.found { overlay_line(app,area,from,dest,blue,1) }
+			}
+			if e.feature.found { marker(app,area,dest,6,blue) }
+			return
+		}
+		if !e.feature.found && !e.feature.curve { return }
+		pivot,guide,axis = e.feature.point,e.feature.dir,4
+		if e.feature.curve {
+			pt := camera_project_point(vp,area,Vec3(pivot))
+			overlay_line(app,area,pt-{7,0},pt+{7,0},blue,2)
+			overlay_line(app,area,pt-{0,7},pt+{0,7},blue,2)
+		}
+	}
+	a := camera_project_point(vp,area,Vec3(pivot))
 	roles := [4]UI_Theme_Tag{.Axis_X,.Axis_Y,.Axis_Z,.Axis_Normal}
 	for role,i in roles {
 		if e.plane {
 			if i == 3 || u32(i+1) == e.axis { continue }
-		} else if u32(i+1) != min(e.axis,4) { continue }
-		dir := e.plane ? e.guide_axes[i] : e.guide
+		} else if u32(i+1) != min(axis,4) { continue }
+		dir := e.plane ? e.guide_axes[i] : guide
 		if dir == {} { continue }
-		d := camera_project_point(vp,area,Vec3(e.pivot+dir*f64(camera_ortho_half_height(cam))))-a
+		d := camera_project_point(vp,area,Vec3(pivot+dir*f64(camera_ortho_half_height(cam))))-a
 		length := math.sqrt(d.x*d.x+d.y*d.y)
 		color := ui_apply_alpha(ui_theme_color(ui,role),0.24)
+		if e.pick != .None { color = pack_rgba8(255,147,36,240) }
 		if length < 0.01 {
 			overlay_add(&vector_overlay(app,area).curves,{ab={a.x+5,a.y,a.x+5,a.y},uv={a.x,a.y,2*math.PI,0},
 				anchor_pad={0.75,0},color=color,kind_flags=2})
@@ -537,10 +615,6 @@ app_build_view_contents :: proc(
 		}
 		ui.design_rect = view_rect
 		if kind == .Step_3D {
-			if rope_editing(app) {
-				// Editor-only contrast. The printed view retains its materials.
-				vector_overlay(app,view_rect).veil = ui_apply_alpha(pack_rgba8(11,12,16,255),CANVAS_EDIT_ALPHA)
-			}
 			instr_axis_guide(app,view_rect)
 		}
 		if kind == .Step_3D && !instr_draft(&app.instr) {
@@ -585,11 +659,8 @@ app_build_view_contents :: proc(
 		_ = ui_label(ui, fmt.tprintf("%s###instructions_%d", label, panel_id), true)
 
 	case .BOM:
-		if uninit_or_loading {
-			_ = ui_label(ui, fmt.tprintf("No components###bom_empty_%d", panel_id), true)
-			return
-		}
-		app_build_bom(app, panel_id, &snap.model, search_query, rect_width(view_rect))
+		if app.async_load.in_flight { ui_emit_loading_bar(ui,view_rect); return }
+		app_build_analysis(app,panel_id,snap,pattern,rect_height(view_rect))
 
 	case .Outliner:
 		if app.async_load.in_flight {
@@ -659,7 +730,7 @@ app_build_view_contents :: proc(
 				}
 				leaves := o.leaves[:]
 				first,end := outliner_window(ui,sc,len(o.design))
-				defer outliner_gap(ui,len(o.design)-end)
+				defer ui_skip_rows(ui,len(o.design)-end,ui_em(ui,OUTLINE_EM).value)
 				for k in first..<end {
 					ni := o.design[k].index
 					rope := ni >= count
@@ -686,7 +757,7 @@ app_build_view_contents :: proc(
 					if steps {
 						if rope {
 							idx := ropes[ni-count]
-							is_sel = is_sel || app.instr.rope_edit == idx+1
+							is_sel = is_sel || rope_selected(&app.instr,app.instr.details[idx])
 							is_hidden = rope_hidden(app.instr.details[idx])
 							if is_hidden { visibility = .Eye_Off }
 						} else {
@@ -770,7 +841,7 @@ app_build_view_contents :: proc(
 					if sig.pressed {
 						item_hit = true
 						if rope {
-							app_push_command(app,Cmd_Instr{action=eye ? .Toggle_Rope : .Select_Rope,id=u32(ni-count+1)})
+							app_push_command(app,Cmd_Instr{action=eye ? .Toggle_Rope : .Select_Rope,id=u32(ni-count+1),add=ui.input.ctrl,span=ui.input.shift})
 						} else if eye && steps {
 							app_push_command(app,Cmd_Instr{action=.Tree_Toggle,id=u32(ni)})
 						} else if eye {
@@ -875,7 +946,8 @@ app_build_view_contents :: proc(
 							if i < len(app.instr.plates) && app.instr.plates[i].origin.w > 0 {
 								thickness = f64(app.instr.plates[i].origin.w)
 							}
-							info := thickness > 0 ? fmt.tprintf("Thickness   %g mm",thickness) : "Cannot lay flat"
+							if !a.lay_flattable { flat_issue_labels(ui,a,ci); break }
+							info := fmt.tprintf("Thickness   %g mm",thickness)
 							_ = ui_label(ui,fmt.tprintf("%s###plate_%d",info,panel_id),true,1.4)
 						}
 						break
@@ -951,7 +1023,10 @@ app_build_view_contents :: proc(
 					ui_section_header(ui, fmt.tprintf("insp_sh_h_%d", panel_id), "SHEET SIZE", "mm", .Sheet)
 					_ = ui_card_begin(ui, fmt.tprintf("###insp_sh_card_%d", panel_id))
 					{
-						if sel_cnt == 1 { insp_field_row(app, panel_id, sel_it.id, .Sheet_ID, "Sheet ID", cid) }
+						if sel_cnt == 1 {
+							if len(app.instr.views) > 0 { insp_kv_row(ui,"###auto_sheet","Sheet ID",sel_it.computed_id) }
+							else { insp_field_row(app, panel_id, sel_it.id, .Sheet_ID, "Sheet ID", cid) }
+						}
 						insp_pair(app, panel_id, sel_it.id, true)
 					}
 					ui_pop_parent(ui)
@@ -1731,6 +1806,7 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 			if mcnt > 0 && n.search_sel_idx >= mcnt { n.search_sel_idx = 0 }
 			placeholder := fmt.tprintf("Find in %s... (Up/Down to step, Esc to close)", view_kind_title(vk))
 			suffix := (len(sq) > 0) ? fmt.tprintf("[%d/%d]", (mcnt > 0 ? n.search_sel_idx + 1 : 0), mcnt) : ""
+			if vk == .BOM { placeholder,suffix = "Filter parts...", "" }
 			_ = ui_text_input_box(ui, fmt.tprintf("psearch_%d", pid), &n.search_input, "Find: ", placeholder, suffix, is_focused, ui_px(search_bar_h, 1.0), 0.0)
 		}
 
@@ -1896,6 +1972,19 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 
 // --- Shared Fusion-Style Box-Select Overlay + Unified Reusable Palette (Image 2) ---
 
+flat_issue_labels :: proc(ui: ^UI_State, a: Component_Analysis, id: int) {
+	title,detail := "Cannot lay flat","Check the cut profile in CAD"
+	if a.rejection == .Tapered_Slot {
+		title = fmt.tprintf("Slot taper · %.3f mm on flip",a.opening_mm[1]-a.opening_mm[0])
+		detail = fmt.tprintf("%.4f / %.4f mm · square slot in CAD",a.opening_mm[0],a.opening_mm[1])
+	} else if a.rejection == .Partial_Curved_Cut {
+		title = "Partial-depth curved cut"
+		detail = "Cut through or machine separately"
+	}
+	_ = ui_label(ui,fmt.tprintf("%s###issue_%d",title,id),false,1.3)
+	_ = ui_label(ui,fmt.tprintf("%s###detail_%d",detail,id),true,1.3)
+}
+
 app_build_floating_overlays :: proc(app: ^App_State) {
 	ui := &app.ui
 
@@ -1964,7 +2053,19 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 		ui_push_parent(ui, mdl)
 		hdr := ui_label(ui, fmt.tprintf("Non-Lay-Flattable Parts Marked (%d)###fp_hdr", app.flat_prompt.invalid_count), false, 1.45)
 		hdr.text_color = ui_theme_color(ui, .Warning)
-		_ = ui_label(ui, fmt.tprintf("%d non-planar/beveled component(s) cannot be laid flat (highlighted in Outliner & 3D).###fp_msg", app.flat_prompt.invalid_count), true, 1.3)
+		if snap := app_get_snapshot(app); snap != nil {
+			issues := app.flat_prompt.issues
+			for ci,i in issues[:min(len(issues),app.flat_prompt.invalid_count)] {
+				if int(ci) >= len(snap.comp_analysis) { continue }
+				label := ui_label(ui,fmt.tprintf("%s###rejected_%d",brep_component_name(&snap.model,int(ci)),ci),false,1.3)
+				if rect_contains(label.rect,ui.input.mouse_pos) { app.flat_prompt.focus = i }
+				if app.flat_prompt.focus == i { label.text_color = ui_theme_color(ui,.Warning) }
+				flat_issue_labels(ui,snap.comp_analysis[ci],int(ci))
+			}
+			if app.flat_prompt.invalid_count > len(issues) {
+				_ = ui_label(ui,"Inspect other marked parts individually###more_issues",true,1.3)
+			}
+		}
 
 		btn_row := ui_make_box(ui, "###fp_btns", {})
 		btn_row.pref_size = {ui_pct(1.0, 0.0), ui_children_sum(1.0)}
@@ -2246,8 +2347,7 @@ app_font_popup :: proc(app: ^App_State) {
 	} else {
 		first := min(len(names),int(list.view_off_y/row_h))
 		last := min(len(names),first+int(math.ceil(list_h/row_h))+1)
-		window := Vector_Row_Window{stride=row_h,skipped=first}
-		vector_flush_skipped(ui,&window)
+		ui_skip_rows(ui,first,row_h)
 		for i in first..<last {
 			row := ui_button(ui,fmt.tprintf("%s###font_option_%d",names[i],i),0,i == c.cursor)
 			row.box.pref_size = {ui_pct(1,0),ui_px(row_h,1)}
@@ -2271,8 +2371,7 @@ app_font_popup :: proc(app: ^App_State) {
 				app.font_menu_item = 0
 			}
 		}
-		window.skipped = len(names)-last
-		vector_flush_skipped(ui,&window)
+		ui_skip_rows(ui,len(names)-last,row_h)
 	}
 	ui_pop_parent(ui)
 	ui_pop_parent(ui)

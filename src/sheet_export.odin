@@ -6,10 +6,11 @@ import "core:fmt"
 SVG_Inks :: struct {
 	colors: [Sheet_Role]string,
 	configured: bool,
+	label_ids: map[u32]bool,
 }
 svg_inks :: proc(colors: ^Sheet_Colors = nil) -> SVG_Inks {
 	inks := SVG_Inks{colors={.Sheets="#2563EB",.Outlines="#000000",.Slots="#FFD600",
-	                        .Holes="#FF8000",.Scores="#16A34A",.Engrave="#9333EA",.Artwork_Cut="#000000"}}
+	                        .Holes="#FF8000",.Scores="#16A34A",.Engrave="#9333EA",.Artwork_Cut="#000000",.Labels="#DC2626"}}
 	if colors != nil {
 		inks.configured = true
 		for role in Sheet_Role { inks.colors[role] = fmt.tprintf("#%06X",LIGHTBURN_RGB[colors[role]]) }

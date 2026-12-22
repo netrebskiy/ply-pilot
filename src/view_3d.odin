@@ -2,6 +2,7 @@ package main
 
 import "core:math"
 import "core:mem"
+import "core:slice"
 
 // A viewport, a canvas frame and a print tile all draw the same assembly.
 // Missing poses mean the original positions, without an identity array.
@@ -15,13 +16,15 @@ View_3D :: struct {
 	frame: Detail_Frame,
 }
 
-// A canvas transform changes rectangles and cameras only. Retain exactly the
-// visible slots during that gesture. Printing and picking never borrow these.
+// Retain visible GPU buffers for one edit. Picking and print use independent
+// scene data. Only active-step slots need a packed set of moving poses.
 Layout_View :: struct {
 	id: u64,
 	flags,poses,rope_buffer: Scene_Buffer,
 	rope_changes: [2]int,
-	flag_key,pose_key: u64,
+	flag_key,pose_key,pose_base: u64,
+	moving: []int,
+	updates: []Instr_Pose_GPU,
 	effects: Instr_Effects,
 }
 
@@ -32,6 +35,8 @@ layout_views_trim :: proc(r: ^D3D11_Renderer,keep: int) {
 			safe_release(&gpu.srv)
 			safe_release(&gpu.buf)
 		}
+		delete(slot.moving,r.layout_views.allocator)
+		delete(slot.updates,r.layout_views.allocator)
 		delete(slot.effects.ropes,r.layout_views.allocator)
 		delete(slot.effects.patches,r.layout_views.allocator)
 		free(slot,r.layout_views.allocator)
@@ -52,6 +57,33 @@ layout_view :: proc(app: ^App_State,id: u64) -> ^Layout_View {
 	return r.layout_views[i]
 }
 
+layout_pose_begin :: proc(app: ^App_State,slot: ^Layout_View,p: ^Render_Scene_Params) {
+	e := &app.instr.edit
+	delete(slot.moving,app.allocator)
+	delete(slot.updates,app.allocator)
+	n := e.instances != nil ? len(e.instances) : len(e.bodies)
+	slot.moving = make([]int,n,app.allocator)
+	if e.instances != nil {
+		for member,i in e.instances { slot.moving[i] = member.body }
+		slice.sort(slot.moving)
+	} else { copy(slot.moving,e.bodies[:]) }
+	slot.updates = make([]Instr_Pose_GPU,n,app.allocator)
+	for body,i in slot.moving { slot.updates[i] = p.poses[body] }
+	slot.pose_base = hash_bytes_simd(mem.slice_to_bytes(slot.moving),slot.pose_key)
+	slot.pose_key = hash_bytes_simd(mem.slice_to_bytes(slot.updates),slot.pose_base)
+}
+
+layout_pose_preview :: proc(s: ^Instr_State,slot: ^Layout_View,snap: ^Render_Snapshot,view: u32) {
+	for body,i in slot.moving {
+		o := instr_display_pose(s,view,s.keys[body],true)
+		pose := instr_gpu_pose(o,snap.body_fit[body].fit)
+		// Patch links and motion flags were filled by instr_effects at setup.
+		pose.sx.w,pose.sy.w = slot.updates[i].sx.w,slot.updates[i].sy.w
+		slot.updates[i] = pose
+	}
+	slot.pose_key = hash_bytes_simd(mem.slice_to_bytes(slot.updates),slot.pose_base)
+}
+
 view_prepare :: proc(app: ^App_State,p: ^Render_Scene_Params,index := -1,preview := true,layout := false,inset: u32 = 0) {
 	snap := p.curr_snap
 	if snap == nil { return }
@@ -63,6 +95,7 @@ view_prepare :: proc(app: ^App_State,p: ^Render_Scene_Params,index := -1,preview
 		p.score_swaps = app.instr.score_swaps[:]
 	}
 	if steps {
+		if e := &app.instr.edit; index < 0 && preview && e.pick == .Axis && e.feature.found { p.highlight_edge = e.feature.edge+1 }
 		if rim := app.instr.edit.rim; index < 0 && preview && rim.found { p.highlight_edge = rim.edge_id+1 }
 		view := index < 0 ? instr_work_view(app) : app.instr.views[index]
 		if layout {
@@ -70,11 +103,16 @@ view_prepare :: proc(app: ^App_State,p: ^Render_Scene_Params,index := -1,preview
 			p.content = slot
 			if slot.poses.srv != nil && slot.flags.srv != nil {
 				p.effects = slot.effects
-				if k := p.effects.editing_rope; k != 0 && app.instr.edit.rope {
+				if len(slot.moving) > 0 { layout_pose_preview(&app.instr,slot,snap,view.id) }
+				if k := p.effects.editing_rope; k != 0 && len(app.instr.edit.copies) > 0 && app.instr.edit.rope {
+					rope_copy_lines(&app.instr,p.effects.ropes[k-1:])
+					slot.rope_changes = {k-1,len(p.effects.ropes)}
+				} else if k != 0 && app.instr.edit.rope {
 					s := &app.instr
 					d := s.details[s.rope_edit-1]
 					path := s.edit.path[:]
 					n := rope_spans(path,rope_closed(d))
+					first,limit := rope_range(path,d)
 					touched := s.edit.touched[:]
 					// Each knot contributes to its incoming and outgoing spans.
 					prev := -1
@@ -86,8 +124,9 @@ view_prepare :: proc(app: ^App_State,p: ^Render_Scene_Params,index := -1,preview
 							if j < 0 || j >= n || j == prev { continue }
 							prev = j
 						}
+						if j < first || j >= limit { continue }
 						line := instr_rope_line(path,j,d)
-						span_index := k-1+j
+						span_index := k-1+j-first
 						if p.effects.ropes[span_index] == line { continue }
 						p.effects.ropes[span_index] = line
 						if slot.rope_changes[1] == 0 { slot.rope_changes[0] = span_index }
@@ -110,6 +149,9 @@ view_prepare :: proc(app: ^App_State,p: ^Render_Scene_Params,index := -1,preview
 		if slot := p.content; slot != nil {
 			slot.flag_key = hash_bytes_simd(mem.slice_to_bytes(p.curr_body_flags))
 			slot.pose_key = hash_bytes_simd(mem.slice_to_bytes(p.poses))
+			if app.instr.edit.bodies != nil && view.id == instr_work_view(app).id {
+				layout_pose_begin(app,slot,p)
+			}
 			delete(slot.effects.ropes,app.allocator)
 			delete(slot.effects.patches,app.allocator)
 			slot.effects = {selected_rope=p.effects.selected_rope,editing_rope=p.effects.editing_rope,xray=p.effects.xray,rope_xray=p.effects.rope_xray,motion=p.effects.motion,
@@ -156,12 +198,11 @@ instr_camera :: proc(s: ^Instr_State,v: Instr_View) -> ^Orbit_Camera {
 view_navigate :: proc(app: ^App_State,action: Instr_Action,d: Vec3,instructions: bool) -> bool {
 	cam,display := &app.camera,app.camera
 	if instructions {
-		if app.instr.edit.mode != .None || app_get_snapshot(app) == nil { return false }
+		if app_get_snapshot(app) == nil || app.instr.edit.mode != .None && action != .Orbit { return false }
 		view := instr_work_view(app)
 		cam = instr_camera(&app.instr,view)
 		display = instr_viewport_camera(view,app.ui.design_rect)
 	}
-	old := cam^
 	#partial switch action {
 	case .Orbit: camera_free_orbit(cam,d.x,d.y,d.z)
 	case .Turntable: camera_turntable(cam,d.x,d.y)
@@ -170,8 +211,25 @@ view_navigate :: proc(app: ^App_State,action: Instr_Action,d: Vec3,instructions:
 		cam.target += (up*d.y-right*d.x)*(2*camera_ortho_half_height(display))
 	case .Zoom: cam.distance = clamp_f32(cam.distance*math.pow(f32(0.88),d.x),1,50000)
 	}
-	if instructions { app.instr.changed = instr_draft(&app.instr) && !app.instr.dragging && old != cam^ }
+	if instructions { app.instr.changed = false }
 	return true
+}
+
+view_mouse_orbit :: proc(app: ^App_State,input: UI_Input,dr: Rect) {
+	if input.mouse_delta == {} { return }
+	c := rect_center(dr)
+	r_lim := f32(0.42) * min(rect_width(dr), rect_height(dr))
+	prev := input.mouse_pos - input.mouse_delta
+	if math.hypot(prev.x - c.x, prev.y - c.y) > r_lim {
+		a_prev := math.atan2(prev.y - c.y, prev.x - c.x)
+		a_cur := math.atan2(input.mouse_pos.y - c.y, input.mouse_pos.x - c.x)
+		droll := a_cur - a_prev
+		if droll > math.PI  { droll -= 2.0 * math.PI }
+		if droll < -math.PI { droll += 2.0 * math.PI }
+		app_push_command(app, Cmd_Orbit_Camera{droll = droll})
+	} else {
+		app_push_command(app, Cmd_Orbit_Camera{dyaw = -input.mouse_delta.x * 0.008, dpitch = input.mouse_delta.y * 0.008})
+	}
 }
 
 view_touch_camera :: proc(app: ^App_State,input: UI_Input,dr: Rect) {

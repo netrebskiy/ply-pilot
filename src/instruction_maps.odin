@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:math"
+import "core:slice"
 
 // A map belongs to a page and an Arrange sheet, independent of both display
 // numbers. Only edits are saved. The contours and first-use list remain derived.
@@ -69,7 +70,8 @@ instr_clear_map_marks :: proc(s: ^Instr_State) {
 instr_set_maps :: proc(s: ^Instr_State,action: Instr_Action) {
 	disabled := action != .Enable_Maps
 	if action == .Delete_Maps {
-		s.changed = s.manual_maps || len(s.map_styles) > 0
+		s.changed = s.manual_maps || len(s.map_styles) > 0 || s.map_percent != 100
+		s.map_percent = 100
 		if s.manual_maps { instr_clear_map_marks(s) }
 		clear(&s.map_styles)
 	}
@@ -83,6 +85,12 @@ instr_set_maps :: proc(s: ^Instr_State,action: Instr_Action) {
 instr_map_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	s := &app.instr
 	if s.maps_disabled { return false }
+	if c.action == .Map_Size {
+		if !(c.delta.x >= 10 && c.delta.x <= 500) { return false }
+		s.changed = s.map_percent != c.delta.x
+		s.map_percent = c.delta.x
+		return true
+	}
 	instr_resolve_maps(app)
 	if c.action == .Select_Map {
 		if c.id == 0 || c.id > s.pages || app.draw.parts_only { return false }
@@ -94,9 +102,7 @@ instr_map_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 			if c.keep && s.selected[key] { return true }
 			clear(&s.selected)
 		}
-		s.rope_edit = 0
 		if s.selected[key] { delete_key(&s.selected,key) } else { s.selected[key] = true }
-		instr_focus_detail(s)
 		return true
 	}
 	if c.action == .Restore_Maps {
@@ -124,7 +130,7 @@ instr_map_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	return found
 }
 
-instr_map_inspector :: proc(app: ^App_State) -> bool {
+instr_map_inspector :: proc(app: ^App_State,panel: u32) -> bool {
 	s,ui := &app.instr,&app.ui
 	if len(s.selected) != 1 { return false }
 	for key in s.selected {
@@ -138,6 +144,8 @@ instr_map_inspector :: proc(app: ^App_State) -> bool {
 		ui_section_header(ui,"sheet_map","SHEET MAP","")
 		insp_kv_row(ui,"###map_sheet","Sheet",sheet_rank_to_str(app.vector_space.items[idx].sheet_rank,&buf))
 		insp_kv_row(ui,"###map_source","Parts",s.manual_maps ? "Manual" : "Automatic")
+		insp_field_row(app,panel,0,.Map_Size,"All maps (%)")
+		_ = ui_label(ui,"Selected map",true)
 		row := ui_make_box(ui,"###map_sizes",{})
 		row.pref_size = {ui_pct(1,0),ui_children_sum(1)}
 		row.child_layout_axis = .X
@@ -163,20 +171,105 @@ Instr_Map_Frame :: struct {
 	no_tab,no_outlines,hidden: bool,
 }
 
-instr_map_frame :: proc(s: ^Instr_State,sh: Instr_Sheet) -> Instr_Map_Frame {
+instr_map_frame :: proc(s: ^Instr_State,sh: Instr_Sheet,preview_percent: f32 = 0) -> Instr_Map_Frame {
 	x := instr_map_style(s,sh.key)
 	size := sh.dim
 	if !x.no_tab { size.x += sh.tab.x; size.y = max(size.y,sh.tab.y) }
-	pos := sh.corner+x.offset
-	return {pos,size*x.scale,pos-sh.corner*x.scale,x.scale,x.no_tab,x.no_outlines,x.hidden}
+	// Scale the packed group around the paper margin. Keep manual offsets
+	// in page millimeters and reuse the original contours and GPU spans.
+	percent := preview_percent > 0 ? preview_percent : s.map_percent
+	group := min(f64(percent)/100,sh.max_scale)
+	margin := Vec2_f64{4,4}
+	pos := margin+(sh.corner-margin)*group+x.offset
+	scale := group*x.scale
+	return {pos,size*scale,pos-sh.corner*scale,scale,x.no_tab,x.no_outlines,x.hidden}
 }
 
 instr_map_rect :: proc(c: ^Instr_Canvas,f: Instr_Map_Frame,page: Vec2_f64) -> Rect {
 	return instr_position(c,page+f.pos,Vec2(f.size))
 }
 
-instr_map_label :: proc(label: Instr_Map_Label,f: Instr_Map_Frame) -> Instr_Map_Label {
-	return {label.page,label.at*f.scale+f.translation,label.size*f.scale,label.rank}
+// Back to front. Keep the original index for selection and stored styles.
+// Upper sheets cover lower ones so their bottom-right tabs remain exposed.
+Instr_Map_Layer :: struct {
+	index: int,
+	frame: Instr_Map_Frame,
+	face,tab: BBox2_f64,
+	rank: u16,
+	// Ranges in the immutable publication snapshot.
+	page: u32,
+	line_start,line_end,fill_start,fill_end: int,
+}
+
+instr_map_stack :: proc(s: ^Instr_State,m: ^Instr_Page_Map,percent: f32 = 0,delta: Vec2_f64 = {},zoom: f32 = 0) -> []Instr_Map_Layer {
+	stack := make([dynamic]Instr_Map_Layer,0,len(m.sheets),context.temp_allocator)
+	for sh,j in m.sheets {
+		f := instr_map_frame(s,sh,percent)
+		if f.hidden { continue }
+		if s.selected[sh.key] { f.pos += delta; f.translation += delta }
+		face := BBox2_f64{f.pos,f.pos+sh.dim*f.scale}
+		tab: BBox2_f64
+		if !f.no_tab {
+			label := m.labels[j]
+			extent := label.size*f.scale
+			// Keep small letters legible without growing into a neighbor.
+			if zoom > 0 && (j+1 == len(m.sheets) || m.sheets[j+1].corner.y > sh.corner.y) {
+				extent *= max(1,min(sh.dim.y*f.scale,12/f64(zoom))/extent.y)
+			}
+			at := Vec2_f64{face.max.x,max(face.min.y,face.max.y-extent.y)}
+			tab = {at,at+extent}
+		}
+		append(&stack,Instr_Map_Layer{index=j,frame=f,face=face,tab=tab,rank=sh.rank})
+	}
+	slice.sort_by(stack[:],proc(a,b: Instr_Map_Layer) -> bool {
+		if a.face.min.y != b.face.min.y { return a.face.min.y > b.face.min.y }
+		if a.face.min.x != b.face.min.x { return a.face.min.x > b.face.min.x }
+		return a.index > b.index
+	})
+	return stack[:]
+}
+
+// Translate only the visible silhouette. Each offset covers a pixel at most
+// once, including where two sheets or a letter tab cross. Paint it just
+// before its owner so the shadow can fall on the sheet underneath.
+MAP_SHADOW := [3]Vec2_f64{{0.35,0.55},{0.5,0.8},{0.65,1.05}}
+MAP_SHADOW_ALPHA :: 16
+
+instr_map_shadow :: proc(stack: []Instr_Map_Layer,i: int,pieces: ^[dynamic]BBox2_f64) {
+	clear(pieces)
+	append(pieces,stack[i].face)
+	if !stack[i].frame.no_tab { append(pieces,stack[i].tab) }
+	for upper in stack[i+1:] {
+		for cut in ([2]BBox2_f64{upper.face,upper.tab}) {
+			if cut == {} { continue }
+			for j := len(pieces^)-1; j >= 0; j -= 1 {
+				b := pieces^[j]
+				x0,y0 := max(b.min.x,cut.min.x),max(b.min.y,cut.min.y)
+				x1,y1 := min(b.max.x,cut.max.x),min(b.max.y,cut.max.y)
+				if x0 >= x1 || y0 >= y1 { continue }
+				unordered_remove(pieces,j)
+				if b.min.y < y0 { append(pieces,BBox2_f64{b.min,{b.max.x,y0}}) }
+				if b.max.y > y1 { append(pieces,BBox2_f64{{b.min.x,y1},b.max}) }
+				if b.min.x < x0 { append(pieces,BBox2_f64{{b.min.x,y0},{x0,y1}}) }
+				if b.max.x > x1 { append(pieces,BBox2_f64{{x1,y0},{b.max.x,y1}}) }
+			}
+		}
+		if len(pieces^) == 0 { break }
+	}
+}
+
+// Only the bottom and right strips can escape the opaque paper or tab.
+instr_shadow_edges :: proc(b: BBox2_f64,d: Vec2_f64) -> [2]BBox2_f64 {
+	lo,hi := b.min+d,b.max+d
+	x,y := max(lo.x,b.max.x),max(lo.y,b.max.y)
+	return {{{x,lo.y},hi},{{lo.x,y},{x,hi.y}}}
+}
+
+// Round shared edges, not widths, to keep adjacent shadow fragments disjoint.
+instr_map_box :: proc(c: ^Instr_Canvas,b: BBox2_f64,origin: Vec2_f64) -> Rect {
+	lo := instr_position(c,origin+b.min,{})
+	hi := instr_position(c,origin+b.max,{})
+	return {lo.x0,lo.y0,hi.x0,hi.y0}
 }
 
 instr_map_conflict :: proc(s: ^Instr_State) -> u32 {
@@ -188,16 +281,14 @@ instr_map_conflict :: proc(s: ^Instr_State) -> u32 {
 		size := instr_paper(page.format)
 		if len(m.sheets) == 0 { continue }
 		list := make([dynamic]BBox2_f64,context.temp_allocator)
-		for sh in m.sheets {
-			f := instr_map_frame(s,sh)
-			if f.hidden { continue }
+		for layer in instr_map_stack(s,m) {
+			f := layer.frame
 			end := f.pos+f.size
 			if f.pos.x < 0 || f.pos.y < 0 || end.x > size.x || end.y > size.y { return page.page }
-			b := BBox2_f64{page.pos+f.pos,page.pos+end}
-			for other in list { if draw_overlaps(b,other) { return page.page } }
-			append(&list,b)
+			for b in ([2]BBox2_f64{layer.face,layer.tab}) {
+				if b != {} { append(&list,BBox2_f64{page.pos+b.min,page.pos+b.max}) }
+			}
 		}
-		if len(list)*26 > int(size.y-12) { return page.page }
 		boxes[page.page] = list[:]
 	}
 	for v in s.views {
@@ -211,12 +302,12 @@ instr_map_conflict :: proc(s: ^Instr_State) -> u32 {
 }
 
 Map_Ink :: enum { Other, Removed, Needed }
-MAP_COLOR := [Map_Ink]u32{.Other=0xffcbc8c3,.Removed=0xffe5e1dd,.Needed=MAP_FILL}
+MAP_COLOR := [Map_Ink]u32{.Other=0xffb6aea6,.Removed=0xffd4cfca,.Needed=MAP_FILL}
 MAP_WIDTH := [Map_Ink]f64{.Other=0.13,.Removed=0.11,.Needed=0}
 
-instr_map_ink :: proc(s: ^Instr_State,m: ^Instr_Page_Map,body: u32) -> Map_Ink {
-	if int(body) < len(s.keys) {
-		key := s.keys[body]
+instr_map_ink :: proc(s: ^Instr_State,m: ^Instr_Page_Map,slot: int) -> Map_Ink {
+	if owner := s.usage.owner[slot]; owner != 0 {
+		key := s.keys[owner-1]
 		if m.needed[key] { return .Needed }
 		if first,ok := s.usage.removed[key]; !s.manual_maps && ok && first < m.first { return .Removed }
 	}
@@ -250,7 +341,7 @@ instr_map_spans :: proc(app: ^App_State,m: ^Instr_Page_Map,sh: ^Instr_Sheet) {
 	for &group in groups { group = make([dynamic]Part,context.temp_allocator) }
 	for slot := s.usage.head[sh.id]; slot != 0; slot = s.usage.next[slot-1] {
 		it := &vs.items[slot-1]
-		ink := instr_map_ink(s,m,it.source_body_id)
+		ink := instr_map_ink(s,m,slot-1)
 		span := k3_part_geometry(k,vs,it^).material
 		if span.lines+span.curves == 0 { continue }
 		p,deg := flat_item_world_pose(vs,it)
@@ -281,12 +372,26 @@ instr_map_spans :: proc(app: ^App_State,m: ^Instr_Page_Map,sh: ^Instr_Sheet) {
 	k.pose_generation += 1
 }
 
-instr_draw_map :: proc(app: ^App_State,m: ^Instr_Page_Map,sh: ^Instr_Sheet,f: Instr_Map_Frame,origin: Vec2_f64) {
+instr_draw_map :: proc(app: ^App_State,m: ^Instr_Page_Map,layer: Instr_Map_Layer,origin: Vec2_f64,shadow: []BBox2_f64) {
 	c,k := &app.instr.board,&app.k3
-	box := instr_position(c,origin+f.pos,Vec2(sh.dim*f.scale))
-	pts := [4]Vec2{{box.x0,box.y0},{box.x1,box.y0},{box.x1,box.y1},{box.x0,box.y1}}
-	for a,i in pts { overlay_line(app,c.rect,a,pts[(i+1)%4],0xffb6aaa1,max(1.2,0.22*c.zoom)) }
 	if !app.renderer.initialized { return }
+	sh,f := &m.sheets[layer.index],layer.frame
+	box := instr_map_box(c,layer.face,origin)
+	for b in shadow {
+		for d in MAP_SHADOW {
+			for edge in instr_shadow_edges(b,d) {
+				r := instr_map_box(c,edge,origin)
+				if rect_width(r) > 0 && rect_height(r) > 0 {
+					append(&k.draws,K3_Draw{op=.Tint,cover=r,color=MAP_SHADOW_ALPHA<<24})
+				}
+			}
+		}
+	}
+	// The border belongs in the same ordered draw list as the paper and ink.
+	w := max(0.6,0.11*c.zoom)
+	append(&k.draws,K3_Draw{op=.Tint,cover={box.x0-w,box.y0-w,box.x1+w,box.y1+w},color=0xffb6aaa1})
+	if min(rect_width(box),rect_height(box)) <= 2*w { return }
+	append(&k.draws,K3_Draw{op=.Tint,cover={box.x0+w,box.y0+w,box.x1-w,box.y1-w},color=0xffffffff})
 	if sh.gpu_epoch != k.map_epoch { instr_map_spans(app,m,sh) }
 	pose := K3_Placement{origin=rect_center(box),rotation={f32(sh.dim.x*f.scale/sh.size.x),0}}
 	for ink in Map_Ink {

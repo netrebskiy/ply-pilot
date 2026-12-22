@@ -365,7 +365,55 @@ float3 engraving(uint body) {
 }
 `
 
-BREP_MESH_SHADER_HLSL :: BREP_MATERIAL_HLSL + `
+BREP_ROPE_HLSL :: `
+struct RopeCurve { float4 a,b,c,d; };
+StructuredBuffer<RopeCurve> ropes : register(t11);
+float3 ropeDir(RopeCurve r, uint span, float t) {
+	float s = 1-t;
+	float3 d = s*s*(r.b.xyz-r.a.xyz) + 2*t*s*(r.c.xyz-r.b.xyz) + t*t*(r.d.xyz-r.c.xyz);
+	if (t == 0 && r.b.w != 0 && r.b.w != 2) {
+		// Both sides of a join evaluate the same ring, including the closing span.
+		r = ropes[r.b.w > 0 ? span-1 : span+uint(-r.b.w)];
+		d = r.d.xyz-r.c.xyz;
+	}
+	if (dot(d,d) < 1e-10) d = r.d.xyz-r.a.xyz;
+	return dot(d,d) > 1e-10 ? normalize(d) : float3(1,0,0);
+}
+float3 ropeAxis(float3 dir) {
+	return normalize(cross(dir, abs(dir.z) < 0.95 ? float3(0,0,1) : float3(0,1,0)));
+}
+void ropeVertex(uint vertex, out float3 p, out float3 n) {
+	uint span = vertex / 2880u;
+	RopeCurve r = ropes[span];
+	uint cell = (vertex / 6u) % 480u;
+	uint k = vertex % 6u;
+	bool nextRing = k == 1 || k == 2 || k == 4;
+	// Reserve four latitude bands at each exposed tip. Interior spans
+	// retain all 48 bands, including the join across a closed seam.
+	uint first = (r.b.w == 0 || r.b.w == 2) ? 4u : 0u;
+	uint last = r.b.w >= 2 ? 44u : 48u;
+	float ring = cell / 10u + (nextRing ? 1u : 0u);
+	float t = saturate((ring-first)/(last-first));
+	float latitude = (ring-clamp(ring,float(first),float(last)))*0.3926990817;
+	int sector = int(cell % 10u) + ((k == 2 || k == 4 || k == 5) ? 1 : 0);
+	float s = 1 - t;
+	float3 dir = ropeDir(r,span,t);
+	float3 u = ropeAxis(dir);
+	if (nextRing && ring > float(first) && ring <= float(last)) {
+		// Transport the preceding axis across the bend and connect to its
+		// nearest sector. The ring itself stays identical on the next quad.
+		float3 prev = ropeDir(r,span,(ring-1-first)/(last-first));
+		float3 ref = ropeAxis(prev);
+		ref -= (prev+dir)*(dot(ref,dir)/max(1e-6,1+dot(prev,dir)));
+		sector += int(round(atan2(dot(ref,cross(dir,u)),dot(ref,u))/0.62831853));
+	}
+	float a = (uint(sector+10)%10u)*0.62831853;
+	n = (u*cos(a)+cross(dir,u)*sin(a))*cos(latitude)+dir*sin(latitude);
+	p = s*s*s*r.a.xyz + 3*t*s*s*r.b.xyz + 3*t*t*s*r.c.xyz + t*t*t*r.d.xyz + r.a.w*n;
+}
+`
+
+BREP_MESH_SHADER_HLSL :: BREP_MATERIAL_HLSL + BREP_ROPE_HLSL + `
 
 struct Score_Part_GPU {
 	float4 origin_flags;      // xyz = basis.origin, w = asfloat(flags: bit0=planar, bit1=rolled, bit2=single_bend, bit3=reverse_normal)
@@ -644,45 +692,6 @@ struct VS_Out {
 StructuredBuffer<float4> material_coords : register(t5);
 struct ContactPatch { float4 origin, u, v; };
 StructuredBuffer<ContactPatch> contactPatches : register(t11);
-struct RopeCurve { float4 a,b,c,d; };
-StructuredBuffer<RopeCurve> ropes : register(t11);
-float3 ropeDir(RopeCurve r, uint span, float t) {
-	float s = 1-t;
-	float3 d = s*s*(r.b.xyz-r.a.xyz) + 2*t*s*(r.c.xyz-r.b.xyz) + t*t*(r.d.xyz-r.c.xyz);
-	if (t == 0 && r.b.w != 0) {
-		// Both sides of a join evaluate the same ring, including the closing span.
-		r = ropes[r.b.w > 0 ? span-1 : span+uint(-r.b.w)];
-		d = r.d.xyz-r.c.xyz;
-	}
-	if (dot(d,d) < 1e-10) d = r.d.xyz-r.a.xyz;
-	return dot(d,d) > 1e-10 ? normalize(d) : float3(1,0,0);
-}
-float3 ropeAxis(float3 dir) {
-	return normalize(cross(dir, abs(dir.z) < 0.95 ? float3(0,0,1) : float3(0,1,0)));
-}
-void ropeVertex(uint vertex, out float3 p, out float3 n) {
-	uint span = vertex / 2880u;
-	RopeCurve r = ropes[span];
-	uint cell = (vertex / 6u) % 480u;
-	uint k = vertex % 6u;
-	bool nextRing = k == 1 || k == 2 || k == 4;
-	float t = (cell / 10u + (nextRing ? 1 : 0)) / 48.0;
-	int sector = int(cell % 10u) + ((k == 2 || k == 4 || k == 5) ? 1 : 0);
-	float s = 1 - t;
-	float3 dir = ropeDir(r,span,t);
-	float3 u = ropeAxis(dir);
-	if (nextRing) {
-		// Transport the preceding axis across the bend and connect to its
-		// nearest sector. The ring itself stays identical on the next quad.
-		float3 prev = ropeDir(r,span,(cell/10u)/48.0);
-		float3 ref = ropeAxis(prev);
-		ref -= (prev+dir)*(dot(ref,dir)/max(1e-6,1+dot(prev,dir)));
-		sector += int(round(atan2(dot(ref,cross(dir,u)),dot(ref,u))/0.62831853));
-	}
-	float a = (uint(sector+10)%10u)*0.62831853;
-	n = u*cos(a)+cross(dir,u)*sin(a);
-	p = s*s*s*r.a.xyz + 3*t*s*s*r.b.xyz + 3*t*t*s*r.c.xyz + t*t*t*r.d.xyz + r.a.w*n;
-}
 VS_Out vs_main(VS_In i, uint vertex : SV_VertexID) {
 	VS_Out o;
 	o.local_pos = i.pos;
@@ -690,7 +699,10 @@ VS_Out vs_main(VS_In i, uint vertex : SV_VertexID) {
 	o.sheet = stock != 0u ? material_coords[vertex] : 0;
 	o.style = 0;
 	o.patchIndex = 0;
-	if (ghost_pass == 5u || ghost_pass == 7u || ghost_pass == 8u) {
+	if (ghost_pass == 5u || ghost_pass == 7u || ghost_pass == 8u || ghost_pass == 10u) {
+		// Procedural draws have no vertex buffer to offset. The mask pass
+		// supplies its first span in the otherwise unused selected_face slot.
+		if (ghost_pass == 8u) vertex += selected_face * 2880u;
 		RopeCurve r = ropes[vertex / 2880u];
 		o.patchIndex = (uint)r.d.w;
 		if (ghost_pass == 7u && !(o.patchIndex & 4096u)) {
@@ -788,6 +800,7 @@ float3 instruction_tint(float3 base, uint flags) {
 	return base;
 }
 
+Texture2DMS<float> transmission : register(t12);
 PS_Out ps_main(VS_Out i) {
 	detail_clip(i.pos.xy);
 	if (ghost_pass == 8u) {
@@ -804,7 +817,14 @@ PS_Out ps_main(VS_Out i) {
 		cord.sel_mask = 0;
 		return cord;
 	}
-	uint bf = ghost_pass == 7u ? i.patchIndex : get_body_flag(i.body_id);
+	uint bf = (ghost_pass == 7u || ghost_pass == 10u) ? i.patchIndex : get_body_flag(i.body_id);
+	if (ghost_pass == 9u || ghost_pass == 10u) {
+		if ((bf & 128u) || dot(i.normal,eye_pos-i.world_pos) <= 0) discard;
+		PS_Out wall;
+		wall.color = float4(0,0,0,0.34);
+		wall.sel_mask = 0;
+		return wall;
+	}
 	if (ghost_pass == 6u) {
 		if ((bf & 128u) != 0 || dot(i.normal,eye_pos-i.world_pos) <= 0) discard;
 		PS_Out echo;
@@ -815,7 +835,11 @@ PS_Out ps_main(VS_Out i) {
 	if (ghost_pass == 4u || ghost_pass == 7u) {
 		if ((bf & (128u|4096u)) != 4096u || dot(i.normal,eye_pos-i.world_pos) <= 0) discard;
 		PS_Out hidden;
-		hidden.color = float4(0.08,0.67,0.96,frac((i.pos.x+i.pos.y)/8.0) < 0.25 ? 0.56 : 0.20);
+		float light = transmission.Load(int2(i.pos.xy),0);
+		uint level = bf >> 16;
+		float intensity = level == 0u ? 1.0 : level/10000.0;
+		float strength = light >= 1 ? 0 : intensity*light/0.66;
+		hidden.color = float4(0.08,0.67,0.96,strength*(frac((i.pos.x+i.pos.y)/8.0) < 0.25 ? 0.56 : 0.20));
 		hidden.sel_mask = 0;
 		return hidden;
 	}
@@ -855,12 +879,20 @@ PS_Out ps_main(VS_Out i) {
 			if (asuint(patchData.origin.w) == i.face_id) {
 				float3 d = i.local_pos-patchData.origin.xyz;
 				float2 uv = float2(dot(d,patchData.u.xyz),dot(d,patchData.v.xyz));
-				if (all(uv >= -0.00001) && all(uv <= 1.00001)) {
-					base = float3(1.0,0.34,0.04);
+				bool inside = all(uv >= -0.00001) && all(uv <= 1.00001);
+				if (inside && patchData.u.w < 0 && ix >= 2u) {
+					float2 r = contactPatches[ix-2].origin.xy;
+					float2 edge = float2(r.x < 0 ? uv.x : 1-uv.x, 1-uv.y);
+					float2 q = max(0, 1 - edge / abs(r));
+					inside = dot(q,q) <= 1;
+				}
+				if (inside) {
+					uint ink = asuint(patchData.v.w);
+					base = ink == 0u ? float3(1.0,0.34,0.04) : rgb(ink);
 					break;
 				}
 			}
-			uint next = (uint)patchData.u.w;
+			uint next = (uint)(patchData.u.w < 0 ? -1-patchData.u.w : patchData.u.w);
 			if (next >= ix) break;
 			ix = next;
 		}
@@ -893,6 +925,7 @@ PS_Out ps_main(VS_Out i) {
 
 	if ((bf & 512u) != 0u) {
 		base_col = lerp(base_col, float3(0.96, 0.68, 0.18), 0.72);
+		if (is_sel_face || i.face_id == hovered_face) base_col = float3(1.0, 0.16, 0.04);
 	}
 
 	float3 h = normalize(l1 + v);
@@ -906,7 +939,7 @@ PS_Out ps_main(VS_Out i) {
 }
 `
 
-BREP_PICK_SHADER_HLSL :: BREP_POSE_HLSL + `
+BREP_PICK_SHADER_HLSL :: BREP_POSE_HLSL + BREP_ROPE_HLSL + `
 cbuffer Scene_Globals : register(b0) {
 	float4x4 view_proj;
 	float3   eye_pos;
@@ -935,8 +968,15 @@ struct VS_Out {
 	float3 normal : TEXCOORD2;
 };
 
-VS_Out vs_main(VS_In i) {
+VS_Out vs_main(VS_In i, uint vertex : SV_VertexID) {
 	VS_Out o;
+	if (ghost_pass == 5u) {
+		ropeVertex(vertex,i.pos,o.normal);
+		o.pos = mul(view_proj, float4(i.pos, 1.0));
+		o.face_id = 0x80000000u | (vertex / 2880u);
+		o.body_id = 0;
+		return o;
+	}
 	o.normal = i.normal;
 	if (illustration != 0u && poses[i.body_id].sy.w != 2) i.pos = position_body(i.pos, i.body_id);
 	o.pos = mul(view_proj, float4(i.pos, 1.0));
@@ -946,10 +986,17 @@ VS_Out vs_main(VS_In i) {
 }
 
 uint4 ps_main(VS_Out i) : SV_TARGET {
-	if ((get_body_flag_pick(i.body_id) & 128u) != 0u) {
+	if (ghost_pass != 5u && (get_body_flag_pick(i.body_id) & 128u) != 0u) {
 		discard;
 	}
 	return uint4(i.face_id + 1u, asuint(i.normal));
+}
+
+RWBuffer<uint> crossing_hits : register(u0);
+void ps_crossing(VS_Out i) {
+	if ((get_body_flag_pick(i.body_id) & 128u) == 0u) {
+		InterlockedOr(crossing_hits[i.body_id >> 5], 1u << (i.body_id & 31u));
+	}
 }
 `
 
@@ -1479,7 +1526,9 @@ StructuredBuffer<WarpLine> warp_lines : register(t3);
 StructuredBuffer<GuidePoint> guide_points : register(t4);
 
 // Pass B: GPU Analytic Curve Strokes (VS chord expansion + PS exact segment AA).
+Texture2DMS<float> editor_depth : register(t12);
 struct K3_Stroke_Out {
+	float depth : TEXCOORD6;
 	float4 pos           : SV_POSITION;
 	float2 px            : TEXCOORD0;
 	nointerpolation float2 p0    : TEXCOORD1;
@@ -1527,6 +1576,18 @@ K3_Stroke_Out vs_stroke(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 		return o;
 	}
 	float2 p0,p1;
+	bool spatial = (c.kind_flags & 0x80000000u) != 0;
+	if (spatial) {
+		uint2 packed = asuint(c.anchor_pad);
+		float4 z = float4(packed.x & 65535u,packed.x >> 16,packed.y & 65535u,packed.y >> 16)/65535;
+		if (handles != 0) {
+			if (seg < 4) o.depth = z.xwyz[seg];
+			else o.depth = seg == 4 ? lerp(z.x,z.y,uv.x) : lerp(z.w,z.z,uv.x);
+		} else {
+			float t = (seg+uv.x)/steps, s = 1-t;
+			o.depth = dot(z,float4(s*s*s,3*s*s*t,3*s*t*t,t*t*t));
+		}
+	}
 	if (handles != 0) {
 		uint kind = c.kind_flags & 3u;
 		o.pos = float4(-2,-2,-2,1);
@@ -1552,7 +1613,7 @@ K3_Stroke_Out vs_stroke(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 		p1 = k3_mm_to_px(k3_eval(c,float(seg+1u)/steps),source);
 	}
 
-	float hw = outline == 3u ? c.anchor_pad.x : (stroke_hw > 0 ? stroke_hw : (outline == 1u ? 0.5 : 0.75));
+	float hw = outline == 3u ? (spatial ? 0.75 : c.anchor_pad.x) : (stroke_hw > 0 ? stroke_hw : (outline == 1u ? 0.5 : 0.75));
 	float pad = hw + 1.25;
 
 	if (max(p0.x, p1.x) + pad < clip_rect.x || min(p0.x, p1.x) - pad > clip_rect.z ||
@@ -1593,6 +1654,9 @@ float4 ps_stroke(K3_Stroke_Out i) : SV_TARGET {
 		discard;
 	}
 	if (i.dash >= 0 && fmod(i.dash,10) > 5.5) discard;
+	[branch] if (i.depth > 0) {
+		if (i.depth > editor_depth.Load(int2(i.pos.xy),0)+0.000002) i.color.rgb *= 0.68;
+	}
 	float2 pa = i.px - i.p0;
 	if (i.hw < 0) {
 		float r = i.hw == -1 ? max(abs(pa.x),abs(pa.y)) : length(pa);

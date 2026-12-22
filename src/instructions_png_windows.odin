@@ -35,7 +35,11 @@ Instr_Raster :: struct {
 
 instr_raster_create :: proc(r: ^Instr_Raster, p: ^Instr_Print) -> bool {
 	size := instr_paper(p.paper[0].format)*(f64(p.dpi)/25.4)
-	r.width,r.height,r.scale = int(math.round(size.x)),int(math.round(size.y)),f64(p.dpi)/72
+	return instr_raster_open(r,int(math.round(size.x)),int(math.round(size.y)),p.dpi)
+}
+
+instr_raster_open :: proc(r: ^Instr_Raster,width,height,dpi: int) -> bool {
+	r.width,r.height,r.scale = width,height,f64(dpi)/72
 	r.dc = w.CreateCompatibleDC(nil)
 	if r.dc == nil { return false }
 	info := w.BITMAPINFO{bmiHeader={biSize=size_of(w.BITMAPINFOHEADER),biWidth=i32(r.width),biHeight=-i32(r.height),biPlanes=1,biBitCount=32}}
@@ -143,18 +147,123 @@ instr_raster_art :: proc(r: ^Instr_Raster, art: Instr_Print_Art) -> bool {
 	if len(art.path) > 0 {
 		points: [7]w.POINT
 		w.SetDCBrushColor(r.dc,w.COLORREF(art.fill))
-		n := art.triangles ? 3 : len(art.path)
-		for i := 0; i < len(art.path); i += n {
-			for v,j in art.path[i:i+n] { points[j] = point(r,v) }
-			if !w.Polygon(r.dc,&points[0],c.int(n)) { return false }
-		}
+		for v,j in art.path { points[j] = point(r,v) }
+		if !w.Polygon(r.dc,&points[0],c.int(len(art.path))) { return false }
 	}
 	if art.text == "" { return true }
 	w.SetDCBrushColor(r.dc,w.COLORREF(art.ink))
 	return emit_loops(r,instr_print_glyphs(art),true) && bool(FillPath(r.dc))
 }
 
-instr_raster_write :: proc(r: ^Instr_Raster, job: ^Export_Job) -> bool {
+// The instruction worker composites a whole stack at publication resolution.
+// PDF only needs a cropped surface. PNG paints directly on its page.
+Instr_Map_Crop :: struct {
+	first,end: int,
+	x,y,w,h: int,
+	image: int,
+}
+
+instr_map_crop :: proc(p: ^Instr_Print,page: Instr_Object) -> Instr_Map_Crop {
+	scale := f64(p.dpi)/25.4
+	size := instr_paper(page.format)*scale
+	lo,hi := size,Vec2_f64{}
+	c: Instr_Map_Crop
+	for item,i in p.layers {
+		if item.page != page.page { continue }
+		if c.end == 0 { c.first = i }
+		c.end = i+1
+		f := item.frame
+		for k in 0..<2 {
+			lo[k] = min(lo[k],f.pos[k]*scale)
+			hi[k] = max(hi[k],(f.pos[k]+f.size[k])*scale)
+		}
+	}
+	if c.end == 0 { return {} }
+	// Include the outer half stroke and the furthest shadow.
+	pad := int(math.ceil(1.3*scale))+1
+	c.x,c.y = max(0,int(lo.x)-pad),max(0,int(lo.y)-pad)
+	c.w = min(int(math.round(size.x)),int(hi.x)+pad)-c.x
+	c.h = min(int(math.round(size.y)),int(hi.y)+pad)-c.y
+	if c.w <= 0 || c.h <= 0 { return {} }
+	return c
+}
+
+instr_raster_maps :: proc(r: ^Instr_Raster,p: ^Instr_Print,crop: Instr_Map_Crop) -> bool {
+	scale := f64(p.dpi)/25.4
+	stack := p.layers[crop.first:crop.end]
+	shadow := make([dynamic]BBox2_f64,context.temp_allocator)
+	point :: proc(v: Vec2_f64,scale: f64,crop: Instr_Map_Crop) -> w.POINT {
+		return {i32(math.round(v.x*scale))-i32(crop.x),i32(math.round(v.y*scale))-i32(crop.y)}
+	}
+	for layer,i in stack {
+		if !GdiFlush() { return false }
+		instr_map_shadow(stack,i,&shadow)
+		for b in shadow {
+			for d in MAP_SHADOW {
+				for edge in instr_shadow_edges(b,d) {
+					a,z := point(edge.min,scale,crop),point(edge.max,scale,crop)
+					for y in max(0,int(a.y))..<min(r.height,int(z.y)) {
+						for x in max(0,int(a.x))..<min(r.width,int(z.x)) {
+							dst := &r.pixels[y*r.width+x]
+							alpha := dst.a == 0 ? 255 : dst.a == 1 ? 0 : int(dst.a)
+							for k in 0..<3 { dst[k] = u8((int(dst[k])*(255-MAP_SHADOW_ALPHA)+127)/255) }
+							dst.a = u8(MAP_SHADOW_ALPHA+(alpha*(255-MAP_SHADOW_ALPHA)+127)/255)
+						}
+					}
+				}
+			}
+		}
+		a,z := point(layer.face.min,scale,crop),point(layer.face.max,scale,crop)
+		for y in max(0,int(a.y))..<min(r.height,int(z.y)) {
+			for x in max(0,int(a.x))..<min(r.width,int(z.x)) { r.pixels[y*r.width+x] = {255,255,255,255} }
+		}
+		w.SetDCBrushColor(r.dc,w.COLORREF(MAP_FILL & 0xffffff))
+		for tri in p.fills[layer.fill_start:layer.fill_end] {
+			pts: [3]w.POINT
+			for v,k in tri.points { pts[k] = point(v,scale,crop) }
+			if !w.Polygon(r.dc,&pts[0],3) { return false }
+		}
+		// Stroke connected contours in batches with a one-pixel minimum.
+		for j := layer.line_start; j < layer.line_end; {
+			style := p.maps[j]
+			lb := GDI_LOGBRUSH{color=w.COLORREF(style.color & 0xffffff)}
+			pen := ExtCreatePen(0x00010000,max(1,w.DWORD(math.round(style.width*scale))),&lb,0,nil)
+			if pen == nil { return false }
+			prev := w.SelectObject(r.dc,w.HGDIOBJ(pen))
+			defer {
+				w.SelectObject(r.dc,prev)
+				w.DeleteObject(w.HGDIOBJ(pen))
+			}
+			if !BeginPath(r.dc) { return false }
+			first := j
+			for j < layer.line_end {
+				l := p.maps[j]
+				if l.color != style.color || l.width != style.width { break }
+				if j == first || p.maps[j-1].b != l.a {
+					start := point(l.a,scale,crop)
+					if !w.MoveToEx(r.dc,start.x,start.y,nil) { return false }
+				}
+				end := point(l.b,scale,crop)
+				if !w.LineTo(r.dc,end.x,end.y) { return false }
+				j += 1
+			}
+			if !EndPath(r.dc) || !StrokePath(r.dc) { return false }
+		}
+		if layer.frame.no_tab { continue }
+		buf: [2]u8
+		text := sheet_rank_to_str(layer.rank,&buf)
+		at := layer.tab.min*(72.0/25.4)-Vec2_f64{f64(crop.x),f64(crop.y)}/r.scale
+		size := (layer.tab.max-layer.tab.min)*(72.0/25.4)
+		at.y = f64(r.height)/r.scale-at.y-size.y
+		path := [4]Vec2_f64{at,at+{size.x,0},at+size,at+{0,size.y}}
+		em := size.y*0.82
+		baseline := at+size*0.5+instr_tab_baseline(len(text),em)
+		if !instr_raster_art(r,{path=path[:],fill=MAP_TAB & 0xffffff,baseline=baseline,size=em,ink=0xffffff,text=text}) { return false }
+	}
+	return true
+}
+
+instr_raster_rgba :: proc(r: ^Instr_Raster) -> bool {
 	if !GdiFlush() { return false }
 	for &p in r.pixels {
 		if p.a == 1 { p = {}; continue }
@@ -162,6 +271,11 @@ instr_raster_write :: proc(r: ^Instr_Raster, job: ^Export_Job) -> bool {
 		for j in 0 ..< 3 { p[j] = u8(min(255,int(p[j])*255/int(p.a))) }
 		p.r,p.b = p.b,p.r
 	}
+	return true
+}
+
+instr_raster_write :: proc(r: ^Instr_Raster, job: ^Export_Job) -> bool {
+	if !instr_raster_rgba(r) { return false }
 	Buffer :: struct { ctx: runtime.Context, data: [dynamic]u8 }
 	collect :: proc "c" (ptr,data: rawptr, size: c.int) {
 		out := cast(^Buffer)ptr

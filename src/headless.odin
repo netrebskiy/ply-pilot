@@ -126,7 +126,7 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 		log_msg(.Error, "Invariant violation: Version_Store dangling active_id=%d", app.versions.active_id)
 		return false
 	}
-	total_vi := len(app.versions.items.id)
+	total_vi := len(app.versions.refs)
 	for vi in 0 ..< vc {
 		if app.versions.curr_blob_ids[vi] != 0 && app_find_brep_blob(app, app.versions.curr_blob_ids[vi]) == nil {
 			log_msg(.Error, "Invariant violation: version v%d dangling curr_blob_id=%d", app.versions.ids[vi], app.versions.curr_blob_ids[vi])
@@ -143,18 +143,19 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 			return false
 		}
 		for k in st ..< st + cnt {
-			if app.versions.items.kind[k] == u8(Flat_Item_Kind.Part) {
-				pid := app.versions.items.proj_id[k]
+			row := app.versions.rows[app.versions.refs[k]]
+			if row.kind == u8(Flat_Item_Kind.Part) {
+				pid := row.proj_id
 				if pid != PROJ_ID_NONE && proj_pool_slot(&app.vector_space.proj_pool, pid) < 0 {
 					log_msg(.Error, "Invariant violation: version v%d dangling proj_id=%d", app.versions.ids[vi], pid)
 					return false
 				}
-				ppid := app.versions.items.prev_proj_id[k]
+				ppid := row.prev_proj_id
 				if ppid != PROJ_ID_NONE && proj_pool_slot(&app.vector_space.proj_pool, ppid) < 0 {
 					log_msg(.Error, "Invariant violation: version v%d dangling prev_proj_id=%d", app.versions.ids[vi], ppid)
 					return false
 				}
-				pend := app.versions.items.pending_proj_id[k]
+				pend := row.pending_proj_id
 				if pend != PROJ_ID_NONE && proj_pool_slot(&app.vector_space.proj_pool, pend) < 0 {
 					log_msg(.Error, "Invariant violation: version v%d dangling pending_proj_id=%d", app.versions.ids[vi], pend)
 					return false
@@ -407,21 +408,19 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return false
 	case "instr_png":
+		// Keep accepting the legacy "strict" suffix on PNG and PDF commands.
 		if len(toks) != 4 && (len(toks) != 5 || toks[4] != "strict") { return false }
 		dpi,valid := strconv.parse_int(toks[2])
 		page,ok := strconv.parse_int(toks[3])
 		if !valid || !ok || page <= 0 || page > int(max(u32)) { return false }
-		return app_execute_command(app,Cmd_Instr_PNG{path=toks[1],dpi=dpi,page=u32(page),strict=len(toks)==5})
+		return app_execute_command(app,Cmd_Instr_PNG{path=toks[1],dpi=dpi,page=u32(page)})
 	case "instr_pdf":
 		if len(toks) < 3 || len(toks) > 5 { return false }
 		dpi,valid := strconv.parse_int(toks[2])
 		if !valid { return false }
 		cmd := Cmd_Instr_PDF{path=toks[1],dpi=dpi}
 		if len(toks) >= 4 && toks[3] != "all" { cmd.pages = toks[3] }
-		if len(toks) == 5 {
-			if toks[4] != "strict" { return false }
-			cmd.strict = true
-		}
+		if len(toks) == 5 && toks[4] != "strict" { return false }
 		return app_execute_command(app,cmd)
 	case "expect_position":
 		if len(toks) != 4 { return false }
@@ -432,41 +431,60 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		for v in app.instr.views { if int(v.id) == id { return v.pos == Vec2_f64{x,y} } }
 		return false
 	case "instr":
+		parse_id :: proc(token: string) -> (u32,bool) {
+			n,ok := strconv.parse_int(token)
+			return u32(n),ok && n >= 0 && n <= int(max(u32))
+		}
+		parse_delta :: proc(args: []string) -> (delta: Vec3,ok: bool) {
+			for t,i in args {
+				x,valid := strconv.parse_f64(t)
+				if !valid { return {},false }
+				delta[i] = f32(x)
+			}
+			return delta,true
+		}
 		if len(toks) < 2 { return false }
 		for action in Instr_Action {
 			if fmt.tprintf("%v",action) != toks[1] { continue }
 			cmd := Cmd_Instr{action=action}
-			if action == .Select_Map {
+			if action == .Select_Leader {
+				if len(toks) != 3 { return false }
+				cmd.id = parse_id(toks[2]) or_return
+			} else if action == .Offset_Leader {
 				if len(toks) != 4 { return false }
-				page,vp := strconv.parse_int(toks[2])
-				ordinal,vo := strconv.parse_int(toks[3])
-				if !vp || !vo || page <= 0 || ordinal <= 0 || page > int(max(u32)) || ordinal > int(max(u32)) { return false }
-				cmd.id,cmd.axis = u32(page),u32(ordinal)
+				cmd.displacement.x = strconv.parse_f64(toks[2]) or_return
+				cmd.displacement.y = strconv.parse_f64(toks[3]) or_return
+			} else if action == .Ungroup_Callouts || action == .Remove_Leader || action == .Reset_Leader {
+				if len(toks) != 2 { return false }
+			} else if action == .Select_Map {
+				if len(toks) != 4 { return false }
+				cmd.id = parse_id(toks[2]) or_return
+				cmd.axis = parse_id(toks[3]) or_return
+				if cmd.id == 0 || cmd.axis == 0 { return false }
 			} else if action == .Page_Format || action == .Reflow || action == .Layout_Lock || action == .Edit_Note {
 				if len(toks) != 4 { return false }
-				id,ok := strconv.parse_int(toks[2])
-				if !ok || id < 0 || id > int(max(u32)) { return false }
-				cmd.id = u32(id)
+				cmd.id = parse_id(toks[2]) or_return
 				#partial switch action {
 				case .Edit_Note: cmd.text = toks[3]
 				case .Layout_Lock:
 					if toks[3] != "on" && toks[3] != "off" { return false }
 					cmd.keep = toks[3] == "on"
 				case .Page_Format:
-					ok = false
+					ok := false
 					for f in Instr_Format { if fmt.tprintf("%v",f) == toks[3] { cmd.format,ok = f,true } }
 					if !ok { return false }
 				case .Reflow:
-					ok = false
+					ok := false
 					for g in Instr_Grid { if fmt.tprintf("%v",g) == toks[3] { cmd.grid,ok = g,true } }
 					if !ok { return false }
 				case: return false
 				}
+			} else if action == .Xray_Intensity {
+				if len(toks) != 3 { return false }
+				cmd.delta = parse_delta(toks[2:]) or_return
 			} else if action == .Detail_Shape || action == .Detail_Width || action == .Detail_Shadow {
 				if len(toks) != (action == .Detail_Shape || action == .Detail_Width ? 4 : 3) { return false }
-				id,ok := strconv.parse_int(toks[2])
-				if !ok || id < 0 || id > int(max(u32)) { return false }
-				cmd.id = u32(id)
+				cmd.id = parse_id(toks[2]) or_return
 				if action == .Detail_Shape {
 					switch toks[3] {
 					case "Square": cmd.axis = 0
@@ -475,92 +493,92 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 					case: return false
 					}
 				} else if action == .Detail_Width {
-					width,valid := strconv.parse_f64(toks[3])
-					if !valid { return false }
-					cmd.delta.x = f32(width)
+					cmd.delta = parse_delta(toks[3:]) or_return
 				}
 			} else if action == .Arrow_Point || action == .Arrow_Fade || action == .Arrow_Color || action == .Arrow_Width {
 				if len(toks) != (action == .Arrow_Point ? 6 : action == .Arrow_Fade ? 3 : 4) { return false }
-				id,ok := strconv.parse_int(toks[2])
-				if !ok || id < 0 { return false }
-				cmd.id = u32(id)
+				cmd.id = parse_id(toks[2]) or_return
 				if action == .Arrow_Color { cmd.text = toks[3] }
 				else if action == .Arrow_Width {
-					width,valid := strconv.parse_f64(toks[3])
-					if !valid { return false }
-					cmd.delta.x = f32(width)
+					cmd.delta = parse_delta(toks[3:]) or_return
 				} else if action == .Arrow_Point {
-					num,valid := strconv.parse_int(toks[3])
-					if !valid || num < 0 || num > 3 { return false }
-					cmd.axis = u32(num)
-					for t,i in toks[4:] {
-						value,parsed := strconv.parse_f64(t)
-						if !parsed { return false }
-						cmd.delta[i] = f32(value)
-					}
+					cmd.axis = parse_id(toks[3]) or_return
+					cmd.delta = parse_delta(toks[4:]) or_return
 				}
 			} else if action == .Extrude {
 				if len(toks) != 5 { return false }
-				for t,i in toks[2:] {
-					x,valid := strconv.parse_f64(t)
-					if !valid { return false }
-					cmd.direction[i] = x
+				for t,i in toks[2:] { cmd.direction[i] = strconv.parse_f64(t) or_return }
+			} else if action == .Insert_Knot || action == .Rope_Point || action == .Insert {
+				#partial switch action {
+				case .Insert_Knot: if len(toks) != 4 { return false }
+				case .Rope_Point: if len(toks) != 6 { return false }
+				case .Insert: if len(toks) != 3 && len(toks) != 5 { return false }
 				}
-			} else if action == .Insert_Knot {
-				if len(toks) != 4 { return false }
-				id,ok := strconv.parse_int(toks[2])
-				t,valid := strconv.parse_f64(toks[3])
-				if !ok || !valid || id < 0 || id > int(max(u32)) { return false }
-				cmd.id,cmd.delta.x = u32(id),f32(t)
-			} else if action == .Rope_Point {
-				if len(toks) != 6 { return false }
-				id,ok := strconv.parse_int(toks[2])
-				if !ok || id < 0 || id > 4 { return false }
-				cmd.id = u32(id)
-				for t,i in toks[3:] {
-					value,valid := strconv.parse_f64(t)
-					if !valid { return false }
-					cmd.delta[i] = f32(value)
-				}
-			} else if action == .Insert {
-				if len(toks) != 3 && len(toks) != 5 { return false }
-				id,ok := strconv.parse_int(toks[2])
-				if !ok || id < 0 || id > int(max(u32)) { return false }
-				cmd.id = u32(id)
-				for t,i in toks[3:] {
-					value,valid := strconv.parse_f64(t)
-					if !valid { return false }
-					cmd.delta[i] = f32(value)
-				}
+				cmd.id = parse_id(toks[2]) or_return
+				cmd.delta = parse_delta(toks[3:]) or_return
+			} else if action == .Duplicate_Objects {
+				if len(toks) != 5 || (toks[2] != "canvas" && toks[2] != "3d") { return false }
+				cmd.canvas = toks[2] == "canvas"
+				cmd.delta = parse_delta(toks[3:]) or_return
 			} else if action == .Transform {
-				if len(toks) < 6 || len(toks) > 7 || (toks[2] != "canvas" && toks[2] != "3d") { return false }
+				if len(toks) < 6 || (toks[2] != "canvas" && toks[2] != "3d") { return false }
 				cmd.canvas = toks[2] == "canvas"
 				for mode in Instr_Mode { if fmt.tprintf("%v",mode) == toks[3] { cmd.mode = mode } }
-				token := toks[4]
+				args := toks[4:]
+				if !cmd.canvas && cmd.mode == .Move && args[0] == "instances" {
+					args = args[1:]
+					if len(args) < 2 { return false }
+					cmd.relative = true
+					if args[0] == "face" {
+						if len(args) != 3 { return false }
+						id := parse_id(args[1]) or_return
+						d := strconv.parse_f64(args[2]) or_return
+						snap := app_get_snapshot(app)
+						dir := instr_face_direction(snap,&app.instr,instr_work_view(app),id,{}) or_return
+						cmd.axis,cmd.direction,cmd.delta.x = 6,dir,f32(d)
+						cmd.reference = snap.model.faces[id].body_id+1
+						return app_execute_command(app,cmd)
+					}
+				}
+				if !cmd.canvas && (args[0] == "world" || args[0] == "axis") {
+					move := args[0] == "world"
+					if move && (len(args) != 4 || cmd.mode != .Move) ||
+					   !move && (len(args) != 8 || cmd.mode != .Rotate) { return false }
+					values: [7]f64
+					for t,i in args[1:] { values[i] = strconv.parse_f64(t) or_return }
+					cmd.world = true
+					p := Vec3_f64{values[0],values[1],values[2]}
+					if move { cmd.displacement = p }
+					else {
+						cmd.axis_point,cmd.degrees = p,values[6]
+						cmd.direction = {values[3],values[4],values[5]}
+					}
+					return app_execute_command(app,cmd)
+				}
+				if len(args) > 3 { return false }
+				token := args[0]
 				if strings.has_prefix(token,"local-") { cmd.local = true; token = token[6:] }
 				if strings.has_prefix(token,"plane-") { cmd.plane = true; token = token[6:] }
-				axis,ok := strconv.parse_int(token)
-				if !ok || axis < 0 || axis > 3 { return false }
-				cmd.axis = u32(axis)
-				for t,i in toks[5:] {
-					d,valid := strconv.parse_f64(t)
-					if !valid { return false }
-					cmd.delta[i] = f32(d)
-				}
+				cmd.axis = parse_id(token) or_return
+				if cmd.axis > (cmd.relative ? 5 : 3) { return false }
+				cmd.delta = parse_delta(args[1:]) or_return
 			} else if action == .Normal || action == .Reverse_Normal || action == .Joint_Offset {
 				if len(toks) < 3 || len(toks) > 4 { return false }
-				d,ok := strconv.parse_f64(toks[2])
-				if !ok { return false }
-				cmd.delta.x = f32(d)
+				cmd.delta = parse_delta(toks[2:3]) or_return
 				if len(toks) == 4 {
 					if action == .Joint_Offset {
-						id,valid := strconv.parse_int(toks[3])
-						if !valid || id < 0 || id > int(max(u32)) { return false }
-						cmd.id = u32(id)
+						cmd.id = parse_id(toks[3]) or_return
 					} else if toks[3] == "individual" { cmd.individual = true }
 					else { return false }
 				}
-			} else if action == .Color || action == .Rope_Color || action == .Engraving || action == .Material {
+			} else if action == .Toggle_Highlight || action == .Paint_Highlight || action == .Remove_Highlight {
+				if len(toks)<3 || len(toks)>4 { return false }
+				cmd.id = parse_id(toks[2]) or_return
+				if len(toks)==4 {
+					cmd.reference = parse_id(toks[3]) or_return
+					if cmd.reference == 0 { return false }
+				}
+			} else if action == .Highlight_Color || action == .Color || action == .Rope_Color || action == .Engraving || action == .Material {
 				if len(toks) != 3 { return false }
 				if action != .Material { cmd.text = toks[2] }
 				else {
@@ -574,28 +592,16 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 				}
 				if len(toks) < 5 { return false }
 				if action == .Import_SVG && len(toks) != 5 { return false }
-				x,vx := strconv.parse_f64(toks[3])
-				y,vy := strconv.parse_f64(toks[4])
-				if !vx || !vy { return false }
-				cmd.delta = {f32(x),f32(y),0}
+				cmd.delta = parse_delta(toks[3:5]) or_return
 				if action == .Note || action == .Import_SVG { cmd.text = toks[2] }
-				else {
-					id,valid := strconv.parse_int(toks[2])
-					if !valid || id < 0 { return false }
-					cmd.id = u32(id)
-				}
-			} else if action == .Knot || action == .Handle_Type || action == .Rope_Controls || action == .Toggle_Rope || action == .Select_Rope || action == .Select || action == .Place || action == .Select_Object || action == .Tree_Select || action == .Tree_Toggle {
+				else { cmd.id = parse_id(toks[2]) or_return }
+			} else if action == .Knot || action == .Handle_Type || action == .Rope_Controls || action == .Toggle_Rope || action == .Activate_Step || action == .Activate_Inset || action == .Select_Rope || action == .Select || action == .Place || action == .Select_Object || action == .Tree_Select || action == .Tree_Toggle {
 				if len(toks) < 3 { return false }
-				id,valid := strconv.parse_int(toks[2])
-				if !valid || id < 0 { return false }
-				cmd.id,cmd.add = u32(id),len(toks) == 4 && toks[3] == "add"
+				cmd.id = parse_id(toks[2]) or_return
+				cmd.add = len(toks) == 4 && toks[3] == "add"
 			} else {
 				if len(toks) > 5 { return false }
-				for t,i in toks[2:] {
-					v,ok := strconv.parse_f64(t)
-					if !ok { return false }
-					cmd.delta[i] = f32(v)
-				}
+				cmd.delta = parse_delta(toks[2:]) or_return
 			}
 			return app_execute_command(app,cmd)
 		}
@@ -837,6 +843,8 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		v, ok := strconv.parse_f64(toks[len(toks)-1])
 		if !ok || !(v >= 2 && v <= 40) { return false }
 		return app_execute_command(app, Cmd_Resize_Part_List{height_em=f32(v),field_id=effect_id})
+	case "check_interference":
+		return len(toks) == 1 && app_execute_command(app, Cmd_Check_Interference{})
 	case "detect_tab_slots":
 		gap := JOINT_DEFAULT_CLEARANCE
 		if len(toks) > 2 { return false }

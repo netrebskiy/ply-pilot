@@ -46,6 +46,51 @@ instr_renumber :: proc(s: ^Instr_State) {
 	s.changed = true
 }
 
+// Visit each occupied page once in reading order. Only occupied numbers
+// participate, so a cover or a diagram keeps its slot. Zero stays loose.
+instr_number_pages :: proc(s: ^Instr_State) -> int {
+	if s.pages < 2 || len(s.views) < 2 { return 0 }
+	n := int(s.pages)+1
+	number := make([]u32,n,context.temp_allocator)
+	order := make([dynamic]u32,0,min(len(s.views),n),context.temp_allocator)
+	for v in s.views {
+		if v.page == 0 || number[v.page] != 0 { continue }
+		number[v.page] = v.page
+		append(&order,v.page)
+	}
+	next,changed := 0,0
+	for slot in 1 ..= s.pages {
+		if number[slot] == 0 { number[slot] = slot; continue }
+		old := order[next]
+		next += 1
+		number[old] = slot
+		if old != slot { changed += 1 }
+	}
+	if changed == 0 { return 0 }
+
+	// The file and print snapshot store page records in number order. Swap
+	// only those records, preserving artwork indices, stable IDs and poses.
+	slots := make([]int,n,context.temp_allocator)
+	for &o,i in s.objects {
+		if o.kind == .Page { slots[o.page] = i }
+		o.page = number[o.page]
+	}
+	for &v in s.views { v.page = number[v.page] }
+	for slot in 1 ..= s.pages {
+		i := slots[slot]
+		for s.objects[i].page != slot {
+			dest := s.objects[i].page
+			j := slots[dest]
+			s.objects[i],s.objects[j] = s.objects[j],s.objects[i]
+			if s.usage.mapped {
+				p := s.usage.pages[:]
+				p[slot],p[dest] = p[dest],p[slot]
+			}
+		}
+	}
+	return changed
+}
+
 instr_place_new :: proc(s: ^Instr_State,v: ^Instr_View) {
 	host := v.page
 	for o in s.objects {
@@ -102,7 +147,7 @@ instr_insert_page :: proc(s: ^Instr_State,number: u32,format: Instr_Format,grid:
 	p.page,p.format,p.grid = number,format,grid
 	copy(s.objects[at+1:],s.objects[at:last])
 	s.objects[at] = p
-	instr_cell(s,p,grid,0,v)
+	instr_cell(s,p,grid,front && grid == .Six ? 5 : 0,v)
 }
 
 // Only compact an untouched prefix grid. A custom layout may accept an empty
@@ -112,22 +157,35 @@ instr_prepend_page :: proc(app: ^App_State,v: ^Instr_View,source: u32) {
 	first := u32(1)
 	for other in s.views { if other.page != 0 { first = other.page; break } }
 	page := instr_page(s,first)
-	if page == nil { instr_insert_page(s,1,.Booklet,.Four,true,v); return }
+	if page == nil { instr_insert_page(s,1,.Booklet,.Six,true,v); return }
 	format,grid := page.format,page.grid
 	size := instr_paper(format)
 	cols,rows := instr_grid(grid,size)
+	frames: [6]^Instr_View
 	count := 0
-	auto,free := true,true
-	instr_cell(s,page^,grid,0,v)
+	for &other in s.views {
+		if other.page != first { continue }
+		frames[count] = &other
+		count += 1
+		if count == cols*rows { break }
+	}
+	if page.layout_locked || count >= cols*rows {
+		instr_insert_page(s,first,format,grid,true,v)
+		return
+	}
+	// Reverse capture fills the six-cell page from the end, leaving saved frames fixed.
+	auto,free := grid != .Six,true
+	instr_cell(s,page^,grid,grid == .Six ? cols*rows-1-count : 0,v)
 	h := instr_half(v^)
 	end := v.pos+2*h
-	for other in s.views {
-		if other.page != first { continue }
-		test := other
-		instr_cell(s,page^,grid,count,&test)
-		if test.pos != other.pos || test.scale != other.scale { auto = false }
-		if other.pos.y < end.y && other.pos.x < end.x { free = false }
-		count += 1
+	for other,index in frames[:count] {
+		if auto {
+			test := other^
+			instr_cell(s,page^,grid,index,&test)
+			if test.pos != other.pos || test.scale != other.scale { auto = false }
+		}
+		far := other.pos+2*instr_half(other^)
+		if other.pos.y < end.y && other.pos.x < end.x && far.x > v.pos.x && far.y > v.pos.y { free = false }
 	}
 	for o in s.objects {
 		if o.kind == .Page || o.page != first { continue }
@@ -135,7 +193,7 @@ instr_prepend_page :: proc(app: ^App_State,v: ^Instr_View,source: u32) {
 		b := instr_object_bounds(o)
 		if b.min.x < end.x && b.min.y < end.y && b.max.x > v.pos.x && b.max.y > v.pos.y { free = false }
 	}
-	if !page.layout_locked && count < cols*rows && (auto || free) {
+	if auto || free {
 		fits := true
 		if !s.manual_maps && !s.maps_disabled {
 			instr_resolve_maps(app)
@@ -148,10 +206,7 @@ instr_prepend_page :: proc(app: ^App_State,v: ^Instr_View,source: u32) {
 		}
 		if fits {
 			if auto {
-				slot := 1
-				for &other in s.views {
-					if other.page == first { instr_cell(s,page^,grid,slot,&other); slot += 1 }
-				}
+				for other,i in frames[:count] { instr_cell(s,page^,grid,i+1,other) }
 			}
 			return
 		}
@@ -180,8 +235,10 @@ instr_delete_selection :: proc(s: ^Instr_State) -> bool {
 		n += 1
 	}
 	resize(&s.objects,n)
-	s.rope_edit = 0; clear(&s.controls)
-	if s.selected[u64(active)] { s.preview_view = 0 }
+	if s.selected[u64(active)] || s.active_inset != 0 && instr_selected_detail(s) == nil {
+		s.active_inset,s.preview_view = 0,0
+		rope_clear_selection(s)
+	}
 	for i := len(s.details)-1; i >= 0; i -= 1 {
 		if s.selected[u64(s.details[i].view)] {
 			if s.details[i].kind == .Rope { rope_store(s,i,nil) }
@@ -210,7 +267,7 @@ instr_delete_selection :: proc(s: ^Instr_State) -> bool {
 	return true
 }
 
-instr_moving_pages :: proc(s: ^Instr_State) -> []bool {
+instr_selected_pages :: proc(s: ^Instr_State) -> []bool {
 	if len(s.selected) == 0 { return nil }
 	mask: []bool
 	for o in s.objects {
@@ -236,6 +293,7 @@ instr_move_selection :: proc(s: ^Instr_State,d: Vec2_f64,insert: bool,before: u3
 		if before == 0 { at = n }
 		if at < 0 || n == len(s.views) { return false }
 		active := s.views[s.active].id
+		anchor := s.views[s.anchor].id
 		out := make([]Instr_View,len(s.views),context.temp_allocator)
 		left,mid,right := 0,at,at+len(out)-n
 		for v in s.views {
@@ -245,12 +303,13 @@ instr_move_selection :: proc(s: ^Instr_State,d: Vec2_f64,insert: bool,before: u3
 		}
 		for v,i in out {
 			if s.views[i].id != v.id { s.changed = true }
-			if v.id == active { s.active,s.anchor = i,i }
+			if v.id == active { s.active = i }
+			if v.id == anchor { s.anchor = i }
 		}
 		if s.changed { copy(s.views[:],out); instr_renumber(s) }
 	}
 	if d == {} { return true }
-	mask := instr_moving_pages(s)
+	mask := instr_selected_pages(s)
 	for key in s.selected {
 		if !instr_is_map(key) || s.selected[instr_map_parent(key)] { continue }
 		x := instr_map_style(s,key)
@@ -558,12 +617,13 @@ instr_canvas_transform :: proc(s: ^Instr_State,c: Cmd_Instr,snap: Vector_Snap) -
 instr_pick_canvas :: proc(app: ^App_State,inp: UI_Input) -> bool {
 	s,m := &app.instr,inp.mouse_pos
 	c := &s.board
+	if instr_pick_leader(app,inp) { return true }
 	for layer in 0 ..< 3 {
 		if layer == 1 {
 			for i := len(s.views)-1; i >= 0; i -= 1 {
 				v := s.views[i]
 				if !rect_contains(instr_position(c,v.pos,instr_size(v)),m) { continue }
-				app_push_command(app,Cmd_Instr{action=.Select,id=v.id,add=inp.ctrl,span=inp.shift,keep=true})
+				app_push_command(app,Cmd_Instr{action=inp.mouse_left_dbl ? .Activate_Step : .Select,id=v.id,add=inp.ctrl,span=inp.shift,keep=true})
 				return true
 			}
 		} else {
@@ -598,11 +658,12 @@ instr_pick_canvas :: proc(app: ^App_State,inp: UI_Input) -> bool {
 				if o.kind == .Page {
 					if !s.maps_disabled && !app.draw.parts_only && app_get_snapshot(app) != nil {
 						instr_resolve_maps(app)
-						sheets := s.usage.pages[o.page].sheets
-						for j := len(sheets)-1; j >= 0; j -= 1 {
-							f := instr_map_frame(s,sheets[j])
-							if f.hidden || !rect_contains(instr_map_rect(c,f,o.pos),m) { continue }
-							app_push_command(app,Cmd_Instr{action=.Select_Map,id=o.page,axis=u32(j+1),add=inp.ctrl,keep=true})
+						stack := instr_map_stack(s,&s.usage.pages[o.page],zoom=c.zoom)
+						for j := len(stack)-1; j >= 0; j -= 1 {
+							l := stack[j]
+							if !rect_contains(instr_map_box(c,l.face,o.pos),m) &&
+							   (l.frame.no_tab || !rect_contains(instr_map_box(c,l.tab,o.pos),m)) { continue }
+							app_push_command(app,Cmd_Instr{action=.Select_Map,id=o.page,axis=u32(l.index+1),add=inp.ctrl,keep=true})
 							return true
 						}
 					}
@@ -614,7 +675,7 @@ instr_pick_canvas :: proc(app: ^App_State,inp: UI_Input) -> bool {
 					dx := max(0,abs(d.x)-rect_width(r)*0.5+radius)
 					dy := max(0,abs(d.y)-rect_height(r)*0.5+radius)
 					if dx*dx+dy*dy > radius*radius { continue }
-					app_push_command(app,Cmd_Instr{action=.Select_Object,id=u32(i),add=inp.ctrl,keep=true})
+					app_push_command(app,Cmd_Instr{action=inp.mouse_left_dbl ? .Activate_Inset : .Select_Object,id=u32(i),add=inp.ctrl,keep=true})
 					return true
 				}
 				if rect_contains(r,center+Vec2{cs*d.x+sn*d.y,cs*d.y-sn*d.x}) {
@@ -717,7 +778,7 @@ instr_rotation_angle :: proc(app: ^App_State,mouse: Vec2_f64,input: UI_Input,edg
 		r^ = {}
 		g.vec_rot_angle_init,g.vec_rot_accum_rad = false,0
 	}
-	navigating := app.vec_panning || input.mouse_wheel != 0
+	navigating := app.vec_panning || input.mouse_wheel != 0 || input.touch_pan != {}
 	return canvas_value(g,e.turn_base+canvas_angle(g,mouse,navigating,g.vec_snap.stage != .Pivot && !input.shift))
 }
 
@@ -760,7 +821,7 @@ instr_canvas_preview :: proc(app: ^App_State,input: UI_Input) {
 	case .Move:
 		move := canvas_translation(g,mouse,input.shift)
 		cmd.delta = {f32(cmd.axis == 2 ? move.y : move.x),f32(move.y),0}
-		e.insert,e.before,e.pop = false,0,input.d_held
+		e.insert,e.before,e.pop = false,0,input.d_held && len(e.copies) == 0
 		if e.pop { e.insert,e.before = instr_gap(s,input.mouse_pos) }
 	case .Align:
 		delta := input.mouse_pos-e.start
@@ -819,9 +880,8 @@ instr_candidates :: proc(s: ^Instr_State,area: Rect,links := false) -> []int {
 	return out[:]
 }
 
-instr_mark_moving :: proc(s: ^Instr_State) {
+instr_mark_moving :: proc(s: ^Instr_State,pages: []bool) {
 	instr_blocks(s)
-	pages := instr_moving_pages(s)
 	for &b in s.blocks { b.moving = false }
 	if len(s.selected) == 1 && s.active >= 0 && s.active < len(s.views) && s.selected[u64(s.views[s.active].id)] {
 		s.blocks[s.active/INSTR_BLOCK].moving = true

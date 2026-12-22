@@ -688,18 +688,16 @@ brp0::CachedBodyData extract_brep_body_cached(
         const auto t_area0 = xclock::now();
         if (surf_type == brp0::SURFACE_PLANE) {
             f.area = brp0::compute_planar_face_area_mm2(data, f, f.loop_start, f.loop_count);
-            if (f.area <= 1e-12 && f.mesh_index_count > 0) {
-                f.area = brp0::compute_mesh_area_mm2(
-                    data.mesh_verts.data(), data.mesh_verts.size(),
-                    data.mesh_indices.data() + f.mesh_index_start, f.mesh_index_count
-                );
-            }
-        } else if (f.mesh_index_count > 0) {
+        }
+        // Disconnected planar contours have no reliable signed integral.
+        // Hidden flat bodies may also have no display mesh.
+        if (f.area <= 1e-12 && f.mesh_index_count > 0) {
             f.area = brp0::compute_mesh_area_mm2(
                 data.mesh_verts.data(), data.mesh_verts.size(),
                 data.mesh_indices.data() + f.mesh_index_start, f.mesh_index_count
             );
-        } else {
+        }
+        if (f.area <= 1e-12) {
             const auto t_api0 = xclock::now();
             f.area = face->area() * brp0::CM2_TO_MM2;
             g_xprof.area_api_ms += ms_since(t_api0);

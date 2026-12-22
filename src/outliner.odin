@@ -301,14 +301,8 @@ outliner_window :: proc(ui: ^UI_State,sc: ^UI_Box,n: int,variable := false) -> (
 	if height <= 0 { height = ui.input.viewport_h }
 	first = clamp(int(y/h)-2,0,n)
 	end = clamp(int((y+height)/h)+3,first,n)
-	outliner_gap(ui,first)
+	ui_skip_rows(ui,first,h)
 	return
-}
-
-outliner_gap :: proc(ui: ^UI_State,n: int) {
-	if n <= 0 { return }
-	box := ui_make_box(ui,"",{})
-	box.pref_size[1] = ui_px(f32(n)*ui_em(ui,OUTLINE_EM).value,1)
 }
 
 outliner_background :: proc(ui: ^UI_State,selected: bool,i: int) -> u32 {

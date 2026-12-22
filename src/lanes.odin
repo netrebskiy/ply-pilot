@@ -488,7 +488,7 @@ io_worker_init :: proc(
 	wake_proc: Wake_UI_Proc = nil,
 	wake_ctx: rawptr = nil,
 	allocator := context.allocator,
-) -> bool {
+) {
 	io^ = IO_Worker{
 		initialized  = true,
 		wake_ui_proc = wake_proc,
@@ -500,7 +500,6 @@ io_worker_init :: proc(
 		count = 1,
 		io    = io,
 	}
-	return true
 }
 
 io_worker_ensure_started :: proc(io: ^IO_Worker) -> bool {

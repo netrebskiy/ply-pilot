@@ -230,6 +230,17 @@ BRP0_Load_Error :: enum {
 	Invalid_Section_Bounds,
 	Invalid_Topology_Index,
 	Model_Checksum_Mismatch,
+	Invalid_Project_Data,
+	Invalid_Project_Layout,
+	Invalid_Studio_Data,
+	Invalid_String_Pool,
+	Invalid_Projection_Pool,
+	Invalid_Scene_Record,
+	Invalid_History,
+	Invalid_Model_Table,
+	Invalid_Pool_Reference,
+	Staged_Data_Mismatch,
+	Invalid_Artwork,
 }
 
 // GPU edge line vertex (2 vertices per line segment)
@@ -246,11 +257,15 @@ Plate_Rejection_Reason :: enum u8 {
 	No_Parallel_Pair,
 	Angled_Or_Curved_Faces,
 	Zero_Thickness,
+	Tapered_Slot,
+	Partial_Curved_Cut,
 }
 
 Component_Analysis :: struct {
 	lay_flattable:      bool,
 	rejection:          Plate_Rejection_Reason,
+	issue_faces:        [2]u32,
+	opening_mm:         [2]f64,
 	default_front_face: u32,
 	default_back_face:  u32,
 	front_normal:       Vec3_f64,
@@ -2660,19 +2675,16 @@ brep_append_rect_loop_to_face :: proc(
 	p1 := ccw ? Vec3_f64{x1, y0, z} : Vec3_f64{x0, y1, z}
 	p2 := Vec3_f64{x1, y1, z}
 	p3 := ccw ? Vec3_f64{x0, y1, z} : Vec3_f64{x1, y0, z}
-	e0 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p0, p1 = p1, curve_type = u32(Curve_Type.Line)})
-	e1 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p1, p1 = p2, curve_type = u32(Curve_Type.Line)})
-	e2 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p2, p1 = p3, curve_type = u32(Curve_Type.Line)})
-	e3 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p3, p1 = p0, curve_type = u32(Curve_Type.Line)})
+	brep_append_quad_loop(b,fid,{p0,p1,p2,p3},is_outer)
+}
+
+brep_append_quad_loop :: proc(b: ^BRP0_Builder, fid: u32, points: [4]Vec3_f64, outer: bool) {
 	lid := u32(len(b.loops))
-	cstart := u32(len(b.coedges))
-	append(&b.coedges,
-		BRP0_CoEdge{edge_id = e0, loop_id = lid, is_opposed_to_edge = 0},
-		BRP0_CoEdge{edge_id = e1, loop_id = lid, is_opposed_to_edge = 0},
-		BRP0_CoEdge{edge_id = e2, loop_id = lid, is_opposed_to_edge = 0},
-		BRP0_CoEdge{edge_id = e3, loop_id = lid, is_opposed_to_edge = 0},
-	)
-	append(&b.loops, BRP0_Loop{face_id = fid, coedge_start = cstart, coedge_count = 4, is_outer = is_outer ? 1 : 0})
+	append(&b.loops, BRP0_Loop{face_id=fid,coedge_start=u32(len(b.coedges)),coedge_count=4,is_outer=outer ? 1 : 0})
+	for pt,i in points {
+		append(&b.coedges, BRP0_CoEdge{edge_id=u32(len(b.edges)),loop_id=lid})
+		append(&b.edges, BRP0_Edge{p0=pt,p1=points[(i+1)%4],curve_type=u32(Curve_Type.Line)})
+	}
 }
 
 brep_append_engrave_pocket_face :: proc(
@@ -2767,51 +2779,36 @@ brep_append_box_faces :: proc(
 	b: ^BRP0_Builder,
 	body_id: u32,
 	ox, oy, oz, w, h, t: f64,
+	inset := 0.0,
 ) {
 	pts := [8]Vec3_f64{
 		{ox, oy, oz}, {ox + w, oy, oz}, {ox + w, oy + h, oz}, {ox, oy + h, oz},
-		{ox, oy, oz + t}, {ox + w, oy, oz + t}, {ox + w, oy + h, oz + t}, {ox, oy + h, oz + t},
+		{ox + inset, oy + inset, oz + t}, {ox + w - inset, oy + inset, oz + t}, {ox + w - inset, oy + h - inset, oz + t}, {ox + inset, oy + h - inset, oz + t},
 	}
 	quads := [6][4]int{
-		{4, 5, 6, 7}, // +Z
-		{3, 2, 1, 0}, // -Z
+		{4, 5, 6, 7}, // +Z top
+		{3, 2, 1, 0}, // -Z bottom
 		{0, 1, 5, 4}, // -Y
 		{1, 2, 6, 5}, // +X
 		{2, 3, 7, 6}, // +Y
 		{3, 0, 4, 7}, // -X
 	}
-	normals := [6]Vec3_f64{
-		{0, 0, 1}, {0, 0, -1}, {0, -1, 0}, {1, 0, 0}, {0, 1, 0}, {-1, 0, 0},
-	}
-	u_axes := [6]Vec3_f64{
-		{1, 0, 0}, {1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {-1, 0, 0}, {0, -1, 0},
-	}
-	for qi in 0 ..< 6 {
-		q := quads[qi]
+	for q in quads {
 		p0, p1, p2, p3 := pts[q[0]], pts[q[1]], pts[q[2]], pts[q[3]]
+		nrm, _ := normalize64(cross64(p1 - p0, p3 - p0))
 		fid := u32(len(b.faces))
 		idx_start := u32(len(b.mesh_indices))
-		brep_add_quad_mesh(b, p0, p1, p2, p3, normals[qi], fid, body_id)
+		brep_add_quad_mesh(b, p0, p1, p2, p3, nrm, fid, body_id)
 		idx_count := u32(len(b.mesh_indices)) - idx_start
 
-		e0 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p0, p1 = p1, curve_type = u32(Curve_Type.Line)})
-		e1 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p1, p1 = p2, curve_type = u32(Curve_Type.Line)})
-		e2 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p2, p1 = p3, curve_type = u32(Curve_Type.Line)})
-		e3 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p3, p1 = p0, curve_type = u32(Curve_Type.Line)})
 		lid := u32(len(b.loops))
-		cstart := u32(len(b.coedges))
-		append(&b.coedges,
-			BRP0_CoEdge{edge_id = e0, loop_id = lid, is_opposed_to_edge = 0},
-			BRP0_CoEdge{edge_id = e1, loop_id = lid, is_opposed_to_edge = 0},
-			BRP0_CoEdge{edge_id = e2, loop_id = lid, is_opposed_to_edge = 0},
-			BRP0_CoEdge{edge_id = e3, loop_id = lid, is_opposed_to_edge = 0},
-		)
-		append(&b.loops, BRP0_Loop{face_id = fid, coedge_start = cstart, coedge_count = 4, is_outer = 1})
+		brep_append_quad_loop(b,fid,{p0,p1,p2,p3},true)
+		u_ax, _ := normalize64(p1 - p0)
 		append(&b.faces, BRP0_Face{
 			origin           = p0,
-			normal           = normals[qi],
-			u_axis           = u_axes[qi],
-			v_axis           = cross64(normals[qi], u_axes[qi]),
+			normal           = nrm,
+			u_axis           = u_ax,
+			v_axis           = cross64(nrm, u_ax),
 			area             = length64(p1 - p0) * length64(p3 - p0),
 			body_id          = body_id,
 			loop_start       = lid,
@@ -2864,56 +2861,7 @@ brep_append_bevel_block_geom :: proc(
 	h_bot := f64(50.0)
 	t := f64(18.0)
 
-	pts := [8]Vec3_f64{
-		{ox, oy, oz}, {ox + w_bot, oy, oz}, {ox + w_bot, oy + h_bot, oz}, {ox, oy + h_bot, oz},
-		{ox + 9.0, oy + 9.0, oz + t}, {ox + w_bot - 9.0, oy + 9.0, oz + t}, {ox + w_bot - 9.0, oy + h_bot - 9.0, oz + t}, {ox + 9.0, oy + h_bot - 9.0, oz + t},
-	}
-	quads := [6][4]int{
-		{4, 5, 6, 7}, // +Z top
-		{3, 2, 1, 0}, // -Z bottom
-		{0, 1, 5, 4}, // -Y beveled
-		{1, 2, 6, 5}, // +X beveled
-		{2, 3, 7, 6}, // +Y beveled
-		{3, 0, 4, 7}, // -X beveled
-	}
-	for qi in 0 ..< 6 {
-		q := quads[qi]
-		p0, p1, p2, p3 := pts[q[0]], pts[q[1]], pts[q[2]], pts[q[3]]
-		nrm, _ := normalize64(cross64(p1 - p0, p3 - p0))
-		fid := u32(len(b.faces))
-		idx_start := u32(len(b.mesh_indices))
-		brep_add_quad_mesh(b, p0, p1, p2, p3, nrm, fid, body_id)
-		idx_count := u32(len(b.mesh_indices)) - idx_start
-
-		e0 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p0, p1 = p1, curve_type = u32(Curve_Type.Line)})
-		e1 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p1, p1 = p2, curve_type = u32(Curve_Type.Line)})
-		e2 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p2, p1 = p3, curve_type = u32(Curve_Type.Line)})
-		e3 := u32(len(b.edges)); append(&b.edges, BRP0_Edge{p0 = p3, p1 = p0, curve_type = u32(Curve_Type.Line)})
-		lid := u32(len(b.loops))
-		cstart := u32(len(b.coedges))
-		append(&b.coedges,
-			BRP0_CoEdge{edge_id = e0, loop_id = lid, is_opposed_to_edge = 0},
-			BRP0_CoEdge{edge_id = e1, loop_id = lid, is_opposed_to_edge = 0},
-			BRP0_CoEdge{edge_id = e2, loop_id = lid, is_opposed_to_edge = 0},
-			BRP0_CoEdge{edge_id = e3, loop_id = lid, is_opposed_to_edge = 0},
-		)
-		append(&b.loops, BRP0_Loop{face_id = fid, coedge_start = cstart, coedge_count = 4, is_outer = 1})
-		u_ax, _ := normalize64(p1 - p0)
-		append(&b.faces, BRP0_Face{
-			origin           = p0,
-			normal           = nrm,
-			u_axis           = u_ax,
-			v_axis           = cross64(nrm, u_ax),
-			area             = length64(p1 - p0) * length64(p3 - p0),
-			body_id          = body_id,
-			loop_start       = lid,
-			loop_count       = 1,
-			surface_type     = u32(Surface_Type.Plane),
-			mesh_index_start = idx_start,
-			mesh_index_count = idx_count,
-		})
-	}
-
+	brep_append_box_faces(b,body_id,ox,oy,oz,w_bot,h_bot,t,inset=9)
 	name_off, name_len := brep_builder_add_string(b, name)
 	append(&b.bodies, BRP0_Body{
 		bbox_min      = {ox, oy, oz},

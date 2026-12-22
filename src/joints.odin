@@ -15,7 +15,9 @@ Joint_Contact :: struct {
 	tab, slot: u32,
 	gap, area: f64,
 	origin, across: Vec3_f64,
+	along: Vec3_f64, // Local strip direction for independently trimmed guide walls.
 	width, depth: f64,
+	corner: f64, // Signed fillet radius at the deep end, negative on the left.
 }
 
 Joint :: struct {
@@ -23,9 +25,10 @@ Joint :: struct {
 	center, axis: Vec3_f64,
 	size, opening: [2]f64,
 	engagement: f64,
-	contacts: [4]Joint_Contact,
+	contacts: [5]Joint_Contact,
+	spans: []Joint_Contact, // Individual wall spans for split instruction contacts.
 	count: int,
-	kind: enum {through_slot, blind_slot, open_slot},
+	kind: enum {through_slot, blind_slot, open_slot, cross_lap, guide, bore},
 	status: enum {confirmed, ambiguous, interference},
 }
 
@@ -46,6 +49,8 @@ joint_clear :: proc(r: ^Joint_Results) {
 
 Joint_Pair :: struct { tab, slot: u32 }
 Joint_Job :: struct {
+	resume: Instr_Action,
+	resume_view: u32,
 	fill: u32, // Global feature set to populate when detection completes.
 	snap: ^Render_Snapshot,
 	view: BRP0_Model,
@@ -57,19 +62,23 @@ Joint_Job :: struct {
 	result: ^Joint_Results,
 	adjacent: [][2]u32,
 	tips: [][dynamic]Joint_Tip,
+	laps: [][dynamic]Lap_Seat,
+	guides: []Guide_Face,
+	scratch: [MAX_LANES]Guide_Scratch,
 	pairs: [dynamic]Joint_Pair,
 	local: [MAX_LANES][dynamic]Joint,
 }
 
-joint_other :: proc(job: ^Joint_Job, edge, face: u32) -> (u32, bool) {
+joint_other :: proc(job: ^Joint_Job, edge, face: u32, surface := Surface_Type.Plane) -> (u32, bool) {
 	a := job.adjacent[edge]
 	if a[0] == 0 || a[1] == 0 || a[0] == a[1] { return 0, false }
 	other := (a[0] == face+1 ? a[1] : a[0])-1
 	f := job.model.faces[other]
-	return other, f.body_id == job.model.faces[face].body_id && f.surface_type == u32(Surface_Type.Plane)
+	return other, f.body_id == job.model.faces[face].body_id && f.surface_type == u32(surface)
 }
 
 Joint_Tip :: struct {
+	rounded, single_fillet: bool,
 	id: u32,
 	center, axis: Vec3_f64,
 	wall: [4]u32,
@@ -92,9 +101,15 @@ joint_tip :: proc(job: ^Joint_Job, id: u32) -> (t: Joint_Tip, ok: bool) {
 		e := m.edges[ce.edge_id]
 		if Curve_Type(e.curve_type) != .Line { return }
 		side, found := joint_other(job, ce.edge_id, id)
-		if !found { return }
-		w := m.faces[side]
 		setback := f64(0)
+		if !found {
+			// Fully rounded caps are handled by joint_round_tips.
+			if job.snap!=nil || t.single_fillet { return }
+			side,setback,found = joint_fillet_wall(job,id,ce.edge_id)
+			if !found { return }
+			t.single_fillet = true
+		}
+		w := m.faces[side]
 		if abs(dot64(w.normal, t.axis)) > 0.001746 {
 			// A bevel at the tip can end above the straight mating wall.
 			if dot64(w.normal,t.axis) <= 0 || w.loop_count != 1 { return }
@@ -231,7 +246,7 @@ joint_cubic_area :: proc(m: ^BRP0_Model, e: BRP0_Edge, origin, u, axis: Vec3_f64
 // Integrate x dy around the tab boundary clipped to the wall rectangle.
 // Clip y first. The mean of clamp(x,0,width) along a line is the area
 // under a ramp plus its constant tail, divided by the x interval.
-joint_patch_area :: proc(m: ^BRP0_Model, face: u32, origin, u, axis: Vec3_f64, width, height: f64) -> (area: f64, exact: bool) {
+joint_patch_area :: proc(m: ^BRP0_Model, face: u32, origin, u, axis: Vec3_f64, width, height: f64, corner: ^f64 = nil) -> (area: f64, exact: bool) {
 	f := m.faces[face]
 	for lp in m.loops[f.loop_start:][:f.loop_count] {
 		sum := f64(0)
@@ -239,6 +254,27 @@ joint_patch_area :: proc(m: ^BRP0_Model, face: u32, origin, u, axis: Vec3_f64, w
 			e := m.edges[ce.edge_id]
 			a, b := e.p0-origin,e.p1-origin
 			if e.curve_type != 0 {
+				// A quarter circle tangent to both edges of the contact
+				// rectangle removes a square minus a quadrant. Integrate
+				// x dy in coedge order and retain the same trim for paint.
+				if corner!=nil && corner^==0 && Curve_Type(e.curve_type)==.Arc &&
+				   abs(abs(e.end_angle-e.start_angle)-math.PI/2)<1e-6 {
+					r := e.radius
+					p,q := brep_eval_edge(m,e,0)-e.p0,brep_eval_edge(m,e,1)-e.p0
+					reversed := dot64(p,axis)>dot64(q,axis)
+					if reversed { p,q = q,p }
+					right := dot64(p,u)>0
+					sign := right ? f64(1) : f64(-1)
+					x := right ? width : f64(0)
+					if r>0 && r<=min(width,height) && abs(dot64(a,u)+sign*r-x)<JOINT_EPS &&
+					   abs(dot64(a,axis)+r-height)<JOINT_EPS &&
+					   length64(p-u*(sign*r))<JOINT_EPS && length64(q-axis*r)<JOINT_EPS {
+						corner^ = sign*r
+						part := x*r-sign*r*r*(1-math.PI/4)
+						sum += (ce.is_opposed_to_edge!=0) == reversed ? part : -part
+						continue
+					}
+				}
 				// A remote curve wholly outside one clip plane contributes
 				// exactly the same integral as its chord.
 				box: BBox2_f64
@@ -302,6 +338,7 @@ joint_match :: proc(job: ^Joint_Job, pair: Joint_Pair, t: Joint_Tip, lid: u32) -
 	lp := m.loops[lid]
 	f := m.faces[lp.face_id]
 	entry := dot64(t.center-f.origin,t.axis)
+	if t.rounded && lp.is_outer!=0 { return }
 	if entry <= JOINT_EPS || entry > t.length+JOINT_EPS { return }
 	j.tab, j.slot, j.tip, j.mouth = pair.tab, pair.slot, t.id, lid
 	j.axis, j.engagement = t.axis, entry
@@ -313,7 +350,7 @@ joint_match :: proc(job: ^Joint_Job, pair: Joint_Pair, t: Joint_Tip, lid: u32) -
 	gaps: [4]f64
 	patches: [4]Joint_Contact
 	areas: [4]f64
-	ids: [4]u32
+	spans: [dynamic]Joint_Contact
 	blind_count := 0
 	interference, uncertain := false, false
 	for ce in m.coedges[lp.coedge_start:][:lp.coedge_count] {
@@ -327,10 +364,14 @@ joint_match :: proc(job: ^Joint_Job, pair: Joint_Pair, t: Joint_Tip, lid: u32) -
 			if dot64(n,w.normal) > -JOINT_COS { continue }
 			gap := dot64(e.p0-t.center,n)-t.half[i]
 			// A wall deep inside the tab is not a near-contact candidate.
+			// Two open notches may face each other across one large cutout.
+			// Its remote wall cannot close the rounded foot's local notch.
+			if t.single_fillet && gap>job.result.clearance+1e-9 { continue }
 			if gap < -min(t.half[i],max(JOINT_EPS,job.result.clearance))-1e-9 { continue }
 			u := cross64(t.axis,n)
 			depth, left, right, blind := joint_wall(job, side, e, t.axis, u, t.center, t.half[i ~ 2])
 			if depth == 0 { continue }
+			if t.rounded && (blind || depth>entry+JOINT_EPS) { return }
 			bounded[i] = true
 			offsets[i] = min(offsets[i],gap)
 			engaged := min(entry-t.setback[i],depth)
@@ -340,15 +381,26 @@ joint_match :: proc(job: ^Joint_Job, pair: Joint_Pair, t: Joint_Tip, lid: u32) -
 			dz := -dot64(w.normal,t.axis)*engaged/dot64(w.normal,n)
 			if gap+max(dg,0)+max(dz,0) > job.result.clearance+1e-9 { continue }
 			origin := t.center-t.axis*entry+u*left
-			area, exact := joint_patch_area(m,tab,origin,u,t.axis,right-left,engaged)
+			corner := f64(0)
+			area, exact := joint_patch_area(m,tab,origin,u,t.axis,right-left,engaged,t.single_fillet ? &corner : nil)
 			if !exact { uncertain = true; continue }
 			if area <= JOINT_EPS*JOINT_EPS { continue }
 			if gap+min(dg,0)+min(dz,0) < -JOINT_EPS || (blind && entry > depth+JOINT_EPS) { interference = true }
+			if job.snap == nil {
+				// Both surfaces must cover the entire rectangle drawn on their partner.
+				wall,valid := joint_patch_area(m,side,origin,u,t.axis,right-left,engaged)
+				full := (right-left)*engaged
+				if !valid || min(wall,area+corner*corner*(1-math.PI/4)) < full-JOINT_EPS*min(right-left,engaged) { uncertain = true }
+				if hit[i] {
+					if len(spans)==0 { spans = make([dynamic]Joint_Contact,context.temp_allocator) }
+					append(&spans,Joint_Contact{tab=tab,slot=side,gap=gap,area=area,origin=origin,across=u,width=right-left,depth=engaged,corner=corner})
+				}
+			}
 			if hit[i] {
 				if abs(gaps[i]-gap) > JOINT_EPS { uncertain = true; continue }
 			} else {
-				patches[i] = {origin=origin,across=u,width=right-left,depth=engaged}
-				hit[i], gaps[i], ids[i] = true, gap, side
+				patches[i] = {tab=tab,slot=side,gap=gap,area=area,origin=origin,across=u,width=right-left,depth=engaged,corner=corner}
+				hit[i], gaps[i] = true, gap
 				if blind { blind_count += 1 }
 			}
 			areas[i] += area
@@ -359,11 +411,25 @@ joint_match :: proc(job: ^Joint_Job, pair: Joint_Pair, t: Joint_Tip, lid: u32) -
 		if bounded[i] { j.opening[i/2] += offsets[i] }
 		if !matched { continue }
 		ct := patches[i]
-		ct.tab,ct.slot,ct.gap,ct.area = t.wall[i],ids[i],gaps[i],areas[i]
+		if len(spans)>0 { append(&spans,ct) }
+		ct.area = areas[i]
 		j.contacts[j.count] = ct
 		j.count += 1
 	}
-	if j.count < 2 { return }
+	if t.single_fillet {
+		// Both skins must meet the notch up to the same quarter cylinder.
+		if lp.is_outer==0 || j.count!=3 { return }
+		for setback,i in t.setback {
+			if setback==0 { continue }
+			if !hit[i] || abs(abs(patches[i~2].corner)-setback)>JOINT_EPS ||
+			   abs(abs(patches[i~3].corner)-setback)>JOINT_EPS { return }
+		}
+	}
+	if j.count < 2 || t.rounded && j.count!=4 { return }
+	if job.snap == nil {
+		if !(hit[0] && hit[1] || hit[2] && hit[3]) { uncertain = true }
+		j.spans = spans[:]
+	}
 	for i in 0 ..< 2 {
 		if !bounded[2*i] || !bounded[2*i+1] { j.opening[i] = 0 }
 	}
@@ -453,34 +519,56 @@ joint_worker :: proc(data: rawptr) {
 		b := m.bodies[bi]
 		if b.flags & BRP0_BODY_FLAG_SOLID == 0 || b.flags & (BRP0_BODY_FLAG_FLAT_ONLY|BRP0_BODY_FLAG_SURFACE) != 0 { continue }
 		job.tips[bi] = make([dynamic]Joint_Tip, context.temp_allocator)
+		if job.laps != nil { job.laps[bi] = make([dynamic]Lap_Seat,context.temp_allocator) }
 		for id in b.face_start ..< b.face_start+b.face_count {
+			if job.guides != nil { job.guides[id] = guide_face(job,id) }
 			if t, ok := joint_tip(job,id); ok { append(&job.tips[bi],t) }
+			joint_round_tips(job,id,&job.tips[bi])
+			if job.laps != nil {
+				if seat,ok := lap_seat(job,id); ok { append(&job.laps[bi],seat) }
+			}
 		}
 	}
 	lane_sync()
 	out := &job.local[idx]
 	out^ = make([dynamic]Joint, context.temp_allocator)
+	if job.guides!=nil {
+		s := &job.scratch[idx]
+		s.walls = make([dynamic]Joint_Contact,context.temp_allocator)
+		s.levels = make([dynamic]f64,context.temp_allocator)
+		s.a = make([dynamic]f64,context.temp_allocator)
+		s.b = make([dynamic]f64,context.temp_allocator)
+	}
 	start, end := lane_range(len(job.pairs))
 	for pair in job.pairs[start:end] {
-		b := m.bodies[pair.slot]
-		for t in job.tips[pair.tab] {
-			for f in m.faces[b.face_start:][:b.face_count] {
-				if f.surface_type != 0 || dot64(f.normal,t.axis) > -JOINT_COS { continue }
-				for lid in f.loop_start ..< f.loop_start+f.loop_count {
-					if j, ok := joint_match(job,pair,t,lid); ok {
-						if j.status == .ambiguous {
-							if local, found := joint_section(job,t,j); found {
-								if fit, valid := joint_match(job,pair,local,lid); valid && fit.count == 3 { j = fit }
-							}
-						}
-						append(out,j)
-					}
+		begin := len(out)
+		// Interlocking notches are symmetric. Test each body pair once.
+		if job.laps != nil && pair.tab < pair.slot {
+			for left in job.laps[pair.tab] {
+				for right in job.laps[pair.slot] {
+					if j,ok := lap_match(job,pair,left,right); ok { append(out,j) }
 				}
 			}
+		}
+		joint_match_tips(job,pair,out)
+		if job.guides!=nil {
+			joint_match_tips(job,{pair.slot,pair.tab},out)
+			guide_match(job,pair,begin,out)
 		}
 	}
 	lane_sync()
 	if idx == 0 {
+		when #config(MATING_PROFILE,false) {
+			caps,visits := 0,0
+			for b,i in m.bodies {
+				if b.flags & BRP0_BODY_FLAG_SOLID != 0 && b.flags & (BRP0_BODY_FLAG_FLAT_ONLY|BRP0_BODY_FLAG_SURFACE) == 0 && (job.mates==nil || job.mates[i]) { caps += int(b.face_count) }
+			}
+			for pair in job.pairs {
+				visits += len(job.tips[pair.tab])*int(m.bodies[pair.slot].face_count)
+				if job.guides!=nil { visits += len(job.tips[pair.slot])*int(m.bodies[pair.tab].face_count) }
+			}
+			fmt.println("Joint broad phase pairs, cap face visits, receiver face visits",len(job.pairs),caps,visits)
+		}
 		total := 0
 		for list in job.local { total += len(list) }
 		job.result.items = make([]Joint,total,arena_allocator(&job.result.arena))
@@ -491,7 +579,35 @@ joint_worker :: proc(data: rawptr) {
 	copy(job.result.items[offset:],out[:])
 	lane_sync()
 	if idx == 0 {
-		for j in job.result.items { job.result.counts[int(j.status)] += 1 }
+		for &j in job.result.items {
+			job.result.counts[int(j.status)] += 1
+			if len(j.spans)>0 {
+				owned := make([]Joint_Contact,len(j.spans),arena_allocator(&job.result.arena))
+				copy(owned,j.spans)
+				j.spans = owned
+			}
+		}
+	}
+	lane_sync()
+}
+
+joint_match_tips :: proc(job: ^Joint_Job,pair: Joint_Pair,out: ^[dynamic]Joint) {
+	m := job.model
+	b := m.bodies[pair.slot]
+	for t in job.tips[pair.tab] {
+		for f in m.faces[b.face_start:][:b.face_count] {
+			if f.surface_type != 0 || dot64(f.normal,t.axis) > -JOINT_COS { continue }
+			for lid in f.loop_start ..< f.loop_start+f.loop_count {
+				if j, ok := joint_match(job,pair,t,lid); ok {
+					if j.status == .ambiguous {
+						if local, found := joint_section(job,t,j); found {
+							if fit, valid := joint_match(job,pair,local,lid); valid && fit.count == 3 { j = fit }
+						}
+					}
+					append(out,j)
+				}
+			}
+		}
 	}
 }
 
@@ -499,6 +615,10 @@ joint_prepare :: proc(job: ^Joint_Job) {
 	m := job.model
 	job.adjacent = make([][2]u32,len(m.edges),context.temp_allocator)
 	job.tips = make([][dynamic]Joint_Tip,len(m.bodies),context.temp_allocator)
+	if job.snap == nil {
+		job.laps = make([][dynamic]Lap_Seat,len(m.bodies),context.temp_allocator)
+		job.guides = make([]Guide_Face,len(m.faces),context.temp_allocator)
+	}
 	for lp in m.loops {
 		for ce in m.coedges[lp.coedge_start:][:lp.coedge_count] {
 			a := &job.adjacent[ce.edge_id]
@@ -522,6 +642,10 @@ joint_prepare :: proc(job: ^Joint_Job) {
 			other := m.bodies[b.id]
 			if other.bbox_min.y > box.bbox_max.y+JOINT_EPS || other.bbox_max.y < box.bbox_min.y-JOINT_EPS ||
 			   other.bbox_min.z > box.bbox_max.z+JOINT_EPS || other.bbox_max.z < box.bbox_min.z-JOINT_EPS { continue }
+			if job.guides!=nil {
+				append(&job.pairs,Joint_Pair{min(a.id,b.id),max(a.id,b.id)})
+				continue
+			}
 			if job.receivers==nil || job.receivers[b.id] {
 				append(&job.pairs,Joint_Pair{a.id,b.id})
 				if job.mates != nil { job.mates[a.id] = true }
@@ -1101,6 +1225,14 @@ joint_consume :: proc(app: ^App_State) {
 		s := &app.instr
 		snap := app_get_snapshot(app)
 		if snap == nil || snap.generation != s.joints.generation { joint_clear(&s.joints); return }
+		if job.resume_view != 0 {
+			action,id := job.resume,job.resume_view
+			app.joint_job = {}
+			if app.studio == .Instructions && (action == .Selected_Contacts || !instr_draft(s) && s.views[s.active].id == id) {
+				_ = app_execute_command(app,Cmd_Instr{action=action})
+			}
+			return
+		}
 		app_set_status(app,"Detected %d assembly joints",len(s.joints.items))
 		return
 	}
@@ -1637,8 +1769,8 @@ joint_verify :: proc(r: ^Joint_Results, snap: ^Render_Snapshot) -> bool {
 	m := &snap.model
 	for &j in r.items {
 		if j.tab == j.slot || int(j.tab) >= len(m.bodies) || int(j.slot) >= len(m.bodies) ||
-		   j.count < 2 || j.count > 4 || !(j.engagement > 0) { return false }
-		for c in j.contacts[:j.count] {
+		   j.count < (j.kind==.bore ? 1 : 2) || j.count > len(j.contacts) || !(j.engagement > 0) { return false }
+		for c in mating_spans(&j) {
 			if int(c.tab) >= len(m.faces) || int(c.slot) >= len(m.faces) ||
 			   m.faces[c.tab].body_id != j.tab || m.faces[c.slot].body_id != j.slot ||
 			   !(c.area > 0) || !(c.gap <= r.clearance+1e-9) { return false }
@@ -1716,7 +1848,7 @@ joint_sample_cap :: proc(b: ^BRP0_Builder, points: []Vec3_f64, delta, normal: Ve
 	joint_sample_loop(b,p,normal,inner)
 }
 
-joint_sample :: proc(allocator: mem.Allocator, gap := 0.2, blind := false, open := false, split := false, extra := 0.0, bevel := false, illustrated := false) -> []u8 {
+joint_sample :: proc(allocator: mem.Allocator, gap := 0.2, blind := false, open := false, split := false, extra := 0.0, bevel := false, illustrated := false, neighbor := false, competing := false) -> []u8 {
 	b: BRP0_Builder
 	brep_builder_init(&b)
 	append(&b.bodies,BRP0_Body{flags=BRP0_BODY_FLAG_SOLID,bbox_min={-30,-9,-12},bbox_max={30,9,10},component_idx=max(u32),node_idx=max(u32)})
@@ -1740,13 +1872,31 @@ joint_sample :: proc(allocator: mem.Allocator, gap := 0.2, blind := false, open 
 	}
 	dz := Vec3_f64{0,0,illustrated ? 3 : 14}
 	floor := blind ? Vec3_f64{0,0,11} : dz
+	second := make([]Vec3_f64,0,context.temp_allocator)
+	if neighbor {
+		second = make([]Vec3_f64,len(hole),context.temp_allocator)
+		for pt,i in hole { second[i] = pt+{0,22,0} }
+		outer[2].y,outer[3].y,b.bodies[1].bbox_max.y = 36,36,36
+		joint_sample_sides(&b,second,dz)
+	}
 	joint_sample_sides(&b,outer,dz)
 	if !open { joint_sample_sides(&b,hole,floor) }
 	joint_sample_cap(&b,outer,{}, {0,0,-1},true,false)
 	if !open { joint_sample_cap(&b,hole,{}, {0,0,-1},true,true) }
+	if neighbor { joint_sample_cap(&b,second,{}, {0,0,-1},true,true) }
 	joint_sample_cap(&b,outer,dz,{0,0,1},false,false)
+	if neighbor { joint_sample_cap(&b,second,dz,{0,0,-1},false,true) }
 	if !open { joint_sample_cap(&b,hole,floor,{0,0,-1},false,!blind) }
 	b.bodies[1].face_count = u32(len(b.faces))-b.bodies[1].face_start
+	if competing {
+		// Two occurrences claim exactly the same opening.
+		other := b.bodies[0]
+		other.body_id,other.face_start = 2,u32(len(b.faces))
+		append(&b.bodies,other)
+		joint_sample_sides(&b,tab,dy)
+		joint_sample_cap(&b,tab,{}, {0,1,0},true,false)
+		joint_sample_cap(&b,tab,dy,{0,-1,0},false,false)
+	}
 	if illustrated {
 		// The two end caps are a stepped profile and a rectangle with a hole.
 		// Tessellate each into non-overlapping rectangles retaining the analytic face ID.

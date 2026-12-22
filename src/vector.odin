@@ -322,7 +322,7 @@ proj_pool_bbox :: proc(pp: ^Proj_Pool, id: u32) -> (b: BBox2_f64, ok: bool) {
 	return pp.bboxes[slot], true
 }
 
-proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D, snap: ^Render_Snapshot = nil) -> u32 {
+proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D, snap: ^Render_Snapshot = nil, keep_basis := false) -> u32 {
 	if len(p.loops) == 0 {
 		return PROJ_ID_NONE
 	}
@@ -375,7 +375,7 @@ proj_pool_intern :: proc(pp: ^Proj_Pool, p: Proj_Face_2D, snap: ^Render_Snapshot
 			for idx,flag in tab_classify(snap,p.face_id,p.basis,segs) { edge_set_flag(&segs[idx & ~EDGE_REF],idx,flag) }
 		}
 	}
-	return proj_pool_intern_packed(pp,p.face_id,p.basis,p.bbox,tmp_loops[:],tmp_segs[:],tmp_px[:],tmp_py[:])
+	return proj_pool_intern_packed(pp,p.face_id,p.basis,p.bbox,tmp_loops[:],tmp_segs[:],tmp_px[:],tmp_py[:],keep_basis)
 }
 
 
@@ -567,7 +567,7 @@ proj_pool_relayer :: proc(pp: ^Proj_Pool, slot: int, id: u32, loops: []Packed_Pr
 	return proj_pool_intern_packed(pp,pp.face_ids[slot],pp.bases[slot],pp.bboxes[slot],loops,segs,x,y)
 }
 
-proj_pool_intern_packed :: proc(pp: ^Proj_Pool, face_id: u32, basis: Planar_Basis, bounds: BBox2_f64, tmp_loops: []Packed_Proj_Loop, tmp_segs: []Packed_Proj_Seg, tmp_px,tmp_py: []f64) -> u32 {
+proj_pool_intern_packed :: proc(pp: ^Proj_Pool, face_id: u32, basis: Planar_Basis, bounds: BBox2_f64, tmp_loops: []Packed_Proj_Loop, tmp_segs: []Packed_Proj_Seg, tmp_px,tmp_py: []f64, keep_basis := false) -> u32 {
 	bb := bounds
 	// Deterministic 64-bit SIMD content hash over normalized geometry + bbox
 	h := hash_bytes_simd((^[size_of(BBox2_f64)]u8)(&bb)[:])
@@ -589,7 +589,8 @@ proj_pool_intern_packed :: proc(pp: ^Proj_Pool, face_id: u32, basis: Planar_Basi
 		if slot < 0 {
 			break
 		}
-		if int(pp.loop_count[slot]) == len(tmp_loops) &&
+		if (!keep_basis || pp.bases[slot] == basis) &&
+		   int(pp.loop_count[slot]) == len(tmp_loops) &&
 		   mem.compare(slice.bytes_from_ptr(&pp.bboxes[slot], size_of(BBox2_f64)), slice.bytes_from_ptr(&bb, size_of(BBox2_f64))) == 0 {
 			ls := int(pp.loop_start[slot])
 			lc := int(pp.loop_count[slot])
@@ -2660,8 +2661,9 @@ vector_space_upsert_flat :: proc(
 	flipped_side: bool = false,
 	batch_cursor: ^Vec2_f64 = nil,
 	snap: ^Render_Snapshot = nil,
+	keep_basis := false,
 ) -> u32 {
-	new_proj_id := proj_pool_intern(&vs.proj_pool, proj,snap)
+	new_proj_id := proj_pool_intern(&vs.proj_pool,proj,snap,keep_basis)
 	tok_id := str_pool_intern(&vs.str_pool, component_token)
 	name_id := str_pool_intern(&vs.str_pool, part_name)
 	// Update ALL existing Part instances sharing component_token (or source_body_id when tokenless)
@@ -3354,6 +3356,30 @@ proj_face_rotate_90_cw_2d :: proc(p: ^Proj_Face_2D) {
 	}
 }
 
+// Older manual picks projected the cut face in its own basis. Keep that
+// convention across flips so two flips restore the original handedness.
+// The pooled face ID can belong to another occurrence of the component.
+flat_saved_side :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, snap: ^Render_Snapshot, ci: int) -> (flipped, direct: bool) {
+	flipped = it.flipped_side
+	if ci < 0 || ci >= len(snap.comp_analysis) || it.stale || it.missing { return }
+	ca := snap.comp_analysis[ci]
+	fid := it.source_face_id
+	if !ca.lay_flattable || (fid != ca.default_front_face && fid != ca.default_back_face) { return }
+	slot := proj_pool_slot(&vs.proj_pool,it.proj_id)
+	if slot < 0 { return }
+	basis := vs.proj_pool.bases[slot]
+	f := snap.model.faces[fid]
+	dp := dot64(f.normal,basis.n)
+	if abs(dp) < 0.99999 { return }
+	// A direct pick lies on the cut plane. An automatic cut uses the
+	// opposite skin as its projection plane.
+	depth := dot64(f.origin-basis.origin,f.normal)
+	if abs(depth-(dp > 0 ? 0 : ca.thickness_mm)) > COPLANAR_TOL_MM { return }
+	direct = dp > 0
+	flipped = fid == ca.default_front_face
+	return
+}
+
 // A Fusion update replaces the source in place. Keep the last projection and
 // identity of missing parts so they can be selected, deleted, or restored.
 vector_space_update_model :: proc(vs: ^Vector_Space_State, prev_snap, curr_snap: ^Render_Snapshot) {
@@ -3409,6 +3435,7 @@ vector_space_update_model :: proc(vs: ^Vector_Space_State, prev_snap, curr_snap:
 			matched_body = bi
 			if ci := int(cm.bodies[bi].component_idx); ci < len(cm.components) { matched_comp = ci }
 		}
+		flipped,direct := flat_saved_side(vs,&it,prev_snap,int(it.source_comp_idx))
 		it.source_body_id, it.source_comp_idx, it.source_face_id = max(u32), max(u32), max(u32)
 		it.stale, it.missing = true, true
 		if matched_body < 0 || matched_body >= len(cm.bodies) { continue }
@@ -3425,8 +3452,9 @@ vector_space_update_model :: proc(vs: ^Vector_Space_State, prev_snap, curr_snap:
 			}
 		}
 
-		key := [3]u32{it.source_body_id,it.proj_id,u32(it.flipped_side)}
+		key := [3]u32{it.source_body_id,it.proj_id,u32(flipped)+2*u32(direct)}
 		if result, ok := updated[key]; ok {
+			it.flipped_side = flipped
 			it.proj_id, it.source_face_id = result.id, result.face
 			it.stale, it.missing = false, false
 			continue
@@ -3434,7 +3462,7 @@ vector_space_update_model :: proc(vs: ^Vector_Space_State, prev_snap, curr_snap:
 		new_proj: Proj_Face_2D
 		perr := Project_Error.Face_Not_Planar
 		if matched_comp >= 0 && matched_comp < len(curr_snap.comp_analysis) && curr_snap.comp_analysis[matched_comp].lay_flattable {
-			new_proj, perr = snapshot_component_projection(curr_snap,matched_comp,it.flipped_side,context.temp_allocator)
+			new_proj, perr = snapshot_component_projection(curr_snap,matched_comp,flipped,direct)
 		} else if matched_comp < 0 {
 			if fid, ok_f := brep_best_planar_face_for_body(cm, u32(matched_body)); ok_f {
 				new_proj, perr = project_planar_face(cm, fid, context.temp_allocator)
@@ -3449,10 +3477,11 @@ vector_space_update_model :: proc(vs: ^Vector_Space_State, prev_snap, curr_snap:
 			if math.abs(new_w - new_h) > 1.0 && math.abs(new_w - old_h) + math.abs(new_h - old_w) + 1.0 < math.abs(new_w - old_w) + math.abs(new_h - old_h) {
 				proj_face_rotate_90_cw_2d(&new_proj)
 			}
-			id := proj_pool_intern(&vs.proj_pool,new_proj,curr_snap)
+			id := proj_pool_intern(&vs.proj_pool,new_proj,curr_snap,keep_basis=direct)
 			if id == PROJ_ID_NONE { continue }
 			if it_tok != "" { id = slot_transfer(&vs.proj_pool,it.proj_id,id) }
 			it.proj_id, it.source_face_id = id, new_proj.face_id
+			it.flipped_side = flipped
 			it.stale, it.missing = false, false
 			updated[key] = {id,new_proj.face_id}
 		}
@@ -3856,7 +3885,7 @@ export_vector_space_svg :: proc(vs: ^Vector_Space_State, allocator := context.te
 	fmt.sbprint(&sb,"  <g id=\"labels\">\n")
 	guides := sheet_guide_art(vs)
 	guide_inks := inks
-	guide_inks.colors[.Scores] = inks.configured ? inks.colors[.Sheets] : "#DC2626"
+	guide_inks.colors[.Scores] = inks.colors[.Labels]
 	draw_export_svg(&sb,vs,&guides,sheet_box,guide_inks)
 	fmt.sbprint(&sb,"  </g>\n")
 	for src in artwork_sources(vs) {

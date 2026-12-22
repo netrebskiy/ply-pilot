@@ -443,6 +443,7 @@ win32_wndproc :: proc "system" (
 	case windows.WM_RBUTTONDOWN:
 		mx, my := win32_lparam_xy(lparam)
 		win.mouse_pos = {mx, my}
+		win.prev_mouse = win.mouse_pos
 		win.mouse_right = true
 		win.mouse_right_dn = true
 		windows.SetCapture(hwnd)
@@ -454,7 +455,7 @@ win32_wndproc :: proc "system" (
 		win.mouse_pos = {mx, my}
 		win.mouse_right = false
 		win.mouse_right_up = true
-		windows.ReleaseCapture()
+		if !win.mouse_left && !win.mouse_middle { windows.ReleaseCapture() }
 		win.needs_redraw = true
 		return 0
 
@@ -689,7 +690,7 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 	dt = clamp_f32(dt, 0.0005, 0.05)
 
 	ctrl, shift, alt := win32_modifiers()
-	if win32_arrange_move(win) && !alt && !win.mouse_middle && win.mouse_pos != win.prev_mouse {
+	if win32_arrange_move(win) && !alt && !win.mouse_middle && !win.mouse_right && !win.mouse_right_up && win.mouse_pos != win.prev_mouse {
 		win32_wrap_arrange(win)
 	}
 	input := UI_Input{
@@ -1150,7 +1151,7 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		has_pending_ingest := ingest_server_has_pending(&app.server)
 		has_async_ready := app_has_completed_async_load(&app) || app_has_completed_async_save(&app) ||
 			app_has_completed_export(&app) ||
-			(pool_idle && (app.flat_job.snap != nil || app.joint_job.model != nil ||
+			(pool_idle && (app.flat_job.snap != nil || app.joint_job.model != nil || app.analysis.pending ||
 			               app.warp_job != nil || app.draw.pending))
 		hidden := win.minimized || app.renderer.occluded && !app.renderer.rebuild_pending
 		should_sleep := (hidden || !app.ui.animating && !app.needs_redraw) && !win.needs_redraw && !has_pending_ingest && !has_async_ready && len(app.cmd_queue) == 0

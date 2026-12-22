@@ -35,10 +35,56 @@ rope_valid :: proc(path: []Rope_Knot) -> bool {
 	return true
 }
 
+// Knot-based ropes leave the legacy cubic unused. Store percentages removed
+// from each end so zero-filled records retain the entire curve.
+rope_property :: proc(d: Instr_Detail,field: Inspector_Field) -> f64 {
+	if field == .Rope_Start { return d.p[0].x }
+	if field == .Rope_End { return 100-d.p[0].y }
+	return 2*d.radius
+}
+
+rope_trim :: proc(d: ^Instr_Detail,start: bool,value: f64) -> bool {
+	if !(value >= 0 && value <= 100) { return false }
+	if start {
+		if value > 100-d.p[0].y { return false }
+		d.p[0].x = value
+	} else {
+		if value < d.p[0].x { return false }
+		d.p[0].y = 100-value
+	}
+	return true
+}
+
+rope_range :: proc(path: []Rope_Knot,d: Instr_Detail) -> (first,limit: int) {
+	n := f64(rope_spans(path,rope_closed(d)))
+	first = int(n*d.p[0].x/100)
+	limit = int(math.ceil(n*(100-d.p[0].y)/100))
+	if d.p[0].x == 100-d.p[0].y { limit = first }
+	return
+}
+
+// Restrict the cubic exactly using the positions and derivatives at both cuts.
+rope_geometry :: proc(path: []Rope_Knot,i: int,d: Instr_Detail) -> [4]Vec3_f64 {
+	p := rope_cubic(path,i)
+	n := f64(rope_spans(path,rope_closed(d)))
+	a,b := max(0,n*d.p[0].x/100-f64(i)),min(1,n*(100-d.p[0].y)/100-f64(i))
+	if a == 0 && b == 1 { return p }
+	eval :: proc(p: [4]Vec3_f64,t: f64) -> (Vec3_f64,Vec3_f64) {
+		s := 1-t
+		u,v,w := s*p[0]+t*p[1],s*p[1]+t*p[2],s*p[2]+t*p[3]
+		l,r := s*u+t*v,s*v+t*w
+		return s*l+t*r,r-l
+	}
+	x,u := eval(p,a)
+	y,v := eval(p,b)
+	return {x,x+(b-a)*u,y-(b-a)*v,y}
+}
+
 rope_verify :: proc(s: ^Instr_State) -> bool {
 	start := 0
 	for d in s.details {
 		if d.kind != .Rope { continue }
+		if !(d.p[0].x >= 0 && d.p[0].y >= 0 && d.p[0].x <= 100-d.p[0].y) { return false }
 		n := int(d.face & ~ROPE_FLAGS)
 		if d.key != u64(start) || n < (rope_closed(d) ? 3 : 2) || n > len(s.knots)-start { return false }
 		start += n
@@ -281,7 +327,7 @@ rope_action :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 }
 
 rope_preview :: proc(s: ^Instr_State,d: Instr_Detail,index: int,preview: bool) -> []Rope_Knot {
-	if preview && s.edit.rope && s.rope_edit == index+1 { return s.edit.path[:] }
+	if preview && s.edit.rope && len(s.edit.copies) == 0 && s.rope_edit == index+1 { return s.edit.path[:] }
 	return rope_path(s,d)
 }
 
@@ -330,20 +376,21 @@ rope_rim :: proc(s: ^Instr_State,snap: ^Render_Snapshot,view: Instr_View,fid: u3
 }
 
 rope_pick :: proc(app: ^App_State,input: UI_Input) -> Rope_Snap {
-	area := app.ui.design_rect
-	mouse := input.mouse_pos
-	if !app.renderer.initialized || !rect_contains(area,mouse) || app.ui.mouse_over_ui { return {} }
-	rp := app_build_render_params(app,nil,nil)
-	fid,hit := render_pick_face(&app.renderer,rp.curr_snap,rp.cam,area,i32(mouse.x),i32(mouse.y),rp.curr_body_flags,!input.mouse_left_dn && !input.mouse_left_up && !app.instr.edit.confirm,rp.poses,true)
-	if app.renderer.pick_pending { app.needs_redraw = true }
-	if !hit { return {} }
-	return rope_rim(&app.instr,rp.curr_snap,instr_work_view(app),fid,area,mouse)
+	e := &app.instr.edit
+	hover := !input.mouse_left_dn && !input.mouse_left_up && !e.confirm
+	fid,mouse,waiting := instr_pick_surface(app,input.mouse_pos,.Rim,hover)
+	if waiting { return e.rim }
+	if fid == max(u32) { return {} }
+	return rope_rim(&app.instr,app_get_snapshot(app),instr_work_view(app),fid,app.ui.design_rect,mouse)
 }
 
 rope_place :: proc(app: ^App_State,input: UI_Input) {
 	e := &app.instr.edit
 	area := app.ui.design_rect
-	if !rect_contains(area,input.mouse_pos) || app.ui.mouse_over_ui { return }
+	if !rect_contains(area,input.mouse_pos) || app.ui.mouse_over_ui {
+		e.rim,e.pick_requested = {},false
+		return
+	}
 	cam := instr_viewport_camera(instr_work_view(app),area)
 	r,u,_ := camera_basis(cam)
 	d := (input.mouse_pos-rect_center(area))*(2*camera_ortho_half_height(cam)/max(1,rect_height(area)))

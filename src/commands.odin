@@ -45,7 +45,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	if j := app.warp_job; j != nil && (j.pending || !j.preview) {
 		#partial switch c in cmd {
 		case Cmd_Warp: if c.action != .Publish { return false }
-		case Cmd_Pan_Zoom_Vector,Cmd_Frame_Selection,Cmd_Resize_Split,Cmd_Focus_Panel,Cmd_Profiler,Cmd_Diag_Dump,Cmd_Commit_Transform:
+		case Cmd_Pan_Zoom_Vector,Cmd_Orbit_Camera,Cmd_Frame_Selection,Cmd_Resize_Split,Cmd_Focus_Panel,Cmd_Profiler,Cmd_Diag_Dump,Cmd_Commit_Transform:
 		case:
 			app_set_status(app,"Finishing Warp. Try again when the curves are ready.")
 			return false
@@ -76,7 +76,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		     Cmd_Begin_Flat_Face_Select,
 		     Cmd_Preview_Spacing, Cmd_Cancel_Spacing, Cmd_Toggle_Spacing,
 		     Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection, Cmd_Select_All_Parts,
-		     Cmd_Select_Component, Cmd_Select_Flat, Cmd_Select_Node, Cmd_Box_Select,
+		     Cmd_Select_Component, Cmd_Select_Flat, Cmd_Select_Node, Cmd_Box_Select, Cmd_Check_Interference,
 		     Cmd_Hierarchy_Select_Step, Cmd_Enter_Radius_Select, Cmd_Select_Radius,
 		     Cmd_Profiler, Cmd_Diag_Dump, Cmd_Render_PNG, Cmd_Save_Project, Cmd_Save_BRP0,
 		     Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Copy_SVG, Cmd_Export_Config, Cmd_Export_Sheets, Cmd_Place_IDs, Cmd_Instr_PDF, Cmd_Instr_PNG:
@@ -86,7 +86,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			app.async_save.owns_pools = true
 		}
 	}
-	if app.flat_job.snap != nil || app.export_job.in_flight || app.joint_job.model != nil {
+	if app.flat_job.snap != nil || app.export_job.in_flight || app.joint_job.model != nil || app.analysis.pending {
 		#partial switch c in cmd {
 		case Cmd_Instr:
 			if app.export_job.print.page_count == 0 && c.action != .Cancel_Edit && c.action != .Cancel && c.action != .Finish {
@@ -107,7 +107,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	}
 	if app.slot_mode {
 		#partial switch _ in cmd {
-		case Cmd_Slot_Mode, Cmd_Edit_Slots, Cmd_Remove_Slot, Cmd_Resize_Part_List, Cmd_Pan_Zoom_Vector,
+		case Cmd_Slot_Mode, Cmd_Edit_Slots, Cmd_Remove_Slot, Cmd_Resize_Part_List, Cmd_Pan_Zoom_Vector, Cmd_Orbit_Camera, Cmd_Check_Interference,
 		     Cmd_Focus_Panel, Cmd_Render_PNG, Cmd_Save_Project, Cmd_Undo, Cmd_Redo, Cmd_Resize_Split, Cmd_Profiler, Cmd_Diag_Dump:
 		case Cmd_Select_Part, Cmd_Select_Flat, Cmd_Select_Face, Cmd_Select_Node, Cmd_Select_Component,
 		     Cmd_Select_All_Parts, Cmd_Clear_Selection, Cmd_Box_Select, Cmd_Select_Radius, Cmd_Hierarchy_Select_Step:
@@ -219,7 +219,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		case Cmd_Pan_Zoom_Vector, Cmd_Profiler, Cmd_Diag_Dump, Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera,
 		     Cmd_Reset_Camera, Cmd_End_Eagle, Cmd_Set_Camera, Cmd_Focus_Panel, Cmd_Focus_Panel_Cycle, Cmd_Focus_Panel_Dir,
 		     Cmd_Resize_Split, Cmd_Resize_Part_List, Cmd_Open_Palette, Cmd_Select_Tab, Cmd_Toggle_Zoom_Panel, Cmd_Toggle_Markings, Cmd_Toggle_Plywood,
-		     Cmd_Export_Config, Cmd_Export_Sheets, Cmd_Place_IDs,
+		     Cmd_Export_Config, Cmd_Export_Sheets, Cmd_Place_IDs, Cmd_Check_Interference,
 		     Cmd_Open_View, Cmd_Split_Panel, Cmd_Close_Panel, Cmd_Move_Tab, Cmd_Dock_Tab_Split, Cmd_Close_Tab,
 		     Cmd_Toggle_Tab_Bar_Side, Cmd_Reset_Layout, Cmd_Toggle_Pane_Search, Cmd_Scroll_Mode, Cmd_Frame_Selection,
 		     Cmd_Begin_KB_Insert, Cmd_Open_Font_Menu, Cmd_Set_Font_Size,
@@ -286,7 +286,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 	case Cmd_Instr_PDF: return instr_export(app,c)
 	case Cmd_Instr_PNG:
 		if c.page == 0 { return false }
-		return instr_export(app,{path=c.path,dpi=c.dpi,pages=fmt.tprintf("%d",c.page),strict=c.strict},true)
+		return instr_export(app,{path=c.path,dpi=c.dpi,pages=fmt.tprintf("%d",c.page)},true)
 	case Cmd_Load_Sample:
 		if !app.headless {
 			return app_dispatch_async_load(app, .Sample, c.name)
@@ -406,6 +406,8 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if app.list_heights_em == nil { app.list_heights_em = make(map[u64]f32,app.allocator) }
 		app.list_heights_em[c.field_id] = clamp_f32(c.height_em, 2, 40)
 		return true
+	case Cmd_Check_Interference:
+		return interference_check(app)
 	case Cmd_Detect_Tab_Slots:
 		return joint_detect(app, c.clearance_mm)
 	case Cmd_Clear_Selection:
@@ -693,12 +695,11 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if comp_idx < 0 || comp_idx >= len(snap.comp_analysis) || !snap.comp_analysis[comp_idx].lay_flattable {
 			return false
 		}
-		new_flipped := !src.flipped_side
-		side := 2*comp_idx+int(new_flipped)
-		if side >= len(snap.score_surfaces) { return false }
-		new_proj := snap.score_surfaces[side].projection
-		if len(new_proj.loops) == 0 { return false }
-		new_proj_id := proj_pool_intern(&app.vector_space.proj_pool, new_proj,snap)
+		flipped,direct := flat_saved_side(&app.vector_space,&src,snap,comp_idx)
+		new_flipped := !flipped
+		new_proj,err := snapshot_component_projection(snap,comp_idx,new_flipped,direct)
+		if err != .None || len(new_proj.loops) == 0 { return false }
+		new_proj_id := proj_pool_intern(&app.vector_space.proj_pool,new_proj,snap,keep_basis=direct)
 		grp := src.part_group_id
 		for &it in app.vector_space.items {
 			if it.kind != .Part || it.part_group_id != grp { continue }
@@ -934,6 +935,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Set_Sheet_Rank:
+		if len(app.instr.views) > 0 {
+			app_set_status(app,"Instruction step order sets sheet IDs")
+			return false
+		}
 		idx := vector_space_find_by_id(&app.vector_space, c.item_id)
 		if idx < 0 || app.vector_space.items[idx].kind != .Sheet || int(c.rank) >= MAX_SHEET_COUNT { return false }
 		if vector_space_sheet_rank_in_use(&app.vector_space, c.rank, c.item_id) {
@@ -1598,6 +1603,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 	case Cmd_Create_Version:
 		lbl := (len(c.label) > 0) ? c.label : "Checkpoint"
 		vid := app_create_version_entry(app, c.trigger, lbl)
+		if vid == 0 { app_set_status(app,"History reference or ID limit reached"); return false }
 		app_set_status(app, "Created version v%d (%s)", vid, lbl)
 		return true
 
@@ -1676,14 +1682,18 @@ app_send_flat :: proc(app: ^App_State, c: Cmd_Send_Flat) -> bool {
 
 	tasks := make([dynamic]Send_Flat_Task, 0, 16, context.temp_allocator)
 	invalid_count := 0
+	issues := app.flat_prompt.issues
 
 	if len(selected_comps) > 0 {
 		display := make([]u32, len(model.components), context.temp_allocator)
 		// Sending a placed part again must keep the user's picked side.
-		flipped := make([]bool,len(model.components),context.temp_allocator)
+		Side :: struct { flipped, direct: bool }
+		sides := make([]Side,len(model.components),context.temp_allocator)
 		for &it in app.vector_space.items {
-			if it.kind != .Part || !it.flipped_side { continue }
-			if ci := bom_component_id(&app.vector_space,&it,model); int(ci) < len(flipped) { flipped[ci] = true }
+			if it.kind != .Part || it.detached { continue }
+			ci := bom_component_id(&app.vector_space,&it,model)
+			if int(ci) >= len(sides) || !seen[ci] { continue }
+			sides[ci].flipped,sides[ci].direct = flat_saved_side(&app.vector_space,&it,snap,int(ci))
 		}
 		for ci in selected_comps { display[ci] = model.components[ci].flat_body_id }
 		for ni := len(model.nodes)-1; ni >= 0; ni -= 1 {
@@ -1695,6 +1705,7 @@ app_send_flat :: proc(app: ^App_State, c: Cmd_Send_Flat) -> bool {
 		for ci in selected_comps {
 			ca := snap.comp_analysis[ci]
 			if !ca.lay_flattable {
+				if invalid_count < len(issues) { issues[invalid_count] = ci }
 				invalid_count += 1
 				continue
 			}
@@ -1702,8 +1713,9 @@ app_send_flat :: proc(app: ^App_State, c: Cmd_Send_Flat) -> bool {
 			append(&tasks, Send_Flat_Task{
 				comp_idx = ci,
 				body_id  = display[ci],
-				face_id  = flipped[ci] ? ca.default_front_face : ca.default_back_face,
-				flipped  = flipped[ci],
+				face_id  = sides[ci].flipped ? ca.default_front_face : ca.default_back_face,
+				flipped  = sides[ci].flipped,
+				direct   = sides[ci].direct,
 			})
 		}
 		if invalid_count > 0 && !c.skip_non_flat {
@@ -1712,6 +1724,7 @@ app_send_flat :: proc(app: ^App_State, c: Cmd_Send_Flat) -> bool {
 				active        = true,
 				valid_count   = len(tasks),
 				invalid_count = invalid_count,
+				issues        = issues,
 			}
 			for b, bi in model.bodies {
 				app.flat_prompt.marked_bodies[bi] = int(b.component_idx) < len(seen) && seen[b.component_idx] && !brep_body_is_flat_only(model, u32(bi))
@@ -2152,8 +2165,9 @@ app_box_select :: proc(app: ^App_State, c: Cmd_Box_Select) -> bool {
 		}
 		if !c.additive && !c.deselect { app_clear_part_selection(app) }
 		for mask,bi in hits {
-			if mask == 1 || crossing && mask == 3 { app.selected_parts[bi] = !c.deselect }
+			if mask == 1 { app.selected_parts[bi] = !c.deselect }
 		}
+		if app.studio == .Instructions && !app.draw.parts_only { instr_box_ropes(app,sel_box,crossing,c.deselect) }
 		app_set_status(app, "Selected %d part(s)", app_selected_part_count(app))
 	}
 	return true
@@ -2167,7 +2181,6 @@ app_select_part :: proc(app: ^App_State,snap: ^Render_Snapshot,body: u32,additiv
 		return true
 	}
 	app.last_part_in_design = true
-	if app.studio == .Instructions { app.instr.rope_edit = 0 }
 	// Single selection by default; Ctrl-held persistent toggle when additive=true
 	if !additive {
 		app_clear_part_selection(app)

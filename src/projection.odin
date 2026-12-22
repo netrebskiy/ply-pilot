@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:math"
+import "core:slice"
 import "core:strings"
 
 // --- Exact 2D Planar Projection (Strict Right-Handed Basis + Coplanarity Check) ---
@@ -104,18 +105,8 @@ bbox2_expand_point :: proc(b: ^BBox2_f64, p: Vec2_f64, initialized: ^bool) {
 		initialized^ = true
 		return
 	}
-	if p.x < b.min.x {
-		b.min.x = p.x
-	}
-	if p.y < b.min.y {
-		b.min.y = p.y
-	}
-	if p.x > b.max.x {
-		b.max.x = p.x
-	}
-	if p.y > b.max.y {
-		b.max.y = p.y
-	}
+	b.min = {min(b.min.x,p.x), min(b.min.y,p.y)}
+	b.max = {max(b.max.x,p.x), max(b.max.y,p.y)}
 }
 
 normalize_angle_2pi :: proc(a: f64) -> f64 {
@@ -129,20 +120,9 @@ normalize_angle_2pi :: proc(a: f64) -> f64 {
 
 // Check if cardinal angle `card` lies strictly within the swept arc from `a0` to `a1`
 angle_in_arc_sweep :: proc(a0, a1, card: f64, is_ccw: bool) -> bool {
-	two_pi := 2.0 * math.PI
-	if is_ccw {
-		span := normalize_angle_2pi(a1 - a0)
-		if span <= 1e-12 {
-			span = two_pi
-		}
-		rel := normalize_angle_2pi(card - a0)
-		return rel > 1e-12 && rel < span - 1e-12
-	}
-	span := normalize_angle_2pi(a0 - a1)
-	if span <= 1e-12 {
-		span = two_pi
-	}
-	rel := normalize_angle_2pi(a0 - card)
+	span := normalize_angle_2pi(is_ccw ? a1-a0 : a0-a1)
+	if span <= 1e-12 { span = 2*math.PI }
+	rel := normalize_angle_2pi(is_ccw ? card-a0 : a0-card)
 	return rel > 1e-12 && rel < span - 1e-12
 }
 
@@ -230,33 +210,60 @@ flat_spline_wall :: proc(m: ^BRP0_Model, f: BRP0_Face, axis: Vec3_f64, lo, hi: f
 	start := Curve_Type(edges[0].curve_type) == .Line ? 1 : 0
 	a, b := edges[start], edges[start+2]
 	if Curve_Type(a.curve_type) != .Nurbs || b.curve_type != a.curve_type { return false }
-	n, p := int(a.nurbs_ctrl_count), int(a.nurbs_degree)
-	if p < 1 || p >= n || p > 16 || b.nurbs_degree != a.nurbs_degree ||
-	   b.nurbs_ctrl_count != a.nurbs_ctrl_count || int(a.nurbs_knot_count) != n+p+1 ||
-	   b.nurbs_knot_count != a.nurbs_knot_count { return false }
-	x := m.nurbs_ctrls[a.nurbs_ctrl_start:][:n]
-	y := m.nurbs_ctrls[b.nurbs_ctrl_start:][:n]
-	u := m.nurbs_knots[a.nurbs_knot_start:][:n+p+1]
-	v := m.nurbs_knots[b.nurbs_knot_start:][:n+p+1]
-	if u[n] <= u[p] || v[n] <= v[p] { return false }
+	// Bound subdivision independently of knot spacing. Walk both polylines at
+	// shared distances along the curve, including every vertex of either rail.
+	basis, ok := planar_basis_from_face(BRP0_Face{normal=axis})
+	if !ok { return false }
 	first, last := lo, hi
-	if dot64(x[0].pos,axis) > dot64(y[0].pos,axis) { first, last = hi, lo }
+	if a.nurbs_ctrl_count == 0 { return false }
+	if dot64(m.nurbs_ctrls[a.nurbs_ctrl_start].pos,axis) > (hi+lo)*0.5 { first,last = hi,lo }
 	offset := axis*(last-first)
-	reverse := length64(x[0].pos+offset-y[0].pos) > COPLANAR_TOL_MM
-	for c,i in x {
-		d := y[reverse ? n-1-i : i]
-		if math.abs(dot64(c.pos,axis)-first) > COPLANAR_TOL_MM ||
-		   length64(c.pos+offset-d.pos) > COPLANAR_TOL_MM ||
-		   c.weight <= 0 || d.weight <= 0 || math.abs(c.weight-d.weight) > 1e-8 { return false }
+	rails: [2][]Vec2_f64
+	for e,i in ([2]BRP0_Edge{a,b}) {
+		n,p := int(e.nurbs_ctrl_count),int(e.nurbs_degree)
+		if p < 1 || p >= n || p > 16 || n > 512 || int(e.nurbs_knot_count) != n+p+1 { return false }
+		k := m.nurbs_knots[e.nurbs_knot_start:][:n+p+1]
+		if k[n] <= k[p] { return false }
+		for v,j in k {
+			if j > 0 && v < k[j-1] || j < p && v != k[p] || j > n && v != k[n] { return false }
+		}
+		for c in m.nurbs_ctrls[e.nurbs_ctrl_start:][:n] {
+			if c.weight <= 0 || math.abs(dot64(c.pos,axis)-(i == 0 ? first : last)) > COPLANAR_TOL_MM { return false }
+		}
+		reverse := i == 1 && length64(brep_eval_edge(m,a,0)+offset-brep_eval_edge(m,b,0)) > COPLANAR_TOL_MM
+		pts, valid := brep_tessellate_curve_2d(m,e,basis,{},false,reverse,COPLANAR_TOL_MM/10,context.temp_allocator,2048)
+		if !valid { return false }
+		rails[i] = pts
 	}
-	for k,i in u {
-		if i > 0 && (k < u[i-1] || v[i] < v[i-1]) { return false }
-		if i < p && (k != u[p] || v[i] != v[p]) { return false }
-		if i > n && (k != u[n] || v[i] != v[n]) { return false }
-		s := (k-u[p])/(u[n]-u[p])
-		t := reverse ? (v[n]-v[n+p-i])/(v[n]-v[p]) : (v[i]-v[p])/(v[n]-v[p])
-		if math.abs(s-t) > 1e-8 { return false }
+	left,right := rails[0],rails[1]
+	xp,yp := left[0],right[0]
+	for {
+		if draw_len(xp-yp) > COPLANAR_TOL_MM*0.8 { return false }
+		if len(left)==1 && len(right)==1 { break }
+		if len(left)==1 { right=right[1:]; yp=right[0]; continue }
+		if len(right)==1 { left=left[1:]; xp=left[0]; continue }
+		dx,dy := left[1]-xp,right[1]-yp
+		lx,ly := draw_len(dx),draw_len(dy)
+		if lx <= ly { left=left[1:]; xp=left[0] } else { xp += dx*(ly/lx) }
+		if ly <= lx { right=right[1:]; yp=right[0] } else { yp += dy*(lx/ly) }
 	}
+	// A stretched triangle can tilt even though all its samples are on the
+	// extrusion. Check actual wall samples, including interior rows.
+	if int(f.mesh_index_count)*len(rails[0]) > 2_000_000 { return false }
+	for idx in m.mesh_indices[f.mesh_index_start:][:f.mesh_index_count] {
+		v := m.mesh_verts[idx]
+		q := Vec3_f64(v.pos)
+		d := dot64(q,axis)
+		if d < lo-COPLANAR_TOL_MM || d > hi+COPLANAR_TOL_MM { return false }
+		pt := planar_project_point_ortho(basis,q)
+		found := false
+		for r,j in rails[0][1:] {
+			if point_to_segment_dist2d(pt,rails[0][j],r) <= COPLANAR_TOL_MM { found=true; break }
+		}
+		if !found { return false }
+	}
+	n := int(a.nurbs_ctrl_count)
+	x := m.nurbs_ctrls[a.nurbs_ctrl_start:][:n]
 	ends: [2]bool
 	for i in 0..<2 {
 		e := edges[1-start+2*i]
@@ -271,17 +278,130 @@ flat_spline_wall :: proc(m: ^BRP0_Model, f: BRP0_Face, axis: Vec3_f64, lo, hi: f
 	return ends[0] && ends[1]
 }
 
-brep_analyze_component :: proc(model: ^BRP0_Model, comp_idx: int) -> Component_Analysis {
-	if comp_idx < 0 || comp_idx >= len(model.components) {
-		return {}
+// Legacy Fusion coedge directions can disagree with the serialized curves.
+// Integrate the same connected loops that Send Flat cuts, independent of winding.
+flat_skin_area :: proc(m: ^BRP0_Model, id: u32) -> f64 {
+	proj, err := project_planar_face(m,id)
+	if err != .None { return m.faces[id].area }
+	area: f64
+	for loop in proj.loops {
+		a: f64
+		for e,i in loop.segments {
+			next := loop.segments[(i+1)%len(loop.segments)]
+			if !score_pt_near(e.p1,next.p0) { return m.faces[id].area }
+			switch e.kind {
+			case .Line: a += draw_cross(e.p0,e.p1)/2
+			case .Arc:
+				sweep := normalize_angle_2pi(e.is_ccw ? e.end_angle-e.start_angle : e.start_angle-e.end_angle)
+				segment := e.radius*e.radius*(sweep-math.sin(sweep))/2
+				a += draw_cross(e.p0,e.p1)/2 + (e.is_ccw ? segment : -segment)
+			case .Circle: a += math.PI*e.radius*e.radius
+			case .Polyline: a += math.PI*math.abs(draw_cross(e.c1,e.c2)) // ellipse
+			case .Cubic_Bezier:
+				// Integral of (x dy - y dx)/2 in the Bernstein basis.
+				a += (6*draw_cross(e.p0,e.c1)+3*draw_cross(e.p0,e.c2)+draw_cross(e.p0,e.p1)+
+				      3*draw_cross(e.c1,e.c2)+3*draw_cross(e.c1,e.p1)+6*draw_cross(e.c2,e.p1))/20
+			}
+		}
+		area += loop.is_outer ? math.abs(a) : -math.abs(a)
 	}
+	return area > 0 ? area : m.faces[id].area
+}
+
+// Pair opposed through walls belonging to the same inner contour. Measure
+// their separation at both skins, without running assembly joint detection.
+flat_slot_issue :: proc(m: ^BRP0_Model, body: BRP0_Body, skin: u32, axis: Vec3_f64, lo: f64) -> Component_Analysis {
+	Wall :: struct { face: u32, previous: int, normal,top,bottom: Vec3_f64 }
+	walls := make([dynamic]Wall,context.temp_allocator)
+	inner := make(map[u32]u32,context.temp_allocator)
+	f := m.faces[skin]
+	if f.loop_count < 2 { return {} }
+	heads := make([]int,f.loop_count,context.temp_allocator)
+	for li in f.loop_start..<f.loop_start+f.loop_count {
+		l := m.loops[li]
+		if l.is_outer != 0 { continue }
+		for c in m.coedges[l.coedge_start:][:l.coedge_count] { inner[c.edge_id] = li-f.loop_start }
+	}
+	for fi in body.face_start..<body.face_start+body.face_count {
+		side := m.faces[fi]
+		if Surface_Type(side.surface_type) != .Plane || side.loop_count != 1 { continue }
+		n,ok := normalize64(side.normal-axis*dot64(side.normal,axis))
+		if !ok { continue }
+		l := m.loops[side.loop_start]
+		w := Wall{face=fi,normal=n}
+		loop: u32
+		top,bottom := false,false
+		for c in m.coedges[l.coedge_start:][:l.coedge_count] {
+			e := m.edges[c.edge_id]
+			if Curve_Type(e.curve_type) != .Line { continue }
+			if li,shared := inner[c.edge_id]; shared {
+				loop,w.top,top = li,(e.p0+e.p1)/2,true
+			} else if math.abs(dot64(e.p0,axis)-lo) <= COPLANAR_TOL_MM && math.abs(dot64(e.p1,axis)-lo) <= COPLANAR_TOL_MM {
+				w.bottom,bottom = (e.p0+e.p1)/2,true
+			}
+		}
+		if !top || !bottom { continue }
+		w.previous = heads[loop]
+		for index := w.previous; index != 0; index = walls[index-1].previous {
+			other := walls[index-1]
+			if dot64(n,other.normal) > -0.999999 { continue }
+			a,b := dot64(n,other.top-w.top),dot64(n,other.bottom-w.bottom)
+			if min(a,b)>0 && math.abs(a-b)>COPLANAR_TOL_MM {
+				return {rejection=.Tapered_Slot,issue_faces={other.face,fi},opening_mm={min(a,b),max(a,b)}}
+			}
+		}
+		append(&walls,w)
+		heads[loop] = len(walls)
+	}
+	return {}
+}
+
+mesh_depth_range :: proc(m: ^BRP0_Model, indices: []u32, axis: Vec3_f64) -> (lo,hi: f64) {
+	lo,hi = max(f64),-max(f64)
+	for idx in indices {
+		d := dot64(Vec3_f64(m.mesh_verts[idx].pos),axis)
+		lo,hi = min(lo,d),max(hi,d)
+	}
+	return
+}
+
+flat_mesh_wall :: proc(m: ^BRP0_Model, f: BRP0_Face, axis: Vec3_f64, lo, hi: f64) -> bool {
+	indices := m.mesh_indices[f.mesh_index_start:][:f.mesh_index_count]
+	// The loader validates all indices and requires complete triangles.
+	tilt := f64(-1)
+	for i := 0; i < len(indices); i += 3 {
+		a := Vec3_f64(m.mesh_verts[indices[i]].pos)
+		b := Vec3_f64(m.mesh_verts[indices[i+1]].pos)
+		c := Vec3_f64(m.mesh_verts[indices[i+2]].pos)
+		n := cross64(b-a,c-a)
+		if size := length64(n); size > 1e-10 {
+			tilt = max(tilt,math.abs(dot64(n/size,axis)))
+		}
+	}
+	if tilt < 0 {
+		// Degenerate triangles can still carry usable vertex normals.
+		for idx in indices {
+			n,ok := normalize64(Vec3_f64(m.mesh_verts[idx].normal))
+			if !ok { return false }
+			tilt = max(tilt,math.abs(dot64(n,axis)))
+		}
+	}
+	if tilt <= 0.025 { return true }
+	if tilt <= 0.15 {
+		low,high := mesh_depth_range(m,indices,axis)
+		if (high-low)*(tilt/math.sqrt(1-tilt*tilt)) <= 0.05 { return true }
+	}
+	return flat_spline_wall(m,f,axis,lo,hi)
+}
+
+brep_analyze_component :: proc(model: ^BRP0_Model, comp_idx: int) -> Component_Analysis {
 	comp := model.components[comp_idx]
 	res := Component_Analysis{
 		default_front_face = max(u32),
 		default_back_face  = max(u32),
 		has_score          = comp.score_body_count > 0,
 	}
-	if comp.flat_body_id == max(u32) || int(comp.flat_body_id) >= len(model.bodies) {
+	if comp.flat_body_id == max(u32) {
 		res.rejection = .No_Flat_Body
 		return res
 	}
@@ -305,21 +425,14 @@ brep_analyze_component :: proc(model: ^BRP0_Model, comp_idx: int) -> Component_A
 		}
 	}
 
-	if len(cand_axes) == 0 {
-		res.rejection = .No_Parallel_Pair
-		return res
-	}
-
-	best_valid := false
-	best_has_engr := false
 	best_area: f64 = -1.0
+	best_recessed := false
 	any_parallel_pair := false
+	issue: Component_Analysis
+	issue_area: f64
 
 	for axis in cand_axes {
-		has_pos := false
-		has_neg := false
-		d_max := f64(-1e30)
-		d_min := f64(1e30)
+		d_max, d_min := -max(f64), max(f64)
 		for fi in body.face_start ..< body.face_start + body.face_count {
 			f := model.faces[fi]
 			if Surface_Type(f.surface_type) != .Plane || f.loop_count == 0 { continue }
@@ -328,14 +441,12 @@ brep_analyze_component :: proc(model: ^BRP0_Model, comp_idx: int) -> Component_A
 			dp := dot64(fn, axis)
 			d := dot64(f.origin, axis)
 			if dp > 0.9999 {
-				if !has_pos || d > d_max { d_max = d }
-				has_pos = true
+				d_max = max(d_max,d)
 			} else if dp < -0.9999 {
-				if !has_neg || d < d_min { d_min = d }
-				has_neg = true
+				d_min = min(d_min,d)
 			}
 		}
-		if !has_pos || !has_neg { continue }
+		if d_max <= d_min { continue }
 		thickness := d_max - d_min
 		if thickness <= 0.2 { continue }
 		any_parallel_pair = true
@@ -346,6 +457,7 @@ brep_analyze_component :: proc(model: ^BRP0_Model, comp_idx: int) -> Component_A
 		neg_best_area: f64 = -1.0
 		pos_area_sum: f64 = 0
 		neg_area_sum: f64 = 0
+		pos_engr, neg_engr: u32
 
 		for fi in body.face_start ..< body.face_start + body.face_count {
 			f := model.faces[fi]
@@ -368,11 +480,13 @@ brep_analyze_component :: proc(model: ^BRP0_Model, comp_idx: int) -> Component_A
 				}
 			}
 		}
+
 		if pos_fid == max(u32) || neg_fid == max(u32) { continue }
 
 		// Strict validation of EVERY face on flat_body (tolerant of CAD slivers and tiny joinery bevels)
 		plate_area := max(pos_area_sum, neg_area_sum)
 		sliver_area_tol := min(f64(0.05), plate_area * 1e-3)
+		recessed := false
 		total_side_area: f64 = 0.0
 		minor_angled_area: f64 = 0.0
 		steep_angled_area: f64 = 0.0
@@ -391,28 +505,26 @@ brep_analyze_component :: proc(model: ^BRP0_Model, comp_idx: int) -> Component_A
 				dp := dot64(fn, axis)
 				adp := math.abs(dp)
 				if adp > 0.999 {
-					if !is_sliver {
-						d := dot64(f.origin, axis)
-						if d < d_min - 1e-2 || d > d_max + 1e-2 {
-							axis_ok = false
-						}
+					d := dot64(f.origin, axis)
+					axis_ok = is_sliver || (d >= d_min - 1e-2 && d <= d_max + 1e-2)
+					// Tab tips can bound a wide wall while the rest of that
+					// side sits inside the slab. Engraving floors are expected.
+					depth := dp > 0 ? d_max-d : d-d_min
+					if f.loop_count > 0 && math.abs(depth-ENGRAVE_DEPTH_MM) <= ENGRAVE_DEPTH_TOL_MM {
+						if dp > 0 { pos_engr += 1 } else { neg_engr += 1 }
+					} else if !is_sliver && depth > COPLANAR_TOL_MM {
+						recessed = true
 					}
 				} else if adp <= 1e-3 {
 					total_side_area += f.area
 				} else {
 					if is_sliver { continue }
 					total_side_area += f.area
-					if adp <= 0.10 {
-						lat := thickness * (adp / math.sqrt(max(f64(1e-12), 1.0 - adp * adp)))
-						if lat <= 0.35 {
-							minor_angled_area += f.area
-						} else {
-							steep_angled_area += f.area
-						}
+					if adp <= 0.10 && thickness * (adp / math.sqrt(1 - adp*adp)) <= 0.35 {
+						minor_angled_area += f.area
 					} else if adp <= 0.55 {
 						steep_angled_area += f.area
 					} else {
-						// Heavy chamfer / bevel -> NOT lay-flattable
 						axis_ok = false
 					}
 				}
@@ -420,148 +532,82 @@ brep_analyze_component :: proc(model: ^BRP0_Model, comp_idx: int) -> Component_A
 				if is_sliver { continue }
 				fn, ok := normalize64(f.normal)
 				if !ok || math.abs(dot64(fn, axis)) <= 0.999 {
+					if plate_area > issue_area && f.mesh_index_count >= 3 {
+						low,high := mesh_depth_range(model,model.mesh_indices[f.mesh_index_start:][:f.mesh_index_count],axis)
+						on_min := math.abs(low-d_min) <= COPLANAR_TOL_MM
+						on_max := math.abs(high-d_max) <= COPLANAR_TOL_MM
+						if on_min != on_max && high-low > COPLANAR_TOL_MM && high-low < thickness-COPLANAR_TOL_MM {
+							issue = {rejection=.Partial_Curved_Cut,issue_faces={fi,fi}}
+							issue_area = plate_area
+						}
+					}
 					axis_ok = false
 				} else {
 					total_side_area += f.area
 				}
 			case .Nurbs, .Other:
-				if f.mesh_index_count < 3 {
-					if f.mesh_index_count == 0 && comp.flags & BRP0_COMP_FLAG_SHEET_METAL != 0 &&
-					   body.flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 && flat_spline_wall(model,f,axis,d_min,d_max) {
-						total_side_area += f.area
-						continue
-					}
-					axis_ok = false
-					break
+				if f.mesh_index_count == 0 {
+					axis_ok = comp.flags & BRP0_COMP_FLAG_SHEET_METAL != 0 &&
+					          body.flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 && flat_spline_wall(model,f,axis,d_min,d_max)
+				} else {
+					axis_ok = flat_mesh_wall(model,f,axis,d_min,d_max)
 				}
-				d_lo := f64(1e30)
-				d_hi := f64(-1e30)
-				for ii in f.mesh_index_start ..< f.mesh_index_start + f.mesh_index_count {
-					mv := model.mesh_verts[model.mesh_indices[ii]]
-					pos := Vec3_f64{f64(mv.pos[0]), f64(mv.pos[1]), f64(mv.pos[2])}
-					d := dot64(pos, axis)
-					if d < d_lo { d_lo = d }
-					if d > d_hi { d_hi = d }
-				}
-				max_tri_dp: f64 = 0.0
-				has_valid_tri := false
-				for ti := f.mesh_index_start; ti + 2 < f.mesh_index_start + f.mesh_index_count; ti += 3 {
-					mv0 := model.mesh_verts[model.mesh_indices[ti + 0]]
-					mv1 := model.mesh_verts[model.mesh_indices[ti + 1]]
-					mv2 := model.mesh_verts[model.mesh_indices[ti + 2]]
-					p0 := Vec3_f64{f64(mv0.pos[0]), f64(mv0.pos[1]), f64(mv0.pos[2])}
-					p1 := Vec3_f64{f64(mv1.pos[0]), f64(mv1.pos[1]), f64(mv1.pos[2])}
-					p2 := Vec3_f64{f64(mv2.pos[0]), f64(mv2.pos[1]), f64(mv2.pos[2])}
-					cr := cross64(p1 - p0, p2 - p0)
-					cr_len := length64(cr)
-					if cr_len > 1e-10 {
-						has_valid_tri = true
-						tn := cr / cr_len
-						dp := math.abs(dot64(tn, axis))
-						if dp > max_tri_dp {
-							max_tri_dp = dp
-						}
-					}
-				}
-				if !has_valid_tri {
-					for ii in f.mesh_index_start ..< f.mesh_index_start + f.mesh_index_count {
-						mv := model.mesh_verts[model.mesh_indices[ii]]
-						vn, ok_v := normalize64({f64(mv.normal[0]), f64(mv.normal[1]), f64(mv.normal[2])})
-						if !ok_v {
-							axis_ok = false
-							break
-						}
-						dp := math.abs(dot64(vn, axis))
-						if dp > max_tri_dp {
-							max_tri_dp = dp
-						}
-					}
-				}
-				if axis_ok && max_tri_dp > 0.025 {
-					if max_tri_dp <= 0.15 {
-						dh := max(f64(0), d_hi - d_lo)
-						lat_excursion := dh * (max_tri_dp / math.sqrt(max(f64(1e-12), 1.0 - max_tri_dp * max_tri_dp)))
-						if lat_excursion > 0.05 {
-							axis_ok = false
-						}
-					} else {
-						axis_ok = false
-					}
-				}
-				if axis_ok {
-					total_side_area += f.area
-				}
+				total_side_area += f.area
 			case .Cone, .Sphere, .Torus:
 				axis_ok = false
 			}
 			if !axis_ok { break }
 		}
-		if axis_ok && (minor_angled_area + steep_angled_area) > 0 {
+		if !axis_ok { continue }
+		angled_area := minor_angled_area + steep_angled_area
+		if angled_area > 0 {
+			// Only angled candidates need an area balance check.
+			pos_area_sum += flat_skin_area(model,pos_fid)-pos_best_area
+			neg_area_sum += flat_skin_area(model,neg_fid)-neg_best_area
+			plate_area = max(pos_area_sum,neg_area_sum)
+			if slot := flat_slot_issue(model,body,pos_fid,axis,d_min); slot.rejection != .None {
+				if plate_area > issue_area { issue,issue_area = slot,plate_area }
+				continue
+			}
 			face_area_diff_frac := math.abs(pos_area_sum - neg_area_sum) / max(plate_area, 1e-9)
 			if face_area_diff_frac > 0.02 ||
-			   total_side_area <= 0 ||
-			   (minor_angled_area + steep_angled_area) > 0.25 * total_side_area ||
+			   angled_area > 0.25 * total_side_area ||
 			   steep_angled_area > 0.03 * total_side_area ||
 			   steep_angled_area > 0.02 * plate_area {
-				axis_ok = false
-			}
-		}
-		if !axis_ok { continue }
-
-		// Count -0.1mm engraving faces on +axis and -axis sides
-		pos_engr: u32 = 0
-		neg_engr: u32 = 0
-		for fi in body.face_start ..< body.face_start + body.face_count {
-			f := model.faces[fi]
-			if Surface_Type(f.surface_type) != .Plane || f.loop_count == 0 { continue }
-			fn, ok := normalize64(f.normal)
-			if !ok { continue }
-			dp := dot64(fn, axis)
-			d := dot64(f.origin, axis)
-			if dp > 0.999 && math.abs((d_max - d) - ENGRAVE_DEPTH_MM) <= ENGRAVE_DEPTH_TOL_MM {
-				pos_engr += 1
-			} else if dp < -0.999 && math.abs((d - d_min) - ENGRAVE_DEPTH_MM) <= ENGRAVE_DEPTH_TOL_MM {
-				neg_engr += 1
+				continue
 			}
 		}
 
-		total_engr := pos_engr + neg_engr
-		cand_has_engr := total_engr > 0
-		cand_area := max(pos_area_sum, neg_area_sum)
-		better := !best_valid || (cand_has_engr && !best_has_engr) || (cand_has_engr == best_has_engr && cand_area > best_area)
-		if better {
-			best_valid = true
-			best_has_engr = cand_has_engr
-			best_area = cand_area
-
-			use_pos_front := false
-			if pos_engr > 0 && neg_engr == 0 {
-				use_pos_front = true
-			} else if neg_engr > 0 && pos_engr == 0 {
-				use_pos_front = false
-			} else {
-				// World +Z wins (deterministic tie-break +Y, +X)
-				if math.abs(axis.z) > 1e-6 {
-					use_pos_front = axis.z > 0
-				} else if math.abs(axis.y) > 1e-6 {
-					use_pos_front = axis.y > 0
-				} else {
-					use_pos_front = axis.x >= 0
-				}
+		has_engr := pos_engr + neg_engr > 0
+		better_pair := recessed != best_recessed ? !recessed : plate_area > best_area
+		if !res.lay_flattable || (has_engr != res.has_engrave ? has_engr : better_pair) {
+			best_area = plate_area
+			best_recessed = recessed
+			// Prefer the engraved side. Break ties by world +Z, then +Y, then +X.
+			use_pos_front := pos_engr > 0
+			if (pos_engr > 0) == (neg_engr > 0) {
+				facing := axis.z
+				if math.abs(facing) <= 1e-6 { facing = axis.y }
+				if math.abs(facing) <= 1e-6 { facing = axis.x }
+				use_pos_front = facing > 0
 			}
-
 			res.lay_flattable = true
-			res.rejection = .None
 			res.thickness_mm = thickness
 			res.default_front_face = use_pos_front ? pos_fid : neg_fid
 			res.default_back_face = use_pos_front ? neg_fid : pos_fid
 			res.front_normal = use_pos_front ? axis : -axis
 			res.engrave_face_count = use_pos_front ? pos_engr : neg_engr
-			res.has_engrave = res.engrave_face_count > 0
+			res.has_engrave = has_engr
 		}
 	}
 
-	if !best_valid {
+	// A smaller pair of end faces cannot rescue a damaged broad skin.
+	if issue.rejection != .None && issue_area > best_area {
+		issue.default_front_face,issue.default_back_face = max(u32),max(u32)
+		issue.has_score = res.has_score
+		return issue
+	}
+	if !res.lay_flattable {
 		res.rejection = any_parallel_pair ? .Angled_Or_Curved_Faces : .No_Parallel_Pair
 	}
 	return res
@@ -571,8 +617,7 @@ planar_project_point_on_plane :: proc(basis: Planar_Basis, plane_origin: Vec3_f6
 	if math.abs(dot64(pt - plane_origin, basis.n)) > tol {
 		return {}, false
 	}
-	d := pt - basis.origin
-	return Vec2_f64{dot64(d, basis.u), dot64(d, basis.v)}, true
+	return planar_project_point_ortho(basis,pt), true
 }
 
 planar_project_point_ortho :: proc(basis: Planar_Basis, pt: Vec3_f64) -> Vec2_f64 {
@@ -592,6 +637,7 @@ point_to_segment_dist2d :: proc(p, a, b: Vec2_f64) -> f64 {
 }
 
 Nurbs_Subdiv_Ctx :: struct {
+	limit:          int,
 	model:          ^BRP0_Model,
 	edge:           BRP0_Edge,
 	basis:          Planar_Basis,
@@ -632,6 +678,7 @@ nurbs_subdiv_span :: proc(ctx: ^Nurbs_Subdiv_Ctx, u0, u1: f64, p0, p1: Vec2_f64,
 		if !nurbs_subdiv_span(ctx, um, u1, pm, p1, depth + 1) { return false }
 		return true
 	}
+	if len(ctx.out^) >= ctx.limit { return false }
 	append(ctx.out, p1)
 	return true
 }
@@ -645,9 +692,11 @@ brep_tessellate_curve_2d :: proc(
 	opposed: bool,
 	tol_mm: f64 = NURBS_CHORD_TOL_MM,
 	allocator := context.temp_allocator,
+	limit := max(int),
 ) -> (pts: []Vec2_f64, ok: bool) {
 	out := make([dynamic]Vec2_f64, 0, 32, context.temp_allocator)
 	ctx := Nurbs_Subdiv_Ctx{
+		limit = limit,
 		model          = model,
 		edge           = edge,
 		basis          = basis,
@@ -713,14 +762,10 @@ brep_tessellate_curve_2d :: proc(
 		return nil, false
 	}
 	if opposed {
-		cnt := len(out)
-		for i := 0; i < cnt / 2; i += 1 {
-			out[i], out[cnt - 1 - i] = out[cnt - 1 - i], out[i]
-		}
+		slice.reverse(out[:])
 	}
-	res := make([]Vec2_f64, len(out), allocator)
-	copy(res, out[:])
-	return res, true
+	if allocator == context.temp_allocator { return out[:], true }
+	return slice.clone(out[:],allocator), true
 }
 
 Nurbs_Hermite_Ctx :: struct {
@@ -936,40 +981,28 @@ brep_nurbs_to_cubic_beziers_2d :: proc(
 		return nil, false
 	}
 	if opposed {
-		cnt := len(out)
-		for i := 0; i < cnt / 2; i += 1 {
-			out[i], out[cnt - 1 - i] = out[cnt - 1 - i], out[i]
-		}
+		slice.reverse(out[:])
 		for &bz in out {
 			bz.p0, bz.p1 = bz.p1, bz.p0
 			bz.c1, bz.c2 = bz.c2, bz.c1
 		}
 	}
-	res := make([]Cubic_Bezier_2D, len(out), allocator)
-	copy(res, out[:])
-	return res, true
+	if allocator == context.temp_allocator { return out[:], true }
+	return slice.clone(out[:],allocator), true
 }
 
 proj_segment_reverse :: proc(s: ^Proj_Segment) {
+	s.p0, s.p1 = s.p1, s.p0
 	switch s.kind {
 	case .Line:
-		s.p0, s.p1 = s.p1, s.p0
-	case .Arc:
-		s.p0, s.p1 = s.p1, s.p0
+	case .Arc, .Circle:
 		s.start_angle, s.end_angle = s.end_angle, s.start_angle
 		s.is_ccw = !s.is_ccw
 	case .Polyline:
 		s.c2 = -s.c2
-		s.p0, s.p1 = s.p1, s.p0
-		n := len(s.points)
-		for i := 0; i < n / 2; i += 1 {
-			s.points[i], s.points[n - 1 - i] = s.points[n - 1 - i], s.points[i]
-		}
+		slice.reverse(s.points)
 	case .Cubic_Bezier:
-		s.p0, s.p1 = s.p1, s.p0
 		s.c1, s.c2 = s.c2, s.c1
-	case .Circle:
-		s.is_ccw = !s.is_ccw
 	}
 }
 
@@ -1107,13 +1140,7 @@ project_face_loops_into_basis :: proc(
 	bbox_init: ^bool,
 	allocator := context.temp_allocator,
 ) -> Project_Error {
-	if int(face_id) >= len(model.faces) {
-		return .Invalid_Face_ID
-	}
 	face := model.faces[face_id]
-	if Surface_Type(face.surface_type) != .Plane {
-		return .Face_Not_Planar
-	}
 	plane_origin := face.origin
 
 	for li in face.loop_start ..< face.loop_start + face.loop_count {
@@ -1126,8 +1153,7 @@ project_face_loops_into_basis :: proc(
 			segments = make([dynamic]Proj_Segment, allocator),
 		}
 
-		for ci in lp.coedge_start ..< lp.coedge_start + lp.coedge_count {
-			ce := model.coedges[ci]
+		for ce in model.coedges[lp.coedge_start:][:lp.coedge_count] {
 			edge := model.edges[ce.edge_id]
 			opposed := ce.is_opposed_to_edge != 0
 
@@ -1142,66 +1168,33 @@ project_face_loops_into_basis :: proc(
 				}
 				bbox2_expand_point(&proj.bbox, p0, bbox_init)
 				bbox2_expand_point(&proj.bbox, p1, bbox_init)
-				append(&pl.segments, Proj_Segment{
-					kind = .Line,
-					p0   = p0,
-					p1   = p1,
-				})
+				append(&pl.segments, Proj_Segment{kind=.Line, p0=p0, p1=p1})
 
-			case .Arc:
-				c2, okc := planar_project_point_on_plane(basis, plane_origin, edge.p0)
-				if !okc {
+			case .Arc, .Circle:
+				center, on_plane := planar_project_point_on_plane(basis, plane_origin, edge.p0)
+				n, ok := normalize64(edge.p1)
+				if !on_plane || !ok || math.abs(math.abs(dot64(n,basis.n))-1) > 1e-4 {
 					return .Non_Coplanar_Point
 				}
-				arc_n, ok_an := normalize64(edge.p1)
-				if !ok_an || math.abs(math.abs(dot64(arc_n, basis.n)) - 1.0) > 1e-4 {
-					return .Non_Coplanar_Point
-				}
-				same_normal := dot64(arc_n, basis.n) >= 0.0
-
-				sp3 := brep_eval_edge(model, edge, opposed ? 1.0 : 0.0)
-				ep3 := brep_eval_edge(model, edge, opposed ? 0.0 : 1.0)
-				p0, ok0 := planar_project_point_on_plane(basis, plane_origin, sp3)
-				p1, ok1 := planar_project_point_on_plane(basis, plane_origin, ep3)
-				if !ok0 || !ok1 {
-					return .Non_Coplanar_Point
+				ccw := (dot64(n,basis.n) >= 0) != opposed
+				if Curve_Type(edge.curve_type) == .Circle {
+					bbox2_expand_point(&proj.bbox,center-edge.radius,bbox_init)
+					bbox2_expand_point(&proj.bbox,center+edge.radius,bbox_init)
+					append(&pl.segments,Proj_Segment{kind=.Circle,center=center,radius=edge.radius,is_ccw=ccw})
+					continue
 				}
 
-				a0 := normalize_angle_2pi(math.atan2(p0.y - c2.y, p0.x - c2.x))
-				a1 := normalize_angle_2pi(math.atan2(p1.y - c2.y, p1.x - c2.x))
-				is_ccw := same_normal != opposed
-
-				bbox2_expand_arc(&proj.bbox, c2, edge.radius, a0, a1, is_ccw, bbox_init)
-				append(&pl.segments, Proj_Segment{
-					kind        = .Arc,
-					p0          = p0,
-					p1          = p1,
-					center      = c2,
-					radius      = edge.radius,
-					start_angle = a0,
-					end_angle   = a1,
-					is_ccw      = is_ccw,
-				})
-
-			case .Circle:
-				c2, okc := planar_project_point_on_plane(basis, plane_origin, edge.p0)
-				if !okc {
-					return .Non_Coplanar_Point
-				}
-				circ_n, ok_cn := normalize64(edge.p1)
-				if !ok_cn || math.abs(math.abs(dot64(circ_n, basis.n)) - 1.0) > 1e-4 {
-					return .Non_Coplanar_Point
-				}
-				same_normal := dot64(circ_n, basis.n) >= 0.0
-				is_ccw := same_normal != opposed
-
-				bbox2_expand_point(&proj.bbox, Vec2_f64{c2.x - edge.radius, c2.y - edge.radius}, bbox_init)
-				bbox2_expand_point(&proj.bbox, Vec2_f64{c2.x + edge.radius, c2.y + edge.radius}, bbox_init)
-				append(&pl.segments, Proj_Segment{
-					kind   = .Circle,
-					center = c2,
-					radius = edge.radius,
-					is_ccw = is_ccw,
+				start := brep_eval_edge(model,edge,opposed ? 1 : 0)
+				end := brep_eval_edge(model,edge,opposed ? 0 : 1)
+				p0, ok0 := planar_project_point_on_plane(basis,plane_origin,start)
+				p1, ok1 := planar_project_point_on_plane(basis,plane_origin,end)
+				if !ok0 || !ok1 { return .Non_Coplanar_Point }
+				a0 := normalize_angle_2pi(draw_angle(p0-center))
+				a1 := normalize_angle_2pi(draw_angle(p1-center))
+				bbox2_expand_arc(&proj.bbox,center,edge.radius,a0,a1,ccw,bbox_init)
+				append(&pl.segments,Proj_Segment{
+					kind=.Arc, p0=p0, p1=p1, center=center, radius=edge.radius,
+					start_angle=a0, end_angle=a1, is_ccw=ccw,
 				})
 
 			case .Ellipse:
@@ -1247,51 +1240,104 @@ score_pt_near :: proc(a, b: Vec2_f64, tol: f64 = 1e-2) -> bool {
 	return math.abs(a.x - b.x) <= tol && math.abs(a.y - b.y) <= tol
 }
 
-score_segment_duplicate :: proc(loops: []Proj_Loop, cand: Proj_Segment, cand_mid: Vec2_f64) -> bool {
-	for lp in loops {
-		if lp.layer != .Score || len(lp.segments) == 0 { continue }
+// Scores are appended last, one segment per loop. Compare only earlier
+// scores, then copy accepted geometry out of scratch storage once.
+append_score_segment :: proc(proj: ^Proj_Face_2D, init: ^bool, first: int, group: u32, seg: Proj_Segment, arc_mid := Vec2_f64{}) {
+	for lp in proj.loops[first:] {
 		ex := lp.segments[0]
-		if ex.kind != cand.kind { continue }
-		switch cand.kind {
-		case .Line:
-			if (score_pt_near(ex.p0, cand.p0) && score_pt_near(ex.p1, cand.p1)) ||
-			   (score_pt_near(ex.p0, cand.p1) && score_pt_near(ex.p1, cand.p0)) {
-				return true
-			}
-		case .Circle:
-			if score_pt_near(ex.center, cand.center) && math.abs(ex.radius - cand.radius) <= 1e-2 {
-				return true
-			}
-		case .Arc:
-			if score_pt_near(ex.center, cand.center) && math.abs(ex.radius - cand.radius) <= 1e-2 {
-				span := ex.is_ccw ? normalize_angle_2pi(ex.end_angle - ex.start_angle) : normalize_angle_2pi(ex.start_angle - ex.end_angle)
-				mid_a := ex.is_ccw ? (ex.start_angle + 0.5 * span) : (ex.start_angle - 0.5 * span)
-				ex_mid := Vec2_f64{ex.center.x + ex.radius * math.cos(mid_a), ex.center.y + ex.radius * math.sin(mid_a)}
-				if score_pt_near(ex_mid, cand_mid) &&
-				   ((score_pt_near(ex.p0, cand.p0) && score_pt_near(ex.p1, cand.p1)) ||
-				    (score_pt_near(ex.p0, cand.p1) && score_pt_near(ex.p1, cand.p0))) {
-					return true
-				}
-			}
+		if ex.kind != seg.kind { continue }
+		forward := score_pt_near(ex.p0,seg.p0) && score_pt_near(ex.p1,seg.p1)
+		reverse := score_pt_near(ex.p0,seg.p1) && score_pt_near(ex.p1,seg.p0)
+		if !forward && !reverse { continue }
+		switch seg.kind {
+		case .Line: return
+		case .Circle, .Arc:
+			if !score_pt_near(ex.center,seg.center) || math.abs(ex.radius-seg.radius) > 1e-2 { continue }
+			if seg.kind == .Circle { return }
+			// Complementary arcs share endpoints and a center.
+			d := ex.end_angle-ex.start_angle
+			sweep := ex.is_ccw ? normalize_angle_2pi(d) : -normalize_angle_2pi(-d)
+			a := ex.start_angle + sweep/2
+			if score_pt_near(ex.center + ex.radius*Vec2_f64{math.cos(a),math.sin(a)},arc_mid) { return }
 		case .Polyline:
-			if len(ex.points) == len(cand.points) && len(ex.points) >= 2 {
-				ex_mid := ex.points[len(ex.points) / 2]
-				if score_pt_near(ex_mid, cand_mid) &&
-				   ((score_pt_near(ex.p0, cand.p0) && score_pt_near(ex.p1, cand.p1)) ||
-				    (score_pt_near(ex.p0, cand.p1) && score_pt_near(ex.p1, cand.p0))) {
-					return true
-				}
-			}
+			mid := len(seg.points)/2
+			if len(ex.points) == len(seg.points) && score_pt_near(ex.points[mid],seg.points[mid]) { return }
 		case .Cubic_Bezier:
-			if (score_pt_near(ex.p0, cand.p0) && score_pt_near(ex.c1, cand.c1) &&
-			    score_pt_near(ex.c2, cand.c2) && score_pt_near(ex.p1, cand.p1)) ||
-			   (score_pt_near(ex.p0, cand.p1) && score_pt_near(ex.c1, cand.c2) &&
-			    score_pt_near(ex.c2, cand.c1) && score_pt_near(ex.p1, cand.p0)) {
-				return true
-			}
+			if forward && score_pt_near(ex.c1,seg.c1) && score_pt_near(ex.c2,seg.c2) { return }
+			if reverse && score_pt_near(ex.c1,seg.c2) && score_pt_near(ex.c2,seg.c1) { return }
 		}
 	}
-	return false
+
+	alloc := proj.loops.allocator
+	loop := Proj_Loop{is_outer=true,is_open=seg.kind != .Circle,layer=.Score,group_id=group,
+	                  segments=make([dynamic]Proj_Segment,1,alloc)}
+	loop.segments[0] = seg
+	switch seg.kind {
+	case .Line:
+		bbox2_expand_point(&proj.bbox,seg.p0,init)
+		bbox2_expand_point(&proj.bbox,seg.p1,init)
+	case .Circle:
+		bbox2_expand_point(&proj.bbox,seg.center-seg.radius,init)
+		bbox2_expand_point(&proj.bbox,seg.center+seg.radius,init)
+	case .Arc:
+		bbox2_expand_arc(&proj.bbox,seg.center,seg.radius,seg.start_angle,seg.end_angle,seg.is_ccw,init)
+	case .Polyline:
+		loop.segments[0].points = slice.clone(seg.points,alloc)
+		for pt in seg.points { bbox2_expand_point(&proj.bbox,pt,init) }
+	case .Cubic_Bezier:
+		bbox2_expand_cubic_bezier(&proj.bbox,seg.p0,seg.c1,seg.c2,seg.p1,init)
+	}
+	append(&proj.loops,loop)
+}
+
+project_score_edge :: proc(m: ^BRP0_Model, e: BRP0_Edge, proj: ^Proj_Face_2D, init: ^bool, first: int, group: u32) {
+	basis := proj.basis
+	pts: []Vec2_f64
+	switch Curve_Type(e.curve_type) {
+	case .Line:
+		a := planar_project_point_ortho(basis,e.p0)
+		b := planar_project_point_ortho(basis,e.p1)
+		if draw_len(b-a) > 1e-3 { append_score_segment(proj,init,first,group,{kind=.Line,p0=a,p1=b}) }
+		return
+	case .Nurbs:
+		curves,ok := brep_nurbs_to_cubic_beziers_2d(m,e,basis,{},false,false)
+		if !ok { return }
+		for c in curves {
+			if max(draw_len(c.p1-c.p0),draw_len(c.c1-c.p0),draw_len(c.c2-c.p0)) <= 1e-3 { continue }
+			append_score_segment(proj,init,first,group,{kind=.Cubic_Bezier,p0=c.p0,c1=c.c1,c2=c.c2,p1=c.p1})
+		}
+		return
+	case .Arc, .Circle:
+		n,ok := normalize64(e.p1)
+		if ok && math.abs(math.abs(dot64(n,basis.n))-1) <= 1e-4 {
+			center := planar_project_point_ortho(basis,e.p0)
+			seg := Proj_Segment{kind=.Circle,center=center,radius=e.radius,is_ccw=dot64(n,basis.n)>=0}
+			mid: Vec2_f64
+			if Curve_Type(e.curve_type) == .Arc {
+				seg.kind = .Arc
+				seg.p0 = planar_project_point_ortho(basis,brep_eval_edge(m,e,0))
+				seg.p1 = planar_project_point_ortho(basis,brep_eval_edge(m,e,1))
+				seg.start_angle = normalize_angle_2pi(draw_angle(seg.p0-center))
+				seg.end_angle = normalize_angle_2pi(draw_angle(seg.p1-center))
+				mid = planar_project_point_ortho(basis,brep_eval_edge(m,e,0.5))
+			}
+			append_score_segment(proj,init,first,group,seg,mid)
+			return
+		}
+		count := brep_edge_segment_count(e)
+		pts = make([]Vec2_f64,count+1,context.temp_allocator)
+		for &pt,i in pts { pt = planar_project_point_ortho(basis,brep_eval_edge(m,e,f64(i)/f64(count))) }
+	case .Ellipse:
+		pts,_ = brep_tessellate_curve_2d(m,e,basis,{},false,false)
+	}
+
+	// Ellipses and oblique circles/arcs share the sampled projection path.
+	for pt in pts {
+		if draw_len(pt-pts[0]) > 1e-3 {
+			append_score_segment(proj,init,first,group,{kind=.Polyline,p0=pts[0],p1=pts[len(pts)-1],points=pts})
+			return
+		}
+	}
 }
 
 project_component_flat :: proc(
@@ -1301,32 +1347,16 @@ project_component_flat :: proc(
 	flipped_side: bool,
 	allocator := context.temp_allocator,
 ) -> (proj: Proj_Face_2D, err: Project_Error) {
-	if comp_idx < 0 || comp_idx >= len(model.components) || !analysis.lay_flattable {
-		return {}, .Face_Not_Planar
-	}
+	if !analysis.lay_flattable { return {}, .Face_Not_Planar }
 	comp := model.components[comp_idx]
-	if comp.flat_body_id == max(u32) || int(comp.flat_body_id) >= len(model.bodies) {
-		return {}, .Invalid_Face_ID
-	}
 
 	front_fid := flipped_side ? analysis.default_back_face : analysis.default_front_face
 	back_fid := flipped_side ? analysis.default_front_face : analysis.default_back_face
 	front_n := flipped_side ? -analysis.front_normal : analysis.front_normal
 
-	if int(front_fid) >= len(model.faces) || int(back_fid) >= len(model.faces) {
-		return {}, .Invalid_Face_ID
-	}
-
+	// Analysis selected both planes with their normals facing outwards.
 	front_face := model.faces[front_fid]
-	basis, ok_basis := planar_basis_from_face(front_face)
-	if !ok_basis {
-		return {}, .Degenerate_Face_Normal
-	}
-	// Ensure basis.n strictly matches front_n
-	if dot64(basis.n, front_n) < 0 {
-		basis.n = -basis.n
-		basis.v = cross64(basis.n, basis.u)
-	}
+	basis, _ := planar_basis_from_face(front_face)
 
 	proj.face_id = back_fid
 	proj.basis = basis
@@ -1337,7 +1367,6 @@ project_component_flat :: proc(
 	if cerr := project_face_loops_into_basis(model, back_fid, basis, .Cut, back_fid, &proj, &bbox_init, allocator); cerr != .None {
 		return {}, cerr
 	}
-
 
 	// 2. ENGRAVE layer: all front-facing coplanar faces recessed by 0.1 mm from the front plane
 	flat_body := model.bodies[comp.flat_body_id]
@@ -1354,140 +1383,16 @@ project_component_flat :: proc(
 	}
 
 	// 3. SCORE layer: visible surface bodies anywhere on the component, deduplicated orthographically
+	first_score := len(proj.loops)
+	seen := make(map[u32]bool,context.temp_allocator)
 	for sbi in comp.score_body_start ..< comp.score_body_start + comp.score_body_count {
 		sb := model.bodies[sbi]
-		seen_edges := make([dynamic]u32, 0, 32, context.temp_allocator)
-		for fi in sb.face_start ..< sb.face_start + sb.face_count {
-			f := model.faces[fi]
-			for li in f.loop_start ..< f.loop_start + f.loop_count {
-				lp := model.loops[li]
-				for ci in lp.coedge_start ..< lp.coedge_start + lp.coedge_count {
-					eid := model.coedges[ci].edge_id
-					already := false
-					for se in seen_edges {
-						if se == eid { already = true; break }
-					}
-					if already { continue }
-					append(&seen_edges, eid)
-
-					edge := model.edges[eid]
-					switch Curve_Type(edge.curve_type) {
-					case .Line:
-						p0 := planar_project_point_ortho(basis, edge.p0)
-						p1 := planar_project_point_ortho(basis, edge.p1)
-						if math.hypot(p1.x - p0.x, p1.y - p0.y) <= 1e-3 { continue }
-						seg := Proj_Segment{kind = .Line, p0 = p0, p1 = p1}
-						if score_segment_duplicate(proj.loops[:], seg, (p0 + p1) * 0.5) { continue }
-						bbox2_expand_point(&proj.bbox, p0, &bbox_init)
-						bbox2_expand_point(&proj.bbox, p1, &bbox_init)
-						slp := Proj_Loop{is_outer = true, is_open = true, layer = .Score, group_id = sbi, segments = make([dynamic]Proj_Segment, 0, 1, allocator)}
-						append(&slp.segments, seg)
-						append(&proj.loops, slp)
-
-					case .Arc:
-						arc_n, ok_an := normalize64(edge.p1)
-						if ok_an && math.abs(math.abs(dot64(arc_n, basis.n)) - 1.0) <= 1e-4 {
-							c2 := planar_project_point_ortho(basis, edge.p0)
-							p0 := planar_project_point_ortho(basis, brep_eval_edge(model, edge, 0.0))
-							p1 := planar_project_point_ortho(basis, brep_eval_edge(model, edge, 1.0))
-							mid := planar_project_point_ortho(basis, brep_eval_edge(model, edge, 0.5))
-							a0 := normalize_angle_2pi(math.atan2(p0.y - c2.y, p0.x - c2.x))
-							a1 := normalize_angle_2pi(math.atan2(p1.y - c2.y, p1.x - c2.x))
-							is_ccw := dot64(arc_n, basis.n) >= 0.0
-							seg := Proj_Segment{kind = .Arc, p0 = p0, p1 = p1, center = c2, radius = edge.radius, start_angle = a0, end_angle = a1, is_ccw = is_ccw}
-							if score_segment_duplicate(proj.loops[:], seg, mid) { continue }
-							bbox2_expand_arc(&proj.bbox, c2, edge.radius, a0, a1, is_ccw, &bbox_init)
-							slp := Proj_Loop{is_outer = true, is_open = true, layer = .Score, group_id = sbi, segments = make([dynamic]Proj_Segment, 0, 1, allocator)}
-							append(&slp.segments, seg)
-							append(&proj.loops, slp)
-						} else {
-							segs := brep_edge_segment_count(edge)
-							pts := make([]Vec2_f64, segs + 1, context.temp_allocator)
-							collapsed := true
-							for s in 0 ..= segs {
-								pts[s] = planar_project_point_ortho(basis, brep_eval_edge(model, edge, f64(s) / f64(segs)))
-								if s > 0 && math.hypot(pts[s].x - pts[0].x, pts[s].y - pts[0].y) > 1e-3 { collapsed = false }
-							}
-							if collapsed { continue }
-							cand := Proj_Segment{kind = .Polyline, p0 = pts[0], p1 = pts[len(pts) - 1], points = pts}
-							if score_segment_duplicate(proj.loops[:], cand, pts[len(pts) / 2]) { continue }
-							owned_pts := make([]Vec2_f64, len(pts), allocator)
-							copy(owned_pts, pts)
-							cand.points = owned_pts
-							for pt in owned_pts { bbox2_expand_point(&proj.bbox, pt, &bbox_init) }
-							slp := Proj_Loop{is_outer = true, is_open = true, layer = .Score, group_id = sbi, segments = make([dynamic]Proj_Segment, 0, 1, allocator)}
-							append(&slp.segments, cand)
-							append(&proj.loops, slp)
-						}
-
-					case .Circle:
-						circ_n, ok_cn := normalize64(edge.p1)
-						if ok_cn && math.abs(math.abs(dot64(circ_n, basis.n)) - 1.0) <= 1e-4 {
-							c2 := planar_project_point_ortho(basis, edge.p0)
-							is_ccw := dot64(circ_n, basis.n) >= 0.0
-							seg := Proj_Segment{kind = .Circle, center = c2, radius = edge.radius, is_ccw = is_ccw}
-							if score_segment_duplicate(proj.loops[:], seg, c2) { continue }
-							bbox2_expand_point(&proj.bbox, Vec2_f64{c2.x - edge.radius, c2.y - edge.radius}, &bbox_init)
-							bbox2_expand_point(&proj.bbox, Vec2_f64{c2.x + edge.radius, c2.y + edge.radius}, &bbox_init)
-							slp := Proj_Loop{is_outer = true, is_open = false, layer = .Score, group_id = sbi, segments = make([dynamic]Proj_Segment, 0, 1, allocator)}
-							append(&slp.segments, seg)
-							append(&proj.loops, slp)
-						} else {
-							segs := brep_edge_segment_count(edge)
-							pts := make([]Vec2_f64, segs + 1, context.temp_allocator)
-							collapsed := true
-							for s in 0 ..= segs {
-								pts[s] = planar_project_point_ortho(basis, brep_eval_edge(model, edge, f64(s) / f64(segs)))
-								if s > 0 && math.hypot(pts[s].x - pts[0].x, pts[s].y - pts[0].y) > 1e-3 { collapsed = false }
-							}
-							if collapsed { continue }
-							cand := Proj_Segment{kind = .Polyline, p0 = pts[0], p1 = pts[len(pts) - 1], points = pts}
-							if score_segment_duplicate(proj.loops[:], cand, pts[len(pts) / 2]) { continue }
-							owned_pts := make([]Vec2_f64, len(pts), allocator)
-							copy(owned_pts, pts)
-							cand.points = owned_pts
-							for pt in owned_pts { bbox2_expand_point(&proj.bbox, pt, &bbox_init) }
-							slp := Proj_Loop{is_outer = true, is_open = true, layer = .Score, group_id = sbi, segments = make([dynamic]Proj_Segment, 0, 1, allocator)}
-							append(&slp.segments, cand)
-							append(&proj.loops, slp)
-						}
-
-					case .Ellipse:
-						pts, okp := brep_tessellate_curve_2d(model, edge, basis, {}, false, false, NURBS_CHORD_TOL_MM, context.temp_allocator)
-						if !okp { continue }
-						collapsed := true
-						for i in 1 ..< len(pts) {
-							if math.hypot(pts[i].x - pts[0].x, pts[i].y - pts[0].y) > 1e-3 { collapsed = false; break }
-						}
-						if collapsed { continue }
-						cand := Proj_Segment{kind = .Polyline, p0 = pts[0], p1 = pts[len(pts) - 1], points = pts}
-						if score_segment_duplicate(proj.loops[:], cand, pts[len(pts) / 2]) { continue }
-						owned_pts := make([]Vec2_f64, len(pts), allocator)
-						copy(owned_pts, pts)
-						cand.points = owned_pts
-						for pt in owned_pts { bbox2_expand_point(&proj.bbox, pt, &bbox_init) }
-						slp := Proj_Loop{is_outer = true, is_open = true, layer = .Score, group_id = sbi, segments = make([dynamic]Proj_Segment, 0, 1, allocator)}
-						append(&slp.segments, cand)
-						append(&proj.loops, slp)
-
-					case .Nurbs:
-						bzs, okb := brep_nurbs_to_cubic_beziers_2d(model, edge, basis, {}, false, false, context.temp_allocator)
-						if !okb { continue }
-						for bz in bzs {
-							span_max := max(
-								math.hypot(bz.p1.x - bz.p0.x, bz.p1.y - bz.p0.y),
-								max(math.hypot(bz.c1.x - bz.p0.x, bz.c1.y - bz.p0.y), math.hypot(bz.c2.x - bz.p0.x, bz.c2.y - bz.p0.y)),
-							)
-							if span_max <= 1e-3 { continue }
-							cand := Proj_Segment{kind = .Cubic_Bezier, p0 = bz.p0, c1 = bz.c1, c2 = bz.c2, p1 = bz.p1}
-							mid := cubic_bezier_eval(bz.p0, bz.c1, bz.c2, bz.p1, 0.5)
-							if score_segment_duplicate(proj.loops[:], cand, mid) { continue }
-							bbox2_expand_cubic_bezier(&proj.bbox, bz.p0, bz.c1, bz.c2, bz.p1, &bbox_init)
-							slp := Proj_Loop{is_outer = true, is_open = true, layer = .Score, group_id = sbi, segments = make([dynamic]Proj_Segment, 0, 1, allocator)}
-							append(&slp.segments, cand)
-							append(&proj.loops, slp)
-						}
-					}
+		for f in model.faces[sb.face_start:][:sb.face_count] {
+			for loop in model.loops[f.loop_start:][:f.loop_count] {
+				for ce in model.coedges[loop.coedge_start:][:loop.coedge_count] {
+					if seen[ce.edge_id] { continue }
+					seen[ce.edge_id] = true
+					project_score_edge(model,model.edges[ce.edge_id],&proj,&bbox_init,first_score,sbi)
 				}
 			}
 		}

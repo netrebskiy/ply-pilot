@@ -358,6 +358,12 @@ static void test_area_calculators() {
     const double area_rect_hole = brp0::compute_planar_face_area_mm2(b, f, 0, 2);
     assert(near_d(area_rect_hole, 6000.0 - PI_VAL * 100.0, 1e-6));
 
+    b.coedges[0].is_opposed_to_edge = 1;
+    b.coedges[2].is_opposed_to_edge = 1;
+    b.coedges[4].is_opposed_to_edge = 0;
+    f.origin[1] = 17;
+    assert(near_d(brp0::compute_planar_face_area_mm2(b, f, 0, 2), area_rect_hole, 1e-6));
+
     // Semicircle (radius 20) + closing diameter line: exact area = 0.5 * pi * 400
     brp0::CachedBodyData semi;
     brp0::BRP0_Edge arc{};
@@ -377,6 +383,9 @@ static void test_area_calculators() {
     semi.loops = {{0, 0, 2, 1}};
     const double area_semi = brp0::compute_planar_face_area_mm2(semi, f, 0, 1);
     assert(near_d(area_semi, 0.5 * PI_VAL * 400.0, 1e-6));
+
+    semi.coedges[0].is_opposed_to_edge = 1;
+    assert(near_d(brp0::compute_planar_face_area_mm2(semi, f, 0, 1), area_semi, 1e-6));
 
     // Mesh triangle area (100 x 60 quad = 6000)
     brp0::CachedBodyData plate = make_sample_cached_plate();

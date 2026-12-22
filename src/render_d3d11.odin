@@ -289,7 +289,7 @@ K3_Frame_List :: struct {
 	svg_entries: map[u32]K3_SVG_Entry,
 	ribbons: map[u32]Instr_Ribbon,
 	lettering: map[u64]K3_Range,
-	note_box: K3_Range,
+	note_box,callout_box: K3_Range,
 
 	preview_slots: [dynamic]int,
 	cb: K3_Globals_CB,
@@ -404,12 +404,15 @@ Render_Scene_Params :: struct {
 	ui_draw_list:      ^UI_Draw_List,
 }
 
+// A ten-pixel feature snap plus a two-pixel visibility margin.
+PICK_RADIUS :: 12
+PICK_SIZE :: 2*PICK_RADIUS+1
 Pick_Key :: struct {
 	generation, visibility: u64,
 	camera: Orbit_Camera,
 	rect: Rect,
 	x, y: i32,
-	nearby: bool,
+	nearby,features: bool,
 }
 
 GPU_Timer :: struct {
@@ -494,6 +497,7 @@ D3D11_Renderer :: struct {
 	timer_index: int,
 	profile: Frame_Profile,
 	pick_key: Pick_Key,
+	pick_faces: [PICK_SIZE][PICK_SIZE]u32,
 	pick_pending, pick_valid: bool,
 	pick_id: u32,
 	pick_normal: Vec3,
@@ -579,6 +583,7 @@ D3D11_Renderer :: struct {
 	mesh_layout:           ^d3d11.IInputLayout,
 	pick_vs:               ^d3d11.IVertexShader,
 	pick_ps:               ^d3d11.IPixelShader,
+	crossing_ps:           ^d3d11.IPixelShader,
 	edge_vs:               ^d3d11.IVertexShader,
 	edge_ps:               ^d3d11.IPixelShader,
 	edge_layout:           ^d3d11.IInputLayout,
@@ -590,6 +595,7 @@ D3D11_Renderer :: struct {
 	layout_views: [dynamic]^Layout_View,
 	layout_count: int,
 	layout_timer: Timer,
+	layout_instances: bool,
 	illustration,stock: bool,
 
 	// Fixed-function states
@@ -600,7 +606,8 @@ D3D11_Renderer :: struct {
 	rs_ui:                 ^d3d11.IRasterizerState,
 	rs_vec2d_scissor:      ^d3d11.IRasterizerState,
 	ds_3d:                 ^d3d11.IDepthStencilState,
-	ds_hidden: ^d3d11.IDepthStencilState,
+	ds_before,ds_equal: ^d3d11.IDepthStencilState,
+	xray_dsv: ^d3d11.IDepthStencilView,
 	ds_3d_ro:              ^d3d11.IDepthStencilState,
 	ds_ui:                 ^d3d11.IDepthStencilState,
 	ds_paper:              ^d3d11.IDepthStencilState,
@@ -694,6 +701,7 @@ render_release_size_targets :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.msaa_sel_mask_rtv)
 	safe_release(&r.msaa_sel_mask_tex)
 	safe_release(&r.msaa_depth_srv)
+	safe_release(&r.xray_dsv)
 	safe_release(&r.msaa_dsv)
 	safe_release(&r.msaa_depth_tex)
 	safe_release(&r.k3_dsv)
@@ -795,8 +803,8 @@ render_create_design_targets :: proc(r: ^D3D11_Renderer) -> bool {
 render_create_pick_targets :: proc(r: ^D3D11_Renderer) -> bool {
 	// A small neighborhood permits rim snaps just inside a hole. Regular picks still use the center.
 	pd_desc := d3d11.TEXTURE2D_DESC{
-		Width      = 5,
-		Height     = 5,
+		Width      = PICK_SIZE,
+		Height     = PICK_SIZE,
 		MipLevels  = 1,
 		ArraySize  = 1,
 		Format     = .D32_FLOAT,
@@ -808,8 +816,8 @@ render_create_pick_targets :: proc(r: ^D3D11_Renderer) -> bool {
 	if r.device->CreateDepthStencilView(r.pick_depth_tex, nil, &r.pick_dsv) < 0 { return false }
 
 	pdesc := d3d11.TEXTURE2D_DESC{
-		Width      = 5,
-		Height     = 5,
+		Width      = PICK_SIZE,
+		Height     = PICK_SIZE,
 		MipLevels  = 1,
 		ArraySize  = 1,
 		Format     = .R32G32B32A32_UINT,
@@ -879,8 +887,8 @@ render_reserve_quads :: proc(r: ^D3D11_Renderer, needed: int) -> bool {
 // Empty panes already draw vector guides. Only 3D and picking can wait.
 render_init_geometry :: proc(r: ^D3D11_Renderer) -> bool {
 	sdesc := d3d11.TEXTURE2D_DESC{
-		Width          = 5,
-		Height         = 5,
+		Width          = PICK_SIZE,
+		Height         = PICK_SIZE,
 		MipLevels      = 1,
 		ArraySize      = 1,
 		Format         = .R32G32B32A32_UINT,
@@ -915,6 +923,8 @@ render_init_geometry :: proc(r: ^D3D11_Renderer) -> bool {
 	// Face-ID picking shaders
 	pick_vs_blob :: #load("../.build/shaders/pick_vs_blob.cso")
 	if r.device->CreateVertexShader(raw_data(pick_vs_blob), len(pick_vs_blob), nil, &r.pick_vs) < 0 { return false }
+	crossing_ps_blob :: #load("../.build/shaders/crossing_ps_blob.cso")
+	if r.device->CreatePixelShader(raw_data(crossing_ps_blob), len(crossing_ps_blob), nil, &r.crossing_ps) < 0 { return false }
 	pick_ps_blob :: #load("../.build/shaders/pick_ps_blob.cso")
 	if r.device->CreatePixelShader(raw_data(pick_ps_blob), len(pick_ps_blob), nil, &r.pick_ps) < 0 { return false }
 
@@ -1066,8 +1076,10 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 
 	ds_ui_desc := d3d11.DEPTH_STENCIL_DESC{DepthEnable = false, DepthWriteMask = .ZERO, DepthFunc = .ALWAYS}
 	if r.device->CreateDepthStencilState(&ds_ui_desc, &r.ds_ui) < 0 { return false }
-	ds_3d_ro_desc.DepthFunc = .GREATER
-	if r.device->CreateDepthStencilState(&ds_3d_ro_desc,&r.ds_hidden) < 0 { return false }
+	ds_3d_ro_desc.DepthFunc = .LESS
+	if r.device->CreateDepthStencilState(&ds_3d_ro_desc,&r.ds_before) < 0 { return false }
+	ds_3d_ro_desc.DepthFunc = .EQUAL
+	if r.device->CreateDepthStencilState(&ds_3d_ro_desc,&r.ds_equal) < 0 { return false }
 	ds_3d_desc.DepthFunc = .ALWAYS
 	if r.device->CreateDepthStencilState(&ds_3d_desc, &r.ds_paper) < 0 { return false }
 
@@ -1199,7 +1211,8 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.bs_ui_alpha)
 	safe_release(&r.ds_ui)
 	safe_release(&r.ds_paper)
-	safe_release(&r.ds_hidden)
+	safe_release(&r.ds_before)
+	safe_release(&r.ds_equal)
 	safe_release(&r.ds_3d_ro)
 	safe_release(&r.ds_3d)
 	safe_release(&r.rs_vec2d_scissor)
@@ -1219,6 +1232,7 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	safe_release(&r.edge_ps)
 	safe_release(&r.edge_vs)
 	safe_release(&r.edge_layout)
+	safe_release(&r.crossing_ps)
 	safe_release(&r.pick_ps)
 	safe_release(&r.pick_vs)
 	safe_release(&r.mesh_ps)
@@ -1379,6 +1393,18 @@ Scene_Buffer :: struct {
 	key: u64,
 }
 
+render_scene_range :: proc(r: ^D3D11_Renderer,gpu: ^Scene_Buffer,start: int,data: []$T) {
+	if len(data) == 0 { return }
+	offset := start*size_of(T)
+	size := len(data)*size_of(T)
+	box := d3d11.BOX{left=u32(offset),right=u32(offset+size),bottom=1,back=1}
+	r.ctx->UpdateSubresource(gpu.buf,0,&box,raw_data(data),0,0)
+	when #config(INSTRUCTION_PROFILE,false) {
+		r.profile.scene_bytes += size
+		when T != Instr_Pose_GPU { r.profile.rope_bytes += size }
+	}
+}
+
 render_scene_buffer :: proc(r: ^D3D11_Renderer, gpu: ^Scene_Buffer, data: []$T, generation: u64 = 0, changes: ^[2]int = nil) -> ^d3d11.IShaderResourceView {
 	count, stride := len(data), size_of(T)
 	if count == 0 { return nil }
@@ -1389,6 +1415,9 @@ render_scene_buffer :: proc(r: ^D3D11_Renderer, gpu: ^Scene_Buffer, data: []$T, 
 	}
 	srv: ^d3d11.IShaderResourceView
 
+	when #config(MATING_PROFILE,false) {
+		if gpu == &r.patches { log_msg(.Info,"Patch buffer upload %d bytes",count*stride) }
+	}
 	if count > gpu.capacity {
 		cap_count := max(count, 2 * gpu.capacity)
 		desc := d3d11.BUFFER_DESC{
@@ -1410,18 +1439,10 @@ render_scene_buffer :: proc(r: ^D3D11_Renderer, gpu: ^Scene_Buffer, data: []$T, 
 		gpu.buf, gpu.srv, gpu.capacity = buf, srv, cap_count
 		if changes != nil { changes[0],changes[1] = 0,count }
 	}
-	// A retained viewport owns its route buffer for the gesture. Other views
-	// and exports continue to stream immutable slices through the renderer.
+	// A retained viewport owns its editable buffers for the gesture.
 	if changes != nil {
 		lo,hi := changes[0],changes[1]
-		if hi > lo {
-			box := d3d11.BOX{left=u32(lo*stride),right=u32(hi*stride),bottom=1,back=1}
-			r.ctx->UpdateSubresource(gpu.buf,0,&box,&data[lo],0,0)
-			when #config(INSTRUCTION_PROFILE,false) {
-				r.profile.scene_bytes += (hi-lo)*stride
-				r.profile.rope_bytes += (hi-lo)*stride
-			}
-		}
+		if hi > lo { render_scene_range(r,gpu,lo,data[lo:hi]) }
 		gpu.key,changes[1] = key,0
 		return gpu.srv
 	}
@@ -1442,8 +1463,24 @@ render_scene_buffer :: proc(r: ^D3D11_Renderer, gpu: ^Scene_Buffer, data: []$T, 
 render_bind_poses :: proc(r: ^D3D11_Renderer, poses: []Instr_Pose_GPU, plates: []Instr_Plate_GPU,content: ^Layout_View = nil,plate_key: u64 = 0) {
 	pose: ^d3d11.IShaderResourceView
 	if content == nil { pose = render_scene_buffer(r,&r.poses,poses) }
-	else if len(poses) > 0 { pose = render_scene_buffer(r,&content.poses,poses,content.pose_key) }
-	else { pose = content.poses.srv }
+	else if len(poses) > 0 {
+		// Use DEFAULT storage for retained poses so subsequent runs can be
+		// written with UpdateSubresource without discarding the rest.
+		full := [2]int{0,len(poses)}
+		pose = render_scene_buffer(r,&content.poses,poses,content.pose_key,&full)
+	} else {
+		gpu := &content.poses
+		if gpu.key != content.pose_key {
+			for lo := 0; lo < len(content.moving); {
+				hi := lo+1
+				for hi < len(content.moving) && content.moving[hi] == content.moving[hi-1]+1 { hi += 1 }
+				render_scene_range(r,gpu,content.moving[lo],content.updates[lo:hi])
+				lo = hi
+			}
+			gpu.key = content.pose_key
+		}
+		pose = gpu.srv
+	}
 	plate := render_scene_buffer(r, &r.plates, plates,plate_key == 0 ? r.uploaded_gen : plate_key)
 	r.ctx->VSSetShaderResources(4, 1, &pose)
 	r.ctx->PSSetShaderResources(5, 1, &plate)
@@ -1802,13 +1839,17 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
 			if has_3d_selection { render_draw_brep_meshes(r, r.mesh_vb, r.mesh_ib, r.mesh_index_count) }
 			if span := p.effects.selected_rope; span[1] != 0 {
-				render_update_scene_cb(r,p.cam,vw/vh,max(u32),max(u32),8,p.curr_body_flags,p.content)
-				// Keep the silhouette on the visible part unless this rope has X-ray enabled.
-				if u32(p.effects.ropes[span[0]][3].w) & 4096 == 0 {
-					r.ctx->OMSetRenderTargets(1,&r.msaa_sel_mask_rtv,r.msaa_dsv)
-					r.ctx->OMSetDepthStencilState(r.ds_3d_ro,0)
+				// Depth-test ordinary ropes even in a mixed X-ray selection.
+				for first,end := span[0],span[0]+span[1]; first < end; {
+					xray := u32(p.effects.ropes[first][3].w) & 4096
+					limit := first+1
+					for limit < end && u32(p.effects.ropes[limit][3].w) & 4096 == xray { limit += 1 }
+					render_update_scene_cb(r,p.cam,vw/vh,first,max(u32),8,p.curr_body_flags,p.content)
+					r.ctx->OMSetRenderTargets(1,&r.msaa_sel_mask_rtv,xray == 0 ? r.msaa_dsv : nil)
+					r.ctx->OMSetDepthStencilState(xray == 0 ? r.ds_3d_ro : r.ds_ui,0)
+					render_rope_spans(r,limit-first,false)
+					first = limit
 				}
-				render_rope_spans(r,span[0],span[1],false)
 				render_update_scene_cb(r,p.cam,vw/vh,p.selected_face,p.hovered_face,3,p.curr_body_flags,p.content)
 			}
 			r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, nil)
@@ -2168,6 +2209,9 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	}
 }
 
+// Object picks tag a rope span in the high bit. Face-only tools omit ropes.
+PICK_ROPE :: u32(1<<31)
+
 // Exact GPU Face-ID Picking at screen pixel (px, py) (skips hidden/arranged bodies)
 render_pick_face :: proc(
 	r: ^D3D11_Renderer,
@@ -2180,6 +2224,8 @@ render_pick_face :: proc(
 	hover: bool = false,
 	poses: []Instr_Pose_GPU = nil,
 	nearby := false,
+	features := false,
+	ropes: [][4]Vec4 = nil,
 ) -> (face_id: u32, hit: bool) {
 	if !r.initialized || snap == nil || r.mesh_index_count == 0 {
 		return max(u32), false
@@ -2192,7 +2238,8 @@ render_pick_face :: proc(
 		r.rebuild_pending = true
 		return max(u32), false
 	}
-	key := Pick_Key{snap.generation, hash_bytes_simd(mem.slice_to_bytes(body_flags)) ~ hash_bytes_simd(mem.slice_to_bytes(poses)), cam, vp_rect, px, py,nearby}
+	key := Pick_Key{snap.generation, hash_bytes_simd(mem.slice_to_bytes(body_flags)) ~ hash_bytes_simd(mem.slice_to_bytes(poses)), cam, vp_rect, px, py,nearby,features}
+	if len(ropes) > 0 { key.visibility = hash_bytes_simd(mem.slice_to_bytes(ropes),key.visibility) }
 	if r.pick_key == key {
 		if r.pick_valid { return r.pick_id, r.pick_id != max(u32) }
 		if r.pick_pending { return render_read_pick(r, hover) }
@@ -2200,7 +2247,7 @@ render_pick_face :: proc(
 	r.pick_key = key
 	r.pick_valid = false
 
-	render_pick_draw(r,snap,cam,vp_rect,px-2,py-2,body_flags,poses,r.pick_rtv,r.pick_dsv)
+	render_pick_draw(r,snap,cam,vp_rect,px-PICK_RADIUS,py-PICK_RADIUS,body_flags,poses,r.pick_rtv,r.pick_dsv,ropes=ropes)
 	r.ctx->CopyResource(r.pick_staging, r.pick_tex)
 	r.pick_pending = true
 	if hover { return max(u32), false }
@@ -2208,7 +2255,8 @@ render_pick_face :: proc(
 }
 
 render_pick_draw :: proc(r: ^D3D11_Renderer, snap: ^Render_Snapshot, cam: Orbit_Camera, vp_rect: Rect,
-	px, py: i32, body_flags: []u32, poses: []Instr_Pose_GPU, target: ^d3d11.IRenderTargetView, depth: ^d3d11.IDepthStencilView) {
+	px, py: i32, body_flags: []u32, poses: []Instr_Pose_GPU, target: ^d3d11.IRenderTargetView, depth: ^d3d11.IDepthStencilView,
+	through: ^d3d11.IUnorderedAccessView = nil,ropes: [][4]Vec4 = nil) {
 	render_upload_brep_buffers(
 		r, snap, &r.uploaded_gen,
 		&r.mesh_vb, &r.mesh_ib, &r.mesh_index_count,
@@ -2227,14 +2275,20 @@ render_pick_draw :: proc(r: ^D3D11_Renderer, snap: ^Render_Snapshot, cam: Orbit_
 		MaxDepth = 1.0,
 	}
 
-	zero_col := [4]f32{0, 0, 0, 0}
-	rt := target
-	r.ctx->OMSetRenderTargets(1, &rt, depth)
-	r.ctx->ClearRenderTargetView(target, &zero_col)
-	r.ctx->ClearDepthStencilView(depth, {.DEPTH}, 1.0, 0)
 	r.ctx->RSSetViewports(1, &vp)
-	// Step picking needs true surface depth without the slope bias used for edge overlays.
-	r.ctx->RSSetState(len(poses) > 0 ? r.rs_edges : r.rs_mesh_biased)
+	if through != nil {
+		uav := through
+		r.ctx->OMSetRenderTargetsAndUnorderedAccessViews(0,nil,nil,0,1,&uav,nil)
+		r.ctx->RSSetState(r.rs_tile_edges)
+	} else {
+		zero_col := [4]f32{}
+		rt := target
+		r.ctx->OMSetRenderTargets(1, &rt, depth)
+		r.ctx->ClearRenderTargetView(target, &zero_col)
+		r.ctx->ClearDepthStencilView(depth, {.DEPTH}, 1.0, 0)
+		// Step picking needs true surface depth without the slope bias used for edge overlays.
+		r.ctx->RSSetState(len(poses) > 0 ? r.rs_edges : r.rs_mesh_biased)
+	}
 	r.ctx->OMSetDepthStencilState(r.ds_3d, 0)
 	r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
 
@@ -2251,18 +2305,59 @@ render_pick_draw :: proc(r: ^D3D11_Renderer, snap: ^Render_Snapshot, cam: Orbit_
 	r.ctx->IASetVertexBuffers(0, 1, &mvb, &stride, &offset)
 	r.ctx->IASetIndexBuffer(r.mesh_ib, .R32_UINT, 0)
 	r.ctx->VSSetShader(r.pick_vs, nil, 0)
-	r.ctx->PSSetShader(r.pick_ps, nil, 0)
+	r.ctx->PSSetShader(through != nil ? r.crossing_ps : r.pick_ps, nil, 0)
 	r.ctx->DrawIndexed(r.mesh_index_count, 0, 0)
-
+	if len(ropes) > 0 {
+		srv := render_scene_buffer(r,&r.ropes,ropes)
+		r.ctx->VSSetShaderResources(11,1,&srv)
+		render_update_scene_cb(r,cam,vw/vh,max(u32),max(u32),5,body_flags)
+		r.ctx->IASetInputLayout(nil)
+		r.ctx->Draw(u32(len(ropes))*ROPE_VERTICES,0)
+	}
 }
 
-// Crossing needs only the dragged region. Containment must also detect visible pixels outside it.
+// No depth target. Every covered fragment marks its body, including occluded layers.
+render_crossing_box :: proc(r: ^D3D11_Renderer,p: ^Render_Scene_Params,box: Rect,hits: []u8) -> bool {
+	dr := p.design_rect
+	pixel :: proc(x: f32) -> i32 { return i32(math.ceil(x-0.5)) }
+	clip := d3d11.RECT{left=pixel(max(dr.x0,box.x0)),top=pixel(max(dr.y0,box.y0)),
+	                   right=pixel(min(dr.x1,box.x1)),bottom=pixel(min(dr.y1,box.y1))}
+	if len(hits) == 0 || clip.right <= clip.left || clip.bottom <= clip.top { return true }
+	words := u32((len(hits)+31)/32)
+	desc := d3d11.BUFFER_DESC{ByteWidth=4*words,Usage=.DEFAULT,BindFlags={.UNORDERED_ACCESS}}
+	bits,stage: ^d3d11.IBuffer
+	view: ^d3d11.IUnorderedAccessView
+	defer {
+		safe_release(&view)
+		safe_release(&bits)
+		safe_release(&stage)
+	}
+	if r.device->CreateBuffer(&desc,nil,&bits) < 0 { return false }
+	uav := d3d11.UNORDERED_ACCESS_VIEW_DESC{Format=.R32_UINT,ViewDimension=.BUFFER}
+	uav.Buffer.NumElements = words
+	if r.device->CreateUnorderedAccessView(bits,&uav,&view) < 0 { return false }
+	desc.Usage,desc.BindFlags,desc.CPUAccessFlags = .STAGING,{},{.READ}
+	if r.device->CreateBuffer(&desc,nil,&stage) < 0 { return false }
+	zero: [4]u32
+	r.ctx->ClearUnorderedAccessViewUint(view,&zero)
+	r.ctx->RSSetScissorRects(1,&clip)
+	render_pick_draw(r,p.curr_snap,p.cam,dr,0,0,p.curr_body_flags,p.poses,nil,nil,view)
+	empty: ^d3d11.IUnorderedAccessView
+	r.ctx->OMSetRenderTargetsAndUnorderedAccessViews(0,nil,nil,0,1,&empty,nil)
+	r.ctx->CopyResource(stage,bits)
+	mapped: d3d11.MAPPED_SUBRESOURCE
+	if r.ctx->Map(stage,0,.READ,{},&mapped) < 0 { return false }
+	defer r.ctx->Unmap(stage,0)
+	data := cast([^]u32)mapped.pData
+	for &hit,i in hits { hit = u8((data[i/32] >> u32(i%32)) & 1) }
+	return true
+}
+
+// Containment must also detect visible pixels outside the box.
 render_view_box :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params, box: Rect, crossing: bool, hits: []u8) -> bool {
+	if crossing { return render_crossing_box(r,p,box,hits) }
 	dr := p.design_rect
 	area := dr
-	if crossing {
-		area = {max(dr.x0,box.x0),max(dr.y0,box.y0),min(dr.x1,box.x1),min(dr.y1,box.y1)}
-	}
 	x0,y0 := i32(math.floor(area.x0)),i32(math.floor(area.y0))
 	w,h := i32(math.ceil(area.x1))-x0,i32(math.ceil(area.y1))-y0
 	if w <= 0 || h <= 0 { return true }
@@ -2317,14 +2412,17 @@ render_read_pick :: proc(r: ^D3D11_Renderer, hover: bool) -> (u32, bool) {
 	sample_at :: proc(m: d3d11.MAPPED_SUBRESOURCE,x,y: int) -> ^[4]f32 {
 		return cast(^[4]f32)(&(cast([^]u8)m.pData)[y*int(m.RowPitch)+x*16])
 	}
-	sample := sample_at(mapped,2,2)
-	if r.pick_key.nearby && sample[0] == 0 {
-		best := 9
-		for y in 0 ..< 5 {
-			for x in 0 ..< 5 {
-				p := sample_at(mapped,x,y)
-				d := (x-2)*(x-2)+(y-2)*(y-2)
-				if d < best && p[0] != 0 { sample,best = p,d }
+	sample := sample_at(mapped,PICK_RADIUS,PICK_RADIUS)
+	if r.pick_key.features || r.pick_key.nearby && sample[0] == 0 {
+		radius := r.pick_key.features ? PICK_RADIUS : 2
+		best := r.pick_key.features ? 100 : 9
+		for y in -radius ..= radius {
+			for x in -radius ..= radius {
+				p := sample_at(mapped,x+PICK_RADIUS,y+PICK_RADIUS)
+				id := transmute(u32)p[0]
+				if r.pick_key.features { r.pick_faces[y+PICK_RADIUS][x+PICK_RADIUS] = id }
+				d := x*x+y*y
+				if d < best && id != 0 { sample,best = p,d }
 			}
 		}
 	}
@@ -2738,14 +2836,15 @@ render_view_edges :: proc(r: ^D3D11_Renderer,p: ^Render_Scene_Params,tile: bool)
 }
 
 // The color, X-ray and selection passes use the same bound cubic spans.
-render_rope_spans :: proc(r: ^D3D11_Renderer,first,count: u32,tile: bool) {
-	vertices :: 48*10*6
+ROPE_VERTICES :: 48*10*6
+
+render_rope_spans :: proc(r: ^D3D11_Renderer,count: u32,tile: bool) {
 	r.ctx->RSSetState(tile ? r.rs_tile_mesh : r.rs_mesh_biased)
 	r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
 	r.ctx->VSSetShader(r.mesh_vs,nil,0)
 	r.ctx->PSSetShader(r.mesh_ps,nil,0)
 	r.ctx->IASetInputLayout(nil)
-	r.ctx->Draw(count*vertices,first*vertices)
+	r.ctx->Draw(count*ROPE_VERTICES,0)
 }
 
 render_view_mesh :: proc(r: ^D3D11_Renderer,e: Instr_Effects,cam: Orbit_Camera,aspect: f32,flags: []u32,tile: bool,content: ^Layout_View) {
@@ -2768,7 +2867,7 @@ render_view_mesh :: proc(r: ^D3D11_Renderer,e: Instr_Effects,cam: Orbit_Camera,a
 		srv := render_scene_buffer(r,gpu,e.ropes,changes=changes)
 		r.ctx->VSSetShaderResources(11,1,&srv)
 		render_update_scene_cb(r,cam,aspect,max(u32),max(u32),5,flags,content)
-		render_rope_spans(r,0,u32(len(e.ropes)),tile)
+		render_rope_spans(r,u32(len(e.ropes)),tile)
 		render_update_scene_cb(r,cam,aspect,max(u32),max(u32),0,flags,content)
 	}
 }
@@ -2784,17 +2883,51 @@ render_view_overlays :: proc(r: ^D3D11_Renderer,e: Instr_Effects,cam: Orbit_Came
 		r.ctx->OMSetBlendState(r.bs_opaque,nil,0xffffffff)
 	}
 	if e.xray || e.rope_xray {
-		r.ctx->OMSetDepthStencilState(r.ds_hidden,0)
-		r.ctx->OMSetBlendState(r.bs_ui_alpha,nil,0xffffffff)
-		if e.xray {
-			render_update_scene_cb(r,cam,aspect,max(u32),max(u32),4,flags,content)
-			render_draw_brep_meshes(r,r.mesh_vb,r.mesh_ib,r.mesh_index_count,tile)
+		// Preserve scene depth for edges and editor overlays. The selection
+		// mask is free until the outline pass, which clears it before use.
+		if r.xray_dsv == nil {
+			desc := d3d11.TEXTURE2D_DESC{Width=r.width,Height=r.height,MipLevels=1,ArraySize=1,
+				Format=.D32_FLOAT,SampleDesc={Count=MSAA_SAMPLE_COUNT},BindFlags={.DEPTH_STENCIL}}
+			tex: ^d3d11.ITexture2D
+			if r.device->CreateTexture2D(&desc,nil,&tex) < 0 { return }
+			defer safe_release(&tex)
+			if r.device->CreateDepthStencilView(tex,nil,&r.xray_dsv) < 0 { return }
 		}
-		if e.rope_xray {
-			// Reuse the spans bound by the opaque draw. AO changes the shaders.
-			render_update_scene_cb(r,cam,aspect,max(u32),max(u32),7,flags,content)
-			render_rope_spans(r,0,u32(len(e.ropes)),tile)
+		r.ctx->ClearDepthStencilView(r.xray_dsv,{.DEPTH},1,0)
+		white := [4]f32{1,1,1,1}
+		r.ctx->ClearRenderTargetView(r.msaa_sel_mask_rtv,&white)
+		for pass in 0 ..< 2 {
+			if pass == 0 {
+				// Find the nearest highlighted surface per sample.
+				r.ctx->OMSetRenderTargets(0,nil,r.xray_dsv)
+				r.ctx->OMSetDepthStencilState(r.ds_3d,0)
+			} else {
+				// Multiply transmission once per front-facing occluder.
+				r.ctx->OMSetRenderTargets(1,&r.msaa_sel_mask_rtv,r.xray_dsv)
+				r.ctx->OMSetDepthStencilState(r.ds_before,0)
+				r.ctx->OMSetBlendState(r.bs_ui_alpha,nil,0xffffffff)
+				render_update_scene_cb(r,cam,aspect,max(u32),max(u32),9,flags,content)
+				render_draw_brep_meshes(r,r.mesh_vb,r.mesh_ib,r.mesh_index_count,tile)
+				if len(e.ropes) > 0 {
+					render_update_scene_cb(r,cam,aspect,max(u32),max(u32),10,flags,content)
+					render_rope_spans(r,u32(len(e.ropes)),tile)
+				}
+				r.ctx->OMSetRenderTargets(1,&r.msaa_rtv,r.xray_dsv)
+				r.ctx->OMSetDepthStencilState(r.ds_equal,0)
+				r.ctx->PSSetShaderResources(12,1,&r.msaa_sel_mask_srv)
+			}
+			if e.xray {
+				render_update_scene_cb(r,cam,aspect,max(u32),max(u32),4,flags,content)
+				render_draw_brep_meshes(r,r.mesh_vb,r.mesh_ib,r.mesh_index_count,tile)
+			}
+			if e.rope_xray {
+				render_update_scene_cb(r,cam,aspect,max(u32),max(u32),7,flags,content)
+				render_rope_spans(r,u32(len(e.ropes)),tile)
+			}
 		}
+		none: ^d3d11.IShaderResourceView
+		r.ctx->PSSetShaderResources(12,1,&none)
+		r.ctx->OMSetRenderTargets(1,&r.msaa_rtv,r.msaa_dsv)
 		r.ctx->OMSetDepthStencilState(r.ds_3d,0)
 		r.ctx->OMSetBlendState(r.bs_opaque,nil,0xffffffff)
 	}
@@ -2802,7 +2935,7 @@ render_view_overlays :: proc(r: ^D3D11_Renderer,e: Instr_Effects,cam: Orbit_Came
 }
 
 render_vector_overlay :: proc(r: ^D3D11_Renderer,o: ^Vector_Overlay,index: int) {
-	if o.veil == 0 && len(o.lines)+len(o.curves)+len(o.handles)+len(o.samples)+len(o.guides) == 0 || !render_init_k3(r) { return }
+	if len(o.lines)+len(o.curves)+len(o.handles)+len(o.samples)+len(o.guides) == 0 || !render_init_k3(r) { return }
 	r.ctx->OMSetRenderTargets(1,&r.rtv,nil)
 	r.ctx->RSSetState(r.rs_ui)
 	r.ctx->OMSetDepthStencilState(r.ds_ui,0)
@@ -2814,16 +2947,8 @@ render_vector_overlay :: proc(r: ^D3D11_Renderer,o: ^Vector_Overlay,index: int) 
 	c := o.clip
 	cb := K3_Globals_CB{viewport_size={f32(r.width),f32(r.height)},clip_rect={c.x0,c.y0,c.x1,c.y1},
 		zoom=1,rotation={1,0},copy_alpha=o.dim ? CANVAS_PARTS_ALPHA : 1,dim_alpha=1,step_count=1,filter=o.filter}
-	if o.veil != 0 {
-		cb.cover_rect = cb.clip_rect
-		cb.fill_color = k3_unpack_color_f4(o.veil)
-		render_k3_write_cb(r,&cb)
-		r.ctx->IASetPrimitiveTopology(.TRIANGLESTRIP)
-		r.ctx->VSSetShader(r.k3_cover_vs,nil,0)
-		r.ctx->PSSetShader(r.k3_cover_ps,nil,0)
-		r.ctx->Draw(4,0)
-		r.profile.vector_draws += 1
-		r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
+	if o.depth_test {
+		r.ctx->PSSetShaderResources(12,1,&r.msaa_depth_srv)
 	}
 	r.ctx->VSSetShader(r.k3_stroke_vs,nil,0)
 	r.ctx->PSSetShader(r.k3_stroke_ps,nil,0)
@@ -2860,4 +2985,8 @@ render_vector_overlay :: proc(r: ^D3D11_Renderer,o: ^Vector_Overlay,index: int) 
 	draw(r,&cb,&buf[2],o.curves[:],0,u32(len(o.curves)))
 	cb.step_count,cb.handles,cb.outline = 6,1,0
 	draw(r,&cb,&buf[3],o.handles[:],0,u32(len(o.handles)))
+	if o.depth_test {
+		none: ^d3d11.IShaderResourceView
+		r.ctx->PSSetShaderResources(12,1,&none)
+	}
 }

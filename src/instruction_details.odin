@@ -30,11 +30,32 @@ instr_has_rope :: proc(s: ^Instr_State) -> bool {
 	return d.kind == .Rope && d.view == s.views[s.active].id
 }
 
+// Store the offset in an unused component of the serialized detail so
+// older projects and newly enabled highlights both start at 100%.
+xray_intensity :: proc(d: Instr_Detail) -> f64 { return clamp(100+d.p[0].z,0,200) }
+
+xray_target :: proc(app: ^App_State,k: int) -> bool {
+	s := &app.instr
+	d := &s.details[k]
+	if instr_draft(s) || d.view != s.views[s.active].id { return false }
+	if d.kind == .Rope { return s.rope_ids[rope_id(d^)] && d.face & ROPE_XRAY != 0 }
+	if d.kind != .Xray { return false }
+	i,ok := s.body_index[d.key]
+	return ok && app.selected_parts[i]
+}
+
+// Body and rope flags share the same high word. Zero retains the default.
+xray_flags :: proc(d: Instr_Detail) -> u32 {
+	level := u32(math.round(xray_intensity(d)*100))
+	if level == 0 { return 0 }
+	if level == 10000 { return 4096 }
+	return 4096 | (level << 16)
+}
+
 instr_detail_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	s := &app.instr
 	if instr_draft(s) { return false }
 	v := s.views[s.active]
-	snap := app_get_snapshot(app)
 	if c.action == .Rope {
 		cam := instr_work_view(app).camera
 		if v.roll != 0 { camera_free_orbit(&cam,0,0,f32(v.roll)) }
@@ -47,18 +68,32 @@ instr_detail_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 			p={center-x*0.6,center-x*0.25-y*0.4,center+x*0.25-y*0.4,center+x*0.6}})
 		app_clear_part_selection(app)
 		rope_import(s,&s.details[len(s.details)-1])
+		rope_assign_id(s,&s.details[len(s.details)-1])
+		s.rope_ids[s.next_rope] = true
 		rope_only(s,-1)
 		s.rope_edit,s.rope_nodes = len(s.details),true
 		app.draw.mode = 1
 		s.changed = true
 		return true
 	}
+	if c.action == .Xray_Intensity {
+		if !(c.delta.x >= 0 && c.delta.x <= 200) { return false }
+		offset := math.round(f64(c.delta.x)*100)/100-100
+		for &d,k in s.details {
+			if !xray_target(app,k) || d.p[0].z == offset { continue }
+			d.p[0].z = offset
+			s.changed = true
+		}
+		return s.changed
+	}
 	if (c.action == .Fade || c.action == .Xray) && instr_has_rope(s) {
-		d := &s.details[s.rope_edit-1]
 		flag := c.action == .Fade ? ROPE_FADE : ROPE_XRAY
-		s.changed = !c.keep || (d.face & flag != 0) != c.add
-		if s.changed { d.face ~= flag }
-		return true
+		for &d in s.details {
+			if rope_selected(s,d) && (!c.keep || (d.face & flag != 0) != c.add) {
+				d.face ~= flag
+				s.changed = true
+			}
+		}
 	}
 	if c.action == .Rope_Color {
 		color,ok := instr_color(c.text)
@@ -79,9 +114,17 @@ instr_detail_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 					s.changed = true
 					return true
 				}
-				app_clear_part_selection(app)
+				if !c.add && !c.span { app_clear_part_selection(app) }
 				rope_only(s,-1)
-				s.rope_edit,s.rope_nodes = i+1,false
+				s.rope_nodes = false
+				id := rope_id(d)
+				if c.add && s.rope_ids[id] {
+					delete_key(&s.rope_ids,id)
+					rope_rebind(s,0)
+				} else {
+					s.rope_ids[id] = true
+					s.rope_edit = i+1
+				}
 				return true
 			}
 		}
@@ -95,16 +138,18 @@ instr_detail_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 			if c.action == .Edit_Rope {
 				if rope_hidden(d^) { continue }
 				app_clear_part_selection(app)
-				rope_only(s,-1)
+				s.rope_ids[rope_id(d^)] = true
 				s.rope_edit,s.rope_nodes = i+1,true
 				app.draw.mode = 1
 				return true
 			}
-			if c.action == .Remove_Rope { rope_store(s,i,nil); ordered_remove(&s.details,i); s.rope_edit = 0 }
+			if c.action == .Remove_Rope { delete_key(&s.rope_ids,rope_id(d^)); rope_store(s,i,nil); ordered_remove(&s.details,i); rope_rebind(s,0) }
 			else {
-				if c.id > 4 { return false }
+				if c.id > 6 { return false }
 				for x in c.delta { if !(math.abs(x) < 1e7) { return false } }
-				if c.id == 4 {
+				if c.id >= 5 {
+					if !rope_trim(d,c.id == 5,f64(c.delta.x)) { return false }
+				} else if c.id == 4 {
 					if c.delta.x <= 0 { return false }
 					d.radius = f64(c.delta.x)
 				} else {
@@ -119,7 +164,6 @@ instr_detail_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 		}
 		return false
 	}
-	s.rope_edit = 0
 	if c.action == .Ghost_Installed || c.action == .Ghost_Moved || c.action == .Clear_Ghosts {
 		for key,i in s.keys {
 			if !app.selected_parts[i] { continue }
@@ -161,46 +205,24 @@ instr_detail_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 		}
 		return s.changed
 	}
-	r := &s.joints
-	if app.tab_slots.valid && app.tab_slots.generation == snap.generation { r = &app.tab_slots }
-	if c.action != .Clear_Contacts && (!r.valid || r.generation != snap.generation || app.joint_job.model != nil) {
-		app_set_status(app,"Run Detect assembly joints first")
-		return false
-	}
-	start := len(s.details)
-	if c.action != .Clear_Contacts {
-		for &j in r.items {
-			if j.status != .confirmed || !(app.selected_parts[j.tab] || app.selected_parts[j.slot]) { continue }
-			for ct in j.contacts[:j.count] {
-				for side in 0 ..< 2 {
-					body := side == 0 ? j.tab : j.slot
-					face := side == 0 ? ct.tab : ct.slot
-					d := Instr_Detail{view=v.id,key=s.keys[body],kind=.Patch,face=face-snap.model.bodies[body].face_start}
-					if c.action == .Contacts {
-						if ct.width <= 0 || ct.depth <= 0 { continue }
-						d.p[0],d.p[1],d.p[2] = ct.origin,ct.across*ct.width,j.axis*ct.depth
-					}
-					append(&s.details,d)
-				}
-			}
-		}
-		if start == len(s.details) { app_set_status(app,"Select a part with a confirmed joint"); return false }
-	}
-	for i := start-1; i >= 0; i -= 1 {
-		if s.details[i].view == v.id && s.details[i].kind == .Patch { ordered_remove(&s.details,i) }
-	}
-	s.changed = true
-	return true
+	return false
 }
 
 instr_rope_line :: proc(path: []Rope_Knot,i: int,d: Instr_Detail) -> (line: [4]Vec4) {
-	for q,j in rope_cubic(path,i) { line[j] = {f32(q.x),f32(q.y),f32(q.z),f32(d.radius)} }
+	for q,j in rope_geometry(path,i,d) { line[j] = {f32(q.x),f32(q.y),f32(q.z),f32(d.radius)} }
 	// Adjacent spans share the same ring even at a sharp bend.
-	line[1].w = f32(i)
-	if rope_closed(d) && i == 0 { line[1].w = -f32(len(path)-1) }
+	first,limit := rope_range(path,d)
+	// Negative links wrap to the closing ring. Otherwise bits mark an
+	// incoming join (1) and a rounded end (2).
+	line[1].w = f32(int(i > first))
+	if rope_closed(d) && d.p[0].xy == {} {
+		if i == 0 { line[1].w = -f32(len(path)-1) }
+	} else if i == limit-1 { line[1].w += 2 }
 	line[2].w = transmute(f32)d.color
 	// Same shader flags as part Fade and X-ray.
-	line[3].w = f32((d.face & (ROPE_FADE | ROPE_XRAY)) >> 16)
+	flags := (d.face & ROPE_FADE) >> 16
+	if d.face & ROPE_XRAY != 0 { flags |= xray_flags(d) }
+	line[3].w = f32(flags)
 	return
 }
 
@@ -208,15 +230,32 @@ instr_effects :: proc(app: ^App_State,p: ^Render_Scene_Params,view: u32,preview,
 	s := &app.instr
 	patches := make([dynamic][3]Vec4,context.temp_allocator)
 	ropes := make([dynamic][4]Vec4,context.temp_allocator)
+	selected := make([dynamic][4]Vec4,context.temp_allocator)
+	copying := preview && s.edit.rope && len(s.edit.copies) > 0 && s.views[s.active].id == view
+	copy_spans,editing_selected := 0,0
+	ed := &app.inspector_edit
+	intensity := f64(-1)
+	if preview && ed.field == .Xray_Intensity {
+		if c,ok := app_inspector_command(app).(Cmd_Instr); ok { intensity = f64(c.delta.x) }
+	}
 	for saved,k in s.details {
 		d := saved
 		if d.view != view || d.kind == .Used || d.kind == .Engraving { continue }
+		if preview && (intensity >= 0 || ed.scrub_field == .Xray_Intensity) && xray_target(app,k) {
+			if intensity < 0 { intensity = clamp(xray_intensity(d)+ed.scrub_delta,0,200) }
+			d.p[0].z = intensity-100
+		}
 		if d.kind == .Rope {
 			if rope_hidden(d) { continue }
 			path := rope_preview(s,d,k,preview)
 			if preview && k+1 == s.rope_edit {
-				ed := &app.inspector_edit
 				if ed.scrub_field == .Rope_Diameter && d.radius+ed.scrub_delta/2 > 0 { d.radius += ed.scrub_delta/2 }
+				if ed.scrub_field == .Rope_Start || ed.scrub_field == .Rope_End {
+					_ = rope_trim(&d,ed.scrub_field == .Rope_Start,rope_property(d,ed.scrub_field)+ed.scrub_delta)
+				}
+				if ed.field == .Rope_Start || ed.field == .Rope_End {
+					if c,ok := app_inspector_command(app).(Cmd_Instr); ok { _ = rope_trim(&d,c.id == 5,f64(c.delta.x)) }
+				}
 				if ed.field == .Rope_Diameter {
 					if c,ok := app_inspector_command(app).(Cmd_Instr); ok { d.radius = f64(c.delta.x) }
 				}
@@ -224,14 +263,17 @@ instr_effects :: proc(app: ^App_State,p: ^Render_Scene_Params,view: u32,preview,
 					if color,valid := instr_color(ui_text_input_str(&s.note)); valid { d.color = color }
 				}
 			}
-			if preview && s.edit.rope && s.rope_edit == k+1 { p.effects.editing_rope = len(ropes)+1 }
-			if d.face & ROPE_XRAY != 0 { p.effects.rope_xray = true }
-			if editor && k+1 == s.rope_edit && !s.rope_nodes {
-				p.effects.selected_rope = {u32(len(ropes)),u32(rope_spans(path,rope_closed(d)))}
+			first,limit := rope_range(path,d)
+			if limit == first { continue }
+			if d.face & ROPE_XRAY != 0 && xray_flags(d) != 0 { p.effects.rope_xray = true }
+			out := &ropes
+			if copying && rope_selected(s,d) { copy_spans += limit-first }
+			else if editor && rope_selected(s,d) && !s.rope_nodes { out = &selected }
+			if preview && s.edit.rope && !copying && s.rope_edit == k+1 {
+				if out == &selected { editing_selected = len(selected)+1 }
+				else { p.effects.editing_rope = len(ropes)+1 }
 			}
-			for i in 0 ..< rope_spans(path,rope_closed(d)) {
-				append(&ropes,instr_rope_line(path,i,d))
-			}
+			for i in first ..< limit { append(out,instr_rope_line(path,i,d)) }
 			continue
 		}
 		i,ok := s.body_index[d.key]
@@ -244,8 +286,9 @@ instr_effects :: proc(app: ^App_State,p: ^Render_Scene_Params,view: u32,preview,
 		}
 		if d.kind == .Fade { p.curr_body_flags[i] |= 8192; continue }
 		if d.kind == .Xray {
-			p.curr_body_flags[i] |= 4096
-			p.effects.xray = true
+			flags := xray_flags(d)
+			p.curr_body_flags[i] |= flags
+			if flags != 0 { p.effects.xray = true }
 			continue
 		}
 		b := p.curr_snap.model.bodies[i]
@@ -258,11 +301,32 @@ instr_effects :: proc(app: ^App_State,p: ^Render_Scene_Params,view: u32,preview,
 		}
 		patch[0].w = transmute(f32)(b.face_start+d.face)
 		patch[1].w = p.poses[i].sx.w
+		patch[2].w = transmute(f32)d.color
+		// Only rounded patches need extra data. A negative link flags
+		// the preceding record with the corner radii in patch coordinates.
+		if d.p[3].x!=0 && d.p[3].y>0 {
+			trim: [3]Vec4
+			trim[0] = {f32(d.p[3].x),f32(d.p[3].y),0,0}
+			append(&patches,trim)
+			patch[1].w = -1-patch[1].w
+		}
 		append(&patches,patch)
 		p.poses[i].sx.w = f32(len(patches))
 	}
 	if editor && s.edit.drawing && s.edit.phase == 2 && len(s.edit.path) == 2 {
 		append(&ropes,instr_rope_line(s.edit.path[:],0,{kind=.Rope,radius=1,color=0xff9930}))
+	}
+	if copy_spans > 0 {
+		start := len(ropes)
+		resize(&ropes,start+copy_spans)
+		rope_copy_lines(s,ropes[start:])
+		p.effects.editing_rope = start+1
+		if editor { p.effects.selected_rope = {u32(start),u32(copy_spans)} }
+	}
+	if len(selected) > 0 {
+		if editing_selected > 0 { p.effects.editing_rope = len(ropes)+editing_selected }
+		p.effects.selected_rope = {u32(len(ropes)),u32(len(selected))}
+		append(&ropes,..selected[:])
 	}
 	p.effects.patches,p.effects.ropes = patches[:],ropes[:]
 }
@@ -290,6 +354,27 @@ Rope_Press :: struct {
 rope_edit_ids :: proc(n,i: int) -> [4]int {
 	a := rope_controls(n,i)
 	return {a[0],a[3],a[1],a[2]}
+}
+
+// Orthographic depth is cubic too. Pack four UNORM16 depths in the
+// otherwise unused fan anchor of each editor stroke and its handle record.
+rope_overlay_depths :: proc(app: ^App_State,area: Rect) -> [][2]f32 {
+	s := &app.instr
+	d := s.details[s.rope_edit-1]
+	path := rope_preview(s,d,s.rope_edit-1,true)
+	cam := instr_viewport_camera(instr_work_view(app),area)
+	vp,_,zn,zf := camera_view_proj(cam,max(1,rect_width(area))/max(1,rect_height(area)))
+	out := make([][2]f32,rope_spans(path,rope_closed(d)),context.temp_allocator)
+	for &pair,i in out {
+		z: [4]u32
+		for q,j in rope_cubic(path,i) {
+			p := vp*Vec4{f32(q.x),f32(q.y),f32(q.z),1}
+			// Bias the centerline past the rope's own surface.
+			z[j] = u32(clamp(p.z-f32(d.radius)/(zf-zn),0,1)*65535)
+		}
+		pair = {transmute(f32)(z[0] | z[1]<<16),transmute(f32)(z[2] | z[3]<<16)}
+	}
+	return out
 }
 
 rope_projection :: proc(app: ^App_State,area: Rect,preview: bool) -> ^Vector_Space_State {
@@ -368,7 +453,7 @@ rope_snap_input :: proc(app: ^App_State,input: UI_Input) -> bool {
 	area := app.ui.design_rect
 	cam := instr_viewport_camera(instr_work_view(app),area)
 	vp,_,_,_ := camera_view_proj(cam,max(1,rect_width(area))/max(1,rect_height(area)))
-	snap.found,e.rim,e.confirm = false,{},false
+	snap.found,e.confirm = false,false
 	best := f64(12)
 	view := s.views[s.active].id
 	origin := snap.stage == .Origin
@@ -392,7 +477,7 @@ rope_snap_input :: proc(app: ^App_State,input: UI_Input) -> bool {
 			snap.found,e.snap_target = true,e.rim.center
 			snap.hit = Vec2_f64(camera_project_point(vp,area,Vec3(e.rim.center)))
 		}
-	}
+	} else { e.rim,e.pick_requested = {},false }
 	if !snap.found || !input.mouse_left_dn { return false }
 	if origin { e.snap_origin = e.snap_target }
 	e.confirm = canvas_snap_pick(snap,&app.gesture,e.mode == .Rotate)
@@ -403,7 +488,8 @@ rope_drag :: proc(app: ^App_State,input: UI_Input) {
 	s := &app.instr
 	press := s.rope_press
 	if !press.active { return }
-	if !rope_editing(app) || input.mouse_right_dn || input.focus_lost || app_is_overlay_modal(app) ||
+	if right_mouse_gesture(input) { return }
+	if !rope_editing(app) || input.focus_lost || app_is_overlay_modal(app) ||
 	   s.edit.mode != .None || !input.mouse_left && !input.mouse_left_up {
 		s.rope_press = {}
 		return
@@ -429,52 +515,70 @@ instr_rope_input :: proc(app: ^App_State,input: UI_Input) -> bool {
 	   !rect_contains(area,input.mouse_pos) || app.ui.mouse_over_ui { return false }
 	// Hover never steals an edit. An explicit click transfers ownership.
 	if app.draw.tool == .Nodes { _ = instr_art_command(app,{action=.Tool,tool=.Off}) }
-	if len(s.details) == 0 || app.draw.parts_only { return false }
+	if !rope_editing(app) || app.draw.parts_only { return false }
 	m := input.mouse_pos
 	mouse := Vec2_f64(m)
-	if rope_editing(app) {
-		vs := rope_projection(app,area,false)
-		i,j := draw_edit_hit(vs,mouse,app.draw.mode)
-		if i < 0 { return false }
-		if input.mouse_left_dbl {
-			return instr_art_command(app,{action=.Connected,index=i,additive=input.shift,subtract=input.ctrl},vs)
-		}
-		param := f64(0)
-		if j < 0 && app.draw.mode == 1 {
-			param = draw_near(art_to_draw(vs,&vs.curves[i]),mouse)
-			if input.ctrl && !input.shift {
-				return app_execute_command(app,Cmd_Instr{action=.Insert_Knot,id=u32(i),delta={f32(param),0,0}})
-			}
-		}
-		// Preserve an existing multi-selection when grabbing one of its controls.
-		pick := Cmd_Draw{action=.Point,p=mouse,additive=input.shift,subtract=input.ctrl}
-		if j >= 0 && !input.ctrl && !input.shift { pick.mode = 1 }
-		if !instr_art_command(app,pick,vs) { return false }
-		if !input.ctrl && !input.shift {
-			s.rope_press = {active=true,start=m,span=i,param=param,sag=param > 0.05 && param < 0.95}
-		}
-		return true
+	vs := rope_projection(app,area,false)
+	i,j := draw_edit_hit(vs,mouse,app.draw.mode)
+	if i < 0 { return false }
+	if input.mouse_left_dbl {
+		return instr_art_command(app,{action=.Connected,index=i,additive=input.shift,subtract=input.ctrl},vs)
 	}
+	param := f64(0)
+	if j < 0 && app.draw.mode == 1 {
+		param = draw_near(art_to_draw(vs,&vs.curves[i]),mouse)
+		if input.ctrl && !input.shift {
+			return app_execute_command(app,Cmd_Instr{action=.Insert_Knot,id=u32(i),delta={f32(param),0,0}})
+		}
+	}
+	// Preserve an existing multi-selection when grabbing one of its controls.
+	pick := Cmd_Draw{action=.Point,p=mouse,additive=input.shift,subtract=input.ctrl}
+	if j >= 0 && !input.ctrl && !input.shift { pick.mode = 1 }
+	if !instr_art_command(app,pick,vs) { return false }
+	if !input.ctrl && !input.shift {
+		s.rope_press = {active=true,start=m,span=i,param=param,sag=param > 0.05 && param < 0.95}
+	}
+	return true
+}
+
+// Non-preview spans follow document order. Hidden ropes still have Outliner
+// rows, while trimmed-away spans never enter the pick buffer.
+rope_pick_ordinal :: proc(s: ^Instr_State,index: int) -> u32 {
+	span := index
+	ordinal := u32(0)
+	for d in s.details {
+		if d.view != s.views[s.active].id || d.kind != .Rope { continue }
+		ordinal += 1
+		if rope_hidden(d) { continue }
+		first,limit := rope_range(rope_path(s,d),d)
+		span -= limit-first
+		if span < 0 { return ordinal }
+	}
+	return 0
+}
+
+instr_box_ropes :: proc(app: ^App_State,r: Rect,crossing,subtract: bool) {
+	s := &app.instr
+	if instr_draft(s) { return }
+	area := app.ui.design_rect
 	view := instr_work_view(app)
 	cam := instr_viewport_camera(view,area)
 	vp,_,_,_ := camera_view_proj(cam,rect_width(area)/max(1,rect_height(area)))
-	ordinal,hit := u32(0),u32(0)
-	best := f64(1e30)
+	box := BBox2_f64{min={f64(r.x0),f64(r.y0)},max={f64(r.x1),f64(r.y1)}}
 	for d in s.details {
-		if d.view != view.id || d.kind != .Rope { continue }
-		ordinal += 1
-		if rope_hidden(d) { continue }
+		if d.view != view.id || d.kind != .Rope || rope_hidden(d) { continue }
 		path := rope_path(s,d)
-		for j in 0 ..< rope_spans(path,rope_closed(d)) {
-			p := instr_rope_project(rope_cubic(path,j),vp,area)
+		first,limit := rope_range(path,d)
+		hit := false
+		for j in first ..< limit {
+			p := instr_rope_project(rope_geometry(path,j,d),vp,area)
 			curve := Draw_Curve{kind=.Cubic,a=Vec2_f64(p[0]),u=Vec2_f64(p[1]),v=Vec2_f64(p[2]),b=Vec2_f64(p[3])}
-			dist := draw_len(draw_eval(curve,draw_near(curve,mouse))-mouse)
-			r := d.radius*f64(rect_height(area)/(2*camera_ortho_half_height(cam)))
-			if dist <= r+5 && dist <= best { best,hit = dist,ordinal }
+			hit = draw_box_hit(curve,box,crossing)
+			if hit == crossing { break }
 		}
+		if !hit { continue }
+		if subtract { delete_key(&s.rope_ids,rope_id(d)) }
+		else { s.rope_ids[rope_id(d)] = true }
 	}
-	if hit != 0 { return app_execute_command(app,Cmd_Instr{action=.Select_Rope,id=hit}) }
-	s.rope_edit = 0
-	rope_only(s,-1)
-	return false
+	rope_rebind(s,rope_focus_id(s))
 }

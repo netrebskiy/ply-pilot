@@ -6,11 +6,11 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
-Sheet_Role :: enum { Sheets, Outlines, Slots, Holes, Scores, Engrave, Artwork_Cut }
+Sheet_Role :: enum { Sheets, Outlines, Slots, Holes, Scores, Engrave, Artwork_Cut, Labels }
 Sheet_Colors :: [Sheet_Role]u8
-SHEET_ROLES := [Sheet_Role]string{.Sheets="Sheets",.Outlines="Part outlines",.Slots="Slots",.Holes="Decorative holes",.Scores="Scores",.Engrave="Engrave",.Artwork_Cut="Artwork cut"}
-SHEET_KEYS := [Sheet_Role]string{.Sheets="sheets",.Outlines="outlines",.Slots="slots",.Holes="holes",.Scores="scores",.Engrave="engrave",.Artwork_Cut="artwork_cut"}
-LIGHTBURN_DEFAULT := Sheet_Colors{.Sheets=30,.Outlines=0,.Slots=4,.Holes=5,.Scores=1,.Engrave=2,.Artwork_Cut=3}
+SHEET_ROLES := [Sheet_Role]string{.Sheets="Sheets",.Outlines="Part outlines",.Slots="Slots",.Holes="Decorative holes",.Scores="Scores",.Engrave="Engrave",.Artwork_Cut="Artwork cut",.Labels="Labels"}
+SHEET_KEYS := [Sheet_Role]string{.Sheets="sheets",.Outlines="outlines",.Slots="slots",.Holes="holes",.Scores="scores",.Engrave="engrave",.Artwork_Cut="artwork_cut",.Labels="labels"}
+LIGHTBURN_DEFAULT := Sheet_Colors{.Sheets=30,.Outlines=0,.Slots=4,.Holes=5,.Scores=1,.Engrave=2,.Artwork_Cut=3,.Labels=1}
 LIGHTBURN_RGB := [32]u32{
 	0x000000,0x0000ff,0xff0000,0x00e000,0xd0d000,0xff8000,0x00e0e0,0xff00ff,
 	0xb4b4b4,0x0000a0,0xa00000,0x00a000,0xa0a000,0xc08000,0x00a0ff,0xa000a0,
@@ -67,11 +67,13 @@ export_settings_encode :: proc(s: ^Export_Settings_IO) -> string {
 export_settings_decode :: proc(s: ^Export_Settings_IO,data: string) -> bool {
 	for line in strings.split_lines(data,context.temp_allocator) {
 		if line == "" { continue }
-		if len(line) <= 16 || line[15] != '\t' || len(line)-16 > 96 { return false }
+		sep := strings.index_byte(line,'\t')
+		if (sep != 15 && sep != 17) || len(line) <= sep+1 || len(line)-sep-1 > 96 { return false }
 		p: Export_Preset
-		p.count = copy(p.name[:],transmute([]u8)line[16:])
+		p.count = copy(p.name[:],transmute([]u8)line[sep+1:])
 		for role in Sheet_Role {
 			start := 1+2*int(role)
+			if start == sep { p.colors[role] = p.colors[.Scores]; continue }
 			found := false
 			for _,j in LIGHTBURN_RGB {
 				if line[start:start+2] == lightburn_code(u8(j)) { p.colors[role],found = u8(j),true; break }
@@ -205,9 +207,76 @@ export_config_script :: proc(app: ^App_State,t: []string) -> bool {
 	return app_execute_command(app,c)
 }
 
+INSTR_EXPORT_DPI :: [3]int{300,150,600}
+
+instr_export_pages :: proc(s: ^Instr_State) -> (selected: int, png_page: u32) {
+	if len(s.selected) > 0 {
+		for &o in s.objects {
+			if o.kind != .Page || !s.selected[instr_object_id(o)] { continue }
+			selected += 1
+			png_page = o.page
+		}
+	}
+	if selected > 1 { png_page = 0 }
+	if selected == 0 && s.pages == 1 { png_page = 1 }
+	return
+}
+
+instr_export_panel :: proc(app: ^App_State,panel: u32) {
+	ui,s := &app.ui,&app.instr
+	if app.export_job.print.page_count > 0 {
+		if ui_button(ui,fmt.tprintf("Cancel publication###cancel_print_%d",panel)).clicked {
+			app_push_command(app,Cmd_Instr{action=.Cancel_Print})
+		}
+		return
+	}
+	if s.pages == 0 {
+		_ = ui_label(ui,"Add a page to export instructions.")
+		return
+	}
+	if app_is_loading(app) {
+		_ = ui_label(ui,"Waiting for the current job to finish...")
+		return
+	}
+	selected,page := instr_export_pages(s)
+	Output :: enum { All, Selected, PNG }
+	for output in Output {
+		title: string
+		switch output {
+		case .All: title = fmt.tprintf("PDF · All pages (%d)",s.pages)
+		case .Selected:
+			if selected == 0 { continue }
+			title = fmt.tprintf("PDF · Selected pages (%d)",selected)
+		case .PNG:
+			if page == 0 {
+				_ = ui_label(ui,"Select one page to export PNG.",true)
+				continue
+			}
+			title = fmt.tprintf("PNG · Page %d",page)
+		}
+		_ = ui_label(ui,title)
+		row := ui_make_box(ui,fmt.tprintf("###print_row_%d_%d",panel,output),{})
+		row.pref_size,row.child_layout_axis,row.gap = {ui_pct(1,0),ui_em(ui,1.75)},.X,4
+		ui_push_parent(ui,row)
+		for dpi in INSTR_EXPORT_DPI {
+			if ui_button(ui,fmt.tprintf("%d DPI...###print_%d_%d_%d",dpi,panel,output,dpi),accent=dpi==300).clicked {
+				if output == .PNG {
+					app_push_command(app,Cmd_Instr_PNG{dpi=dpi,page=page})
+				} else {
+					app_push_command(app,Cmd_Instr_PDF{dpi=dpi,selected=output==.Selected})
+				}
+			}
+		}
+		ui_pop_parent(ui)
+	}
+	if ui_button(ui,fmt.tprintf("Check publication###preflight_%d",panel)).clicked {
+		app_push_command(app,Cmd_Instr{action=.Preflight})
+	}
+}
+
 export_panel :: proc(app: ^App_State,panel: u32) {
 	ui,s := &app.ui,&app.exports
-	if !s.loaded {
+	if app.studio == .Arrange && !s.loaded {
 		if !app_is_loading(app) { app_push_command(app,Cmd_Export_Config{action=.Load}) }
 		_ = ui_label(ui,"Loading configurations...")
 		return
@@ -218,6 +287,7 @@ export_panel :: proc(app: ^App_State,panel: u32) {
 	ui_push_parent(ui,sc)
 	defer ui_pop_parent(ui)
 	defer _ = ui_signal_from_box(ui,sc)
+	if app.studio == .Instructions { instr_export_panel(app,panel); return }
 	if ui.input.focus_lost || ui.input.mouse_left_dn && !rect_contains(sc.rect,ui.input.mouse_pos) {
 		s.menu,s.editing = 0,false
 	}

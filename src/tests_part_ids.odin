@@ -288,7 +288,7 @@ test_combined_sheet_export :: proc(t: ^testing.T) {
 	vector_space_recompute_ids(vs)
 	app_push_undo_snapshot(&app,true)
 	for cmd in ([]string{"place_part_ids","export_config new My Laser","export_config map scores 09",
-	                     "export_config map artwork_cut T2","export_config map sheets 00","export_all_sheets ids_all.svg"}) {
+	                     "export_config map labels 07","export_config map artwork_cut T2","export_config map sheets 00","export_all_sheets ids_all.svg"}) {
 		if !testing.expect(t,headless_exec_line(&app,1,cmd),cmd) { return }
 	}
 	data,err := os.read_entire_file(app_resolve_out_path(&app,"ids_all.svg"),context.temp_allocator)
@@ -304,7 +304,7 @@ test_combined_sheet_export :: proc(t: ^testing.T) {
 	testing.expect(t,headless_exec_line(&app,1,"export_selection_dxf ids-receiver.dxf"))
 	receiver,receiver_error := os.read_entire_file(app_resolve_out_path(&app,"ids-receiver.dxf"),context.temp_allocator)
 	testing.expect(t,receiver_error==nil && strings.contains(string(receiver),"\nSCORE\n62\n3\n"))
-	for token in ([]string{"470.000000mm","stroke=\"#000000\"","stroke=\"#0000A0\"","stroke=\"#0C96D9\"",
+	for token in ([]string{"470.000000mm","stroke=\"#000000\"","stroke=\"#FF00FF\"","stroke=\"#0C96D9\"",
 	                       "stroke=\"#D0D000\"","stroke=\"#FF8000\"","fill=\"#FF0000\""}) {
 		testing.expect(t,strings.contains(svg,token),token)
 	}
@@ -345,6 +345,7 @@ test_lightburn_settings :: proc(t: ^testing.T) {
 	s.presets,d.presets = make([dynamic]Export_Preset,context.temp_allocator),make([dynamic]Export_Preset,context.temp_allocator)
 	for i in 0..<32 {
 		p := Export_Preset{colors=LIGHTBURN_DEFAULT}
+		p.colors[.Labels] = u8(31-i)
 		p.colors[.Scores] = u8(i)
 		p.count = copy(p.name[:],transmute([]u8)fmt.tprintf("Laser %d",i))
 		append(&s.presets,p)
@@ -352,6 +353,9 @@ test_lightburn_settings :: proc(t: ^testing.T) {
 	if !testing.expect(t,export_settings_decode(&d,export_settings_encode(&s)) && len(d.presets)==32) { return }
 	testing.expect_value(t,d.selected,s.selected)
 	for p,i in d.presets { testing.expect(t,p == s.presets[i]) }
+	clear(&d.presets)
+	if !testing.expect(t,export_settings_decode(&d,"1T1000405090203\tLegacy\n") && len(d.presets)==1) { return }
+	testing.expect(t,d.presets[0].colors[.Labels]==9 && export_name(&d.presets[0])=="Legacy")
 }
 
 // Opt in independently of correctness tests. Keep the geometry constant as
@@ -453,4 +457,38 @@ test_artwork_placement_and_mixed_layer :: proc(t: ^testing.T) {
 	testing.expect(t,label_layer(&vs.items[n])==.Cut && label_layer(&vs.items[n+1])==.Score && vs.curves[1].layer==.Cut)
 	testing.expect(t,app_execute_command(&app,Cmd_Undo{}))
 	testing.expect(t,label_layer(&vs.items[n])==.Score && vs.curves[1].layer==.Score)
+}
+
+@(test)
+test_instruction_export_panel :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,1)) { return }
+	defer app_destroy(&app)
+	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Instructions}))
+	id,_,found := panel_find_view(app.panels,.Export)
+	if !testing.expect(t,found) { return }
+	testing.expect(t,app_execute_command(&app,Cmd_Open_View{panel_id=id,view_kind=.Export}))
+	s := &app.instr
+	instr_add_page(s,{})
+	instr_add_page(s,{500,0})
+	_,page := instr_export_pages(s)
+	testing.expect_value(t,page,u32(0))
+	s.selected[instr_object_id(s.objects[1])] = true
+	ev := UI_Input{viewport_w=1440,viewport_h=900,dt=0.016}
+	app_build_ui(&app,ev,nil)
+	box := ui_box_lookup_or_create(&app.ui,fnv64a_str(fmt.tprintf("print_%d_2_600",id)))
+	if !testing.expect(t,box.last_frame_index==app.ui.frame_index && rect_width(box.rect)>0) { return }
+	ev.mouse_pos = rect_center(box.rect)
+	ev.mouse_left,ev.mouse_left_dn = true,true
+	app_build_ui(&app,ev,nil)
+	ev.mouse_left,ev.mouse_left_dn,ev.mouse_left_up = false,false,true
+	app_build_ui(&app,ev,nil)
+	for cmd in app.cmd_queue {
+		if png,ok := cmd.(Cmd_Instr_PNG); ok {
+			testing.expect(t,png.page==2 && png.dpi==600)
+			return
+		}
+	}
+	testing.expect(t,false,"Expected a PNG export for the selected page")
 }

@@ -11,7 +11,7 @@ Vector_Overlay :: struct {
 	samples: []Warp_Line,
 	generation: u64,
 	dim: bool,
-	veil: u32,
+	depth_test: bool,
 }
 
 vector_overlay :: proc(app: ^App_State,clip: Rect) -> ^Vector_Overlay {

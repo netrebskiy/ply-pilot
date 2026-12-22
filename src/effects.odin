@@ -49,14 +49,23 @@ Effect_Key :: struct {
 
 Effect_Corner :: struct {
 	key: Effect_Key,
-	segment, owner: u32,
+	segment, owner: u32, // Rounded flanks store TAB_REF | crown index.
 	flank: i32, // -1 incoming, +1 outgoing, 0 slot, +/-2 notch
 	excluded: bool,
 	side: Bump_Side,
 	manual, wrap: bool, // Pick-only candidate, last edge of the contour.
 }
 
-// Both ends of a tip share its outgoing vertex index, including the seam.
+// A rounded crown owns both tangencies, one vertex before and two after it.
+// Keep the same packed corner size for saved projects.
+effect_vertex :: proc(c: Effect_Corner,n: int) -> int {
+	if c.segment & TAB_REF==0 { return int(c.segment) }
+	crown := int(c.segment & ~TAB_REF)
+	if crown>=n { return n }
+	return (crown+n+(c.flank<0 ? -1 : 2))%n
+}
+
+// Both ends of a sharp tip share its outgoing vertex index, including the seam.
 // A slot is one target regardless of the number of corners in its loop.
 Joint_Target :: struct { group, loop, edge: u32 }
 
@@ -64,13 +73,14 @@ effect_target :: proc(c: Effect_Corner) -> Joint_Target {
 	edge := u32(0)
 	if c.flank != 0 {
 		edge = c.segment
-		if c.flank < 0 { edge = c.wrap ? 0 : edge+1 }
+		if c.flank < 0 && edge & TAB_REF==0 { edge = c.wrap ? 0 : edge+1 }
 		edge |= abs(c.flank)==2 ? NOTCH_REF : TAB_REF
 	}
 	return {c.key.group,c.key.loop,edge}
 }
 
 effect_accepts :: proc(e: Effect,c: Effect_Corner) -> bool {
+	if c.segment & TAB_REF!=0 && !e.crush { return false }
 	if e.set_id!=0 {
 		switch e.filter {
 		case .All: return !e.bump || c.flank!=0
@@ -82,12 +92,19 @@ effect_accepts :: proc(e: Effect,c: Effect_Corner) -> bool {
 	return !c.manual && effect_kind(e)==u32(abs(c.flank))
 }
 
+// An explicit rib pick can add the other wall type to a global set.
+// Bulk operations still obey the current filter.
+effect_can_pick :: proc(e: Effect,c: Effect_Corner) -> bool {
+	return effect_accepts(e,c) || e.set_id!=0 && e.crush && c.flank!=0
+}
+
 Effect_Link :: struct { result, source: u32 }
 Effects :: struct {
 	sets: [dynamic]Effect,
 	corners: [dynamic]Effect_Corner,
 	links: [dynamic]Effect_Link,
 	skipped: int,
+	skipped_slots: int,
 	fit_issue: string,
 }
 
@@ -130,8 +147,9 @@ effect_read :: proc(vs: ^Vector_Space_State, id: u32,links_only := false) -> (d:
 	header: [4]u32
 	if len(data) < size_of(header) { return }
 	mem.copy(&header,raw_data(data),size_of(header))
-	stride := header[0]==0x33584650 ? size_of(Effect) : 88
-	if (header[0] != 0x31584650 && header[0] != 0x32584650 && header[0]!=0x33584650) || len(data) != 16+int(header[1])*stride+int(header[2])*size_of(Effect_Corner)+int(header[3])*size_of(Effect_Link) { return }
+	current := header[0]==0x33584650 || header[0]==0x34584650
+	stride := current ? size_of(Effect) : 88
+	if (!current && header[0] != 0x31584650 && header[0] != 0x32584650) || len(data) != 16+int(header[1])*stride+int(header[2])*size_of(Effect_Corner)+int(header[3])*size_of(Effect_Link) { return }
 	offset := 16
 	read :: proc(dst: ^[dynamic]$T, n: u32, data: []u8, offset: ^int) {
 		if n == 0 { return }
@@ -251,7 +269,8 @@ effect_upgrade_sets :: proc(d: ^Effects) {
 
 effect_save :: proc(vs: ^Vector_Space_State,d: ^Effects) {
 	if len(d.sets) == 0 { vs.effect_id = 0; return }
-	header := [4]u32{0x33584650,u32(len(d.sets)),u32(len(d.corners)),u32(len(d.links))}
+	// PFX4 keeps the PFX3 layout and measures tab ribs from the shoulder.
+	header := [4]u32{0x34584650,u32(len(d.sets)),u32(len(d.corners)),u32(len(d.links))}
 	buf := make([dynamic]u8,context.temp_allocator)
 	append(&buf,..mem.slice_to_bytes(header[:]))
 	append(&buf,..mem.slice_to_bytes(d.sets[:]))
@@ -287,7 +306,12 @@ effect_source :: proc(vs: ^Vector_Space_State,id: u32) -> u32 {
 effect_sources :: proc(vs: ^Vector_Space_State) -> map[u32]u32 {
 	if vs.effect_id == 0 { return nil }
 	d := effect_read(vs,vs.effect_id,true)
-	sources := make(map[u32]u32,context.temp_allocator)
+	return effect_link_sources(&d)
+}
+
+effect_link_sources :: proc(d: ^Effects) -> map[u32]u32 {
+	if len(d.links)==0 { return nil }
+	sources := make(map[u32]u32,len(d.links),context.temp_allocator)
 	for l in d.links { sources[l.result] = l.source }
 	return sources
 }
@@ -399,7 +423,92 @@ effect_set_name :: proc(e: ^Effect,s: string) {
 	e.n = u8(copy(e.name[:],transmute([]u8)s))
 }
 
-effect_collect :: proc(vs: ^Vector_Space_State,d: ^Effects,sources: map[u32]u32 = nil,picking := false,fill := false) {
+// CAD may split a straight slot wall close to a corner. Bound both the
+// change of direction and the seam's distance from the joined line (mm).
+effect_slot_seam :: proc(a,b: Packed_Proj_Seg) -> bool {
+	if a.kind!=0 || b.kind!=0 || draw_len(a.p1-b.p0)>1e-6 { return false }
+	u,v := a.p1-a.p0,b.p1-b.p0
+	return draw_dot(u,v)>0 && abs(draw_cross(u,v))<=min(1e-5*draw_len(u)*draw_len(v),1e-6*draw_len(u+v))
+}
+
+effect_slot_curve :: proc(g: Packed_Proj_Seg) -> Draw_Curve {
+	if g.kind==0 { return {kind=.Line,a=g.p0,b=g.p1} }
+	d := g.end_angle-g.start_angle
+	sweep := g.is_ccw!=0 ? normalize_angle_2pi(d) : -normalize_angle_2pi(-d)
+	return {kind=.Arc,a=g.p0,b=g.p1,u=g.center,v={sweep,0}}
+}
+
+// Intersect the two offset walls and transfer the nearest intersection's
+// parameters back to the original curves. Both contacts must lie on the walls.
+effect_curved_fillet :: proc(a,b: Packed_Proj_Seg,r: f64) -> (s: Effect_Span) {
+	left,right := effect_slot_curve(a),effect_slot_curve(b)
+	d := draw_cross(draw_normal(left,1),draw_normal(right,0))>0 ? r : -r
+	u,v := draw_offset(left,d),draw_offset(right,d)
+	if !draw_valid(u) || !draw_valid(v) { return }
+	roots := make([dynamic]f64,0,2,context.temp_allocator)
+	draw_round_roots(u,v,0,1,&roots)
+	best := max(f64)
+	for t in roots {
+		center := draw_eval(u,t)
+		dist := draw_len(center-b.p0)
+		if dist>=best { continue }
+		start,end := draw_eval(left,t),draw_eval(right,draw_near(v,center))
+		arc := effect_arc(start,end,center)
+		if (arc.is_ccw!=0)!=(d>0) || draw_len(start-end)<1e-9 { continue }
+		s.segs[0],s.n,best = arc,1,dist
+	}
+	return
+}
+
+effect_slot_fillet :: proc(segs: []Packed_Proj_Seg,i: int,e: ^Effect,consumed: ^[]bool) -> Effect_Span {
+	n := len(segs)
+	left,right := segs[(i+n-1)%n],segs[i]
+	// Fit to both full walls, including a seam at the loop wrap.
+	for step in ([2]int{-1,1}) {
+		for run in 1..<n {
+			j := (i+n+step*run)%n
+			prev,next := segs[(j+n-1)%n],segs[j]
+			if !effect_slot_seam(prev,next) { break }
+			if consumed^==nil { consumed^ = make([]bool,n,context.temp_allocator) }
+			consumed^[j] = true
+			if step<0 { left.p0 = prev.p0 } else { right.p1 = next.p1 }
+		}
+	}
+	if left.kind!=0 || right.kind!=0 { return effect_curved_fillet(left,right,e.radius) }
+	return effect_span(left.p0,right.p0,right.p1,0,e)
+}
+
+effect_trim_valid :: proc(wall: Packed_Proj_Seg,a,b: Vec2_f64) -> bool {
+	if wall.kind==1 {
+		curve := effect_slot_curve(wall)
+		return draw_near(curve,a)<=draw_near(curve,b)+1e-10
+	}
+	return draw_dot(b-a,wall.p1-wall.p0)>=-1e-10
+}
+
+// Fill assigns whole slots. Check the cuts at both ends of each wall before
+// replacing any previous assignment, so a tight slot cannot veto its neighbors.
+effect_slot_fits :: proc(segs: []Packed_Proj_Seg,corners: []Effect_Corner,e: ^Effect) -> bool {
+	if e.radius==0 { return true }
+	trims := make([][2]Vec2_f64,len(segs),context.temp_allocator)
+	for g,i in segs { trims[i] = {g.p0,g.p0} }
+	consumed: []bool
+	for c in corners {
+		i := int(c.segment)
+		span := effect_slot_fillet(segs,i,e,&consumed)
+		if span.n==0 { return false }
+		trims[i] = {span.segs[0].p0,span.segs[0].p1}
+	}
+	for g,i in segs {
+		if consumed!=nil && consumed[i] { continue }
+		j := (i+1)%len(segs)
+		for consumed!=nil && consumed[j] && j!=i { j = (j+1)%len(segs) }
+		if !effect_trim_valid(g,trims[i][1],trims[j][0]) { return false }
+	}
+	return true
+}
+
+effect_collect :: proc(vs: ^Vector_Space_State,d: ^Effects,sources: map[u32]u32 = nil,picking := false,fill: ^Effect = nil) {
 	pp := &vs.proj_pool
 	// Passive refresh only needs components with assignments or legacy rules.
 	active := make(map[u32]bool,context.temp_allocator)
@@ -414,8 +523,8 @@ effect_collect :: proc(vs: ^Vector_Space_State,d: ^Effects,sources: map[u32]u32 
 	for &it in vs.items {
 		if it.kind != .Part { continue }
 		key := component_key(&it)
-		if seen[key] || !picking && !fill && len(d.sets)>0 && !active[key] { continue }
-		if (fill || picking) && !active[key] && (it.detached || it.stale || it.missing) { continue }
+		if seen[key] || !picking && fill==nil && len(d.sets)>0 && !active[key] { continue }
+		if (fill!=nil || picking) && !active[key] && (it.detached || it.stale || it.missing) { continue }
 		seen[key] = true
 		base := sources[it.proj_id]
 		slot := proj_pool_slot(pp,base!=0 ? base : it.proj_id)
@@ -436,27 +545,39 @@ effect_collect :: proc(vs: ^Vector_Space_State,d: ^Effects,sources: map[u32]u32 
 					else if eligible,_ := tab_candidate(segs,j,area,0); eligible { candidates[j] = 1 }
 				}
 			}
+			first := len(d.corners)
 			for b,i in segs {
 				a := segs[(i+len(segs)-1)%len(segs)]
 				if draw_len(a.p1-b.p0) > 1e-6 { continue }
+				if lp.is_outer==0 && effect_slot_seam(a,b) { continue }
 				// On a rounded tab the two usable walls start at the arc
 				// tangencies. Keep the selected crown as the single tab flag.
 				rounded: i32
-				if a.kind!=0 || b.kind!=0 {
-					if lp.is_outer==0 { continue }
+				crown := 0
+				manual := lp.is_outer==0 && lp.is_slot & 1==0
+				u,v := a.p0-b.p0,b.p1-b.p0
+				if lp.is_outer==0 && (a.kind!=0 || b.kind!=0) {
+					if a.kind>1 || b.kind>1 { continue }
+					// Test wall tangents, so an existing blend isn't a corner.
+					u,v = draw_normal(effect_slot_curve(a),1),draw_normal(effect_slot_curve(b),0)
+				} else if a.kind!=0 || b.kind!=0 {
 					n := len(segs)
-					crown := (i+n-2)%n
+					crown = (i+n-2)%n
 					if b.kind==1 && a.kind==0 {
 						crown = (i+1)%n
 						rounded = -1
 					} else if a.kind==1 && b.kind==0 {
 						rounded = 1
 					} else { continue }
-					if segs[crown].is_tab & 1==0 || !tab_rounded(segs,crown,area) { continue }
+					manual = segs[crown].is_tab & 1==0
+					if manual && !picking {
+						prev := old[Effect_Key{b.p0,key,u32(k)}]
+						if !prev.manual || prev.owner==0 { continue }
+					}
+					if !tab_rounded(segs,crown,area) { continue }
 				}
-				u,v := a.p0-b.p0,b.p1-b.p0
 				if min(draw_len(u),draw_len(v)) < 1e-6 || abs(draw_cross(u,v)) < 1e-7*draw_len(u)*draw_len(v) { continue }
-				c := Effect_Corner{key={b.p0,key,u32(k)},segment=u32(i),wrap=i==len(segs)-1,manual=lp.is_outer==0 && lp.is_slot & 1==0}
+				c := Effect_Corner{key={b.p0,key,u32(k)},segment=u32(i),wrap=i==len(segs)-1,manual=manual}
 				if lp.is_outer != 0 {
 					if rounded==0 && abs(draw_dot(u,v)) > 0.001746*draw_len(u)*draw_len(v) { continue }
 					if a.is_tab & 1 != 0 { c.flank = 1 }
@@ -466,7 +587,7 @@ effect_collect :: proc(vs: ^Vector_Space_State,d: ^Effects,sources: map[u32]u32 
 					}
 					if a.is_notch & 1 != 0 { c.flank = 2 }
 					if b.is_notch & 1 != 0 { c.flank = -2 }
-					if rounded!=0 { c.flank = rounded }
+					if rounded!=0 { c.flank,c.segment = rounded,TAB_REF | u32(crown) }
 					if c.flank==0 && !picking && old[c.key].manual && old[c.key].owner!=0 {
 						c.flank,c.manual = old[c.key].flank,true
 					}
@@ -480,6 +601,16 @@ effect_collect :: proc(vs: ^Vector_Space_State,d: ^Effects,sources: map[u32]u32 
 				}
 				if prev,ok := old[c.key]; ok && prev.flank == c.flank { c.owner,c.excluded = prev.owner,prev.excluded }
 				if !c.manual || picking || c.owner!=0 { append(&d.corners,c) }
+			}
+			if fill==nil || first==len(d.corners) { continue }
+			corners := d.corners[first:]
+			if lp.is_outer==0 && !corners[0].manual && effect_accepts(fill^,corners[0]) && !effect_slot_fits(segs,corners,fill) {
+				d.skipped_slots += 1
+				continue
+			}
+			for &c in corners {
+				if !c.manual && effect_accepts(fill^,c) { c.owner,c.excluded = fill.id,false }
+				else if c.owner==fill.id { c.owner,c.excluded = 0,false }
 			}
 		}
 	}
@@ -522,7 +653,9 @@ effect_span :: proc(prev,p,next: Vec2_f64, flank: i32,e: ^Effect) -> (s: Effect_
 		if e.crush {
 			r = e.rib_radius
 			if e.distance<=r || e.distance+r>=wall { return }
-			center := p+v*e.distance
+			// The straight run ends at the tab shoulder. A notch starts
+			// at its closed end. Keep the contour direction for the arc.
+			center := notch ? p+v*e.distance : b-v*e.distance
 			start,end := center-v*r,center+v*r
 			s.segs[0] = {p0=p,p1=start}
 			s.n = 1
@@ -594,6 +727,22 @@ effect_reverse_span :: proc(s: ^Effect_Span) {
 	}
 }
 
+// The selectable wall and the rib must stop at the same bend, even when
+// the source outline splits a straight run across several edges.
+effect_wall_run :: proc(segs: []Packed_Proj_Seg,i,step: int) -> (wall: Vec2_f64,run: int) {
+	n := len(segs)
+	j := step>0 ? i : (i+n-1)%n
+	w := segs[j].p1-segs[j].p0
+	wall = step>0 ? segs[j].p1 : segs[j].p0
+	for run=1; run<n; run+=1 {
+		next := segs[(j+n+run*step)%n]
+		v := next.p1-next.p0
+		if next.kind!=0 || draw_dot(w,v)<=0 || abs(draw_cross(w,v))>1e-7*draw_len(w)*draw_len(v) { break }
+		wall = step>0 ? next.p1 : next.p0
+	}
+	return
+}
+
 effect_project :: proc(pp: ^Proj_Pool,slot: int,corners: []Effect_Corner,d: ^Effects) -> (u32,bool) {
 	loops := make([dynamic]Packed_Proj_Loop,context.temp_allocator)
 	out := make([dynamic]Packed_Proj_Seg,context.temp_allocator)
@@ -612,11 +761,11 @@ effect_project :: proc(pp: ^Proj_Pool,slot: int,corners: []Effect_Corner,d: ^Eff
 			if c.excluded { continue }
 			e := effect_find(d,c.owner)
 			if e == nil || !e.enabled || (e.side!=.Both && e.side!=c.side) || !effect_accepts(e^,c) { continue }
-			i := int(c.segment)
+			i := effect_vertex(c,len(segs))
 			if i >= len(segs) || segs[i].p0 != c.key.point { return 0,false }
 			// Outside bumps need a sharp apex. A crush rib only changes
 			// the straight flank and leaves the adjoining arc untouched.
-			if !e.crush && (segs[i].kind!=0 || segs[(i+len(segs)-1)%len(segs)].kind!=0) {
+			if lp.is_outer!=0 && !e.crush && (segs[i].kind!=0 || segs[(i+len(segs)-1)%len(segs)].kind!=0) {
 				d.skipped += 1
 				d.fit_issue = "This feature requires a sharp corner"
 				continue
@@ -624,23 +773,13 @@ effect_project :: proc(pp: ^Proj_Pool,slot: int,corners: []Effect_Corner,d: ^Eff
 			if spans == nil { spans = make([]Effect_Span,len(segs),context.temp_allocator) }
 			n := len(segs)
 			a,b := segs[(i+n-1)%n].p0,segs[i].p1
-			// Follow consecutive straight pieces as one usable wall, without
-			// changing indices in the source or the saved corner assignments.
 			if e.bump {
 				step := c.flank>0 ? 1 : -1
-				j := step>0 ? i : (i+n-1)%n
-				w := segs[j].p1-segs[j].p0
-				run := 1
-				for run<n {
-					next := segs[(j+n+run*step)%n]
-					v := next.p1-next.p0
-					if next.kind!=0 || draw_dot(w,v)<=0 || abs(draw_cross(w,v))>1e-7*draw_len(w)*draw_len(v) { break }
-					if step>0 { b = next.p1 } else { a = next.p0 }
-					run += 1
-				}
+				wall,run := effect_wall_run(segs,i,step)
+				if step>0 { b = wall } else { a = wall }
 				at := i
 				if !e.crush {
-					tip,wall := segs[i].p0,step>0 ? b : a
+					tip := segs[i].p0
 					if e.length>draw_len(wall-tip)+1e-9 {
 						d.skipped += 1
 						d.fit_issue = "Bump length exceeds the wall"
@@ -682,7 +821,12 @@ effect_project :: proc(pp: ^Proj_Pool,slot: int,corners: []Effect_Corner,d: ^Eff
 					for h in 1..<run { consumed[(i+n+h*step)%n] = true }
 				}
 			} else {
-				spans[i] = effect_span(a,segs[i].p0,b,0,e)
+				if lp.is_outer==0 && e.radius>0 {
+					spans[i] = effect_slot_fillet(segs,i,e,&consumed)
+					if spans[i].n==0 { return 0,false }
+				} else {
+					spans[i] = effect_span(a,segs[i].p0,b,0,e)
+				}
 				changed = changed || spans[i].n>0
 			}
 		}
@@ -725,7 +869,10 @@ effect_project :: proc(pp: ^Proj_Pool,slot: int,corners: []Effect_Corner,d: ^Eff
 				if cur.n > 0 { g.p0 = cur.segs[cur.n-1].p1 }
 				if next.n > 0 { g.p1 = next.segs[0].p0 }
 				if cur.n+next.n > 0 {
-					if draw_dot(g.p1-g.p0,seg.p1-seg.p0) < -1e-10 { return 0,false }
+					if !effect_trim_valid(seg,g.p0,g.p1) { return 0,false }
+					if g.kind==1 && lp.is_outer==0 {
+						g.start_angle,g.end_angle = draw_angle(g.p0-g.center),draw_angle(g.p1-g.center)
+					}
 					if draw_len(g.p1-g.p0) < 1e-9 { continue }
 				}
 			}
@@ -759,8 +906,7 @@ effect_count_target :: proc(e: ^Effect,c: Effect_Corner,counted: ^map[Joint_Targ
 
 effect_evaluate :: proc(vs: ^Vector_Space_State,d: ^Effects,preview := false,edits: []int = nil, recover_fit := false,app: ^App_State = nil,affected: map[u32]bool = nil) -> bool {
 	pp := &vs.proj_pool
-	sources := make(map[u32]u32,context.temp_allocator)
-	for l in d.links { sources[l.result] = l.source }
+	sources := effect_link_sources(d)
 	links := make([dynamic]Effect_Link,0,len(d.links),context.temp_allocator)
 	auto := make(map[[2]u32]int,context.temp_allocator)
 	for &e,i in d.sets {
@@ -783,7 +929,7 @@ effect_evaluate :: proc(vs: ^Vector_Space_State,d: ^Effects,preview := false,edi
 		if e == nil || e.set_id==0 && e.group!=c.key.group || !effect_accepts(e^,c) {
 			c.owner,c.excluded = 0,false
 			e = nil
-			if i,ok := auto[{c.key.group,u32(abs(c.flank))}]; ok && !c.manual {
+			if i,ok := auto[{c.key.group,u32(abs(c.flank))}]; ok && effect_accepts(d.sets[i],c) {
 				e = &d.sets[i]
 				c.owner = e.id
 			}
@@ -995,15 +1141,42 @@ rounded_tab_ribs_test :: proc(t: ^testing.T) {
 			if g.kind!=1 { continue }
 			if g.radius==1 { tips += 1; continue }
 			testing.expect(t,abs(g.radius-0.15)<1e-8 && g.is_ccw==1)
-			testing.expect(t,g.center.y==4.5 && (g.center.x==3 || g.center.x==7))
+			testing.expect(t,g.center.y==3.5 && (g.center.x==3 || g.center.x==7))
 			ribs += 1
 		}
 		testing.expect(t,tips==2 && ribs==(side==.Both ? 2 : 1))
 	}
+	// A manual pick needs no prior tab flag. Put the crown at the loop
+	// seam and check that either tangency addresses the same assignment.
+	segs[5].is_tab = 0
+	rotated: [len(points)]Packed_Proj_Seg
+	for &g,i in rotated { g = segs[(i+5)%len(segs)] }
+	it := &vs.items[len(vs.items)-1]
+	it.proj_id = proj_pool_intern_packed(pp,1,{},{max={10,7}},{{is_outer=1,seg_count=len(points)}},rotated[:],nil,nil)
+	d = effect_read(&vs,0)
+	effect_collect(&vs,&d,picking=true)
+	picked := 0
+	for &c in d.corners {
+		if c.key.point!=points[4] && c.key.point!=points[7] { continue }
+		testing.expect(t,c.manual && effect_target(c).edge==TAB_REF)
+		c.owner = 1
+		picked += 1
+	}
+	testing.expect_value(t,picked,2)
+	append(&d.sets,Effect{id=1,set_id=1,filter=.Tabs,bump=true,enabled=true,crush=true,rib_radius=0.15,distance=1.5})
+	effect_collect(&vs,&d)
+	testing.expect(t,effect_evaluate(&vs,&d) && d.sets[0].count==1 && effect_verify(&vs))
 }
 
 @(test)
 effect_geometry_test :: proc(t: ^testing.T) {
+	rib := Effect{bump=true,crush=true,rib_radius=0.2,distance=1.5}
+	for height in ([2]f64{4.675,5.675}) {
+		tab := effect_span({-2,height},{0,height},{0,0},1,&rib)
+		notch := effect_span({-2,0},{0,0},{0,height},2,&rib)
+		testing.expect(t,tab.n==2 && tab.segs[1].center=={0,1.5})
+		testing.expect(t,notch.n==2 && notch.segs[1].center=={0,1.5})
+	}
 	e := Effect{radius=0.5}
 	s := effect_span({0,3},{0,0},{5,0},0,&e)
 	testing.expect(t,s.n == 1 && s.segs[0].center == Vec2_f64{0.5,0.5})
@@ -1052,17 +1225,15 @@ effect_fill :: proc(app: ^App_State,id: u32) -> bool {
 	d := effect_read(vs,vs.effect_id)
 	e := effect_find(&d,id)
 	if e==nil || e.set_id==0 { return false }
-	effect_collect(vs,&d,fill=true)
-	for &c in d.corners {
-		if !c.manual && effect_accepts(e^,c) { c.owner,c.excluded = id,false }
-		else if c.owner==id { c.owner,c.excluded = 0,false }
-	}
+	effect_collect(vs,&d,fill=e)
 	if !effect_evaluate(vs,&d) {
 		app_set_status(app,"Feature does not fit the joint edges. Previous assignments kept.")
 		return false
 	}
-	if e.count==0 { app_set_status(app,"No matching joints found") }
-	else if d.skipped>0 { effect_fit_status(app,&d) }
+	// Rebuilding the part may also skip unrelated bumps or ribs.
+	if d.skipped_slots>0 { app_set_status(app,"Filled %d joints. Fillet radius too large for %d slot(s)",e.count,d.skipped_slots) }
+	else if e.count==0 { app_set_status(app,"No matching joints found") }
+	else if d.skipped>0 && e.filter!=.Slots { effect_fit_status(app,&d) }
 	else { app_set_status(app,"Filled %d joints",e.count) }
 	return true
 }
@@ -1076,11 +1247,24 @@ effect_valid :: proc(e: ^Effect) -> bool {
 	return true
 }
 
-effect_world :: proc(vs: ^Vector_Space_State,c: Effect_Corner,i: int) -> Vec2_f64 {
+// Use the original straight wall even after a rib splits it. The world
+// transform belongs to the displayed instance, including its current bounds.
+effect_world_span :: proc(vs: ^Vector_Space_State,c: Effect_Corner,i: int,sources: map[u32]u32,crush: bool) -> (a,b: Vec2_f64) {
 	it := &vs.items[i]
 	pos,rot := flat_item_world_pose(vs,it)
-	b,_ := proj_pool_bbox(&vs.proj_pool,it.proj_id)
-	return flat_map_point_sheet_mm(pos,rot,b,c.key.point)
+	pp := &vs.proj_pool
+	bounds,_ := proj_pool_bbox(pp,it.proj_id)
+	a = flat_map_point_sheet_mm(pos,rot,bounds,c.key.point)
+	if !crush || c.flank==0 { return a,a }
+	base := sources[it.proj_id]
+	slot := proj_pool_slot(pp,base!=0 ? base : it.proj_id)
+	if slot<0 || c.key.loop>=pp.loop_count[slot] { return a,a }
+	lp := pp.loops[pp.loop_start[slot]+c.key.loop]
+	segs := pp.segs[lp.seg_start:][:lp.seg_count]
+	vertex := effect_vertex(c,len(segs))
+	if vertex>=len(segs) || segs[vertex].p0!=c.key.point { return a,a }
+	wall,_ := effect_wall_run(segs,vertex,c.flank>0 ? 1 : -1)
+	return a,flat_map_point_sheet_mm(pos,rot,bounds,wall)
 }
 
 effect_apply_edit :: proc(d: ^Effects,g: Effect_Group,cmd: Cmd_Effect) -> bool {
@@ -1215,18 +1399,26 @@ effect_execute :: proc(app: ^App_State,cmd: Cmd_Effect) -> bool {
 		if e.set_id!=0 { affected = make(map[u32]bool,context.temp_allocator) }
 		hits := make(map[Joint_Target]bool,context.temp_allocator)
 		if cmd.action==.Pick || cmd.action==.Box {
-			if e.set_id!=0 { effect_collect(vs,&d,effect_sources(vs),picking=true) }
+			sources := effect_link_sources(&d)
+			if e.set_id!=0 { effect_collect(vs,&d,sources,picking=true) }
 			instances: map[u32][dynamic]int
 			if cmd.action==.Box { instances = effect_instances(app,e.set_id!=0) }
 			for c in d.corners {
-				if e.set_id==0 && owners[c.key.group]==0 || !effect_accepts(e,c) { continue }
+				if e.set_id==0 && owners[c.key.group]==0 { continue }
 				if cmd.action==.Pick {
-					if cmd.key==c.key { hits[effect_target(c)] = true; break }
-					continue
+					if cmd.key!=c.key || !effect_can_pick(e,c) { continue }
+					if !effect_accepts(e,c) {
+						if cmd.remove { return false }
+						e.filter = .All
+						d.sets[g.first].filter = .All
+					}
+					hits[effect_target(c)] = true
+					break
 				}
+				if !effect_accepts(e,c) { continue }
 				for idx in instances[c.key.group] {
-					p := effect_world(vs,c,idx)
-					if p.x>=cmd.box.min.x && p.y>=cmd.box.min.y && p.x<=cmd.box.max.x && p.y<=cmd.box.max.y {
+					p,q := effect_world_span(vs,c,idx,sources,e.crush)
+					if segment_intersects_rect(p,q,cmd.box) {
 						hits[effect_target(c)] = true
 						break
 					}
@@ -1352,17 +1544,19 @@ effect_preview :: proc(app: ^App_State,vr: Rect,dl: ^Vector_2D_Draw_List) -> boo
 
 // Freeze candidate geometry for the duration of a pick. The command
 // resolves the key again against the authoritative source before committing.
-effect_pick_corners :: proc(app: ^App_State,d: ^Effects,e: ^Effect) -> []Effect_Corner {
-	if !app.fx.picking || e.set_id==0 { return d.corners[:] }
+effect_pick_corners :: proc(app: ^App_State,d: ^Effects,e: ^Effect) -> (corners: []Effect_Corner,sources: map[u32]u32) {
 	vs := &app.vector_space
+	picking := app.fx.picking && e.set_id!=0
+	if e.crush || picking && app.fx.pick_snapshot!=vs.effect_id { sources = effect_link_sources(d) }
+	if !picking { return d.corners[:],sources }
 	if app.fx.pick_snapshot!=vs.effect_id {
-		effect_collect(vs,d,effect_sources(vs),picking=true)
+		effect_collect(vs,d,sources,picking=true)
 		if app.joint_picks.allocator.procedure==nil { app.joint_picks = make([dynamic]Effect_Corner,app.allocator) }
 		clear(&app.joint_picks)
 		append(&app.joint_picks,..d.corners[:])
 		app.fx.pick_snapshot = vs.effect_id
 	}
-	return app.joint_picks[:]
+	return app.joint_picks[:],sources
 }
 
 effect_pick :: proc(app: ^App_State,vr: Rect,a,b: Vec2,box,ctrl: bool) {
@@ -1380,20 +1574,30 @@ effect_pick :: proc(app: ^App_State,vr: Rect,a,b: Vec2,box,ctrl: bool) {
 		cmd.box = {min={min(p.x,q.x),min(p.y,q.y)},max={max(p.x,q.x),max(p.y,q.y)}}
 	} else {
 		cmd.action = .Pick
-		best := f32(10)
+		mouse := vector_screen_to_mm(vs,vr,b)
+		limit := 10/f64(vs.zoom)
+		best,nearest := limit,max(f64)
+		preferred := false
+		corners,sources := effect_pick_corners(app,&d,e)
 		instances := effect_instances(app,e.set_id!=0)
-		for c in effect_pick_corners(app,&d,e) {
+		for c in corners {
 			id := e.set_id!=0 ? e.id : owners[c.key.group]
-			if id == 0 || !effect_accepts(e^,c) { continue }
+			if id == 0 || !effect_can_pick(e^,c) { continue }
+			if ctrl && (c.owner!=id || c.excluded) { continue }
+			matches := effect_accepts(e^,c)
 			for idx in instances[c.key.group] {
-				delta := vector_mm_to_screen(vs,vr,effect_world(vs,c,idx))-b
-				dist := math.sqrt(delta.x*delta.x+delta.y*delta.y)
-				if dist >= best { continue }
-				best,cmd.key = dist,c.key
+				p,q := effect_world_span(vs,c,idx,sources,e.crush)
+				dist := point_to_segment_dist2d(mouse,p,q)
+				if dist>=limit || dist>best+1e-8 { continue }
+				// A tab and notch can share a wall. Prefer the active
+				// filter, then the nearer end of that wall.
+				anchor := draw_len(mouse-p)
+				if abs(dist-best)<1e-8 && (preferred && !matches || matches==preferred && anchor>=nearest) { continue }
+				best,nearest,preferred,cmd.key = dist,anchor,matches,c.key
 				cmd.remove = ctrl || (c.owner == id && !c.excluded)
 			}
 		}
-		if best == 10 { return }
+		if best==limit { return }
 	}
 	app_push_command(app,cmd)
 }
@@ -1407,20 +1611,26 @@ effect_markers :: proc(app: ^App_State,vr: Rect,dl: ^Vector_2D_Draw_List) {
 	owners := make(map[u32]u32,context.temp_allocator)
 	for i in group.members { owners[d.sets[i].group] = d.sets[i].id }
 	instances := effect_instances(app,e.set_id!=0)
-	for c in effect_pick_corners(app,&d,e) {
+	corners,sources := effect_pick_corners(app,&d,e)
+	mouse := vector_screen_to_mm(vs,vr,app.ui.input.mouse_pos)
+	for c in corners {
 		id := e.set_id!=0 ? e.id : owners[c.key.group]
 		if id == 0 { continue }
-		if !effect_accepts(e^,c) || (!app.fx.picking && app.fx.hover != effect_target(c)) { continue }
+		if !effect_can_pick(e^,c) || (!app.fx.picking && app.fx.hover != effect_target(c)) { continue }
 		for idx in instances[c.key.group] {
-			p := vector_mm_to_screen(vs,vr,effect_world(vs,c,idx))
-			if !rect_contains(vr,p) { continue }
+			a,b := effect_world_span(vs,c,idx,sources,e.crush)
+			p := vector_mm_to_screen(vs,vr,(a+b)*0.5)
+			hot := app.fx.hover==effect_target(c) || point_to_segment_dist2d(mouse,a,b)*f64(vs.zoom)<10
+			if !hot && !rect_contains(vr,p) { continue }
 			col := pack_rgba8(80,216,238,255)
 			if c.excluded || c.owner != id { col = pack_rgba8(255,166,61,255) }
+			if !effect_accepts(e^,c) { col = pack_rgba8(150,158,174,255) }
 			r := f32(4)
-			mouse := app.ui.input.mouse_pos-p
-			if app.fx.hover == effect_target(c) || mouse.x*mouse.x+mouse.y*mouse.y < 100 {
+			if hot {
 				col,r = pack_rgba8(255,255,255,255),7
+				if a!=b { _ = vec2d_push_line(dl,vector_mm_to_screen(vs,vr,a),vector_mm_to_screen(vs,vr,b),col) }
 			}
+			if !rect_contains(vr,p) { continue }
 			v := [4]Vec2{{-r,0},{0,-r},{r,0},{0,r}}
 			for a,i in v { _ = vec2d_push_line(dl,p+a,p+v[(i+1)%4],col,0,0) }
 		}
@@ -1526,7 +1736,7 @@ joint_features_panel :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 			}
 			ui_pop_parent(ui)
 		}
-		if e.crush { labels[2] = "Distance" }
+		if e.crush { labels[2] = "Distance from base" }
 		for field in 1..=4 {
 			if (field>2 && !e.bump) || (field>3 && e.crush) || (field>1 && g.mixed[6]) { break }
 			label := labels[field-1]
@@ -1562,6 +1772,9 @@ joint_features_panel :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 				_ = ui_label(ui,fmt.tprintf("Rounding limited to %.3g mm",bump_radius(e)),true)
 			}
 			if e.set_id!=0 && e.bump && e.filter==.All { _ = ui_label(ui,"Tabs and notches",true) }
+			if e.set_id!=0 && e.crush && fx.picking && e.filter!=.All {
+				_ = ui_label(ui,e.filter==.Notches ? "Click a tab to include both types" : "Click a notch to include both types",true)
+			}
 			scroll = joint_input(app,panel,sc,&d,g)
 			_ = row(ui,panel,id,"assign")
 			if e.set_id!=0 {
@@ -1820,7 +2033,7 @@ joint_features_panel_test :: proc(t: ^testing.T) {
 	d := effect_read(vs,vs.effect_id)
 	for c in d.corners {
 		if c.owner != 1 { continue }
-		p := effect_world(vs,c,3)
+		p,_ := effect_world_span(vs,c,3,nil,false)
 		vs.pan_mm = Vec2_f64{120,120}-p
 		click(&app,vector_mm_to_screen(vs,app.ui.vector_rect,p))
 		break
@@ -1865,7 +2078,8 @@ effect_verify :: proc(vs: ^Vector_Space_State) -> bool {
 		slot := proj_pool_slot(pp,pid)
 		if slot < 0 || c.key.loop >= pp.loop_count[slot] { return false }
 		lp := pp.loops[pp.loop_start[slot]+c.key.loop]
-		if c.segment >= lp.seg_count || pp.segs[lp.seg_start+c.segment].p0 != c.key.point { return false }
+		vertex := effect_vertex(c,int(lp.seg_count))
+		if vertex >= int(lp.seg_count) || pp.segs[int(lp.seg_start)+vertex].p0 != c.key.point { return false }
 		if c.owner == 0 { continue }
 		e := effect_find(&d,c.owner)
 		if e == nil || e.set_id==0 && e.group!=c.key.group || !effect_accepts(e^,c) { return false }

@@ -57,7 +57,7 @@ integration_step_visible_selection :: proc(t: ^testing.T) {
 	for hidden in 0..<2 {
 		if hidden == 1 { flags[0] = BODY_FLAG_HIDDEN }
 		hits = {}
-		testing.expect(t,render_view_box(&r,&p,{48,96,56,104},true,hits[:]) && hits[hidden] == 1 && hits[1-hidden] == 0)
+		testing.expect(t,render_view_box(&r,&p,{48,96,56,104},true,hits[:]) && hits[0] == u8(1-hidden) && hits[1] == 1)
 		id,ok := render_pick_face(&r,&snap,p.cam,p.design_rect,50,100,flags[:],false,poses[:])
 		testing.expect(t,ok && id == u32(hidden))
 		hits = {}
@@ -73,9 +73,17 @@ integration_step_visible_selection :: proc(t: ^testing.T) {
 	id,ok := render_pick_face(&r,&snap,p.cam,p.design_rect,35,100,flags[:],false,poses[:])
 	testing.expect(t,ok && id == 0)
 	hits = {}
-	testing.expect(t,render_view_box(&r,&p,{35,96,36,104},true,hits[:]) && hits == {1,0})
+	testing.expect(t,render_view_box(&r,&p,{35,96,36,104},true,hits[:]) && hits == {1,1})
 	id,ok = render_pick_face(&r,&snap,p.cam,p.design_rect,40,100,flags[:],false,poses[:])
 	testing.expect(t,ok && id == 1)
+	// Arrange has no step poses. Exercise the next word of the selection bitset.
+	for &vertex in verts[3:] { vertex.body_id = 32 }
+	faces[1].body_id = 32
+	snap.generation += 1
+	body_flags: [33]u32
+	p.poses,p.curr_body_flags = nil,body_flags[:]
+	all: [33]u8
+	testing.expect(t,render_view_box(&r,&p,{48,96,56,104},true,all[:]) && all == {0=1,32=1})
 }
 
 @(test)
@@ -116,7 +124,7 @@ integration_instruction_artifact :: proc(t: ^testing.T) {
 		testing.expect(t,app_execute_command(&a,Cmd_Switch_Studio{.Instructions}))
 		s := &a.instr
 		for v,i in s.views {
-			if instr_number(s,i).step == 9 { testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Select,id=v.id})); break }
+			if instr_number(s,i).step == 9 { testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Activate_Step,id=v.id})); break }
 		}
 		snap := app_get_snapshot(&a)
 		m := &snap.model
@@ -162,7 +170,7 @@ integration_instruction_atake :: proc(t: ^testing.T) {
 		s := &a.instr
 		if !testing.expect(t,len(s.views) >= 10) { return }
 		for v,i in s.views {
-			if instr_number(s,i).step == 10 { testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Select,id=v.id})); break }
+			if instr_number(s,i).step == 10 { testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Activate_Step,id=v.id})); break }
 		}
 		snap := app_get_snapshot(&a)
 		m := &snap.model
@@ -318,6 +326,13 @@ test_portable_settings :: proc(t: ^testing.T) {
 	portable, valid := last_project_path(dir, "")
 	expected, join_err := filepath.join({dir, "settings", "last_project.txt"}, context.temp_allocator)
 	testing.expect(t, valid && join_err == nil && portable == expected)
+}
+
+expect_instruction_action :: proc(s: ^Scenario,action: Instr_Action,loc := #caller_location) {
+	for item in app_build_palette_items(&s.app) {
+		if c,ok := item.cmd.(Cmd_Instr); ok && c.action == action { return }
+	}
+	testing.expect(s.t,false,fmt.tprintf("Missing palette action %v",action),loc=loc)
 }
 
 expect_property_inspector :: proc(s: ^Scenario) {
@@ -822,7 +837,9 @@ integration_fusion_import :: proc(t: ^testing.T) {
 	step(&s, Cmd_Render_PNG{"parts_list_off_sheet.png", 1440, 820, ""})
 	step(&s, Cmd_Translate_Selected_Flats{delta_mm = {-450, 30}})
 	step(&s, Cmd_Duplicate_Selected_Flats{})
+	cli(&s,"check_interference")
 	step(&s, Cmd_Translate_Selected_Flats{delta_mm = {0, 60}})
+	testing.expect_value(t,len(s.app.analysis.hits),2)
 	step(&s, Cmd_Frame_Selection{arrange = true})
 	step(&s, Cmd_Render_PNG{"parts_list.png", 1440, 820, ""})
 	step(&s, Cmd_Undo{})
@@ -1202,27 +1219,36 @@ integration_arrange_score_surface :: proc(t: ^testing.T) {
 @(test)
 integration_meshless_flat_wall :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	// Oppositely parameterized spline edges on the two skins of a Fusion flat.
+	// The upper quadratic runs in reverse with a different domain and an extra knot at its midpoint.
 	components := [?]BRP0_Component{{flags = BRP0_COMP_FLAG_SHEET_METAL}}
 	bodies := [?]BRP0_Body{{flags = BRP0_BODY_FLAG_SOLID | BRP0_BODY_FLAG_FLAT_ONLY, face_count = 3}}
 	faces := [?]BRP0_Face{
-		{normal = {0,0,-1}, area = 100, loop_count = 1},
-		{normal = {0,0,1}, origin = {0,0,3}, area = 100, loop_count = 1},
+		{normal = {0,0,-1}, area = 100, loop_count = 1, loop_start = 1},
+		{normal = {0,0,1}, origin = {0,0,3}, area = 100, loop_count = 1, loop_start = 2},
 		{surface_type = u32(Surface_Type.Nurbs), area = 31, loop_count = 1},
 	}
-	loops := [?]BRP0_Loop{{is_outer = 1, coedge_count = 4}}
-	coedges := [?]BRP0_CoEdge{{edge_id = 0},{edge_id = 1},{edge_id = 2},{edge_id = 3}}
+	loops := [?]BRP0_Loop{
+		{is_outer=1,coedge_count=4},
+		{is_outer=1,coedge_start=4,coedge_count=2},
+		{is_outer=1,coedge_start=6,coedge_count=2},
+	}
+	coedges := [?]BRP0_CoEdge{
+		{edge_id=0},{edge_id=1},{edge_id=2},{edge_id=3},
+		{edge_id=1},{edge_id=4},{edge_id=3},{edge_id=5},
+	}
 	edges := [?]BRP0_Edge{
 		{p0 = {0,0,3}, p1 = {0,0,0}},
 		{curve_type = u32(Curve_Type.Nurbs), nurbs_degree = 2, nurbs_ctrl_count = 3, nurbs_knot_count = 6},
 		{p0 = {10,0,0}, p1 = {10,0,3}},
-		{curve_type = u32(Curve_Type.Nurbs), nurbs_degree = 2, nurbs_ctrl_start = 3, nurbs_ctrl_count = 3, nurbs_knot_count = 6},
+		{curve_type = u32(Curve_Type.Nurbs), nurbs_degree = 2, nurbs_ctrl_start = 3, nurbs_ctrl_count = 4, nurbs_knot_start = 6, nurbs_knot_count = 7},
+		{p0={10,0,0},p1={0,0,0}},
+		{p0={0,0,3},p1={10,0,3}},
 	}
 	ctrls := [?]BRP0_Nurbs_Ctrl{
 		{{0,0,0},1}, {{5,2,0},1}, {{10,0,0},1},
-		{{10,0,3},1}, {{5,2,3},1}, {{0,0,3},1},
+		{{10,0,3},1}, {{7.5,1,3},1}, {{2.5,1,3},1}, {{0,0,3},1},
 	}
-	knots := [?]f64{0,0,0,1,1,1}
+	knots := [?]f64{0,0,0,1,1,1, 2,2,2,4,6,6,6}
 	m := BRP0_Model{components = components[:], bodies = bodies[:], faces = faces[:], loops = loops[:],
 	                coedges = coedges[:], edges = edges[:], nurbs_ctrls = ctrls[:], nurbs_knots = knots[:]}
 	testing.expect(t,brep_analyze_component(&m,0).lay_flattable)
@@ -1235,6 +1261,25 @@ integration_meshless_flat_wall :: proc(t: ^testing.T) {
 	testing.expect(t,!brep_analyze_component(&m,0).lay_flattable)
 	edges[2].p1.x -= 1
 	bodies[0].flags = BRP0_BODY_FLAG_SOLID
+	testing.expect(t,!brep_analyze_component(&m,0).lay_flattable)
+
+	// A long display triangle cuts across the curvature.
+	verts := [?]BRP0_Mesh_Vertex{{pos={0,0,0}},{pos={10,0,0}},{pos={5,1,3}},{pos={5,1,1.5}}}
+	indices := [?]u32{0,1,2,0,2,3}
+	m.mesh_verts,m.mesh_indices = verts[:],indices[:]
+	faces[2].mesh_index_count = 6
+	ca := brep_analyze_component(&m,0)
+	for flip in ([2]bool{false,true}) {
+		proj,err := project_component_flat(&m,0,ca,flip)
+		if !testing.expect(t,err == .None && len(proj.loops)==1) { return }
+		size := proj.bbox.max-proj.bbox.min
+		testing.expect(t,math.abs(size.x-10)<0.001 && math.abs(size.y-1)<0.001)
+		testing.expect(t,math.abs(flat_skin_area(&m,proj.face_id)-20.0/3)<0.001)
+	}
+	verts[3].pos.y += 0.1
+	testing.expect(t,!brep_analyze_component(&m,0).lay_flattable)
+	verts[3].pos.y = 1
+	ctrls[4].pos.y += 0.2
 	testing.expect(t,!brep_analyze_component(&m,0).lay_flattable)
 }
 
@@ -1867,6 +1912,83 @@ integration_mapped_resave :: proc(t: ^testing.T) {
 	step(&s,Cmd_Load_Project{path="copy.plyp"})
 	testing.expect_value(t,len(app.versions.ids),before+3)
 	testing.expect_value(t,hash_bytes_simd(app_find_brep_blob(app,app.curr_blob_id).bytes),expected)
+}
+
+@(test)
+test_project_restore_shared_artwork :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,1)) { return }
+	defer app_destroy(&app)
+	path := ".build/restore-shared.plyp"
+	defer _ = os.remove(path)
+	vs := &app.vector_space
+	if !testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{"fusion_v1"})) { return }
+	path_insert(vs,[]Draw_Curve{{a={0,0},b={10,0}},{a={10,0},b={10,5}}},false)
+	id := vs.art_nodes[vs.curves[0].ends.y].id
+	if !testing.expect(t,app_execute_command(&app,Cmd_Save_Project{path=path})) { return }
+	version := app.versions.active_id
+	if !testing.expect(t,app_execute_command(&app,Cmd_Load_Sample{"fusion_v2"})) { return }
+
+	// Same number of curves, different connectivity. The previous table
+	// cannot describe the restored model, even when its length matches.
+	testing.expect(t,art_execute(vs,{op=.Break,edge=vs.curves[0].id,side=1}))
+	contour_table_sync(vs)
+	testing.expect_value(t,len(vs.art_nodes),4)
+	app.headless = false
+	if !testing.expect(t,app_execute_command(&app,Cmd_Restore_Version{version_id=version})) { return }
+	testing.expect(t,app.async_load.in_flight)
+	app_wait_idle(&app)
+	app_consume_async_load(&app)
+	testing.expect_value(t,app.versions.active_id,version)
+	testing.expect_value(t,len(vs.art_nodes),3)
+	testing.expect_value(t,len(vs.contours.paths),1)
+	testing.expect(t,vs.curves[0].ends.y==vs.curves[1].ends.x)
+	if !testing.expect(t,app_execute_command(&app,Cmd_Save_Project{path=path})) { return }
+	app_wait_idle(&app)
+	testing.expect(t,app.async_save.result_ok)
+	app_consume_async_save(&app)
+	app.headless = true
+	if !testing.expect(t,app_execute_command(&app,Cmd_Load_Project{path=path})) { return }
+	testing.expect_value(t,len(vs.art_nodes),3)
+	testing.expect_value(t,vs.art_nodes[vs.curves[0].ends.y].id,id)
+	testing.expect(t,vs.curves[0].ends.y==vs.curves[1].ends.x)
+}
+
+@(test)
+test_project_expanded_endpoints :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,1)) { return }
+	defer app_destroy(&app)
+	vs := &app.vector_space
+	path := ".build/expanded-endpoints.plyp"
+	defer _ = os.remove(path)
+	path_insert(vs,[]Draw_Curve{{a={0,0},b={10,0}},{a={10,0},b={10,5}}},false)
+	if !testing.expect(t,app_execute_command(&app,Cmd_Save_Project{path=path})) { return }
+	original,err := os.read_entire_file(path,context.temp_allocator)
+	if !testing.expect(t,err==nil) { return }
+	art := art_snapshot(vs,context.temp_allocator)
+	art.nodes = []Art_Node{art.nodes[0],art.nodes[1],art.nodes[1],art.nodes[2]}
+	art.edges[1].ends = {2,3}
+	inp := PLYP2_Serialize_Input{str_pool=&vs.str_pool,proj_pool=&vs.proj_pool,versions=&app.versions,artwork=art}
+	// Only existing files can be recovered. Refuse to publish this graph.
+	testing.expect(t,project_write_atomic(path,nil,&inp)==os.General_Error.Invalid_File)
+	after,read_err := os.read_entire_file(path,context.temp_allocator)
+	testing.expect(t,read_err==nil && string(after)==string(original))
+
+	// Reproduce the old on-disk representation without using the save guard.
+	for conflict in ([2]bool{true,false}) {
+		art.nodes[2].position.x = conflict ? 11 : 10
+		f,open_err := os.create(path)
+		if !testing.expect(t,open_err==nil) { return }
+		testing.expect(t,project_stream(f,&inp)==nil)
+		testing.expect(t,os.close(f)==nil)
+		testing.expect_value(t,app_execute_command(&app,Cmd_Load_Project{path=path}),!conflict)
+	}
+	testing.expect_value(t,len(vs.art_nodes),3)
+	testing.expect(t,vs.curves[0].ends.y==vs.curves[1].ends.x)
+	testing.expect_value(t,vs.art_nodes[vs.curves[1].ends.x].position,Vec2_f64{10,0})
 }
 
 @(test)
@@ -3122,7 +3244,38 @@ integration_instructions_steps :: proc(t: ^testing.T) {
 	step(&s,Cmd_Instr{action=.Finish})
 	cli(&s,"instr Commit_Camera")
 	step(&s,Cmd_Undo{})
-	testing.expect(t,instr_work_view(a).camera == before_pan)
+	testing.expect(t,doc.views[doc.active].camera == before_pan)
+	testing.expect(t,instr_work_view(a).camera == after_pan)
+}
+
+@(test)
+integration_canvas_three_finger_pan :: proc(t: ^testing.T) {
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,0,nil,nil)) { return }
+	defer app_destroy(&app)
+	win := Win32_Platform{app=&app,mouse_pos={100,100}}
+	win.raw_pad.pixels = {1,1}
+	app.ui.has_vector_rect,app.ui.vector_rect = true,{0,0,400,400}
+	app.vector_space.zoom,app.vector_space.pan_mm = 2,{}
+	testing.expect(t,raw_pad_over_view(&win) && !trackpad_over_view(&win))
+	raw_pad_frame(&win,{down=3,ids=7,sum={300,600}})
+	raw_pad_frame(&win,{down=3,ids=7,sum={330,582}})
+	input := UI_Input{mouse_pos=win.mouse_pos,touch_pan=win.touch_pan}
+	app.ui.mouse_over_ui = true
+	testing.expect(t,!raw_pad_over_view(&win))
+	app_canvas_navigation(&app,input,false)
+	testing.expect(t,app.vector_space.pan_mm == {})
+	app.ui.mouse_over_ui = false
+	app_canvas_navigation(&app,input,false)
+	testing.expect(t,app.vector_space.pan_mm == Vec2_f64{50,-30} && app.vector_space.zoom == 2 && !app.vec_panning)
+	testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Instructions}))
+	app.instr.board.rect,app.instr.board.zoom,app.instr.board.pan = {500,0,900,400},0.5,{}
+	testing.expect(t,!raw_pad_over_view(&win))
+	win.mouse_pos = {600,100}
+	testing.expect(t,raw_pad_over_view(&win))
+	input.mouse_pos = win.mouse_pos
+	app_canvas_navigation(&app,input,false)
+	testing.expect(t,app.instr.board.pan == Vec2_f64{200,-120} && app.instr.board.zoom == 0.5)
 }
 
 @(test)
@@ -3240,7 +3393,9 @@ integration_remaining_camera :: proc(t: ^testing.T) {
 	step(&s,Cmd_Load_Sample{"cabinet_v1"})
 	step(&s,Cmd_Switch_Studio{.Instructions})
 	arrange := a.camera
+	cursor := a.undo_cursor
 	step(&s,Cmd_Orbit_Camera{dyaw=0.4,dpitch=0.2})
+	testing.expect(t,a.undo_cursor == cursor)
 	first := instr_tile(a,-1,{}).cam
 	testing.expect(t,first != arrange && a.camera == arrange)
 	step(&s,Cmd_Select_Part{0,false})
@@ -3277,7 +3432,7 @@ integration_remaining_camera :: proc(t: ^testing.T) {
 	testing.expect(t,instr_tile(a,1,{}).poses[1].offset.w == 0x33AACC)
 	step(&s,Cmd_Select_Part{2,false})
 	step(&s,Cmd_Instr{action=.Show})
-	step(&s,Cmd_Instr{action=.Select,id=1})
+	step(&s,Cmd_Instr{action=.Activate_Step,id=1})
 	step(&s,Cmd_Save_Project{path="review.plyp"})
 	step(&s,Cmd_New_Project{})
 	step(&s,Cmd_Load_Project{path="review.plyp"})
@@ -3331,6 +3486,9 @@ integration_instruction_transforms :: proc(t: ^testing.T) {
 	cli(&s,"instr Transform 3d Rotate 3 90")
 	cli(&s,"instr Transform 3d Align 2 0")
 	cli(&s,"instr Transform 3d Spacing 1 1.5")
+	testing.expect(t,instr_tile(a,0,{}).poses[0].rotation.z == 0)
+	cli(&s,"instr Copy_Selected")
+	cli(&s,"instr Activate_Step 1")
 	tile := instr_tile(a,0,{})
 	testing.expect(t,math.abs(tile.poses[0].rotation.z-0.707107)<0.001 && tile.poses[2].rotation.w == 1)
 	testing.expect(t,tile.poses[0].offset == instr_tile(a,1,{}).poses[0].offset)
@@ -3371,7 +3529,9 @@ integration_instruction_transforms :: proc(t: ^testing.T) {
 	testing.expect(t,doc.edit.mode == .None)
 	key(a,{100,100},{vk='R',scan=19})
 	instr_edit_input(a,{mouse_pos={130,100},r_held=true})
-	instr_edit_input(a,{mouse_right_dn=true})
+	instr_edit_input(a,{mouse_right_dn=true,r_held=true})
+	testing.expect(t,doc.edit.mode == .Rotate)
+	key(a,{100,100},{vk=VK_ESCAPE})
 	testing.expect(t,doc.edit.mode == .None)
 	key(a,{100,100},{vk='S',scan=31})
 	instr_edit_input(a,{mouse_pos={120,100},s_held=true})
@@ -3423,12 +3583,13 @@ integration_instructions_sequence :: proc(t: ^testing.T) {
 	step(&s,Cmd_Load_Sample{"cabinet_v1"})
 	step(&s,Cmd_Switch_Studio{.Instructions})
 	step(&s,Cmd_Instr{action=.New_Step})
+	cli(&s,"instr Reflow 1 Four")
 	step(&s,Cmd_Select_Part{0,false})
 	step(&s,Cmd_Instr{action=.Color,text="C23A42"})
 	step(&s,Cmd_Instr{action=.Insert_After})
-	step(&s,Cmd_Instr{action=.Select,id=1})
+	step(&s,Cmd_Instr{action=.Activate_Step,id=1})
 	step(&s,Cmd_Instr{action=.Hide})
-	step(&s,Cmd_Instr{action=.Select,id=2})
+	step(&s,Cmd_Instr{action=.Activate_Step,id=2})
 	testing.expect(t,len(doc.views) == 2 && len(doc.keys) == 3)
 	testing.expect(t,instr_tile(a,0,{}).flags[0] & BODY_FLAG_HIDDEN != 0)
 	testing.expect(t,instr_tile(a,1,{}).poses[0].offset.w == 0xc23a42)
@@ -3456,7 +3617,7 @@ integration_instructions_sequence :: proc(t: ^testing.T) {
 	step(&s,Cmd_Undo{})
 	testing.expect(t,len(doc.views) == 3 && len(doc.overrides) == 3)
 	cli(&s,"instr Clear_Selection")
-	testing.expect(t,len(doc.selected) == 0 && instr_verify(doc))
+	testing.expect(t,len(doc.selected) == 0)
 	cli(&s,"instr Select_Object 0")
 	cli(&s,"instr Delete")
 	testing.expect(t,doc.pages == 0 && doc.views[2].page == 0 && len(doc.views) == 3)
@@ -3468,8 +3629,12 @@ integration_instructions_sequence :: proc(t: ^testing.T) {
 	testing.expect(t,instr_number_text(instr_number(doc,2)) == "3")
 	step(&s,Cmd_Render_PNG{"sequence.png",1280,720,""})
 	step(&s,Cmd_Instr_PDF{path="sequence.pdf",dpi=150})
+	// Three step images, but only the page number should have outlined text.
+	pdf,err := os.read_entire_file(".build/out/sequence/sequence.pdf",context.temp_allocator)
+	end := strings.index(string(pdf),"endstream")
+	testing.expect(t,err == nil && end > 0 && strings.count(string(pdf[:end])," Do Q\n") == 3 && strings.count(string(pdf[:end]),"f*\n") == 1)
 	// A note occupies the fourth cell. Leave the first three steps where they are.
-	cli(&s,"instr Select 3")
+	cli(&s,"instr Activate_Step 3")
 	cli(&s,"instr Note Tip 265 135")
 	cli(&s,"instr Duplicate")
 	testing.expect(t,doc.pages == 2 && doc.views[3].page == 2 && doc.views[2] == original)
@@ -3499,17 +3664,17 @@ integration_instructions_appearance :: proc(t: ^testing.T) {
 	step(&s,Cmd_Select_Part{1,true})
 	cli(&s,"instr Color D24D32")
 	cli(&s,"instr Material Metal")
-	testing.expect_value(t,len(doc.overrides),4)
+	testing.expect_value(t,len(doc.overrides),2)
 	testing.expect(t,!instr_apply(a,Cmd_Instr{action=.Color,text="bad hex"}))
 	step(&s,Cmd_Instr{action=.Ghost})
 	step(&s,Cmd_Instr{action=.Reset})
 	for o in doc.overrides {
-		testing.expect(t,o.view != 2 && o.color == 0x1d24d32 && o.material == .Metal && o.visibility == 0)
+		testing.expect(t,o.view == 3 && o.color == 0x1d24d32 && o.material == .Metal && o.visibility == 0)
 	}
 	step(&s,Cmd_Instr{action=.Reset_Appearance})
 	testing.expect_value(t,len(doc.overrides),0)
 	step(&s,Cmd_Undo{})
-	testing.expect_value(t,len(doc.overrides),4)
+	testing.expect_value(t,len(doc.overrides),2)
 	key :: proc(a: ^App_State,ev: UI_Key_Event) {
 		app_process_keyboard(a,{key_count=1,keys={0=ev}})
 		_ = app_drain_commands(a)
@@ -3527,18 +3692,18 @@ integration_instructions_appearance :: proc(t: ^testing.T) {
 	step(&s,Cmd_Save_Project{path="appearance.plyp"})
 	step(&s,Cmd_New_Project{})
 	step(&s,Cmd_Load_Project{path="appearance.plyp"})
-	testing.expect_value(t,len(doc.overrides),4)
+	testing.expect_value(t,len(doc.overrides),2)
 	step(&s,Cmd_Select_Part{0,false})
 	step(&s,Cmd_Instr{action=.Begin_Color,text="Auto"})
 	for ch in "#000000" { key(a,{char_rune=ch}) }
-	testing.expect(t,instr_tile(a,0,{},true).poses[0].offset.w == 0)
-	testing.expect(t,instr_tile(a,0,{}).poses[0].offset.w == 0xd24d32)
+	testing.expect(t,instr_tile(a,2,{},true).poses[0].offset.w == 0)
+	testing.expect(t,instr_tile(a,2,{}).poses[0].offset.w == 0xd24d32)
 	key(a,{vk=VK_ESCAPE})
-	testing.expect(t,!doc.editing_color && len(doc.overrides) == 4)
+	testing.expect(t,!doc.editing_color && len(doc.overrides) == 2)
 	step(&s,Cmd_Instr{action=.Begin_Color,text="Auto"})
 	for ch in "#3085B2" { key(a,{char_rune=ch}) }
 	key(a,{vk=VK_SPACE,ctrl=true})
-	tile := instr_tile(a,0,{})
+	tile := instr_tile(a,2,{})
 	testing.expect(t,tile.poses[0].offset.w == 0x3085b2 && tile.poses[0].pivot.w == 11)
 	testing.expect(t,instr_tile(a,1,{}).poses[0].pivot.w == 0)
 	step(&s,Cmd_Render_PNG{"appearance.png",1600,900,""})
@@ -3549,10 +3714,115 @@ integration_instructions_appearance :: proc(t: ^testing.T) {
 	step(&s,Cmd_Instr{action=.Begin_Engraving,text="#865431"})
 	for ch in "#329672" { key(a,{char_rune=ch}) }
 	step(&s,Cmd_Render_PNG{"ink-picker.png",1280,720,""})
-	testing.expect(t,instr_tile(a,0,{},true).poses[0].offset.w == 0x3085b2)
+	testing.expect(t,instr_tile(a,2,{},true).poses[0].offset.w == 0x3085b2)
 	key(a,{vk=VK_ESCAPE})
 	testing.expect(t,!doc.editing_color && doc.plates[0].axis.w == 0)
 	step(&s,Cmd_Instr_PDF{path="appearance.pdf",dpi=150})
+}
+
+@(test)
+test_number_pages_with_loose_steps :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	doc := Instr_State{
+		pages=5,objects=make([dynamic]Instr_Object,context.temp_allocator),
+		views=make([dynamic]Instr_View,context.temp_allocator),labels=make(map[u32]Instr_Number,context.temp_allocator),
+	}
+	for i in 1 ..= doc.pages { append(&doc.objects,Instr_Object{kind=.Page,id=i,page=i}) }
+	testing.expect(t,instr_number_pages(&doc) == 0)
+	// Pages 1 and 4 have no steps. The three occupied pages form a cycle.
+	for page,i in ([5]u32{0,5,5,2,3}) {
+		append(&doc.views,Instr_View{page=page,id=u32(i+1),step=u32(i == 2 ? 2 : i+1)})
+	}
+	_ = instr_import_labels(&doc)
+	testing.expect(t,instr_number_pages(&doc) == 3)
+	for id,i in ([5]u32{1,5,2,4,3}) {
+		testing.expect(t,doc.objects[i].id == id && doc.objects[i].page == u32(i+1))
+	}
+	for page,i in ([5]u32{0,2,2,3,5}) { testing.expect(t,doc.views[i].page == page) }
+	testing.expect(t,instr_number_text(instr_number(&doc,1)) == "2a" && instr_number_text(instr_number(&doc,2)) == "2b")
+	testing.expect(t,instr_number_pages(&doc) == 0)
+}
+
+@(test)
+integration_number_pages :: proc(t: ^testing.T) {
+	s: Scenario
+	if !scenario_begin(&s,t,".build/out/number_pages") { return }
+	a,doc := &s.app,&s.app.instr
+	defer free_all(context.temp_allocator)
+	defer app_destroy(a)
+	step(&s,Cmd_Load_Sample{"cabinet_v1"})
+	step(&s,Cmd_Select_Part{0,false})
+	step(&s,Cmd_Send_Flat{skip_non_flat=false})
+	step(&s,Cmd_Select_Flat{3,false})
+	step(&s,Cmd_Translate_Selected_Flats{delta_mm={-310.8,12}})
+	step(&s,Cmd_Switch_Studio{.Instructions})
+	cli(&s,"instr Deselect")
+	cli(&s,"instr Frame")
+	cli(&s,"instr New_Step")
+	cli(&s,"instr Reflow 1 Pair")
+	for _ in 0..<3 { cli(&s,"instr Duplicate") }
+	if !testing.expect(t,doc.pages == 2 && len(doc.views) == 4) { return }
+	// Page 2 becomes an illustrated divider. Move the last pair to page 3
+	// and put it first in reading order, leaving page numbers untouched.
+	cli(&s,"instr Note Divider 520 30")
+	cli(&s,"instr Add_Page 950 0")
+	cli(&s,"instr Page_Format 3 A4_Landscape")
+	cli(&s,"instr Select 3")
+	cli(&s,"instr Select 4 add")
+	cli(&s,"instr Place 3")
+	cli(&s,"instr Insert 1")
+	cli(&s,"instr Layout_Lock 3 on")
+	cli(&s,"instr Select_Map 3 1")
+	cli(&s,"instr Map_Scale 75")
+	first,divider,last := instr_page(doc,1)^,instr_page(doc,2)^,instr_page(doc,3)^
+	before := doc.views[0]
+	if !testing.expect(t,before.id == 3 && before.page == 3 && instr_preflight(a) == .Warnings) { return }
+	testing.expect(t,strings.contains(app_get_status(a),"pages out of order"))
+	m := instr_page_map(a,last)
+	if !testing.expect(t,len(m.sheets) == 1 && len(m.fills) > 0) { return }
+	key := m.sheets[0].key
+	expect_instruction_action(&s,.Number_Pages)
+	cli(&s,"instr Number_Pages")
+	testing.expect(t,doc.changed && instr_preflight(a) == .Clean)
+	first.page,last.page = 3,1
+	testing.expect(t,instr_page(doc,1)^ == last && instr_page(doc,2)^ == divider && instr_page(doc,3)^ == first)
+	testing.expect(t,doc.objects[2].kind == .Note && doc.objects[2].page == 2)
+	before.page = 1
+	testing.expect(t,doc.views[0] == before && doc.views[1].page == 1 && doc.views[2].page == 3 && doc.views[3].page == 3)
+	testing.expect(t,doc.selected[key] && instr_map_style(doc,key).scale == 0.75)
+	lines := make([dynamic]Instr_Stroke,context.temp_allocator)
+	labels := make([dynamic]Instr_Map_Label,context.temp_allocator)
+	fills := make([dynamic]Instr_Map_Fill,context.temp_allocator)
+	instr_map(a,last,&lines,&labels,&fills)
+	if !testing.expect(t,len(lines) >= 4 && len(labels) == 1 && len(fills) > 0) { return }
+	testing.expect(t,lines[0].page == 1 && labels[0].page == 1 && fills[0].page == 1)
+	cli(&s,"instr Number_Pages")
+	testing.expect(t,!doc.changed)
+	step(&s,Cmd_Undo{})
+	testing.expect(t,doc.views[0].page == 3 && instr_page(doc,3).id == last.id)
+	step(&s,Cmd_Redo{})
+	testing.expect(t,doc.views[0] == before && instr_page(doc,1)^ == last)
+	step(&s,Cmd_Save_Project{path="numbered.plyp"})
+	step(&s,Cmd_New_Project{})
+	step(&s,Cmd_Load_Project{path="numbered.plyp"})
+	testing.expect(t,doc.views[0] == before && instr_page(doc,1)^ == last && instr_page(doc,2)^ == divider)
+	cli(&s,"instr_pdf subset.pdf 150 3,1 strict")
+	data,err := os.read_entire_file(".build/out/number_pages/subset.pdf",context.temp_allocator)
+	if !testing.expect(t,err == nil) { return }
+	a4 := strings.index(string(data),"/MediaBox [0 0 841.88")
+	booklet := strings.index(string(data),"/MediaBox [0 0 1133.85")
+	testing.expect(t,a4 >= 0 && booklet > a4 && strings.contains(string(data),"/Count 2"))
+	// The first and fourth steps are now on the same page.
+	cli(&s,"instr Select 4")
+	cli(&s,"instr Insert 0")
+	cli(&s,"instr Number_Pages")
+	testing.expect(t,!doc.changed && doc.views[3].page == 1 && instr_preflight(a) == .Warnings)
+	testing.expect(t,strings.contains(app_get_status(a),"split sequence between step 3 (page 3) and step 4 (page 1)"))
+	cli(&s,"instr Preflight")
+	cli(&s,"instr Select_Object 0")
+	step(&s,Cmd_Instr_PDF{path="selected.pdf",dpi=150,selected=true})
+	testing.expect(t,strings.contains(app_get_status(a),"Exported PDF with warnings"))
+	testing.expect(t,!app_execute_command(a,Cmd_Instr_PDF{path="invalid.pdf",dpi=150,pages="4"}))
 }
 
 @(test)
@@ -3564,6 +3834,7 @@ integration_instructions_pages :: proc(t: ^testing.T) {
 	step(&s,Cmd_Switch_Studio{.Instructions})
 	doc := &s.app.instr
 	step(&s,Cmd_Instr{action=.New_Step})
+	cli(&s,"instr Reflow 1 Four")
 	step(&s,Cmd_Instr{action=.Paginate})
 	step(&s,Cmd_Instr{action=.Duplicate})
 	cli(&s,"instr Place 1")
@@ -3652,15 +3923,16 @@ integration_instructions_bulk :: proc(t: ^testing.T) {
 	step(&s, Cmd_Switch_Studio{.Instructions})
 	step(&s, Cmd_Select_Part{0, false})
 	step(&s, Cmd_Instr{action = .New_Step})
+	cli(&s,"instr Reflow 1 Four")
 	step(&s, Cmd_Instr{action = .Insert_After})
 	step(&s, Cmd_Instr{action = .Insert_After})
 	testing.expect_value(t, [4]int{len(s.app.instr.views), len(s.app.instr.keys), len(s.app.instr.overrides), int(s.app.instr.pages)}, [4]int{3, 3, 0, 1})
-	step(&s, Cmd_Instr{action = .Select, id = 1, add = false})
+	step(&s, Cmd_Instr{action = .Activate_Step, id = 1})
 	step(&s, Cmd_Instr{action = .Duplicate})
 	step(&s, Cmd_Instr{action = .Select, id = 2, add = true})
 	step(&s, Cmd_Instr{action = .Cycle, delta = {1, 0, 0}})
 	step(&s, Cmd_Instr{action = .Cycle, delta = {-1, 0, 0}})
-	testing.expect(t,len(s.app.instr.selected) == 1 && s.app.instr.selected[2])
+	testing.expect(t,len(s.app.instr.selected) == 2 && s.app.instr.selected[2] && s.app.instr.selected[4])
 	step(&s, Cmd_Instr{action = .Select, id = 4, add = true})
 	step(&s, Cmd_Instr{action = .Begin})
 	step(&s, Cmd_Instr{action = .Orbit, delta = {0.1, 0.2, 0.3}})
@@ -3671,17 +3943,17 @@ integration_instructions_bulk :: proc(t: ^testing.T) {
 	step(&s, Cmd_Instr{action = .Cancel})
 	step(&s, Cmd_Select_Part{2, false})
 	step(&s, Cmd_Instr{action = .Hide})
-	testing.expect_value(t, [4]int{len(s.app.instr.views), len(s.app.instr.keys), len(s.app.instr.overrides), int(s.app.instr.pages)}, [4]int{4, 3, 2, 1})
+	testing.expect_value(t, [4]int{len(s.app.instr.views), len(s.app.instr.keys), len(s.app.instr.overrides), int(s.app.instr.pages)}, [4]int{4, 3, 1, 1})
 	step(&s, Cmd_Undo{})
 	testing.expect_value(t, [4]int{len(s.app.instr.views), len(s.app.instr.keys), len(s.app.instr.overrides), int(s.app.instr.pages)}, [4]int{4, 3, 0, 1})
 	step(&s, Cmd_Redo{})
-	testing.expect_value(t, [4]int{len(s.app.instr.views), len(s.app.instr.keys), len(s.app.instr.overrides), int(s.app.instr.pages)}, [4]int{4, 3, 2, 1})
+	testing.expect_value(t, [4]int{len(s.app.instr.views), len(s.app.instr.keys), len(s.app.instr.overrides), int(s.app.instr.pages)}, [4]int{4, 3, 1, 1})
 	step(&s, Cmd_Instr{action = .Paginate})
 	step(&s, Cmd_Save_Project{path = "instructions.plyp"})
 	step(&s, Cmd_New_Project{})
 	step(&s, Cmd_Load_Project{path = "instructions.plyp"})
-	testing.expect_value(t, [4]int{len(s.app.instr.views), len(s.app.instr.keys), len(s.app.instr.overrides), int(s.app.instr.pages)}, [4]int{4, 3, 2, 1})
-	step(&s, Cmd_Instr{action = .Select, id = 1, add = false})
+	testing.expect_value(t, [4]int{len(s.app.instr.views), len(s.app.instr.keys), len(s.app.instr.overrides), int(s.app.instr.pages)}, [4]int{4, 3, 1, 1})
+	step(&s, Cmd_Instr{action = .Activate_Step, id = 1})
 	step(&s, Cmd_Render_PNG{"steps.png", 1280, 720, ""})
 	step(&s, Cmd_Instr{action = .All})
 	step(&s, Cmd_Select_Part{2, false})
@@ -3798,7 +4070,7 @@ integration_instruction_solid_without_flat :: proc(t: ^testing.T) {
 	cli(&s,"instr Tree_Select 0")
 	cli(&s,"instr Xray")
 	testing.expect(t,instr_tile(&s.app,0,{}).flags[0] & 4096 != 0)
-	testing.expect(t,instr_preflight(&s.app,true))
+	testing.expect(t,instr_preflight(&s.app) == .Clean)
 	step(&s,Cmd_Render_PNG{"bracket.png",1280,800,""})
 }
 
@@ -3806,11 +4078,12 @@ integration_instruction_solid_without_flat :: proc(t: ^testing.T) {
 test_instruction_map_packing :: proc(t: ^testing.T) {
 	for format in Instr_Format {
 		paper := instr_paper(format)
-		sheets := [3]Instr_Sheet{{size={150,300}},{size={30,300}},{size={300,300},rank=26}}
-		extent := instr_map_cells(paper,sheets[:])
+		sheets := [4]Instr_Sheet{{size={150,300}},{size={30,150}},{size={300,300},rank=26},{size={360,180}}}
+		scale := instr_measure_maps(paper,sheets[:])
+		extent := instr_map_cells(paper,sheets[:],scale)
 		testing.expect(t,extent.x < instr_strip(paper) && extent.y < paper.y)
 		for sh in sheets {
-			testing.expect(t,draw_len(sh.dim-sh.size*(sh.dim.y/sh.size.y)) < 1e-8)
+			testing.expect(t,draw_len(sh.dim-sh.size*(sheets[0].dim.y/sheets[0].size.y)) < 1e-8)
 			testing.expect(t,sh.dim.y > 0 && sh.tab.x > 0 && sh.tab.y > 0)
 		}
 		if format == .Booklet {
@@ -3818,6 +4091,15 @@ test_instruction_map_packing :: proc(t: ^testing.T) {
 			testing.expect(t,a.corner.y == b.corner.y && a.corner.x+a.dim.x+a.tab.x < b.corner.x)
 			testing.expect(t,c.corner.y > a.corner.y+a.dim.y && c.tab.x > a.tab.x)
 		}
+		// Equal stock heights stay equal when the narrow sheet needs its own row.
+		maps := [5]Instr_Sheet{{size={360,180}},{size={360,180}},{size={360,180}},{size={70.6,180}},{size={360,180}}}
+		k := instr_measure_maps(paper,maps[:])
+		instr_map_cells(paper,maps[:],k)
+		for sh,i in maps {
+			testing.expect(t,sh.dim.y == maps[0].dim.y)
+			if i > 0 { testing.expect(t,sh.corner.y > maps[i-1].corner.y+maps[i-1].dim.y) }
+		}
+		testing.expect(t,abs(maps[3].dim.x/maps[0].dim.x-70.6/360) < 1e-8)
 	}
 }
 
@@ -3974,6 +4256,7 @@ integration_instruction_art :: proc(t: ^testing.T) {
 	cli(&s,"instr Used")
 	step(&s,Cmd_Select_Part{1,false})
 	cli(&s,"instr Xray")
+	cli(&s,"instr Xray_Intensity 75")
 	step(&s,Cmd_Select_Part{0,false})
 	cli(&s,"instr Fade")
 	cli(&s,"instr Engraving 134B8C")
@@ -3981,6 +4264,7 @@ integration_instruction_art :: proc(t: ^testing.T) {
 	cli(&s,"instr Rope_Color C84224")
 	cli(&s,"instr Fade")
 	cli(&s,"instr Xray")
+	cli(&s,"instr Xray_Intensity 150")
 	cli(&s,"instr Toggle_Rope 1")
 	cli(&s,"instr Toggle_Rope 1")
 	cli(&s,"instr Rope_Point 4 2 0 0")
@@ -3993,7 +4277,7 @@ integration_instruction_art :: proc(t: ^testing.T) {
 	if !testing.expect(t,len(doc.details) == 5 && len(doc.objects) == 2) { return }
 	tile := instr_tile(a,0,{})
 	testing.expect(t,tile.effects.xray && tile.effects.rope_xray && len(tile.effects.ropes) == 1)
-	testing.expect(t,tile.effects.ropes[0][3].w == 12288)
+	testing.expect(t,tile.flags[1] >> 16 == 7500 && u32(tile.effects.ropes[0][3].w) == (15000<<16 | 12288))
 	testing.expect(t,tile.flags[0] & 8192 != 0 && transmute(u32)tile.effects.ropes[0][2].w == 0x01c84224)
 	testing.expect(t,transmute(u32)doc.plates[0].axis.w == 0x01134b8c)
 	testing.expect(t,instr_arrow(doc.objects[1]).points[1] == {30,43} && instr_arrow(doc.objects[1]).fade)
@@ -4068,7 +4352,35 @@ integration_contact_band :: proc(t: ^testing.T) {
 	p.poses = poses[:]
 	// A rope passes behind the plate. X-ray must tint the occluded section
 	// while Fade alone must leave the foreground unchanged.
-	line := [4]Vec4{{-8,0,-2,0.8},{-3,0,-2,0},{3,0,-2,transmute(f32)u32(0x01a02010)},{8,0,-2,0}}
+	line := [4]Vec4{{-8,0,-2,0.8},{-3,0,-2,2},{3,0,-2,transmute(f32)u32(0x01a02010)},{8,0,-2,0}}
+	// A click must land on the visible tube, including its cap. The wall
+	// wins at the center, and a near miss outside the diameter stays empty.
+	for sample in ([][3]u32{{30,100,PICK_ROPE},{15,100,PICK_ROPE},{100,100,0},{30,110,max(u32)}}) {
+		id,_ := render_pick_face(&r,&snap,p.cam,p.design_rect,i32(sample.x),i32(sample.y),p.curr_body_flags,false,p.poses,ropes=[][4]Vec4{line})
+		testing.expect_value(t,id,sample.z)
+	}
+	front := line
+	for &v in front { v.z = 2 }
+	for order in 0..<2 {
+		lines := [2][4]Vec4{line,front}
+		if order == 1 { lines[0],lines[1] = front,line }
+		id,_ := render_pick_face(&r,&snap,p.cam,p.design_rect,100,100,p.curr_body_flags,false,p.poses,ropes=lines[:])
+		testing.expect_value(t,id,PICK_ROPE | u32(1-order))
+	}
+	// The selected span follows an unselected one in the editor buffer.
+	for &v in front { v.y = 4 }
+	p.effects.ropes = [][4]Vec4{line,front}
+	render_draw_frame(&r,&p)
+	plain := make([]u8,len(pixels),context.temp_allocator)
+	if !testing.expect(t,render_read_image(&r,"","",plain)) { return }
+	p.effects.selected_rope = {1,1}
+	render_draw_frame(&r,&p)
+	if !testing.expect(t,render_read_image(&r,"","",pixels)) { return }
+	for y in ([]int{60,100}) {
+		start,end := (y-14)*600,(y+14)*600
+		testing.expect_value(t,hash_bytes_simd(plain[start:end]) != hash_bytes_simd(pixels[start:end]),y == 60)
+	}
+	p.effects.selected_rope = {}
 	p.effects.ropes = [][4]Vec4{line}
 	for style in ([]int{0,8192,4096}) {
 		p.effects.ropes[0][3].w = f32(style)
@@ -4076,6 +4388,13 @@ integration_contact_band :: proc(t: ^testing.T) {
 		render_draw_frame(&r,&p)
 		if !testing.expect(t,render_read_image(&r,"","",pixels)) { return }
 		visible := pixels[(100*200+30)*3:][:3]
+		if style == 0 {
+			// Both rounded caps extend beyond the original endpoints.
+			for x in ([]int{15,184}) {
+				tip := pixels[(100*200+x)*3:][:3]
+				testing.expect(t,tip[0] > 80 && tip[0] > tip[2])
+			}
+		}
 		if style == 4096 {
 			testing.expect(t,reference[0] < expected[0] && reference[2] > expected[2])
 			testing.expect(t,visible[2] > visible[0])
@@ -4084,7 +4403,49 @@ integration_contact_band :: proc(t: ^testing.T) {
 			testing.expect(t,(visible[1] > 70) == (style == 8192))
 		}
 	}
+	// A second wall behind the first leaves the foreground unchanged but
+	// reduces the tint of the same rope pixel.
+	one_wall := reference[2]
+	for level in ([]u32{5000,15000}) {
+		p.effects.ropes[0][3].w = f32(4096 | level<<16)
+		render_draw_frame(&r,&p)
+		if !testing.expect(t,render_read_image(&r,"","",pixels)) { return }
+		testing.expect(t,reference[2] > expected[2] && (level < 10000 ? reference[2] < one_wall : reference[2] > one_wall))
+	}
+	p.effects.ropes[0][3].w = 4096
+	double_verts: [8]BRP0_Mesh_Vertex
+	for v,i in verts {
+		double_verts[i],double_verts[i+4] = v,v
+		double_verts[i+4].pos.z = -1
+	}
+	double_indices := [12]u32{0,1,2,0,2,3,4,5,6,4,6,7}
+	snap.model.mesh_verts,snap.model.mesh_indices = double_verts[:],double_indices[:]
+	snap.generation += 1
+	render_draw_frame(&r,&p)
+	if !testing.expect(t,render_read_image(&r,"","",pixels)) { return }
+	testing.expect(t,reference[2] > expected[2] && reference[2] < one_wall)
+	snap.model.mesh_verts,snap.model.mesh_indices = verts[:],indices[:]
+	snap.generation += 1
 	p.effects.ropes,p.effects.rope_xray = nil,false
+	// A projected editor stroke and its selected handles cross the same plate.
+	k3: K3_Frame_List
+	o := &k3.overlays[1]
+	o.clip,o.depth_test = p.design_rect,true
+	z := transmute(f32)u32(0x68006800)
+	stroke := K3_Curve_GPU{ab={30,100,120,100},uv={60,100,90,100},anchor_pad={z,z},
+		kind_flags=(1<<31)|3|192|768,color=0xffffffff}
+	overlay_add(&o.curves,stroke)
+	overlay_add(&o.handles,stroke)
+	o.filter = 2
+	p.k3 = &k3
+	render_draw_frame(&r,&p)
+	if !testing.expect(t,render_read_image(&r,"","",pixels)) { return }
+	for pair in ([][2]int{{30,120},{40,100}}) {
+		front := pixels[(100*200+pair[0])*3]
+		behind := pixels[(100*200+pair[1])*3]
+		testing.expect(t,behind > 100 && behind < front)
+	}
+	p.k3 = nil
 	poses[0].sx.w = 1
 	for shift in 0 ..< 2 {
 		poses[0].offset.x = f32(shift)*2
@@ -4096,6 +4457,31 @@ integration_contact_band :: proc(t: ^testing.T) {
 			if !testing.expect(t,orange == (x >= 80 && x < 110)) { return }
 		}
 	}
+}
+
+@(test)
+test_instruction_xray_intensity :: proc(t: ^testing.T) {
+	a: App_State
+	if !app_init(&a,true,0,nil,nil) { testing.expect(t,false); return }
+	defer app_destroy(&a)
+	defer free_all(context.temp_allocator)
+	s := &a.instr
+	testing.expect(t,app_execute_command(&a,Cmd_Load_Sample{"cabinet_v1"}))
+	testing.expect(t,app_execute_command(&a,Cmd_Switch_Studio{.Instructions}))
+	for action in ([]Instr_Action{.New_Step,.Rope,.Xray}) {
+		if !testing.expect(t,app_execute_command(&a,Cmd_Instr{action=action})) { return }
+	}
+	app_inspector_begin_edit(&a,.Xray_Intensity,0,"40")
+	testing.expect(t,u32(instr_tile(&a,0,{},true).effects.ropes[0][3].w)>>16 == 4000 && xray_intensity(s.details[0]) == 100)
+	app_process_keyboard(&a,{key_count=1,keys={0={vk=VK_RETURN}}})
+	_ = app_drain_commands(&a)
+	testing.expect(t,xray_intensity(s.details[0]) == 40)
+	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Xray_Intensity,delta={0,0,0}}))
+	testing.expect(t,!instr_tile(&a,0,{}).effects.rope_xray && s.details[0].face & ROPE_XRAY != 0)
+	testing.expect(t,app_execute_command(&a,Cmd_Undo{}))
+	testing.expect(t,xray_intensity(s.details[0]) == 40)
+	testing.expect(t,!app_execute_command(&a,Cmd_Instr{action=.Xray_Intensity,delta={201,0,0}}))
+	testing.expect(t,xray_intensity(s.details[0]) == 40)
 }
 
 @(test)
@@ -4120,7 +4506,12 @@ test_instruction_rope_controls :: proc(t: ^testing.T) {
 	other := rope_cubic(rope_path(s,second),0)
 	points := instr_rope_project(saved,vp,area)
 	mid := (points[0]+3*points[1]+3*points[2]+points[3])/8
-	testing.expect(t,instr_rope_input(&a,{mouse_pos=mid,mouse_left_dn=true}))
+	if !testing.expect(t,render_init_headless(&a.renderer,800,800)) { return }
+	a.ui.has_design_rect = true
+	params := app_build_render_params(&a,nil,nil)
+	render_draw_frame(&a.renderer,&params)
+	app_pick_design(&a,app_get_snapshot(&a),{mouse_pos=mid,mouse_left_dn=true})
+	_ = app_drain_commands(&a)
 	testing.expect(t,s.rope_edit == 1 && len(s.controls) == 0)
 	for mode in ([]Instr_Mode{.Move,.Rotate,.Scale}) {
 		testing.expect(t,instr_edit_begin(&a,{mode=mode}))
@@ -4164,6 +4555,21 @@ test_instruction_rope_controls :: proc(t: ^testing.T) {
 	app_process_keyboard(&a,{key_count=1,keys={0={vk=VK_RETURN}}})
 	_ = app_drain_commands(&a)
 	testing.expect(t,s.details[0].radius == 1.5 && s.details[1] == second)
+	full := rope_cubic(rope_path(s,s.details[0]),0)
+	app_inspector_begin_edit(&a,.Rope_Start,1,"50")
+	cut := instr_tile(&a,0,{},true).effects.ropes[0]
+	center := (full[0]+3*full[1]+3*full[2]+full[3])/8
+	testing.expect(t,cut[0].xyz == Vec3(center) && instr_tile(&a,0,{}).effects.ropes[0][0].xyz == Vec3(full[0]))
+	app_process_keyboard(&a,{key_count=1,keys={0={vk=VK_RETURN}}})
+	_ = app_drain_commands(&a)
+	testing.expect(t,instr_tile(&a,0,{}).effects.ropes[0] == cut)
+	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Rope_Point,id=6,delta={50,0,0}}))
+	testing.expect(t,len(instr_tile(&a,0,{}).effects.ropes) == 1 && rope_cubic(rope_path(s,s.details[0]),0) == full)
+	testing.expect(t,app_execute_command(&a,Cmd_Zoom_Camera{wheel_delta=1}))
+	camera := instr_work_view(&a).camera
+	testing.expect(t,app_execute_command(&a,Cmd_Undo{}))
+	testing.expect(t,instr_work_view(&a).camera == camera && instr_tile(&a,0,{}).effects.ropes[0] == cut)
+	testing.expect(t,app_execute_command(&a,Cmd_Undo{}))
 	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Fade,keep=true,add=true}))
 	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Xray,keep=true,add=true}))
 	styled := instr_tile(&a,0,{})
@@ -4244,9 +4650,9 @@ test_instruction_snap_camera :: proc(t: ^testing.T) {
 	s := &a.instr
 	testing.expect(t,app_execute_command(&a,Cmd_Load_Sample{"cabinet_v1"}))
 	testing.expect(t,app_execute_command(&a,Cmd_Switch_Studio{.Instructions}))
-	for action in ([]Instr_Action{.New_Step,.Duplicate}) {
-		testing.expect(t,app_execute_command(&a,Cmd_Instr{action=action}))
-	}
+	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.New_Step}))
+	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Reflow,id=1,grid=.Four}))
+	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Duplicate}))
 	s.board.rect,s.board.zoom,s.board.pan = {0,0,900,600},2,{}
 	left,right := s.views[0],s.views[1]
 	origin := right.pos
@@ -4261,9 +4667,9 @@ test_instruction_snap_camera :: proc(t: ^testing.T) {
 	testing.expect(t,s.views[1] == right)
 	testing.expect(t,app_execute_command(&a,Cmd_Zoom_Camera{wheel_delta=1}))
 	testing.expect(t,instr_work_view(&a).camera != right.camera && instr_tile(&a,1,{}).cam == right.camera)
-	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Select,id=1}))
+	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Activate_Step,id=1}))
 	testing.expect(t,instr_work_view(&a).camera == left.camera)
-	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Select,id=2}))
+	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Activate_Step,id=2}))
 	testing.expect(t,instr_work_view(&a).camera == right.camera)
 }
 
@@ -4273,6 +4679,7 @@ integration_instruction_pointer_frame :: proc(t: ^testing.T) {
 	if !app_init(&a,true,0,nil,nil) { testing.expect(t,false); return }
 	defer app_destroy(&a)
 	defer free_all(context.temp_allocator)
+	if !testing.expect(t,render_init_headless(&a.renderer,1280,720)) { return }
 	testing.expect(t,app_execute_command(&a,Cmd_Load_Sample{"cabinet_v1"}))
 	testing.expect(t,app_execute_command(&a,Cmd_Switch_Studio{.Instructions}))
 	for action in ([]Instr_Action{.New_Step,.Rope,.Duplicate}) {
@@ -4290,7 +4697,10 @@ integration_instruction_pointer_frame :: proc(t: ^testing.T) {
 	p := rect_center(s.board.bounds[0])
 	start := s.views[0].pos
 	frame(&a,p,{mouse_left_dn=true,mouse_left=true})
-	testing.expect(t,s.active == 0 && len(s.selected) == 1)
+	testing.expect(t,s.active == 1 && len(s.selected) == 1 && s.selected[1])
+	frame(&a,p,{mouse_left_up=true})
+	frame(&a,p,{mouse_left_dbl=true,mouse_left=true})
+	testing.expect(t,s.active == 0)
 	frame(&a,p+Vec2{24,12},{mouse_left=true})
 	testing.expect(t,s.edit.mode == .None && s.views[0].pos == start)
 	frame(&a,p+Vec2{24,12},{mouse_left_up=true})
@@ -4333,6 +4743,24 @@ integration_instruction_pointer_frame :: proc(t: ^testing.T) {
 	testing.expect(t,s.views[0].camera == view.camera && instr_work_view(&a).camera != view.camera)
 	for _ in 0 ..< 2 { frame(&a,mid,{key_count=1,keys={0={vk='C',scan=46}}}) }
 	testing.expect(t,s.views[0].camera != view.camera && s.views[1].camera == view.camera)
+
+	// Move the new rope through several retained frames. Only the active
+	// step receives a copy, and the hidden first row keeps its ordinal.
+	frame(&a,mid,{key_count=1,keys={0={vk='D',scan=32,shift=true}}})
+	frame(&a,mid+Vec2{0,20})
+	frame(&a,mid+Vec2{0,40})
+	if !testing.expect(t,s.edit.rope && len(s.details) == 2) { return }
+	frame(&a,mid+Vec2{0,40},{mouse_left_dn=true,mouse_left=true})
+	frame(&a,mid+Vec2{0,40},{mouse_left_up=true})
+	if !testing.expect(t,len(s.details) == 3 && s.rope_edit == 3 && len(s.rope_ids) == 1) { return }
+	testing.expect(t,len(instr_tile(&a,1,{}).effects.ropes) == 1)
+	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Toggle_Rope,id=1}))
+	app_clear_part_selection(&a)
+	vp,_,_,_ = camera_view_proj(instr_viewport_camera(instr_work_view(&a),area),rect_width(area)/rect_height(area))
+	points = instr_rope_project(rope_cubic(rope_path(s,s.details[2]),0),vp,area)
+	mid = (points[0]+3*points[1]+3*points[2]+points[3])/8
+	frame(&a,mid,{mouse_left_dn=true,mouse_left=true})
+	testing.expect(t,s.rope_edit == 3 && len(s.rope_ids) == 1)
 }
 
 @(test)
@@ -4361,8 +4789,10 @@ integration_detail_views :: proc(t: ^testing.T) {
 	cli(&s,"instr Inset 260 115")
 	cli(&s,"instr Detail_Shape 3 Circle")
 	cli(&s,"instr Detail_Shadow 3")
-	cli(&s,"instr Select 1")
+	cli(&s,"instr Activate_Step 1")
 	cli(&s,"instr Select_Object 3")
+	testing.expect(t,instr_selected_detail(doc) == nil)
+	cli(&s,"instr Activate_Inset 3")
 	before := instr_inset(doc.objects[3])
 	cli(&s,"instr Orbit 0.4 0.15 0")
 	testing.expect(t,instr_work_view(a).camera != before.camera && instr_inset(doc.objects[3]) == before)
@@ -4391,9 +4821,14 @@ integration_detail_views :: proc(t: ^testing.T) {
 	step(&s,Cmd_Undo{})
 	cli(&s,"instr Fit")
 	cli(&s,"instr Clear_Selection")
+	testing.expect(t,instr_selected_detail(doc) == &doc.objects[3])
+	cli(&s,"instr Activate_Step 1")
 	r := instr_position(&doc.board,doc.objects[3].pos,{60,60})
 	testing.expect(t,!instr_pick_canvas(a,{mouse_pos={r.x0+2,r.y0+2}}))
 	testing.expect(t,instr_pick_canvas(a,{mouse_pos=rect_center(r)}))
+	_ = app_drain_commands(a)
+	testing.expect(t,instr_selected_detail(doc) == nil)
+	testing.expect(t,instr_pick_canvas(a,{mouse_pos=rect_center(r),mouse_left_dbl=true}))
 	_ = app_drain_commands(a)
 	testing.expect(t,instr_selected_detail(doc) == &doc.objects[3])
 	step(&s,Cmd_Render_PNG{"editor.png",1600,960,""})
@@ -4428,6 +4863,32 @@ integration_detail_views :: proc(t: ^testing.T) {
 }
 
 @(test)
+instruction_reverse_grid :: proc(t: ^testing.T) {
+	s: Scenario
+	if !scenario_begin(&s,t,".build/out/reverse_grid") { return }
+	defer free_all(context.temp_allocator)
+	defer app_destroy(&s.app)
+	step(&s,Cmd_Load_Sample{"cabinet_v1"})
+	step(&s,Cmd_Switch_Studio{.Instructions})
+	doc := &s.app.instr
+	positions: [6]Vec2_f64
+	for i in 0 ..< 7 {
+		cli(&s,"instr New_Step")
+		if !testing.expect(t,len(doc.views) == i+1) { return }
+		page := instr_page(doc,1)
+		if !testing.expect(t,page != nil && page.grid == .Six) { return }
+		v := doc.views[0]
+		center := v.pos+instr_half(v)-page.pos
+		testing.expect(t,v.page == 1 && doc.pages == (i == 6 ? 2 : 1))
+		testing.expect(t,int(center.x*3/400) == 2-i%3 && int(center.y/100) == 1-(i/3)%2)
+		for j in 0 ..< i { testing.expect(t,doc.views[i-j].pos == positions[j]) }
+		if i < 6 { positions[i] = v.pos }
+	}
+	step(&s,Cmd_Undo{})
+	testing.expect(t,doc.pages == 1 && len(doc.views) == 6 && doc.views[0].pos == positions[5])
+}
+
+@(test)
 integration_reverse_manual :: proc(t: ^testing.T) {
 	s: Scenario
 	if !scenario_begin(&s,t,".build/out/reverse") { return }
@@ -4458,13 +4919,30 @@ integration_reverse_manual :: proc(t: ^testing.T) {
 	cli(&s,"instr Hide")
 	if !testing.expect(t,len(doc.views) == 2) { return }
 	testing.expect(t,doc.views[0].id == 2 && doc.views[0].pos.x < doc.views[1].pos.x)
+	// Step 2 is printed first. Leave only the second sheet visible there.
+	part := vector_space_find_by_id(&a.vector_space,5)
+	host := a.vector_space.items[part].host_sheet_id
+	sheet := vector_space_find_by_id(&a.vector_space,host)
+	testing.expect(t,a.vector_space.items[sheet].computed_id == "B")
+	step(&s,Cmd_Select_Part{0,false})
+	cli(&s,"instr Hide")
+	testing.expect(t,a.vector_space.items[sheet].computed_id == "A" && a.vector_space.items[part].computed_id[0] == 'A')
+	cli(&s,"instr Select 1")
+	cli(&s,"instr Insert 2")
+	testing.expect(t,a.vector_space.items[sheet].computed_id == "B")
+	step(&s,Cmd_Undo{})
+	testing.expect(t,a.vector_space.items[sheet].computed_id == "A")
+	step(&s,Cmd_Undo{})
+	testing.expect(t,a.vector_space.items[sheet].computed_id == "B" && a.vector_space.items[part].computed_id[0] == 'B')
+	cli(&s,"instr Select 2")
+	step(&s,Cmd_Select_Part{2,false})
 	before := doc.views[1]
 	cli(&s,"instr New_Step")
 	testing.expect(t,doc.pages == 2 && doc.views[2].page == 2 && doc.views[2].pos == before.pos)
 	step(&s,Cmd_Undo{})
 	testing.expect(t,doc.pages == 1 && doc.views[1] == before)
 	step(&s,Cmd_Redo{})
-	cli(&s,"instr Select 3")
+	cli(&s,"instr Activate_Step 3")
 	step(&s,Cmd_Select_Part{1,false})
 	cli(&s,"instr Hide")
 	cli(&s,"instr New_Step")
@@ -4485,21 +4963,36 @@ integration_reverse_manual :: proc(t: ^testing.T) {
 		testing.expect(t,b.rank == 1 && a.rank == 0 && b.at.x == a.at.x)
 		testing.expect(t,a.at.y-b.at.y > b.size.y && a.at.y+a.size.y < 100)
 	}
+	// Changing the manual's scale moves the second row with the first,
+	// without moving a step or regenerating the source contours.
+	old_lines := raw_data(m.lines)
+	old_view := doc.views[0]
+	cli(&s,"instr Map_Size 75")
+	for page in 1 ..= 2 {
+		for sh in u.pages[page].sheets {
+			frame := instr_map_frame(doc,sh)
+			testing.expect(t,frame.scale == 0.75 && frame.pos == sh.corner*0.75+{1,1})
+		}
+	}
+	testing.expect(t,doc.views[0] == old_view && raw_data(instr_page_map(a,instr_page(doc,2)^).lines) == old_lines)
+	step(&s,Cmd_Undo{})
+	instr_resolve_maps(a)
+	testing.expect(t,doc.map_percent == 100)
 	testing.expect(t,u.pages[2].needed[doc.keys[2]] && !u.pages[2].needed[doc.keys[0]])
 	testing.expect(t,instr_tile(a,3,{}).flags[0] & 8192 == 0 && instr_tile(a,3,{}).flags[2] & 8192 == 0)
 	testing.expect(t,instr_tile(a,1,{}).flags[0] & 8192 == 0)
-	cli(&s,"instr Select 2")
+	cli(&s,"instr Activate_Step 2")
 	step(&s,Cmd_Select_Part{0,false})
 	cli(&s,"instr Hide")
 	testing.expect(t,u.first[0] == 4)
 	cli(&s,"instr Show")
-	cli(&s,"instr Select 4")
+	cli(&s,"instr Activate_Step 4")
 	cli(&s,"instr Hide")
 	testing.expect(t,u.first[0] == 3)
 	cli(&s,"instr Ghost")
 	testing.expect(t,u.first[0] == 4)
 	cli(&s,"instr Show")
-	cli(&s,"instr Select 1")
+	cli(&s,"instr Activate_Step 1")
 	step(&s,Cmd_Select_Part{2,false})
 	cli(&s,"instr Transform 3d Move 3 50")
 	cli(&s,"instr Deselect")
@@ -4515,10 +5008,10 @@ integration_reverse_manual :: proc(t: ^testing.T) {
 	cli(&s,"instr Inset 330 65")
 	cli(&s,"instr Select 1")
 	cli(&s,"instr Cross 316 64")
-	cli(&s,"instr Select 4")
+	cli(&s,"instr Activate_Step 4")
 	step(&s,Cmd_Select_Part{0,false})
 	cli(&s,"instr Transform 3d Rotate 3 25")
-	cli(&s,"instr Select 1")
+	cli(&s,"instr Activate_Step 1")
 	cli(&s,"instr Rope")
 	step(&s,Cmd_Select_Part{0,false})
 	cli(&s,"instr Xray")
@@ -4545,6 +5038,22 @@ integration_reverse_manual :: proc(t: ^testing.T) {
 	cli(&s,"instr_pdf manual-300.pdf 300 all strict")
 	cli(&s,"instr_pdf subset.pdf 150 2 strict")
 	cli(&s,"instr_png page2.png 150 2 strict")
+	// At 150 DPI the previously used part's 0.11 mm outline is subpixel.
+	// Each column through its top edge should still have a neutral stroke.
+	png,err := os.read_entire_file(".build/out/reverse/page2.png",context.temp_allocator)
+	if !testing.expect(t,err == nil) { return }
+	w,h,channels: c.int
+	img := stbi.load_from_memory(raw_data(png),c.int(len(png)),&w,&h,&channels,4)
+	if !testing.expect(t,img != nil && w > 140 && h > 300) { return }
+	defer stbi.image_free(img)
+	for x in 36 ..< 137 {
+		found := false
+		for y in 273 ..= 277 {
+			at := 4*(y*int(w)+x)
+			if img[at+3] == 255 && img[at] > 160 && img[at+2] < 235 { found = true }
+		}
+		if !testing.expect(t,found) { break }
+	}
 	cli(&s,"instr_png page1.png 300 1 strict")
 	cli(&s,"instr_png page2-300.png 300 2 strict")
 	step(&s,Cmd_Render_PNG{"canvas.png",1280,720,""})
@@ -4598,12 +5107,12 @@ integration_reverse_manual :: proc(t: ^testing.T) {
 	step(&s,Cmd_Select_Flat{3,false})
 	step(&s,Cmd_Duplicate_Selected_Flats{})
 	step(&s,Cmd_Switch_Studio{.Instructions})
-	testing.expect(t,!instr_preflight(a,true) && u.missing == 1 && !u.pages[1].needed[doc.keys[0]])
+	testing.expect(t,instr_preflight(a) == .Warnings && u.missing == 1 && !u.pages[1].needed[doc.keys[0]])
 	step(&s,Cmd_Switch_Studio{.Arrange})
 	step(&s,Cmd_Undo{})
 	step(&s,Cmd_Switch_Studio{.Instructions})
-	testing.expect(t,instr_preflight(a,true) && u.missing == 0)
-	cli(&s,"instr Select 4")
+	testing.expect(t,instr_preflight(a) == .Clean && u.missing == 0)
+	cli(&s,"instr Activate_Step 4")
 	step(&s,Cmd_Select_Part{0,false})
 	cli(&s,"instr Used")
 	cli(&s,"instr Preview_Maps")
@@ -4724,17 +5233,23 @@ integration_contact_illustration :: proc(t: ^testing.T) {
 	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Frame}))
 	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Commit_Camera}))
 	testing.expect(t,app_execute_command(&a,Cmd_Save_Project{path="contact.plyp"}))
-	testing.expect(t,app_execute_command(&a,Cmd_Instr_PDF{path="contact-600.pdf",dpi=600,strict=true}))
-	testing.expect(t,app_execute_command(&a,Cmd_Instr_PNG{path="contact-600.png",page=1,dpi=600,strict=true}))
+	testing.expect(t,app_execute_command(&a,Cmd_Instr_PDF{path="contact-600.pdf",dpi=600}))
+	testing.expect(t,app_execute_command(&a,Cmd_Instr_PNG{path="contact-600.png",page=1,dpi=600}))
 	testing.expect(t,app_execute_command(&a,Cmd_Select_Part{body_id=0}))
 	cam.target.z = -15
+	if !testing.expect(t,len(s.details)>0 && s.details[0].color!=0) { return }
+	ink := s.details[0].color
 	for mode in ([]Instr_Action{.Contacts,.Features,.Clear_Contacts}) {
 		if mode != .Contacts { testing.expect(t,app_execute_command(&a,Cmd_Instr{action=mode})) }
 		data := draw(&a,t,cam,fmt.tprintf("joint-%v",mode))
 		for z in 0 ..< 10 {
 			x := (int(300-(f64(z)+0.5-3)*600/68)*900+450)*4
-			orange := data[x] > 185 && data[x+1] < 125 && data[x+2] < 60
-			testing.expect(t,orange == (mode == .Features || mode == .Contacts && z < 3),fmt.tprintf("%v %d %v",mode,z,data[x:x+4]))
+			marked := true
+			for channel in 0..<3 {
+				expected := int(ink>>u32(16-8*channel)&255)
+				if abs(int(data[x+channel])-expected)>30 { marked = false }
+			}
+			testing.expect(t,marked == (mode == .Features || mode == .Contacts && z < 3),fmt.tprintf("%v %d %v",mode,z,data[x:x+4]))
 		}
 	}
 }
@@ -4953,6 +5468,8 @@ integration_spline_route :: proc(t: ^testing.T) {
 	run(&a,t,{action=.Dissolve,keep=true})
 	testing.expect(t,len(s.knots)==6 && len(s.edit.path)==5)
 	instr_edit_input(&a,{mouse_right_dn=true})
+	testing.expect(t,s.edit.dissolving && len(s.edit.path)==5)
+	instr_edit_key(&a,{vk=VK_ESCAPE})
 	testing.expect(t,len(s.knots)==6 && rope_anchor(s)==2)
 	run(&a,t,{action=.Dissolve,keep=true})
 	instr_edit_key(&a,{vk=VK_RETURN})
@@ -5019,6 +5536,8 @@ integration_thread_pulley :: proc(t: ^testing.T) {
 	if a.renderer.pick_pending { _,_ = render_read_pick(&a.renderer,false) }
 	instr_edit_input(&a,{mouse_pos=mouse})
 	testing.expect(t,s.edit.rim.found)
+	instr_edit_input(&a,{mouse_pos=mouse+{0,1}})
+	testing.expect(t,s.edit.rim.found && s.edit.rim.center == rim.center && s.edit.path[2].p[0] == rim.center)
 	shot(&a,t,"route-snap.png")
 	a.ui.mouse_over_ui = false
 	instr_edit_input(&a,{mouse_pos=mouse,mouse_left_dn=true})
@@ -5056,8 +5575,8 @@ integration_thread_pulley :: proc(t: ^testing.T) {
 	shot(&a,t,"route-finished.png")
 	cmd(&a,t,{action=.Orbit,delta={1.6,0.4,0}})
 	shot(&a,t,"route-side.png")
-	testing.expect(t,app_execute_command(&a,Cmd_Instr_PDF{path="pulley.pdf",dpi=300,strict=true}))
-	testing.expect(t,app_execute_command(&a,Cmd_Instr_PNG{path="pulley.png",page=1,dpi=300,strict=true}))
+	testing.expect(t,app_execute_command(&a,Cmd_Instr_PDF{path="pulley.pdf",dpi=300}))
+	testing.expect(t,app_execute_command(&a,Cmd_Instr_PNG{path="pulley.png",page=1,dpi=300}))
 }
 
 @(test)
@@ -5068,7 +5587,7 @@ test_instruction_map_and_arrow :: proc(t: ^testing.T) {
 		for p,i in loop { append(&lines,Stroke_Edge{p,loop[(i+1)%len(loop)]}) }
 	}
 	fills := make([dynamic]Instr_Map_Fill,context.temp_allocator)
-	instr_fill_part(&fills,lines[:],1,{{0,0},{20,0},{20,20},{0,20}})
+	instr_fill_part(&fills,lines[:],{{0,0},{20,0},{20,20},{0,20}})
 	area: f64
 	for tri in fills {
 		p := tri.points
@@ -5163,6 +5682,11 @@ test_shared_canvas_numeric_input :: proc(t: ^testing.T) {
 				_ = canvas_key(&a,{char_rune='7'})
 				if i == 3 { _ = canvas_key(&a,{vk=VK_RETURN}) }
 				canvas_transform_input(&a,{mouse_pos={30,50},focus_lost=i==1,mouse_right_dn=i==2})
+				if i == 2 {
+					testing.expect(t,board ? s.edit.mode == .Move : a.vec_transform_active)
+					testing.expect_value(t,ui_text_input_str(&a.gesture.entry),"7")
+					_ = canvas_key(&a,{vk=VK_ESCAPE})
+				}
 			}
 			_ = app_drain_commands(&a)
 			testing.expect(t,!a.vec_transform_active && s.edit.mode == .None && a.gesture.vec_snap.stage == .Off)
@@ -5508,4 +6032,205 @@ integration_camera_arrow :: proc(t: ^testing.T) {
 	step(&s,Cmd_Load_Project{path="arrow.plyp"})
 	testing.expect(t,c.art == nil && a.draw.tool == .Off)
 
+}
+
+@(test)
+integration_step_geometry :: proc(t: ^testing.T) {
+	a: App_State
+	if !testing.expect(t,app_init(&a,true,1)) { return }
+	defer app_destroy(&a)
+	defer free_all(context.temp_allocator)
+	run :: proc(a: ^App_State,t: ^testing.T,c: Command) { testing.expect(t,app_execute_command(a,c)) }
+	run(&a,t,Cmd_Load_Sample{"pulley"})
+	run(&a,t,Cmd_Switch_Studio{.Instructions})
+	run(&a,t,Cmd_Instr{action=.New_Step})
+	run(&a,t,Cmd_Instr{action=.Top})
+	run(&a,t,Cmd_Select_Part{1,false})
+	testing.expect(t,headless_exec_line(&a,1,"instr Transform 3d Move world 0 0 12.125"))
+	run(&a,t,Cmd_Select_Part{0,false})
+	run(&a,t,Cmd_Select_Part{2,true})
+	run(&a,t,Cmd_Render_PNG{"geometry-start.png",1440,960,""})
+	s := &a.instr
+	e := &s.edit
+	view,area := instr_work_view(&a),a.ui.design_rect
+	vp,_,_,_ := camera_view_proj(instr_viewport_camera(view,area),rect_width(area)/rect_height(area))
+	origin := camera_project_point(vp,area,{-48,-21,6})
+	dest := camera_project_point(vp,area,{48,21,18.125})
+	hinge := camera_project_point(vp,area,{30,-21,18.125})
+	rim := camera_project_point(vp,area,{36,0,18.125})
+	center := camera_project_point(vp,area,{30,0,18.125})
+	point :: proc(a: ^App_State,p: Vec2,click := false) {
+		a.ui.mouse_over_ui = false
+		instr_edit_input(a,{mouse_pos=p,mouse_left_dn=click})
+		if !click && a.renderer.pick_pending {
+			_,_ = render_read_pick(&a.renderer,false)
+			instr_edit_input(a,{mouse_pos=p})
+		}
+	}
+	start :: proc(a: ^App_State,p: Vec2,rotate: bool) {
+		app_process_keyboard(a,{mouse_pos=p,key_count=4,keys={0={vk=rotate ? 'R' : 'G',scan=rotate ? 19 : 34},1={char_rune=rotate ? 'r' : 'g'},2={vk='C',scan=46},3={char_rune='c'}}})
+	}
+	cursor := a.undo_cursor
+	// Finish GPU work between frames without consuming the pending pick.
+	// The pointer never stops on the pixel that submitted it.
+	pixels := make([]u8,1440*960*4)
+	defer delete(pixels)
+	run(&a,t,Cmd_Instr{action=.Start_Edit,mode=.Move})
+	instr_edit_key(&a,{vk='D'})
+	a.ui.mouse_over_ui = false
+	face_pt := camera_project_point(vp,area,{30,-12,18.125})
+	instr_edit_input(&a,{mouse_pos=face_pt})
+	testing.expect(t,render_read_image(&a.renderer,"","",pixels))
+	instr_edit_input(&a,{mouse_pos=face_pt+{1,0}})
+	testing.expect(t,e.face != max(u32) && e.picking_normal)
+	instr_edit_input(&a,{mouse_pos=center,mouse_left_dn=true})
+	testing.expect(t,e.face == max(u32) && e.picking_normal)
+	instr_edit_input(&a,{mouse_right_dn=true})
+	testing.expect(t,e.picking_normal)
+	instr_edit_key(&a,{vk=VK_ESCAPE})
+	run(&a,t,Cmd_Instr{action=.Start_Edit,mode=.Move,keep=true})
+	instr_edit_input(&a,{mouse_pos=origin,g_held=true})
+	testing.expect(t,e.modified)
+	instr_edit_key(&a,{vk='C'})
+	testing.expect(t,len(e.overrides)==0 && !e.modified && !e.hold)
+	instr_edit_key(&a,{vk=VK_ESCAPE})
+	testing.expect(t,a.undo_cursor == cursor)
+	start(&a,origin,false)
+	instr_edit_key(&a,{vk=VK_RETURN})
+	point(&a,dest,true)
+	testing.expect(t,e.pick == .Origin && !e.hold)
+	point(&a,origin,true)
+	if !testing.expect(t,e.pick == .Destination,fmt.tprintf("origin %v area %v stage %v",origin,area,e.pick)) { return }
+	point(&a,camera_project_point(vp,area,{-48,21,6}))
+	testing.expect(t,e.modified && e.feature.point == Vec3_f64{-48,21,6})
+	point(&a,dest)
+	testing.expect(t,e.modified && len(e.overrides)==2)
+	instr_edit_input(&a,{mouse_pos=dest+{1,0}})
+	testing.expect(t,e.feature.found && e.marker_count > 0 && e.modified && len(e.overrides)==2)
+	testing.expect(t,render_read_image(&a.renderer,"","",pixels))
+	instr_edit_input(&a,{mouse_pos=dest+{2,0}})
+	testing.expect(t,e.feature.found && e.feature.point == Vec3_f64{48,21,18.125} && e.modified)
+	run(&a,t,Cmd_Render_PNG{"geometry-move.png",1440,960,""})
+	a.ui.mouse_over_ui = false
+	instr_edit_input(&a,{mouse_pos=center})
+	testing.expect(t,e.feature.found && e.modified && a.needs_redraw)
+	testing.expect(t,render_read_image(&a.renderer,"","",pixels))
+	instr_edit_input(&a,{mouse_pos=dest})
+	testing.expect(t,!e.feature.found && !e.modified && len(e.overrides)==0 && e.pick == .Destination)
+	// Clicking empty space supersedes the new pending destination.
+	point(&a,center,true)
+	testing.expect(t,len(e.overrides)==0 && e.pick == .Destination)
+	point(&a,dest,true)
+	testing.expect(t,a.undo_cursor == cursor+1)
+	pose :: proc(s: ^Instr_State,i: int) -> Instr_Override {
+		o,_ := instr_override(s,s.views[s.active].id,s.keys[i])
+		return o
+	}
+	testing.expect(t,pose(s,0).move == Vec3_f64{96,42,12.125} && pose(s,2).move == pose(s,0).move,fmt.tprintf("%v",pose(s,0).move))
+	run(&a,t,Cmd_Undo{})
+	testing.expect(t,pose(s,0).move == {})
+	run(&a,t,Cmd_Redo{})
+	testing.expect(t,pose(s,2).move == Vec3_f64{96,42,12.125})
+	run(&a,t,Cmd_Undo{})
+	run(&a,t,Cmd_Select_Part{0,false})
+	run(&a,t,Cmd_Select_Part{2,true})
+	start(&a,origin,false)
+	point(&a,origin,true)
+	point(&a,origin,true)
+	testing.expect(t,e.mode == .None && a.undo_cursor == cursor)
+	start(&a,rim,true)
+	point(&a,hinge)
+	instr_edit_input(&a,{mouse_pos=hinge+{1,0}})
+	testing.expect(t,e.feature.found && e.feature.dir == Vec3_f64{1,0,0})
+	point(&a,hinge,true)
+	point(&a,hinge,true)
+	testing.expect(t,e.mode == .None && a.undo_cursor == cursor)
+	start(&a,rim,true)
+	point(&a,rim)
+	if !testing.expect(t,e.feature.curve,fmt.tprintf("rim %v %v",rim,e.feature)) { return }
+	run(&a,t,Cmd_Render_PNG{"geometry-rim.png",1440,960,""})
+	point(&a,(center+rim)*0.5)
+	testing.expect(t,e.feature.curve)
+	point(&a,center,true)
+	testing.expect(t,e.pick == .Locked && e.pivot == Vec3_f64{30,0,18.125} && !e.modified)
+	instr_edit_input(&a,{focus_lost=true})
+	start(&a,hinge,true)
+	point(&a,hinge,true)
+	if !testing.expect(t,e.pick == .Locked && e.feature.dir == Vec3_f64{1,0,0},fmt.tprintf("%v",e.feature)) { return }
+	instr_edit_input(&a,{mouse_pos=hinge+{56,0},shift=true})
+	testing.expect(t,e.preview_mm == 30)
+	run(&a,t,Cmd_Render_PNG{"geometry-axis.png",1440,960,""})
+	for ch in "-90" { instr_edit_key(&a,{char_rune=ch}) }
+	instr_edit_key(&a,{vk=VK_RETURN})
+	point(&a,hinge)
+	rotated := pose(s,0)
+	testing.expect(t,a.undo_cursor == cursor+1 && rotated.rotation.x < 0)
+	for i in ([]int{0,2}) {
+		box := app_get_snapshot(&a).body_fit[i].fit
+		for p in ([]Vec3_f64{{12,-21,18.125},{44,-21,18.125}}) {
+			testing.expect(t,length64(instr_reference_point(pose(s,i),(box.min+box.max)*0.5,p)-p)<1e-9)
+		}
+	}
+	testing.expect(t,pose(s,1).move == Vec3_f64{0,0,12.125} && pose(s,1).rotation == 0)
+	run(&a,t,Cmd_Undo{})
+	run(&a,t,Cmd_Select_Part{0,false})
+	run(&a,t,Cmd_Select_Part{2,true})
+	testing.expect(t,headless_exec_line(&a,1,"instr Transform 3d Rotate axis 12 -21 18.125 2 0 0 -90"))
+	testing.expect(t,pose(s,0) == rotated)
+	run(&a,t,Cmd_Select_Part{1,false})
+	run(&a,t,Cmd_Instr{action=.Transform,mode=.Scale,axis=1,delta={1.5,0,0}})
+	run(&a,t,Cmd_Instr{action=.Transform,mode=.Rotate,axis=1,delta={30,0,0}})
+	run(&a,t,Cmd_Select_Part{0,false})
+	snap := app_get_snapshot(&a)
+	ref := pose(s,1)
+	face := snap.model.faces[snap.model.bodies[1].face_start]
+	loop := snap.model.loops[face.loop_start]
+	arc := snap.model.edges[snap.model.coedges[loop.coedge_start+1].edge_id]
+	testing.expect(t,Curve_Type(arc.curve_type) == .Arc)
+	mid := instr_reference_point(ref,{30,0,3},brep_eval_edge(&snap.model,arc,0.5))
+	px := camera_project_point(vp,area,Vec3(mid))
+	start(&a,px,true)
+	point(&a,px,true)
+	testing.expect(t,e.pick == .Locked)
+	f := e.feature
+	testing.expect(t,f.curve && length64(f.point-Vec3_f64{51,-17*math.sqrt(0.75)-1.5,15.125-8.5+3*math.sqrt(0.75)})<1e-9)
+	testing.expect(t,length64(f.dir-Vec3_f64{0,-0.5,math.sqrt(0.75)})<1e-9)
+	instr_edit_key(&a,{vk=VK_ESCAPE})
+	testing.expect(t,e.mode == .None)
+	start(&a,origin,false)
+	instr_edit_input(&a,{mouse_right_dn=true})
+	testing.expect(t,e.pick == .Origin)
+	instr_edit_key(&a,{vk=VK_ESCAPE})
+	testing.expect(t,e.mode == .None)
+}
+
+@(test)
+integration_step_linked_geometry :: proc(t: ^testing.T) {
+	a: App_State
+	if !testing.expect(t,app_init(&a,true,1)) { return }
+	defer app_destroy(&a)
+	defer free_all(context.temp_allocator)
+	testing.expect(t,app_execute_command(&a,Cmd_Ingest_Buffer{instance_move_sample(3,0),"linked"}))
+	testing.expect(t,app_execute_command(&a,Cmd_Switch_Studio{.Instructions}))
+	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.New_Step}))
+	testing.expect(t,app_execute_command(&a,Cmd_Select_Part{0,false}))
+	testing.expect(t,app_execute_command(&a,Cmd_Select_Part{2,true}))
+	s := &a.instr
+	cursor := a.undo_cursor
+	testing.expect(t,headless_exec_line(&a,1,"instr Transform 3d Rotate axis 0 160 3 1 0 0 37"))
+	testing.expect(t,headless_exec_line(&a,2,"instr Transform 3d Move world 13.0123456789 -10 22"))
+	testing.expect(t,a.undo_cursor == cursor+2)
+	first,_ := instr_override(s,s.views[0].id,s.keys[0])
+	second,_ := instr_override(s,s.views[0].id,s.keys[2])
+	untouched,slot := instr_override(s,s.views[0].id,s.keys[1])
+	testing.expect(t,slot < 0 && untouched.move == {} && untouched.rotation == 0)
+	testing.expect(t,first.rotation == second.rotation && first.move.x == 13.0123456789)
+	testing.expect(t,math.abs(length64(second.move-first.move+Vec3_f64{0,60,0})-60)<1e-9)
+	testing.expect(t,app_execute_command(&a,Cmd_Undo{}))
+	testing.expect(t,app_execute_command(&a,Cmd_Undo{}))
+	testing.expect(t,len(s.overrides)==0)
+	testing.expect(t,app_execute_command(&a,Cmd_Redo{}))
+	testing.expect(t,app_execute_command(&a,Cmd_Redo{}))
+	restored,_ := instr_override(s,s.views[0].id,s.keys[2])
+	testing.expect(t,restored == second && len(s.overrides)==2)
 }

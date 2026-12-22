@@ -102,6 +102,7 @@ insp_color_picker :: proc(app: ^App_State,panel: u32,name: string,action: Instr_
 		#partial switch action {
 		case .Engraving: reset = "Use default #865431"
 		case .Arrow_Color: reset = "Use default #269FD6"
+		case .Highlight_Color: reset = "Auto · contrast for mates"
 		case .Rope_Color: reset = "Use default #CE8A42"
 		}
 		if ui_list_item(ui,fmt.tprintf("%s###reset_color_%d",reset,panel),false).clicked {
@@ -135,22 +136,28 @@ insp_pair :: proc(app: ^App_State, panel_id, id: u32, size: bool) {
 	ui_pop_parent(ui)
 }
 
-insp_field_row :: proc(app: ^App_State, panel_id: u32, item_id: u32, field: Inspector_Field, label: string, initial := "", alignment: f32 = 0) {
+insp_field_row :: proc(app: ^App_State, panel_id: u32, item_id: u32, field: Inspector_Field, label: string, initial := "", alignment: f32 = 0, mixed_value := false) {
 	ui := &app.ui
 	pair := field == .Pos_X || field == .Pos_Y || field == .Sheet_W || field == .Sheet_H
 	width := pair ? f32(0.5) : f32(1)
 	numeric := inspector_numeric(field)
 	val_str := initial
 	value: f64
-	mixed := false
-	if field == .Detail_Width {
+	mixed := mixed_value
+	if field == .Map_Size {
+		value = f64(app.instr.map_percent)
+		val_str = fmt.tprintf("%.2f",value)
+	} else if field == .Xray_Intensity {
+		value = xray_intensity(app.instr.details[item_id])
+		val_str = mixed ? "Mixed" : fmt.tprintf("%.2f",value)
+	} else if field == .Detail_Width {
 		value = f64(instr_inset(app.instr.objects[item_id]).width)
 		val_str = fmt.tprintf("%.2f",value)
 	} else if field == .Arrow_Width {
 		value = instr_arrow(app.instr.objects[item_id]).width
 		val_str = fmt.tprintf("%.2f",value)
-	} else if field == .Rope_Diameter {
-		value = 2*app.instr.details[item_id-1].radius
+	} else if field == .Rope_Diameter || field == .Rope_Start || field == .Rope_End {
+		value = rope_property(app.instr.details[item_id-1],field)
 		val_str = fmt.tprintf("%.2f",value)
 	} else if numeric {
 		number := &app.selection.numbers[field]
@@ -211,9 +218,11 @@ insp_field_row :: proc(app: ^App_State, panel_id: u32, item_id: u32, field: Insp
 	}
 	key := fmt.tprintf("###insp_r_%d_%d_%d",panel_id,item_id,int(field))
 	sig,text := insp_value(ui,key,label,val_str,height,width,numeric)
-	delta,scrub := insp_scrub(ui,sig,field == .Rot_Deg ? 1 : field == .Detail_Width ? 0.01 : 0.1)
+	delta,scrub := insp_scrub(ui,sig,field == .Rot_Deg || field == .Xray_Intensity || field == .Map_Size ? 1 : field == .Detail_Width ? 0.01 : 0.1)
 	if numeric && scrub {
-		text.label = mixed ? fmt.tprintf("%+.2f",delta) : fmt.tprintf("%.2f",value+delta)
+		if field == .Xray_Intensity { delta = clamp(value+delta,0,200)-value }
+		if field == .Map_Size { delta = clamp(value+delta,10,500)-value }
+		text.label = mixed && field != .Xray_Intensity ? fmt.tprintf("%+.2f",delta) : fmt.tprintf("%.2f",value+delta)
 		ed.scrub_field,ed.scrub_delta = field,delta
 		if sig.released {
 			app_preview_clear(app)
@@ -222,5 +231,5 @@ insp_field_row :: proc(app: ^App_State, panel_id: u32, item_id: u32, field: Insp
 				ed.scrub_field = .None
 			} else { app_push_command(app,inspector_scrub_command(ed)) }
 		}
-	} else if sig.clicked { app_inspector_begin_edit(app,field,item_id,val_str) }
+	} else if sig.clicked { app_inspector_begin_edit(app,field,item_id,field == .Xray_Intensity && mixed ? "" : val_str) }
 }
