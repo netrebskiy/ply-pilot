@@ -153,7 +153,7 @@ instr_detail_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 					if c.delta.x <= 0 { return false }
 					d.radius = f64(c.delta.x)
 				} else {
-					path := rope_path(s,d^)
+					path := rope_private(s,i)
 					id := rope_controls(len(path),0)[c.id]
 					path[id/3].p[id%3] = Vec3_f64(c.delta)
 					path[id/3].mode = {}

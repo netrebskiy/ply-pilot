@@ -647,6 +647,17 @@ app_build_view_contents :: proc(
 		case .Outliner: app.profiler.sample.tree += timer_elapsed_ms(section)
 		}
 	}
+	if st := &app.async_load; st.project_loading {
+		if st.preview_visible && (kind == .Design_Space || kind == .Step_3D) {
+			ui.design_rect,ui.has_design_rect = view_rect,true
+			return
+		}
+		if kind != .Vector_Space || !st.vector_visible {
+			if timer_elapsed_ms(st.started) >= 50 { ui_emit_loading_bar(ui,view_rect) }
+			else { app.needs_redraw = true }
+			return
+		}
+	}
 	uninit_or_loading := (snap == nil) || app.async_load.in_flight
 
 	switch kind {
@@ -2462,6 +2473,7 @@ app_status_bar :: proc(app: ^App_State, mouse: Vec2) {
 	// Keep the first two actions and live operation state ahead of diagnostics.
 	reserve := min(space,widths[0]+widths[1]+2*m.bar)
 	notice := app.notice != .Hidden ? app_get_status(app) : ""
+	if app.async_save.in_flight { notice = "Saving..." }
 	if notice != "" { reserve += min(space/3,ui_measure_text(&ui.font,notice).x+3*m.pad) }
 
 	selection := ""
@@ -2626,7 +2638,10 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 	if ui.has_vector_rect {
 		if !pointer_consumed && app.palette.kind == .None { app_canvas_pointer(app,input) }
 		section := timer_start()
-		app_emit_inspector_preview(app, ui.vector_rect, vec2d_list)
+		if app.async_load.project_loading {
+			app_emit_vector_space_geometry(app,ui.vector_rect,vec2d_list)
+			draw_canvas(app,ui.vector_rect)
+		} else { app_emit_inspector_preview(app, ui.vector_rect, vec2d_list) }
 		app.profiler.sample.vector += timer_elapsed_ms(section)
 	}
 

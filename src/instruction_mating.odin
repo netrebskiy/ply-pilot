@@ -101,12 +101,29 @@ mating_offset :: proc(s: ^Instr_State,snap: ^Render_Snapshot,j: ^Joint,id: u32) 
 // occurrence once, independently of the selected steps.
 mating_first_moves :: proc(s: ^Instr_State,order: map[u32]int,clearance: f64) -> []int {
 	moves := make([]int,len(s.keys),context.temp_allocator)
+	// Owner lists are in reading order. A sparse child record shadows
+	// the corresponding owner record, including a reset to the default.
+	first := make(map[u32]int,context.temp_allocator)
+	next := make([]int,len(s.views),context.temp_allocator)
+	for i := len(s.views)-1; i >= 0; i -= 1 {
+		owner := instr_owner(s,s.views[i].id)
+		next[i],first[owner] = first[owner],i+1
+	}
 	for o in s.overrides {
 		if o.visibility==BODY_FLAG_HIDDEN || dot64(o.move,o.move)<=clearance*clearance { continue }
 		body,ok := s.body_index[o.key]
 		if !ok { continue }
-		t := order[o.view]+1
-		if moves[body]==0 || t<moves[body] { moves[body] = t }
+		t := first[o.view]
+		if o.view in s.owners { t = order[o.view]+1 }
+		else {
+			for t != 0 {
+				id := s.views[t-1].id
+				if id == o.view { break }
+				if _,shadow := s.override_index[{o.key,u64(id)}]; !shadow { break }
+				t = next[t-1]
+			}
+		}
+		if t != 0 && (moves[body]==0 || t<moves[body]) { moves[body] = t }
 	}
 	return moves
 }

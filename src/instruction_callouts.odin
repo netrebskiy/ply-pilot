@@ -393,7 +393,7 @@ instr_follow_callouts :: proc(s: ^Instr_State) {
 	}
 }
 
-instr_draw_callout :: proc(app: ^App_State,o: Instr_Object,carried: []bool) {
+instr_draw_callout :: proc(app: ^App_State,o: Instr_Object,carried: []bool,offsets: []Vec2_f64) {
 	s,c := &app.instr,&app.instr.board
 	instr_resolve_maps(app)
 	x := instr_callout(o)
@@ -407,6 +407,7 @@ instr_draw_callout :: proc(app: ^App_State,o: Instr_Object,carried: []bool) {
 	if s.selected[u64(v.id)] || instr_carried(carried,v.page) { v.pos += s.edit.offset }
 	label := o
 	if !selected { label.pos += v.pos+instr_half(v)-x.parent_center }
+	v.pos += instr_shift(offsets,i)
 	h := instr_object_half(label)
 	r := instr_position(c,label.pos,Vec2(h*2))
 	text := instr_callout_text(app,x)

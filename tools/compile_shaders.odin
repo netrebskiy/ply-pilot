@@ -24,6 +24,10 @@ compile :: proc(name, source: string, entry, target: cstring) {
 }
 
 main :: proc() {
+	compile("board_vs", BOARD_SHADER, "board_vs", "vs_5_0")
+	compile("board_ps", BOARD_SHADER, "board_ps", "ps_5_0")
+	compile("board_erase", BOARD_SHADER, "board_erase", "ps_5_0")
+	compile("board_resolve", BOARD_SHADER, "board_resolve", "ps_5_0")
 	compile("ui_vs_blob", UI_SHADER_HLSL, "vs_main", "vs_5_0")
 	compile("ui_ps_blob", UI_SHADER_HLSL, "ps_main", "ps_5_0")
 	compile("clear_blob", SSAO_SHADER_HLSL, "clear_vector", "ps_5_0")

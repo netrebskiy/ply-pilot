@@ -63,8 +63,17 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 	};
 
 	UI_Quad_GPU q = g_quads[iid];
-	float2 t = CORNERS[vid];
+	float2 t = CORNERS[min(vid,3u)];
 	float2 px = lerp(q.rect.xy, q.rect.zw, t);
+	// A hollow square frame needs only the ring within the AA footprint.
+	// Other quads repeat their last vertex for the remaining strip vertices.
+	if (q.flags_border & 16384u) {
+		uint corner = (vid >> 1u) & 3u;
+		t = float2(corner == 1u || corner == 2u, corner >= 2u);
+		float width = float(q.flags_border >> 16u)/16.0 + 1;
+		float2 pad = min(width,0.5*(q.rect.zw-q.rect.xy)) * (vid & 1u);
+		px = lerp(q.rect.xy+pad,q.rect.zw-pad,t);
+	}
 	float2 ndc;
 	ndc.x = (px.x / max(viewport_size.x, 1.0)) * 2.0 - 1.0;
 	ndc.y = 1.0 - (px.y / max(viewport_size.y, 1.0)) * 2.0;
@@ -714,7 +723,7 @@ VS_Out vs_main(VS_In i, uint vertex : SV_VertexID) {
 		ropeVertex(vertex,i.pos,i.normal);
 		o.style = asuint(r.c.w);
 		i.face_id = i.body_id = 0;
-	} else if (illustration != 0u) {
+	} else if (illustration == 1u) {
 		o.patchIndex = (uint)poses[i.body_id].sx.w;
 		o.style = (uint)poses[i.body_id].offset.w | ((uint)poses[i.body_id].pivot.w << 24);
 		BodyPose b = poses[i.body_id];
@@ -1032,7 +1041,7 @@ struct VS_Out {
 
 VS_Out vs_main(VS_In i) {
 	VS_Out o;
-	if (illustration != 0u && poses[i.flags & 0x7fffffffu].sy.w != 2) i.pos = position_body(i.pos, i.flags & 0x7fffffffu);
+	if (illustration == 1u && poses[i.flags & 0x7fffffffu].sy.w != 2) i.pos = position_body(i.pos, i.flags & 0x7fffffffu);
 	o.pos = mul(view_proj, float4(i.pos, 1.0));
 	o.face_id = i.face_id;
 	o.body_id = i.flags;
@@ -1045,9 +1054,8 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 	detail_clip(i.pos.xy);
 	bool marking = (i.body_id & 0x80000000u) != 0u;
 	uint bf = get_body_flag(i.body_id & 0x7fffffffu);
-	if ((bf & 128u) != 0u) {
-		discard;
-	}
+	// Fade removes model edges but keeps the part's artwork.
+	if ((bf & 128u) || (!marking && (bf & 8192u))) discard;
 	if (ghost_pass == 3u) {
 		if ((bf & 1u) == 0u && i.face_id != selected_face) discard;
 		return float4(0.55, 0.85, 1.0, 0.12);
@@ -1060,7 +1068,6 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 		return float4(ink,1);
 	}
 	if (illustration != 0u && (bf & 2048u)) return float4(0.1,0.48,0.86,1);
-	if (illustration != 0u && (bf & 8192u)) return float4(0.38,0.35,0.34,1);
 	if (illustration != 0u || (stock != 0u && (bf & ~4u) == 0u)) return (bf & 1024u) ? float4(0.68,0.68,0.68,1) : float4(0.118,0.09,0.07,1);
 	if ((bf & 64u) != 0u) {
 		return float4(0.18, 0.19, 0.21, 1.0);
@@ -1096,7 +1103,7 @@ cbuffer SSAO_Globals : register(b0) {
 	float  z_near;
 	float  z_far;
 	float  mm_per_px;
-	float  ao_strength;
+	uint   stock;
 	float2 image_origin;
 	float radius_px, radius_mm;
 };
@@ -1143,15 +1150,17 @@ float4 ps_main(VS_Out i, out uint coverage : SV_Coverage) : SV_TARGET {
 	float zy = slope(px,int2(0,1),lo,hi,d0,sampleId);
 	float3 nrm = normalize(float3(zx,zy,mm_per_px));
 
-	// Per-pixel interleaved rotation angle (zero noise texture needed)
-	float ang = frac(52.9829189 * frac(dot(floor(i.pos.xy-image_origin), float2(0.06711056, 0.00583715)))) * 6.2831853;
+	// Each four-tap ring repeats after a quarter turn.
+	float ang = frac(52.9829189 * frac(dot(floor(i.pos.xy-image_origin), float2(0.06711056, 0.00583715)))) * 1.5707963;
 	float ca = cos(ang);
 	float sa = sin(ang);
 
+	// Stagger the rings and keep the outer taps inside the 3D falloff
+	// even when the sampled surface is at a different depth.
 	static const float2 TAPS[12] = {
-		float2( 0.25,  0.10), float2(-0.22,  0.18), float2( 0.12, -0.26), float2(-0.18, -0.20),
-		float2( 0.52,  0.24), float2(-0.48,  0.32), float2( 0.30, -0.50), float2(-0.36, -0.44),
-		float2( 0.88,  0.16), float2(-0.82,  0.40), float2( 0.20, -0.90), float2(-0.56, -0.78),
+		float2(0.09, 0.00), float2( 0.00,0.09), float2(-0.09, 0.00), float2(0.00,-0.09),
+		float2(0.35, 0.20), float2(-0.20,0.35), float2(-0.35,-0.20), float2(0.20,-0.35),
+		float2(0.34, 0.59), float2(-0.59,0.34), float2(-0.34,-0.59), float2(0.59,-0.34),
 	};
 
 	float z_bias = max(0.025,mm_per_px*0.08);
@@ -1168,8 +1177,8 @@ float4 ps_main(VS_Out i, out uint coverage : SV_Coverage) : SV_TARGET {
 		float dist = length(v);
 		occ += saturate(dot(nrm,v)/dist-0.06)*(1-smoothstep(0,radius_mm,dist));
 	}
-	float shade = saturate((occ / 12.0) * ao_strength);
-	return float4(0.0, 0.0, 0.0, smoothstep(0.5,2,radius_px)*min(shade,ao_strength < 1.5 ? 0.18 : 0.32));
+	float shade = (occ / 12.0) * (stock != 0 ? 1.35 : 1.9);
+	return float4(0.0, 0.0, 0.0, smoothstep(0.5,2,radius_px)*min(shade,stock != 0 ? 0.18 : 0.32));
 }
 `
 
@@ -1686,5 +1695,35 @@ float4 ps_stroke(K3_Stroke_Out i) : SV_TARGET {
 	float alpha = saturate(0.5 - d);
 	if (alpha <= 0.001) discard;
 	return float4(i.color.rgb, i.color.a * alpha);
+}
+`
+
+BOARD_SHADER :: DETAIL_FRAME_HLSL + `
+struct Quad { float4 clip; float4 uv; float4 bounds; };
+StructuredBuffer<Quad> placements : register(t0);
+Texture2D<float4> atlas : register(t1);
+SamplerState linear_filter : register(s0);
+Texture2DMS<float4> source : register(t2);
+struct Vertex { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; nointerpolation float4 bounds : TEXCOORD1; };
+Vertex board_vs(uint v : SV_VertexID, uint i : SV_InstanceID) {
+    Quad q = placements[i];
+    float2 t = float2(v&1, v>>1);
+    Vertex o;
+    o.pos = float4(lerp(q.clip.xy,q.clip.zw,t),0,1);
+    o.uv = lerp(q.uv.xy,q.uv.zw,t);
+    o.bounds = q.bounds;
+    return o;
+}
+float4 board_ps(Vertex v) : SV_TARGET {
+    detail_clip(v.pos.xy);
+    float2 uv = clamp(v.uv,v.bounds.xy+0.5,v.bounds.zw+0.5);
+    float4 c = atlas.SampleLevel(linear_filter,uv/float2(4096,3072),0);
+    return float4(c.rgb/max(c.a,0.0001),c.a);
+}
+cbuffer Destination : register(b0) { float4 origin; };
+float4 board_erase() : SV_TARGET { return 0; }
+float4 board_resolve(float4 pos : SV_POSITION) : SV_TARGET {
+    int2 p = int2(pos.xy-origin.xy);
+    return (source.Load(p,0)+source.Load(p,1)+source.Load(p,2)+source.Load(p,3))*0.25;
 }
 `

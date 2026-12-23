@@ -81,13 +81,21 @@ rope_geometry :: proc(path: []Rope_Knot,i: int,d: Instr_Detail) -> [4]Vec3_f64 {
 }
 
 rope_verify :: proc(s: ^Instr_State) -> bool {
+	ranges := make(map[u64]int,context.temp_allocator)
 	start := 0
 	for d in s.details {
 		if d.kind != .Rope { continue }
 		if !(d.p[0].x >= 0 && d.p[0].y >= 0 && d.p[0].x <= 100-d.p[0].y) { return false }
 		n := int(d.face & ~ROPE_FLAGS)
-		if d.key != u64(start) || n < (rope_closed(d) ? 3 : 2) || n > len(s.knots)-start { return false }
+		if n < (rope_closed(d) ? 3 : 2) || d.key > u64(len(s.knots)) || n > len(s.knots)-int(d.key) { return false }
+		if prior,ok := ranges[d.key]; ok { if prior != n { return false }; continue }
+		ranges[d.key] = n
 		start += n
+	}
+	for i := 0; i < start; {
+		n := ranges[u64(i)]
+		if n == 0 { return false }
+		i += n
 	}
 	return start == len(s.knots) && rope_valid(s.knots[:])
 }
@@ -95,6 +103,14 @@ rope_verify :: proc(s: ^Instr_State) -> bool {
 // Replace a single owned range. A control move has no tail to shift.
 rope_store :: proc(s: ^Instr_State,index: int,path: []Rope_Knot) {
 	d := &s.details[index]
+	for other,i in s.details {
+		if i != index && other.kind == .Rope && other.key == d.key {
+			d.key = u64(len(s.knots))
+			d.face = (d.face & ROPE_FLAGS) | u32(len(path))
+			append(&s.knots,..path)
+			return
+		}
+	}
 	first,old := int(d.key),len(rope_path(s,d^))
 	delta := len(path)-old
 	if delta != 0 {
@@ -102,8 +118,8 @@ rope_store :: proc(s: ^Instr_State,index: int,path: []Rope_Knot) {
 		if delta > 0 { resize(&s.knots,n+delta) }
 		copy(s.knots[first+len(path):],s.knots[first+old:n])
 		if delta < 0 { resize(&s.knots,n+delta) }
-		for &other in s.details[index+1:] {
-			if other.kind == .Rope { other.key = u64(int(other.key)+delta) }
+		for &other in s.details {
+			if other.kind == .Rope && other.key > d.key { other.key = u64(int(other.key)+delta) }
 		}
 		d.face = (d.face & ROPE_FLAGS) | u32(len(path))
 	}
@@ -295,6 +311,7 @@ rope_action :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 				app_set_status(app,"Dissolve knot · Enter or click to confirm · Esc to cancel")
 				return true
 			}
+			path = slice.clone(path,context.temp_allocator)
 			rope_dissolve(path,anchor)
 		}
 		out := make([dynamic]Rope_Knot,context.temp_allocator)
@@ -305,6 +322,7 @@ rope_action :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 		rope_only(s,-1)
 	case .Toggle_Closed:
 		if n < 3 || c.keep && (closed || !s.controls[0] || !s.controls[3*n-3]) { return false }
+		path = rope_private(s,s.rope_edit-1)
 		if !closed {
 			path[0].mode[1],path[n-1].mode[0] = .Auto,.Auto
 		}
@@ -312,6 +330,7 @@ rope_action :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 		rope_smooth(path,!closed)
 	case .Handle_Type:
 		if c.id > 3 || len(s.controls) == 0 { return false }
+		path = rope_private(s,s.rope_edit-1)
 		for &k,i in path {
 			for j in 1 ..= 2 {
 				if !s.controls[3*i] && !s.controls[3*i+j] { continue }
@@ -409,4 +428,18 @@ rope_place :: proc(app: ^App_State,input: UI_Input) {
 		e.valid,e.modified = true,true
 		_ = app_execute_command(app,Cmd_Instr{action=.Accept_Edit})
 	}
+}
+
+rope_private :: proc(s: ^Instr_State,index: int) -> []Rope_Knot {
+	d := &s.details[index]
+	for other,i in s.details {
+		if i != index && other.kind == .Rope && other.key == d.key {
+			first,n := int(d.key),len(rope_path(s,d^))
+			d.key = u64(len(s.knots))
+			resize(&s.knots,len(s.knots)+n)
+			copy(s.knots[int(d.key):],s.knots[first:first+n])
+			break
+		}
+	}
+	return rope_path(s,d^)
 }

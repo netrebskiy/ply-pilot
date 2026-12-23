@@ -7,6 +7,40 @@ import "core:mem/virtual"
 import "core:slice"
 import "core:strings"
 
+// Live project columns grow in place. A save borrows a fixed-length prefix
+// while edits append to the tail. Compaction and destructive resets must wait
+// for the writer. Scratch pools keep their caller's ordinary allocator.
+project_columns :: mem.Allocator{procedure=project_column_alloc}
+
+project_column_alloc :: proc(_: rawptr,mode: mem.Allocator_Mode,size,alignment: int,
+                             old: rawptr,old_size: int,loc := #caller_location) -> (out: []byte,err: mem.Allocator_Error) {
+	// Address space only. Windows commits pages on growth, and releases the
+	// whole reservation on delete. No other allocations share a reservation.
+	RESERVE :: 64*mem.Gigabyte
+	#partial switch mode {
+	case .Alloc,.Alloc_Non_Zeroed,.Resize,.Resize_Non_Zeroed:
+		if size > RESERVE || alignment > 4096 { return nil,.Out_Of_Memory }
+		if size == 0 { return }
+		base := cast([^]byte)old
+		if base == nil {
+			region := virtual.reserve(RESERVE) or_return
+			base = raw_data(region)
+		}
+		if size > old_size {
+			if e := virtual.commit(&base[old_size],uint(size-old_size)); e != nil {
+				if old == nil { virtual.release(base,RESERVE) }
+				return nil,e
+			}
+		}
+		return base[:size],nil
+	case .Free:
+		if old != nil { virtual.release(old,RESERVE) }
+		return
+	case:
+		return nil,.Mode_Not_Implemented
+	}
+}
+
 // --- SoA String Pool, Deduplicated SoA Projection Pool & Pure-POD Flat_Item ---
 
 STR_ID_NONE  :: u32(0)
@@ -21,13 +55,14 @@ String_Pool :: struct {
 	buckets:   [dynamic]u32, // Power-of-two open-addressed index (1-based string ID, 0 = empty)
 }
 
-str_pool_init :: proc(sp: ^String_Pool, allocator := context.allocator) {
+str_pool_init :: proc(sp: ^String_Pool, allocator := context.allocator,storage: mem.Allocator = {}) {
+	columns := storage.procedure != nil ? storage : allocator
 	sp^ = String_Pool{
 		allocator = allocator,
-		hashes    = make([dynamic]u64, 0, 32, allocator),
-		offsets   = make([dynamic]u32, 0, 32, allocator),
-		lengths   = make([dynamic]u32, 0, 32, allocator),
-		bytes     = make([dynamic]u8, 0, 512, allocator),
+		hashes    = make([dynamic]u64, 0, 32, columns),
+		offsets   = make([dynamic]u32, 0, 32, columns),
+		lengths   = make([dynamic]u32, 0, 32, columns),
+		bytes     = make([dynamic]u8, 0, 512, columns),
 		buckets   = make([dynamic]u32, 64, 64, allocator),
 	}
 }
@@ -140,6 +175,7 @@ str_pool_intern :: proc(sp: ^String_Pool, s: string) -> u32 {
 	off := u32(len(sp.bytes))
 	ln := u32(len(s))
 	old_len := len(sp.bytes)
+	if old_len+int(ln) > cap(sp.bytes) { reserve(&sp.bytes,max(old_len+int(ln),2*cap(sp.bytes))) }
 	resize(&sp.bytes, old_len + int(ln))
 	mem.copy(&sp.bytes[old_len], raw_data(s), int(ln))
 	append(&sp.hashes, h)
@@ -204,21 +240,22 @@ Proj_Pool :: struct {
 	pts_y:      [dynamic]f64,
 }
 
-proj_pool_init :: proc(pp: ^Proj_Pool, allocator := context.allocator) {
+proj_pool_init :: proc(pp: ^Proj_Pool, allocator := context.allocator,storage: mem.Allocator = {}) {
+	columns := storage.procedure != nil ? storage : allocator
 	pp^ = Proj_Pool{
 		allocator  = allocator,
-		ids        = make([dynamic]u32, 0, 32, allocator),
-		hashes     = make([dynamic]u64, 0, 32, allocator),
-		face_ids   = make([dynamic]u32, 0, 32, allocator),
-		bases      = make([dynamic]Planar_Basis, 0, 32, allocator),
-		bboxes     = make([dynamic]BBox2_f64, 0, 32, allocator),
-		loop_start = make([dynamic]u32, 0, 32, allocator),
-		loop_count = make([dynamic]u32, 0, 32, allocator),
-		id_to_slot = make([dynamic]i32, 1, 64, allocator),
-		loops      = make([dynamic]Packed_Proj_Loop, 0, 64, allocator),
-		segs       = make([dynamic]Packed_Proj_Seg, 0, 256, allocator),
-		pts_x      = make([dynamic]f64, 0, 256, allocator),
-		pts_y      = make([dynamic]f64, 0, 256, allocator),
+		ids        = make([dynamic]u32, 0, 32, columns),
+		hashes     = make([dynamic]u64, 0, 32, columns),
+		face_ids   = make([dynamic]u32, 0, 32, columns),
+		bases      = make([dynamic]Planar_Basis, 0, 32, columns),
+		bboxes     = make([dynamic]BBox2_f64, 0, 32, columns),
+		loop_start = make([dynamic]u32, 0, 32, columns),
+		loop_count = make([dynamic]u32, 0, 32, columns),
+		id_to_slot = make([dynamic]i32, 1, 64, columns),
+		loops      = make([dynamic]Packed_Proj_Loop, 0, 64, columns),
+		segs       = make([dynamic]Packed_Proj_Seg, 0, 256, columns),
+		pts_x      = make([dynamic]f64, 0, 256, columns),
+		pts_y      = make([dynamic]f64, 0, 256, columns),
 	}
 	pp.id_to_slot[0] = -1
 }
@@ -694,17 +731,17 @@ proj_pool_compact :: proc(pp: ^Proj_Pool, keep_marks: []u8) {
 		return
 	}
 
-	new_ids := make([dynamic]u32, 0, n - dead, pp.allocator)
-	new_hashes := make([dynamic]u64, 0, n - dead, pp.allocator)
-	new_face_ids := make([dynamic]u32, 0, n - dead, pp.allocator)
-	new_bases := make([dynamic]Planar_Basis, 0, n - dead, pp.allocator)
-	new_bboxes := make([dynamic]BBox2_f64, 0, n - dead, pp.allocator)
-	new_lstart := make([dynamic]u32, 0, n - dead, pp.allocator)
-	new_lcount := make([dynamic]u32, 0, n - dead, pp.allocator)
-	new_loops := make([dynamic]Packed_Proj_Loop, 0, len(pp.loops), pp.allocator)
-	new_segs := make([dynamic]Packed_Proj_Seg, 0, len(pp.segs), pp.allocator)
-	new_px := make([dynamic]f64, 0, len(pp.pts_x), pp.allocator)
-	new_py := make([dynamic]f64, 0, len(pp.pts_y), pp.allocator)
+	new_ids := make([dynamic]u32, 0, n - dead, pp.ids.allocator)
+	new_hashes := make([dynamic]u64, 0, n - dead, pp.ids.allocator)
+	new_face_ids := make([dynamic]u32, 0, n - dead, pp.ids.allocator)
+	new_bases := make([dynamic]Planar_Basis, 0, n - dead, pp.ids.allocator)
+	new_bboxes := make([dynamic]BBox2_f64, 0, n - dead, pp.ids.allocator)
+	new_lstart := make([dynamic]u32, 0, n - dead, pp.ids.allocator)
+	new_lcount := make([dynamic]u32, 0, n - dead, pp.ids.allocator)
+	new_loops := make([dynamic]Packed_Proj_Loop, 0, len(pp.loops), pp.ids.allocator)
+	new_segs := make([dynamic]Packed_Proj_Seg, 0, len(pp.segs), pp.ids.allocator)
+	new_px := make([dynamic]f64, 0, len(pp.pts_x), pp.ids.allocator)
+	new_py := make([dynamic]f64, 0, len(pp.pts_y), pp.ids.allocator)
 
 	for i in 0 ..< len(pp.id_to_slot) {
 		pp.id_to_slot[i] = -1
@@ -2562,7 +2599,8 @@ vector_space_seed_initial_sheet :: proc(vs: ^Vector_Space_State) {
 	}
 }
 
-vector_space_init :: proc(vs: ^Vector_Space_State, allocator := context.allocator) {
+vector_space_init :: proc(vs: ^Vector_Space_State, allocator := context.allocator,storage: mem.Allocator = {}) {
+	columns := storage.procedure != nil ? storage : allocator
 	vs^ = Vector_Space_State{
 		art           = art_geometry(allocator,32),
 		items         = make([dynamic]Flat_Item, 0, 32, allocator),
@@ -2572,8 +2610,8 @@ vector_space_init :: proc(vs: ^Vector_Space_State, allocator := context.allocato
 		hovered_item  = FLAT_ITEM_NONE,
 		zoom          = 1.15,
 	}
-	str_pool_init(&vs.str_pool, allocator)
-	proj_pool_init(&vs.proj_pool, allocator)
+	str_pool_init(&vs.str_pool, allocator,columns)
+	proj_pool_init(&vs.proj_pool, allocator,columns)
 	vector_space_seed_initial_sheet(vs)
 }
 

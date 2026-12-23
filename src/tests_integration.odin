@@ -2025,6 +2025,18 @@ test_project_model_integrity :: proc(t: ^testing.T) {
 		b.bytes[len(b.bytes)/2] = saved
 		testing.expect(t,!app_execute_command(&app,Cmd_Load_Project{path=bad}))
 		testing.expect(t,app.curr_blob_id==current && app.versions.active_id==version)
+		previous := app_get_snapshot(&app)
+		app.headless = false
+		if !testing.expect(t,app_execute_command(&app,Cmd_Load_Project{path=bad})) { return }
+		app_wait_idle(&app)
+		testing.expect(t,!app.async_load.result_ok)
+		if b.id != current {
+			testing.expect(t,app.async_load.preview != nil && app.async_load.arrange_ready)
+		}
+		app_consume_async_load(&app)
+		app_wait_idle(&app)
+		app.headless = true
+		testing.expect(t,app_get_snapshot(&app) == previous && app.versions.active_id == version)
 	}
 
 	// Simulate a lost page reaching the save worker. The good destination
@@ -3081,6 +3093,7 @@ integration_instruction_snapshots :: proc(t: ^testing.T) {
 	record: Instr_Record
 	mem.copy(&record,&meta.selected_bits[8],size_of(record))
 	record.magic,record.overrides = 0x35534e49,0
+	record.objects = str_pool_intern(&a.vector_space.str_pool,string(mem.slice_to_bytes(doc.objects[:])))
 	views := make([]Instr_View_V5,len(doc.views),context.temp_allocator)
 	for v,i in doc.views {
 		views[i] = {camera=v.camera,id=v.id,step=v.step,pos=v.pos,scale=0,roll=v.roll}
@@ -3616,7 +3629,7 @@ integration_instructions_sequence :: proc(t: ^testing.T) {
 	cli(&s,"instr Delete")
 	testing.expect(t,len(doc.views) == 1 && len(doc.overrides) == 1)
 	step(&s,Cmd_Undo{})
-	testing.expect(t,len(doc.views) == 3 && len(doc.overrides) == 3)
+	testing.expect(t,len(doc.views) == 3 && instr_override_count(doc) == 3)
 	cli(&s,"instr Clear_Selection")
 	testing.expect(t,len(doc.selected) == 0)
 	cli(&s,"instr Select_Object 0")
@@ -4010,44 +4023,6 @@ integration_diagnostics :: proc(t: ^testing.T) {
 	testing.expect(t, dmp_err == nil && len(dmp) >= 32 && string(dmp[:4]) == "MDMP")
 }
 
-}
-
-@(test)
-test_async_save_cow_detach :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	app: App_State
-	if !testing.expect(t, app_init(&app, true, 1, nil, nil, ".build/out", context.allocator)) { return }
-	defer app_destroy(&app)
-	testing.expect(t, app_execute_command(&app, Cmd_Load_Sample{name = "cabinet_v1"}))
-	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0}))
-	testing.expect(t, app_execute_command(&app, Cmd_Send_Flat{}))
-	testing.expect(t, app_execute_command(&app, Cmd_Create_Version{label = "v1"}))
-	if !testing.expect(t, len(app.versions.ids) > 0 && len(app.vector_space.proj_pool.ids) > 0) { return }
-
-	// Simulate an in-flight async save borrowing the live pools.
-	borrowed_proj := app.vector_space.proj_pool
-	borrowed_vers := app.versions
-	app.async_save.in_flight = true
-	app.async_save.owns_pools = false
-	defer {
-		detached := app.async_save.owns_pools
-		app.async_save.in_flight = false
-		app.async_save.owns_pools = false
-		if detached {
-			proj_pool_destroy(&borrowed_proj)
-			version_store_destroy(&borrowed_vers)
-		}
-	}
-
-	// Read-only commands must not trigger a pool clone.
-	testing.expect(t, app_execute_command(&app, Cmd_Select_Part{body_id = 0}))
-	testing.expect(t, !app.async_save.owns_pools)
-
-	// Any non-read-only command (including Cmd_Restore_Version) must detach pools before mutation.
-	_ = app_execute_command(&app, Cmd_Restore_Version{version_id = app.versions.ids[0]})
-	testing.expect(t, app.async_save.owns_pools)
-	testing.expect(t, raw_data(app.vector_space.proj_pool.ids) != raw_data(borrowed_proj.ids))
-	testing.expect(t, raw_data(app.versions.ids) != raw_data(borrowed_vers.ids))
 }
 
 @(test)
@@ -4459,6 +4434,22 @@ integration_contact_band :: proc(t: ^testing.T) {
 			orange := pixels[i] > 190 && pixels[i+1] < 120 && pixels[i+2] < 55
 			if !testing.expect(t,orange == (x >= 80 && x < 110)) { return }
 		}
+	}
+	// The same draw carries a model edge on the left and a score on the right.
+	poses[0] = {rotation={0,0,0,1}}
+	snap.edge_verts = []Edge_Vertex{
+		{pos={-3,-1,0}},{pos={-3,1,0}},
+		{pos={3,-1,0},flags=0x80000000,edge_id=0xff000000},{pos={3,1,0},flags=0x80000000,edge_id=0xff000000},
+	}
+	snap.marking_count = 2
+	snap.generation += 1
+	for flags in ([]u32{0,8192,8192|2048}) {
+		p.curr_body_flags[0] = flags
+		render_draw_frame(&r,&p)
+		if !testing.expect(t,render_read_image(&r,"","",pixels)) { return }
+		row := pixels[100*200*3:]
+		testing.expect_value(t,min(row[69*3],row[70*3]) < row[65*3]-20,flags == 0)
+		testing.expect(t,min(row[129*3],row[130*3]) < row[125*3]-20)
 	}
 }
 
@@ -5155,6 +5146,47 @@ integration_instruction_usage_sizes :: proc(t: ^testing.T) {
 }
 
 @(test)
+integration_ao_scale :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	a: App_State
+	if !testing.expect(t,app_init(&a,true,0)) { return }
+	defer app_destroy(&a)
+	r := &a.renderer
+	if !testing.expect(t,render_init_headless(r,900,600)) { return }
+	off := make([]u8,900*600*4,context.temp_allocator)
+	on := make([]u8,len(off),context.temp_allocator)
+	// Fit the same assembly at three physical sizes. Contact shading should
+	// cover a comparable area even at cabinet scale.
+	reference := 0
+	for scale in ([]f64{0.2,1,3}) {
+		b: BRP0_Builder
+		brep_builder_init(&b,context.temp_allocator)
+		brep_append_plate_body(&b,"Base",{},400*scale,220*scale,12*scale,0,{},6*scale)
+		brep_append_plate_body(&b,"Rail",Vec3_f64{60,70,12}*scale,280*scale,80*scale,18*scale,16*scale,{},6*scale)
+		if !testing.expect(t,app_execute_command(&a,Cmd_Ingest_Buffer{brep_builder_serialize(&b,context.temp_allocator),"assembly"})) { return }
+		p := Render_Scene_Params{curr_snap=app_get_snapshot(&a),design_rect={0,0,900,600},has_design_rect=true,draw_curr_3d=true,selected_face=max(u32),hovered_face=max(u32)}
+		view_prepare(&a,&p)
+		p.cam = camera_default()
+		p.cam.yaw,p.cam.pitch = -1.12,0.78
+		camera_fit_bbox(&p.cam,p.curr_snap.fit_bounds,p.design_rect)
+		p.disable_stock = false
+		p.disable_ao = true
+		render_draw_frame(r,&p)
+		if !testing.expect(t,render_read_image(r,"","",off)) { return }
+		p.disable_ao = false
+		render_draw_frame(r,&p)
+		if !testing.expect(t,render_read_image(r,"","",on)) { return }
+		dark := 0
+		for i := 0; i<len(on); i+=4 {
+			if int(off[i])-int(on[i]) >= 8 { dark += 1 }
+		}
+		if reference == 0 { reference = dark }
+		testing.expect(t,dark > 1000 && abs(dark-reference) < reference/5,
+		               fmt.tprintf("%.0f mm assembly shaded %d pixels, reference %d",400*scale,dark,reference))
+	}
+}
+
+@(test)
 integration_contact_illustration :: proc(t: ^testing.T) {
 	a: App_State
 	if !testing.expect(t,app_init(&a,true,0,nil,nil,".build/out",context.allocator)) { return }
@@ -5490,10 +5522,10 @@ integration_spline_route :: proc(t: ^testing.T) {
 	testing.expect(t,len(s.knots)==5 && s.knots[2].mode[0] == .Vector)
 	testing.expect(t,app_execute_command(&a,Cmd_Redo{}))
 	run(&a,t,{action=.Duplicate})
-	testing.expect(t,len(s.knots)==8 && rope_verify(s))
+	testing.expect(t,len(s.knots)==4 && len(s.details)==2 && s.details[0].key==s.details[1].key && rope_verify(s))
 	testing.expect(t,app_execute_command(&a,Cmd_Save_Project{path="route.plyp"}))
 	testing.expect(t,app_execute_command(&a,Cmd_Load_Project{path="route.plyp"}))
-	testing.expect(t,len(s.knots)==8 && rope_verify(s))
+	testing.expect(t,len(s.knots)==4 && len(s.details)==2 && s.details[0].key==s.details[1].key && rope_verify(s))
 	run(&a,t,{action=.Select_Rope,id=1})
 	run(&a,t,{action=.Transform,mode=.Move,axis=1,delta={10,0,0}})
 	testing.expect(t,s.knots[4].p[0].x == s.knots[0].p[0].x+10)
@@ -5712,7 +5744,9 @@ test_instruction_legacy_rope :: proc(t: ^testing.T) {
 	mem.copy(&r,&meta.selected_bits[8],size_of(r))
 	p := [4]Vec3_f64{{1,2,3},{10,11,12},{21,24,28},{32,40,44}}
 	old := []Instr_Detail{{view=1,kind=.Rope,p=p,radius=1},{view=1,kind=.Patch},{view=1,kind=.Rope,p=p,radius=3}}
-	r.magic,r.knots = 0x39534e49,0
+	r.magic,r.knots,r.overrides = 0x39534e49,0,0
+	r.views = str_pool_intern(&a.vector_space.str_pool,string(mem.slice_to_bytes(s.views[:])))
+	r.objects = str_pool_intern(&a.vector_space.str_pool,string(mem.slice_to_bytes(s.objects[:])))
 	r.parts = str_pool_intern(&a.vector_space.str_pool,string(mem.slice_to_bytes(old)))
 	mem.copy(&meta.selected_bits[8],&r,size_of(r))
 	instr_restore(&a,&meta)

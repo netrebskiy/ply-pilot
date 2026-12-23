@@ -1433,6 +1433,25 @@ brep_body_fit :: proc(m: ^BRP0_Model, body: BRP0_Body) -> (fit, full: BBox_f64, 
 	core := fit
 	if n >= 12 {
 		trim := max(1, n/20)
+		// If both outer quarters of the longest axis survive trimming,
+		// the robust span is at least half the entire mesh span. No point
+		// can fall outside the eight-span guard on any axis. The minimum
+		// chord allowance also suffices for a tight declared box.
+		axis := 0
+		tight := true
+		for k in 0..<3 {
+			if fit.max[k]-fit.min[k] > fit.max[axis]-fit.min[axis] { axis = k }
+			if valid && (declared.min[k] < fit.min[k]-0.1 || declared.max[k] > fit.max[k]+0.1) { tight = false }
+		}
+		if tight {
+			quarter := (fit.max[axis]-fit.min[axis])*0.25
+			left,right := 0,0
+			for x in samples[axis][:n] {
+				if x <= fit.min[axis]+quarter { left += 1 }
+				if x >= fit.max[axis]-quarter { right += 1 }
+				if left > trim && right > trim { return full,full,true }
+			}
+		}
 		for k in 0 ..< 3 {
 			slice.sort(samples[k][:n])
 			core.min[k], core.max[k] = samples[k][trim], samples[k][n-1-trim]
@@ -1519,15 +1538,19 @@ snapshot_check_mesh :: proc(snap: ^Render_Snapshot) {
 	}
 }
 
-spmd_analyze_components_job :: proc(snap: ^Render_Snapshot) {
-	if snap == nil { return }
+spmd_check_display_mesh :: proc(snap: ^Render_Snapshot) {
 	bodies := snap.model.bodies
 	if lane_idx() == 0 {
 		snapshot_check_mesh(snap)
 		snap.body_fit = make(type_of(snap.body_fit), len(bodies), arena_allocator(&snap.arena))
 	}
 	lane_sync()
-	first, end := lane_range(len(bodies))
+}
+
+spmd_fit_bodies :: proc(snap: ^Render_Snapshot,lanes: int) {
+	bodies := snap.model.bodies
+	first := min(len(bodies),len(bodies)*lane_idx()/lanes)
+	end := min(len(bodies),len(bodies)*(lane_idx()+1)/lanes)
 	for bi in first ..< end {
 		if bodies[bi].flags & BRP0_BODY_FLAG_FLAT_ONLY != 0 { continue }
 		fit, full, ok := brep_body_fit(&snap.model, bodies[bi])
@@ -1548,6 +1571,16 @@ spmd_analyze_components_job :: proc(snap: ^Render_Snapshot) {
 		}
 	}
 	lane_sync()
+}
+
+spmd_analyze_components_job :: proc(snap: ^Render_Snapshot) {
+	if snap == nil { return }
+	spmd_check_display_mesh(snap)
+	spmd_fit_bodies(snap,lane_count())
+	spmd_analyze_fitted(snap)
+}
+
+spmd_analyze_fitted :: proc(snap: ^Render_Snapshot) {
 	n := len(snap.model.components)
 	if n == 0 {
 		if lane_idx() == 0 {

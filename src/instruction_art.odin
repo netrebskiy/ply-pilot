@@ -548,7 +548,7 @@ instr_board_space :: proc(app: ^App_State) -> ^Vector_Space_State {
 		b.dirty = true
 	}
 	vs := b.art
-	vs.zoom = max(b.zoom,0.01)
+	vs.zoom = max(b.zoom,1e-12)
 	vs.pan_mm = b.pan-Vec2_f64{28,28}/f64(vs.zoom)
 	return vs
 }

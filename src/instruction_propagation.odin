@@ -91,15 +91,13 @@ instr_propagate :: proc(app: ^App_State,action: Instr_Action) -> bool {
 	for source in parts {
 		visibility_changed := false
 		for view in targets {
-			old,k := instr_override(s,view,source.key)
+			old,_ := instr_override(s,view,source.key)
 			o := source
 			o.view = view
 			if !s.copy_visibility { o.visibility = old.visibility }
 			if o == old { continue }
 			if (o.visibility == BODY_FLAG_HIDDEN) != (old.visibility == BODY_FLAG_HIDDEN) { visibility_changed = true }
-			if k < 0 { instr_append_override(s,o) }
-			else if instr_empty_override(o) { instr_drop_override(s,k) }
-			else { s.overrides[k] = o }
+			instr_write_override(s,o)
 			s.changed = true
 		}
 		if visibility_changed {
@@ -184,7 +182,11 @@ instr_propagate :: proc(app: ^App_State,action: Instr_Action) -> bool {
 				if len(a) == len(b) {
 					d.key = old.key
 					if old == d && slice.equal(a,b) { continue }
-					copy(b,a)
+					if !slice.equal(a,b) {
+						b = rope_private(s,i)
+						d.key = s.details[i].key
+						copy(b,rope_path(s,source))
+					}
 				} else { repack = true }
 				s.details[i] = d
 			}

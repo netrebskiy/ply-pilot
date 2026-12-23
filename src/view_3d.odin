@@ -14,6 +14,7 @@ View_3D :: struct {
 	effects: Instr_Effects,
 	content: ^Layout_View,
 	frame: Detail_Frame,
+	image: int, // zero is live, negative awaits coverage, positive indexes the board atlas
 }
 
 // Retain visible GPU buffers for one edit. Picking and print use independent

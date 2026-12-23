@@ -37,8 +37,7 @@ instr_instances :: proc(app: ^App_State,snap: ^Render_Snapshot,bodies: []int,all
 
 instr_store_pose :: proc(s: ^Instr_State,o: Instr_Override,slot: int) {
 	if s.edit.bodies != nil { s.edit.overrides[{o.key,u64(o.view)}] = o }
-	else if slot < 0 { instr_append_override(s,o) }
-	else { s.overrides[slot] = o }
+	else { instr_write_override(s,o) }
 	s.changed = true
 }
 

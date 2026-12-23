@@ -749,6 +749,13 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 	win.focus_lost = false
 	win.needs_redraw = false
 
+	when #config(IO_PROFILE,false) {
+		if startup.benchmark && project_timing.model && !project_timing.orbit {
+			input.mouse_pos = rect_center(win.app.ui.design_rect)
+			input.mouse_delta = {4,2}
+			input.mouse_right,input.mouse_right_dn = true,true
+		}
+	}
 	app_gui_frame(win.app, input)
 	// One wake-up to dismiss the notice. No continuous redraw while idle.
 	if win.app.notice == .New {
@@ -1141,6 +1148,7 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 	_ = trackpad_init(&win)
 	defer trackpad_destroy(&win)
 	if len(initial_project_path) > 0 {
+		startup_mark("open_request")
 		app_push_command(&app, Cmd_Load_Project{path = initial_project_path})
 	} else if job.last_len > 0 {
 		_ = app_dispatch_async_load(&app, .Project, string(job.last[:job.last_len]))
@@ -1209,7 +1217,18 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		if load_pending && !app_is_loading(&app) && len(app.cmd_queue) == 0 {
 			startup_mark("load_finished")
 			load_pending = false
-			if startup.benchmark { return app.project_path_len > 0 ? 0 : 1 }
+			if startup.benchmark {
+				when #config(IO_PROFILE,false) {
+					if app.project_path_len > 0 {
+						if project_timing.model && !project_timing.orbit { win32_pump_frame(&win) }
+						if app.studio != .Arrange {
+							_ = app_execute_command(&app,Cmd_Switch_Studio{.Arrange})
+							win32_pump_frame(&win)
+						}
+					}
+				}
+				return app.project_path_len > 0 ? 0 : 1
+			}
 		}
 	}
 

@@ -711,7 +711,7 @@ score_worker :: proc(data: rawptr) {
 
 score_refresh :: proc(app: ^App_State, snap: ^Render_Snapshot, p: ^Render_Scene_Params) {
 	j,vs := &app.scores,&app.vector_space
-	if snap == nil || p.hide_markings || !p.has_design_rect && len(p.tiles) == 0 || vector_space_total_count(vs) == 0 { return }
+	if snap == nil || p.hide_markings || !p.has_design_rect && len(p.tiles) == 0 && !p.board.enabled || vector_space_total_count(vs) == 0 { return }
 	key := Score_Key{snap.generation,vs.revision,raw_data(vs.items),vector_space_total_count(vs)}
 	if j.pending {
 		if worker_pool_active_job(&app.pool) != .None {

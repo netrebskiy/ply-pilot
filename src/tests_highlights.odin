@@ -10,6 +10,7 @@ mating_group_contrast :: proc(t: ^testing.T) {
 	s: Instr_State
 	s.overrides = make([dynamic]Instr_Override,context.temp_allocator)
 	s.override_index = make(map[[2]u64]int,context.temp_allocator)
+	s.override_counts = make(map[u32]int,context.temp_allocator)
 	for key in u64(1)..=6 {
 		instr_append_override(&s,{key=key,view=7,material=.Matte,color=key<=4 ? 0x1101010 : 0x1ffffff})
 		instr_append_override(&s,{key=key,view=8,material=.Matte,color=0x1ffffff})

@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ply Pilot · A single-view workflow for 3D curves</title>
+<style>
+:root{color-scheme:light dark;--fg:var(--foreground,CanvasText);--edge:var(--border,light-dark(#ced6de,#3c4856));--hot:light-dark(#125e9d,#88c9fc);--tone:color-mix(in srgb,var(--hot) 10%,transparent);--hint:light-dark(#536477,#b0bece)}
+*{box-sizing:border-box}
+body{margin:0;color:var(--fg);font:14px/1.5 var(--font-sans,"Segoe UI",Arial,sans-serif)}
+main{max-width:960px;margin:auto}
+button{font:inherit;cursor:pointer;color:inherit;background:transparent;line-height:1.24;border:1px solid var(--edge);border-radius:5px;padding:7px 10px}
+button:hover:not(:disabled),button[aria-pressed=true]{color:var(--hot);background:var(--tone);border-color:var(--hot)}
+button:focus-visible,summary:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+button:disabled{opacity:.4;cursor:default}
+nav,.row,#picks,#group,#keys{display:flex;align-items:center;gap:6px}
+nav{border-bottom:1px solid var(--edge);gap:12px;margin-bottom:12px}
+nav button{border:0;border-bottom:2px solid transparent;border-radius:0;font-size:14px;font-weight:600;padding:8px 2px}
+nav button[aria-pressed=true]{background:transparent}
+nav span{margin-left:auto;font-size:12px;letter-spacing:.04em;color:var(--hint)}
+.row{justify-content:space-between;flex-wrap:wrap;margin:10px 0}
+.row button{font-size:13px}
+#scene svg{display:block;width:100%;height:auto;border-radius:var(--radius,8px)}
+#strip,#group{display:grid;gap:4px;grid-template-columns:repeat(8,1fr);margin-bottom:10px}
+#strip button,#group button,#picks button{font-size:13px;padding:7px 2px}
+#group{grid-template-columns:repeat(4,1fr)}
+#picks{margin:9px 0;flex-wrap:wrap}
+#picks button{padding:7px 9px}
+h2{font-size:18px;margin:12px 0 4px;line-height:1.25}
+p{margin:5px 0 9px}
+kbd{font:600 12px/1.4 var(--font-mono,monospace);border:1px solid var(--edge);border-bottom-width:2px;border-radius:5px;padding:4px 8px}
+#keys{flex-wrap:wrap;margin:10px 0}
+#hint,#legend{color:var(--hint);font-size:13px}
+#legend{margin-right:auto}
+#hint{padding-top:9px;border-top:1px solid var(--edge)}
+#compare{margin-right:6px}
+#controls{line-height:1.55}
+#controls section{padding:10px 0;border-bottom:1px solid var(--edge)}
+#controls h2{font-size:16px;margin:0 0 4px}
+#controls p{margin:3px 0}
+#controls b{color:var(--hot)}
+[hidden]{display:none!important}
+@media(max-width:620px){#strip{grid-template-columns:repeat(4,1fr)}nav{gap:9px}nav button{font-size:13px}nav span{font-size:11px}body{font-size:13px}#legend{width:100%}#compare{margin-right:auto}.row{justify-content:end}h2{font-size:16px}#keys{gap:4px}kbd{font-size:11px}#picks button{font-size:12px}}
+@media(max-width:430px){nav span{font-size:0}nav span:after{content:'Concept';font-size:11px}}
+</style>
+<main>
+<nav aria-label="Storyboard sections"><button id="route">Route</button><button id="targets">Snap targets</button><button id="rules">Controls</button><span>STEP 3D  /  CONCEPT</span></nav>
+<div id="pages">
+<div id="strip" role="group" aria-label="Route frames"></div>
+<div id="group" role="group" aria-label="Target feature"></div>
+<div id="scene"></div>
+<div id="picks" role="group" aria-label="Target choices"></div>
+<div class="row"><span id="legend"></span><button id="compare"></button><button id="prev" aria-label="Previous example">← Back</button><button id="next">Next →</button></div>
+<article aria-live="polite">
+<h2 id="title"></h2>
+<div id="keys"></div>
+<p id="description"></p>
+<p id="hint"></p>
+</article>
+</div>
+<div id="controls" hidden>
+<section><h2>One point picker</h2>
+<p><b>Hover</b> highlights the geometry. The cross shows exactly where a click would land. <b>W</b> cycles valid locations on the same feature. <b>Shift+W</b> goes back. The group stays fixed while cycling. Move off the feature to start over.</p>
+<p>Use the same choices in Add, E and the target half of G → C. For a move, the origin still comes from the selected controls. The origin stays put until you accept a destination or cancel.</p></section>
+<section><h2>Proposed shortcuts in Step 3D</h2>
+<p><b>W · Next target.</b> A rim offers a near center, an axis midpoint, a far center and a point on the rim. Only show verified geometry. An isolated circle has no far end.</p>
+<p><b>T · Through hole.</b> Only during Add or Extend. Aim at the entry rim. Tap T to preview the matching exit. Tap again to return to one point. The two inside handles are straight. Outside handles remain editable. For a blind recess or uncertain exit, pick a single target or explicitly pick two centers.</p>
+<p><b>Hold Q · Peek.</b> In a rope pick, the face under the pointer fades and the rest of that obstruction becomes wireframe near the pointer. The obstruction stays fixed until release. Once you grab a point or span, releasing Q restores shading without dropping the grab.</p>
+<p><b>D · Normal offset.</b> In Add or Extend, hover a face or rim center and press D to fix the base. Type a signed distance and press Enter. This borrows the direction from the part. In ordinary moves G → D still picks a face normal.</p>
+<p>The shortcut bar names the active pick. Outside a rope point prompt, T still duplicates a step and D still starts a copy command. Peek is confined to Step 3D. The Inspector stays property-only.</p></section>
+<section><h2>Shape and depth in the same drag</h2>
+<p><b>Drag a span</b> to bend it between fixed anchors. Grab nearer an end for more influence there. A selected anchor carries its tangents. Square marks are anchors, circles are handles.</p>
+<p><b>Ctrl before clicking</b> on a span in Auto inserts a knot. Keep the visible shape and both printed tips fixed. <b>Ctrl after the drag starts</b> switches to viewing depth. Releasing Ctrl resumes screen movement at the new depth without jumping.</p>
+<p><b>G → D</b> uses a face normal for a measured offset. <b>X / V / Z</b> still constrain axes during a transform. For a point halfway between features, choose <b>Between</b> in the palette at the target prompt.</p></section>
+<section><h2>Finish and recover</h2>
+<p>Click or Enter accepts a placement. Releasing the mouse accepts a drag. Esc discards the whole live gesture. One undo restores the entire accepted change, including both bore points or both parts of a drag. No history for looking or cycling.</p>
+<p><b>Tab</b> returns to Object mode. A snap stores a position in this step. Right-drag still orbits. <b>C → C</b> saves framing. Peek, guides, previous positions and depth cues never print.</p></section>
+</div>
+</main>
+<script>
+const stages=[
+ [
+  "Overview",
+  "Thread the cord behind the brace",
+  "Thread a cord through the left panel, attach it to the upper hole on the right and shape the run behind the brace. Then move just the right end to the lower hole.",
+  "Step 3D | Hybrid | Spline Edit",
+  "The seven frames follow one editing session in the same saved step. The dashed line reveals the hidden span. The camera stays fixed."
+ ],
+ [
+  "Thread",
+  "Pick the bore once",
+  "In a saved step, choose Add 3D rope. Hover the left rim and tap T. The two squares mark entry and exit. One click places both points, keeps the bore straight and leaves the exit selected.",
+  "Space → Add 3D rope | T | Click",
+  "T is optional. A normal click places one point. If the exit is uncertain, pick the second rim explicitly."
+ ],
+ [
+  "Extend",
+  "Land on the center, even in empty space",
+  "Press E. Brush the upper rim on the right panel. The whole rim is a target for its center. The preview runs from the last anchor to that exact point. Click to place the end.",
+  "E | Hover rim | Click",
+  "W cycles the candidates on that feature. The name beside the pointer distinguishes the near center, axis midpoint, far center and rim itself."
+ ],
+ [
+  "Peek",
+  "Reach the cord through the brace",
+  "Hold Q over the brace. The face under the cursor fades so you can reach the cord behind it. Move onto the span between the two squares and press the mouse button.",
+  "Hold Q | Press on span",
+  "Release Q and the brace returns. The drag keeps the span you grabbed. Peeking changes neither the rope nor the printed step."
+ ],
+ [
+  "Shape",
+  "Pull slack into one span",
+  "Drag down. The two round handles change the bend. The square endpoints stay fixed and the short section through the panel stays straight. The thin dotted line marks the starting shape.",
+  "Drag | Keep mouse down",
+  "Grab closer to an end to bias the bend. A temporary dashed trace keeps the held segment readable through the solid brace."
+ ],
+ [
+  "Depth",
+  "Move behind the brace without orbiting",
+  "Keep the mouse down and hold Ctrl. Drag upward to move the grabbed point away from you. The depth strip shows a 12 mm shift while the main silhouette stays fixed. Release the mouse to accept the bend and depth together.",
+  "Hold Ctrl after drag | Drag up | Release mouse",
+  "The inset shows depth at this pick. It cannot confirm clearance along the full route. For an exact offset normal to a face, use G → D."
+ ],
+ [
+  "Retarget",
+  "Correct the attachment without redrawing",
+  "Select the right endpoint. Press G then C, click the selected square as the origin and hover the lower rim. The old route stays faint until you click the new center. The other end stays fixed.",
+  "G → C | Pick origin | Pick target",
+  "Moving away clears only the target preview. Esc cancels the move. The same choices appear in Extend and G → C. Explore them in Snap targets."
+ ],
+ [
+  "Proof",
+  "Check what the reader will see",
+  "Press Tab to leave spline Edit. The step shows the finished cord with the brace opaque. No handles, guides or temporary dashes print. If the hidden run matters to the reader, choose the rope’s existing X-ray property deliberately.",
+  "Tab | Inspect saved framing",
+  "Illustration ropes keep fixed positions in this step. Moving a board later does not carry a snapped anchor with it."
+ ]
+]
+const picks=[
+ [
+  "Rim",
+  "Near center",
+  "Hover the circular edge anywhere along its length. The highlighted ring identifies the feature, and the cross marks the exact point that a click would place.",
+  "A click places one point. T in Add or Extend previews both ends of a verified bore."
+ ],
+ [
+  "Rim",
+  "Axis midpoint",
+  "Tap W once to move from the entrance to halfway through the bore. No orbit or second point pick is needed.",
+  "The axis is a line. Near, halfway and far identify three different positions on it."
+ ],
+ [
+  "Rim",
+  "Far center",
+  "Tap W again. The whole candidate group stays on the same bore while the cross moves to the rear plane.",
+  "Only the target changes. This places one point at the exit, unlike T, which places the entire straight passage."
+ ],
+ [
+  "Rim",
+  "On rim",
+  "Move along the highlighted edge to place a point on its circumference. This is useful for a curve that touches a lip instead of passing through its center.",
+  "Once a drag captures the edge, stay on it until release. The nearby face cannot steal the drag."
+ ],
+ [
+  "Edge",
+  "Midpoint",
+  "Acquire the whole straight edge. Its midpoint is an exact target even when the pointer is near one end.",
+  "The midpoint belongs to the geometry. Moving the cursor along the same edge leaves the midpoint in place."
+ ],
+ [
+  "Edge",
+  "Nearest point",
+  "Choose On edge to slide the target along the real edge. The cross follows the pointer.",
+  "A drag stays on that edge while the button is held. Releasing the button records a position, not a permanent attachment."
+ ],
+ [
+  "Edge",
+  "Perpendicular foot",
+  "With a move origin or previous point already chosen, drop a perpendicular from it. The cross stays there as the pointer moves.",
+  "Only offered when the foot lies within this edge. An apparent crossing in the camera view is insufficient."
+ ],
+ [
+  "Face",
+  "Area centroid",
+  "Point inside the face away from its boundaries. The area centroid uses the actual outline and subtracts openings. The two identical holes in this example are symmetric.",
+  "If the centroid falls in empty space, show a hollow cross and name it “Centroid outside face”. On face remains the default material target."
+ ],
+ [
+  "Face",
+  "On face",
+  "Choose On face for the actual surface beneath the pointer. The point stays on the face while you adjust it.",
+  "The orange point has a real surface under it. An open hole is not a valid surface target."
+ ],
+ [
+  "Between",
+  "Two references",
+  "At a point prompt, choose Between in the palette. Pick A and B. Their 3D midpoint becomes the proposed point for the original operation.",
+  "The two references never become knots or construction objects. The midpoint here coincides with the face centroid only because the holes are symmetric."
+ ],
+ [
+  "Offset",
+  "Normal offset",
+  "During Extend, hover the near rim center and press D. Type 24 and press Enter. The new knot lands 24 mm out from the face along the displayed normal, even though there is nothing to pick there.",
+  "The center is a reference, so only the raised point is added. Negative values travel in the opposite direction. For an existing point use G → D. Ctrl during a drag instead follows the viewing direction."
+ ]
+]
+const defs="<defs>\n<linearGradient id=\"night\" x2=\"0\" y2=\"1\"><stop stop-color=\"#151a21\"/><stop offset=\"1\" stop-color=\"#0b0e13\"/></linearGradient>\n<linearGradient id=\"maple\" x1=\".04\" x2=\".95\" y2=\".98\"><stop stop-color=\"#ffebcc\"/><stop offset=\".44\" stop-color=\"#ecd0aa\"/><stop offset=\"1\" stop-color=\"#c89b6b\"/></linearGradient>\n<linearGradient id=\"floor\" x2=\".38\" y2=\"1\"><stop stop-color=\"#a27852\"/><stop offset=\".61\" stop-color=\"#ccae87\"/><stop offset=\"1\" stop-color=\"#d9b993\"/></linearGradient>\n<linearGradient id=\"front\" x2=\".95\" y2=\".1\"><stop stop-color=\"#bb875c\"/><stop offset=\".22\" stop-color=\"#c89665\"/><stop offset=\".93\" stop-color=\"#a7754f\"/><stop offset=\"1\" stop-color=\"#885738\"/></linearGradient>\n<linearGradient id=\"hole\" x2=\".9\" y2=\".6\"><stop stop-color=\"#342116\"/><stop offset=\".65\" stop-color=\"#704122\"/><stop offset=\"1\" stop-color=\"#b5804d\"/></linearGradient>\n<pattern id=\"dots\" width=\"26\" height=\"26\" patternUnits=\"userSpaceOnUse\"><circle cx=\"1.5\" cy=\"1.5\" r=\"1\" fill=\"#93a5c6\" opacity=\".14\"/></pattern>\n<pattern id=\"grain\" width=\"49\" height=\"145\" patternUnits=\"userSpaceOnUse\" patternTransform=\"skewX(-5)\"><path d=\"M3 0Q4 53 2 83T3 145 M15 0Q9 42 13 93T15 145 M20 0Q15 44 21 98T20 145 M38 0Q48 82 38 145 M35 0Q44 82 35 145\" fill=\"none\" stroke=\"#63401b\" stroke-opacity=\".12\" stroke-width=\".85\"/><path d=\"M5 0Q6 53 4 83T5 145 M24 0Q19 44 25 98T24 145 M40 0Q50 82 40 145\" fill=\"none\" stroke=\"#fffbe3\" stroke-opacity=\".19\" stroke-width=\".9\"/></pattern>\n<pattern id=\"grainH\" width=\"158\" height=\"23\" patternUnits=\"userSpaceOnUse\" patternTransform=\"rotate(6)\"><path d=\"M0 4Q84 -1 158 4 M0 8Q94 4 158 8 M0 15Q116 20 158 15 M0 22Q86 18 158 22\" stroke=\"#623f22\" fill=\"none\" stroke-opacity=\".13\"/></pattern>\n<filter id=\"shade\" x=\"-40%\" y=\"-60%\" width=\"200%\" height=\"260%\"><feGaussianBlur stdDeviation=\"9\"/></filter>\n<filter id=\"soft\" x=\"-50%\" y=\"-50%\" width=\"200%\" height=\"200%\"><feGaussianBlur stdDeviation=\"3\"/></filter>\n</defs>"
+function view(s,alt=false){
+ const show=(s===0||s===3)&&!alt, edit=s!==7, ice='#72c8ff', amber='#ffac42', mint='#7cead8', off='#e9edf4', dark='#10151d'
+ let img='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 512" width="960" height="512" role="img" aria-label="'+stages[s][1]+'">'+defs+'<rect width="960" height="512" fill="url(#night)"/><rect width="960" height="512" fill="url(#dots)"/>'
+ function p(x,y,z){return [113+x+.55*y,360+.105*x-.28*y-z]}
+ function path(d,fill='none',c='none',w=1,more=''){img+='<path d="'+d+'" fill="'+fill+'" stroke="'+c+'" stroke-width="'+w+'" stroke-linejoin="round" stroke-linecap="round" '+more+'/>'}
+ function poly(pts,fill,c='#533d2f',w=1,more=''){path('M'+pts.map(v=>p(...v)).join('L')+'Z',fill,c,w,more)}
+ function line(a,b,c,w=1.5,more=''){path('M'+a+'L'+b,'none',c,w,more)}
+ function label(x,y,t,c=off,n=19,align='start',bold=500){img+='<text x="'+x+'" y="'+y+'" font-size="'+n+'" text-anchor="'+align+'" fill="'+c+'" font-family="Segoe UI, Arial, sans-serif" font-weight="'+bold+'">'+t+'</text>'}
+ function rect(x,y,w,h,fill,r=0,c='none'){img+='<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="'+r+'" fill="'+fill+'" stroke="'+c+'"/>'}
+ function circle(a,r,fill,c='none',w=2){img+='<circle cx="'+a[0]+'" cy="'+a[1]+'" r="'+r+'" fill="'+fill+'" stroke="'+c+'" stroke-width="'+w+'"/>'}
+ const dash='stroke-dasharray="5 6"',ink='#151923',glow='#9ad8ff'
+ function square(a,hot=false){rect(a[0]-7,a[1]-7,14,14,hot?amber:off,2,dark);rect(a[0]-4,a[1]-4,8,8,hot?amber:dark,1)}
+ function cross(a,c=amber){line([a[0]-12,a[1]],[a[0]+12,a[1]],c,2);line([a[0],a[1]-12],[a[0],a[1]+12],c,2)}
+ function mouse([x,y]){path('M'+x+' '+y+'l7 31 6 -10 9 12 6 -5 -9 -11 12 -1Z','#fff',dark,2)}
+ function tag(x,y,w,t,a,c=ice){
+ let u=Math.min(x+w-16,Math.max(x+16,a[0])),v=a[1]>y+20?y+38:y
+ let d='M'+a+'L'+u+' '+v
+ path(d,'none',dark,3);path(d,'none',c,1.5);rect(x,y,w,38,'#0e1823',6,c);label(x+12,y+25,t,c,19,'start',600)
+ }
+ function timber(x,y,z,w,l,h,kind='board'){
+ let a=x+w,b=y+l,c=z+h,base=kind==='base',post=kind==='post'
+ let top=[[x,y,c],[a,y,c],[a,b,c],[x,b,c]],face=[[x,y,z],[x,b,z],[x,b,c],[x,y,c]],side=[[x,y,z],[a,y,z],[a,y,c],[x,y,c]]
+ poly(top,base?'url(#floor)':'#ffe6c1')
+ poly(top,'url(#grainH)','none')
+ poly(face,'url(#maple)');poly(face,'url(#grain)','none')
+ poly(side,post?'url(#maple)':'url(#front)');poly(side,post?'url(#grain)':'url(#grainH)','none')
+ for(let i=1;i<8;i++){
+  const col=i%2===0?'#ffe1ae':'#603820'
+  if(!base&&!post){line(p(x+w*i/8,y,z),p(x+w*i/8,y,c),col,1.4,'opacity=".55"');line(p(x+w*i/8,y,c),p(x+w*i/8,b,c),col,1,'opacity=".55"')}
+  if(base){line(p(x,y,z+h*i/8),p(a,y,z+h*i/8),col,1.4,'opacity=".64"');line(p(x,y,z+h*i/8),p(x,b,z+h*i/8),col,1.3,'opacity=".55"')}
+  if(post){line(p(x,y+l*i/8,z),p(x,y+l*i/8,c),col,1.3,'opacity=".52"');line(p(x,y+l*i/8,c),p(a,y+l*i/8,c),col,1,'opacity=".52"')}
+ }
+ line(p(x,y,c),p(a,y,c),'#ffebcb',1.2);line(p(x,y,c),p(x,b,c),'#ffebcb',1.1)
+ }
+ function hole(x,y,z,hot=false,r=20){
+ let pt=p(x,y,z),[u,v]=pt
+ img+='<g transform="matrix(.55 -.28 0 1 '+u+' '+v+')">'
+ circle([0,0],r+1,'#fff2cd');circle([0,0],r,'url(#hole)',hot?amber:'#5d3b1c',hot?4:1.8)
+ path('M-5 '+(-r+1)+'Q-27 0 -5 '+(r-1)+'Q5 4 -5 '+(-r+1),'#281c16')
+ if(hot)circle([0,0],r+5,'none','#ffae46',2)
+ img+='</g>'
+ }
+ const A=p(42,150,135),B=p(76,150,135),C=p(556,150,135),D=p(556,150,67)
+ const lower=s===7||s===6&&!alt, end=lower?D:C
+ let pull=(s>=4||s===0)?(s===4&&alt?0:99):0
+ const bend=(e,n)=>[ [B[0]+154,B[1]+16+n], [e[0]-154,e[1]-16+n] ]
+ const curve=(e,n)=>'M'+B+' C'+bend(e,n).join(' ')+' '+e
+ const mid=(e,n)=>[(B[0]+e[0])/2,(B[1]+e[1])/2+.75*n]
+ const at=mid(end,pull), seg=curve(end,pull)
+ let ghost=show||((s===4||s===5||s===6)&&!alt)
+ // Fixed orthographic camera, all storyboard frames.
+ poly([[6,0,-29],[630,0,-29],[630,305,-29],[6,305,-29]],'#010307','none',0,'filter="url(#shade)"')
+ timber(0,0,-23,620,300,23,'base')
+ for(let [x,y,w,l] of [[42,18,34,267],[556,18,34,267],[345,52,69,33]]){
+ poly([[x-4,y,0],[x+w,y,0],[x+w+45,y+14,0],[x+w+38,Math.min(y+l+53,300),0],[x,Math.min(y+l,300),0]],'#54301b','none',0,'filter="url(#shade)" opacity=".46"')
+ }
+ for(const x of [132,486])for(const y of [44,252]){
+ const [u,v]=p(x,y,0);img+='<g transform="matrix(1 .105 .55 -.28 '+u+' '+v+')">';circle([0,0],10,'#72533b','#fae2c8',1.8);circle([1,1],6,'#3d2e21');img+='</g>'
+ }
+ timber(556,18,0,34,267,232)
+ hole(556,150,135,s===2);hole(556,150,67,s===6)
+ if(s!==1){
+ if(s===6&&!alt||s===4&&!alt)path(curve(C,s===6?99:0),'none','#c6d6ec',2.4,dash)
+ path(seg,'none','#462507',13.5)
+ path(seg,'none','#d26a12',11)
+ path(seg,'none',s===2?'#ffd398':'#ff9a30',7)
+ path(seg,'none','#ffe2a0',2,'transform="translate(0 -2)"')
+ }
+ timber(42,18,0,34,267,232)
+ hole(42,150,135,s===1);hole(42,150,67)
+ if(s!==1){circle(A,5.6,'#e98625','#5e3519',1.4)}
+ if(show)img+='<g opacity=".19">'
+ timber(345,52,0,69,33,238,'post')
+ if(show)img+='</g>'
+ if(show){
+ poly([[345,52,0],[414,52,0],[414,52,238],[345,52,238]],'#4a97ba33',ice,2,dash)
+ line(p(345,52,238),p(345,85,238),ice,1.7);line(p(345,85,238),p(414,85,238),ice,1.7)
+ }
+ if(edit){
+ if(s===1){
+  line([A[0]-60,A[1]-6.3],[B[0]+74,B[1]+7.77],ice,1.8,dash)
+  line(A,B,ink,9);line(A,B,amber,5)
+  tag(34,109,141,'Entry center',A);tag(305,119,165,'Exit  ·  18 mm',B,amber)
+  square(A);square(B,true);mouse([A[0]-6,A[1]+4])
+  rect(530,68,270,82,'#101923',7,'#445367');label(550,96,'Through hole',mint,19,'start',600);label(550,130,'2 anchors  /  straight bore',off,18)
+ } else{
+  if(s===2||s===6||s===0||s===3||s===4||s===5){
+    img+='<defs><clipPath id="exit"><rect x="271" y="150" width="38" height="150"/></clipPath></defs><g clip-path="url(#exit)">';path(seg,"none",ink,6);path(seg,"none",amber,3,dash);img+="</g>";line(A,B,ink,6);line(A,B,ice,2.5,dash);square(A);square(B)
+    if(ghost||s===2) {img+='<g><clipPath id="behind"><rect x="486" y="118" width="89" height="265"/></clipPath><g clip-path="url(#behind)">';path(seg,'none',dark,8);path(seg,'none',show?amber:'#ffc27a',4,'stroke-dasharray="7 7"');img+='</g></g>'}
+    square(end,s===6||s===2)
+  }
+  if(s===0&&show){tag(39,96,180,'Straight bore',A);tag(381,78,238,'Behind the brace',at,amber);tag(700,135,206,'Rim center',C);circle(at,6,amber,ink)}
+  if(s===2){tag(621,79,265,'Near center   ·   1 of 4',C,amber);mouse([C[0]+8,C[1]+7]);tag(40,103,165,'Bore exit',B);cross(C,amber)}
+  if(s===3){if(show){tag(292,58,247,'Q held  ·  brace ghosted',p(369,52,222));tag(594,126,187,'Span  ·  pull',at,amber);circle(at,7,amber,dark);mouse(at)}
+  else tag(304,58,230,'Q up  ·  brace solid',p(369,52,222))}
+  if(s===4||s===5){
+   const handles=bend(C,pull)
+   for(let j=0;j<2;j++){line([B,C][j],handles[j],dark,4);line([B,C][j],handles[j],ice,2);circle(handles[j],6,ice,dark)}
+   if(s===4){if(!alt){line(mid(C,0),at,off,1.8,dash);circle(mid(C,0),4,off);tag(605,133,196,'Drag for slack',at,amber)}else{tag(549,139,181,'Before drag',at)}}
+   if(s===5){tag(594,132,alt?180:226,alt?'At drag start':'Ctrl  ·  12 mm back',at,amber)}
+   circle(at,7,amber,dark);mouse([at[0]+1,at[1]+1])
+  }
+  if(s===6){line(C,D,ice,2.5,dash);square(C);tag(641,119,191,'Move origin',C);tag(682,395,222,'Lower rim center',D,amber);mouse([D[0]+4,D[1]+1])}
+ }
+ }
+ if(s===5){
+  rect(38,374,521,122,'#101923',8,'#516078')
+  label(53,406,'DEPTH SLICE',ice,15,'start',700);label(53,438,alt?'0 mm':'12 mm back',off,20,'start',600);label(53,472,'Viewer below', '#9eafc4',16)
+  paneDepth()
+ }
+ function paneDepth(){
+  const py=alt?432:400
+  rect(340,450,66,22,'#dbb687',2);label(420,467,'Brace',off,16)
+  line([222,432],[524,432],ice,1.5,dash)
+  path('M222 432 C275 432 306 '+py+' 373 '+py+' S472 432 524 432','none',amber,4)
+  circle([373,py],5,amber);line([373,432],[373,py],amber,1.5)
+ }
+ return img+'</svg>'
+}
+function targets(n){
+ const [type,name]=picks[n], blue='#79caff', gold='#ffb04c', ink='#0c1117', white='#eef4ff', isR=n<4,isE=n>=4&&n<7
+ let html='<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="'+name+'" width="960" height="512" viewBox="0 0 960 512">'+defs+'<rect width="960" height="512" fill="url(#night)"/><rect width="960" height="512" fill="url(#dots)"/>'
+ function trace(d,c,w=2,fill='none',more=''){html+='<path d="'+d+'" stroke="'+c+'" stroke-width="'+w+'" fill="'+fill+'" stroke-linejoin="round" stroke-linecap="round" '+more+'/>'}
+ function disk(x,y,r,c,f='none'){html+='<circle cx="'+x+'" cy="'+y+'" r="'+r+'" fill="'+f+'" stroke="'+c+'" stroke-width="2"/>'}
+ function text(x,y,t,col=white,size=20,al='start'){html+='<text x="'+x+'" y="'+y+'" fill="'+col+'" font-size="'+size+'" font-weight="600" font-family="Segoe UI, Arial, sans-serif" text-anchor="'+al+'">'+t+'</text>'}
+ const edge='M162 156L690 92',face=edge+'V363L162 427Z',dash='stroke-dasharray="5 5"'
+ trace('M690 92l91 39v271l-91 -39Z','#d3af89',1,'url(#front)')
+ trace('M162 427l91 39 528 -64 -91 -39Z','#d3af89',1,'#a1734c')
+ for(let i=1;i<9;i++)trace('M'+(690+91*i/9)+' '+(92+39*i/9)+'v271l-528 64',i%2?'#f5d7ab':'#754c30',2)
+ trace(face,'#f8dbb1',2,'url(#maple)');trace(face,'none',0,'url(#grain)')
+ if(type==='Face')trace(face,blue,4,'#398fd444')
+ const A=[293,276],B=[559,243],M=[426,259.5]
+ for(let [x,y] of [A,B]){
+  html+='<g transform="matrix(1 -.1212 0 1 '+x+' '+y+')">'
+  disk(0,0,48,'#f5dcb9','url(#hole)');trace('M-4 -46 A46 46 0 0 0 -4 46Q-42 4 -4 -46','#4f3325',1,'#352418')
+  if((x===293&&isR)||n===9)disk(0,0,49,blue)
+  html+='</g>'
+ }
+ if(isR){
+  trace('M225 247L459 347',ink,4)
+  trace('M225 247L459 347',blue,2,'none',dash)
+  trace('M384 315m-48 6 a48 48 0 1 1 96 -12 a48 48 0 1 1 -96 12','#3d4958',2,'none',dash)
+  for(let j=0;j<3;j++)disk(293+j*45.5,276+j*19.5,5,blue,ink)
+ }
+ if(isE)trace(edge,blue,6)
+ let pt=[[293,276],[338.5,295.5],[384,315],[293,228],[426,124],[598,103.15],[379,129.70],M,[479,334],M][n]
+ if(n===6){trace('M379 129.70v160',ink,2,'none',dash);trace('M379 146l15 -1.82v-17',ink);disk(379,297,6,ink,blue);text(401,304,'Move origin',ink)}
+ if(n===9){trace('M293 276L559 243',ink,3);for(let [x,y] of [A,B]){disk(x,y,6,blue,ink);text(x-8,y-70,x<400?'A':'B',ink,24)}}
+ if(n===10){
+  pt=[172,224]
+  trace('M384 315L293 276',ink,2,'none',dash)
+  trace('M293 276L172 224',ink,6)
+  trace('M293 276L172 224',blue,3)
+  trace('M190 221L172 224L183 239',blue,3)
+  disk(293,276,6,blue,ink)
+  text(228,184,'+24 mm',ink,20)
+  text(353,278,'Base',ink,20)
+ }
+ const [x,y]=pt
+ let left=n!==5&&n!==8
+ const pos=left?44:631, start=left?222:706
+ const wire='M'+x+' '+y+'L'+start+' 72'
+ trace(wire,ink,4);trace(wire,gold,1.7)
+ html+='<rect x="'+pos+'" y="28" width="274" height="45" rx="6" stroke="'+gold+'" fill="#111923"/>'
+ text(pos+14,57,name,gold,21)
+ disk(x,y,12,ink,ink);disk(x,y,10,gold,ink);trace('M'+(x-16)+' '+y+'h32M'+x+' '+(y-16)+'v32',gold,2.8)
+ const [mx,my]=n===10?A:isR?[293,228]:isE?[598,103]:n===7?[475,324]:pt
+ trace('M'+(mx+3)+' '+(my+3)+'l7 33 7 -11 9 12 6 -5 -10 -12 13 -1Z',ink,2,white)
+ text(36,490,n===10?'Face normal':type==='Between'?'Two picks   /   One derived point':type+'   /   '+(1+n-picks.findIndex(d=>d[0]===type))+' of '+picks.filter(d=>d[0]===type).length,blue,19)
+ text(918,490,n===10?'E → D    /    Extend':'G → C    /    Target',white,19,'end')
+ return html+'</svg>'
+}
+const el=id=>document.getElementById(id)
+let panel=0,stage=0,target=0,alt=false
+const topics=['route','targets','rules']
+const compare={0:['Solid view','Show route'],3:['Release Q','Hold Q'],4:['Before drag','After drag'],5:['Before depth','After depth'],6:['Old attachment','New attachment']}
+function add(parent,name,click){
+ const button=document.createElement('button')
+ button.textContent=name;button.onclick=click;el(parent).append(button);return button
+}
+function select(id,active){Array.from(el(id).children).forEach((b,i)=>b.setAttribute('aria-pressed',String(i===active)))}
+function display(){
+ topics.forEach((id,i)=>el(id).setAttribute('aria-pressed',String(i===panel)))
+ el('controls').hidden=panel!==2;el('pages').hidden=panel===2
+ if(panel===2)return
+ const snap=panel===1, idx=snap?target:stage, entry=(snap?picks:stages)[idx],end=snap?picks.length-1:7
+ el('group').hidden=el('picks').hidden=!snap
+ el('strip').hidden=snap
+ el('scene').innerHTML=snap?targets(target):view(stage,alt)
+ el('title').textContent=entry[1]
+ el('description').textContent=entry[2]
+ el('hint').textContent=snap?entry[3]:entry[4]
+ el('keys').replaceChildren()
+ let keys=snap?(target===10?'E | Hover rim | D | 24 | Enter':target===9?'Between | A | B': 'Hover | W to cycle | Click'):entry[3]
+ for(const part of keys.split(' | ')){let k=document.createElement('kbd');k.textContent=part;el('keys').append(k)}
+ if(snap){
+  let group=entry[0]
+  select('group',groups.indexOf(group))
+  if(el('picks').dataset.kind!==group){
+   el('picks').dataset.kind=group;el('picks').replaceChildren()
+   picks.forEach((p,i)=>{if(p[0]===group)add('picks',p[1],()=>{target=i;display()})})
+  }
+  select('picks',idx-picks.findIndex(p=>p[0]===group))
+ }else select('strip',stage)
+ el('legend').textContent=snap?'Blue marks the feature. Orange marks the pick.':(stage?'Gesture '+stage+' of 7':'One camera  ·  One instruction step')
+ el('prev').disabled=idx===0
+ el('next').textContent=idx===end?(snap?'Controls →':'Snap targets →'):!snap&&idx===0?'Start →':'Next →'
+ el('compare').hidden=snap||!compare[stage]
+ if(!el('compare').hidden)el('compare').textContent=compare[stage][alt?1:0]
+}
+function openPage(i){panel=i;alt=false;display()}
+function step(by){
+ if(panel===2)return
+ alt=false
+ if(!panel){if(stage===7&&by>0){target=0;openPage(1);return}stage=Math.max(0,stage+by)}
+ else {if(target===picks.length-1&&by>0){openPage(2);return}target=Math.max(0,target+by)}
+ display()
+}
+const groups=[...new Set(picks.map(p=>p[0]))]
+el('group').style.gridTemplateColumns='repeat('+groups.length+',1fr)'
+topics.forEach((id,i)=>el(id).onclick=()=>openPage(i))
+stages.forEach((s,i)=>add('strip',s[0],()=>{stage=i;alt=false;display()}))
+groups.forEach(g=>add('group',g,()=>{target=picks.findIndex(p=>p[0]===g);display()}))
+el('prev').onclick=()=>step(-1);el('next').onclick=()=>step(1)
+el('compare').onclick=()=>{alt=!alt;display()}
+document.addEventListener('keydown',e=>{if(panel===2||e.ctrlKey||e.altKey||e.metaKey)return
+ if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();step(e.key==='ArrowRight'?1:-1)}
+})
+display()
+</script>
+</html>

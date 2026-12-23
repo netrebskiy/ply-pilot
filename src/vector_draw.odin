@@ -17,16 +17,16 @@ canvas_screen :: proc(origin: Vec2,pan: Vec2_f64,zoom: f32,p: Vec2_f64) -> Vec2 
 }
 
 canvas_world :: proc(origin: Vec2,pan: Vec2_f64,zoom: f32,p: Vec2) -> Vec2_f64 {
-	return (Vec2_f64(p)-Vec2_f64(origin))/max(f64(zoom),0.01)-pan
+	return (Vec2_f64(p)-Vec2_f64(origin))/max(f64(zoom),1e-12)-pan
 }
 
-canvas_navigate :: proc(pan: ^Vec2_f64,zoom: ^f32,delta: Vec2,wheel: f32,anchor: Vec2) {
+canvas_navigate :: proc(pan: ^Vec2_f64,zoom: ^f32,delta: Vec2,wheel: f32,anchor: Vec2,minimum: f32 = 0.035) {
 	if wheel != 0 {
 		old := zoom^
-		zoom^ = clamp_f32(old*math.pow(f32(1.12),wheel),0.035,250)
+		zoom^ = clamp_f32(old*math.pow(f32(1.12),wheel),minimum,250)
 		pan^ += Vec2_f64(anchor)*(1/f64(zoom^)-1/f64(old))
 	}
-	pan^ += Vec2_f64(delta)/max(f64(zoom^),0.01)
+	pan^ += Vec2_f64(delta)/max(f64(zoom^),1e-12)
 }
 
 vector_mm_to_screen :: proc(vs: ^Vector_Space_State, vr: Rect, p_mm: Vec2_f64) -> Vec2 {
@@ -677,6 +677,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		resize(&app.k3.styles,len(vs.items))
 		for &style in app.k3.styles { style = {} }
 		design := app_get_snapshot(app)
+		if app.async_load.vector_visible { design = app.async_load.result_snap }
 		selected_comp := []bool{}
 		if design != nil {
 			selected_comp = make([]bool, len(design.model.components), context.temp_allocator)
@@ -705,9 +706,9 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 		matches := vector_search_matches(vs,cache,vs_search)
 
 		// Draw in semantic Z-order: Sheet -> Part -> Label
-		snap := app_get_snapshot(app)
+		snap := design
 		bom: []bool
-		if snap != nil { bom = bom_members(&snap.model, app.bom_hover) }
+		if snap != nil && !app.async_load.vector_visible { bom = bom_members(&snap.model, app.bom_hover) }
 
 		draw_order := [3]Flat_Item_Kind{.Sheet, .Part, .Label}
 		scope := app.slot_mode ? slot_scope(app) : Slot_Scope.None

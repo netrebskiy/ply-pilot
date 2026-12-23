@@ -149,6 +149,7 @@ UI_Quad :: struct {
 #assert(size_of(UI_Quad) == 64)
 
 UI_Draw_List :: struct {
+	hollow_frames: bool,
 	quads: []UI_Quad,
 	count: int,
 	storage: ^[dynamic]UI_Quad,

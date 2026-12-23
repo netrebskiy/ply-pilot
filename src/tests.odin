@@ -4045,8 +4045,14 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		testing.expect(t, !app_ready_to_close(&app), "wait for the save before closing")
 		testing.expect(t, app_execute_command(&app, Cmd_Reset_Layout{}))
 		testing.expect_value(t, len(app.versions.ids), 1)
-		testing.expect(t, app_execute_command(&app, Cmd_Create_Version{label = "after dispatch", trigger = .Manual_Checkpoint}))
-		testing.expect(t, app.async_save.owns_pools, "concurrent version edit detaches save storage")
+		// Grow the live columns beyond their initial capacity while the writer holds the original prefix.
+		for i in 0..<64 {
+			testing.expect(t, app_execute_command(&app, Cmd_Create_Version{label = fmt.tprintf("checkpoint %d",i), trigger = .Manual_Checkpoint}))
+		}
+		testing.expect_value(t, len(app.async_save.versions.ids), 1)
+		testing.expect(t, raw_data(app.async_save.versions.ids) == raw_data(app.versions.ids))
+		testing.expect(t, raw_data(app.async_save.str_pool.bytes) == raw_data(app.vector_space.str_pool.bytes))
+		testing.expect(t, len(app.vector_space.proj_pool.ids) > 0 && raw_data(app.async_save.proj_pool.ids) == raw_data(app.vector_space.proj_pool.ids))
 		app_wait_idle(&app)
 		testing.expect(t, app_has_completed_async_save(&app), "async save completed")
 		app_consume_async_save(&app)
@@ -4056,13 +4062,12 @@ test_async_save_and_load_plyp_on_worker_pool :: proc(t: ^testing.T) {
 		bad_path := fmt.tprintf("%s/child.plyp", full_plyp)
 		parent := app.versions.active_id
 		testing.expect(t, app_execute_command(&app, Cmd_Save_Project{path = bad_path}))
-		testing.expect(t, !app.async_save.owns_pools, "save starts without geometry/history copies")
 		app_wait_idle(&app)
 		app_consume_async_save(&app)
 		testing.expect(t, app.close_state == .Save_Failed, "failed save stops close")
 		app.close_state = .None
 		testing.expect_value(t, app.versions.active_id, parent)
-		testing.expect_value(t, len(app.versions.ids), 2)
+		testing.expect_value(t, len(app.versions.ids), 65)
 
 		svg_path := ".build/out/async_project.svg"
 		defer _ = os.remove(svg_path)

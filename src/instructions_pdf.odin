@@ -102,9 +102,12 @@ instr_preflight :: proc(app: ^App_State) -> Instr_Preflight {
 	// Reimports can leave stale references. Publish the current assembly as shown on the canvas.
 	unbound := make(map[u64]bool,context.temp_allocator)
 	first_unbound: u32
+	draft_child: u32
+	for child,parent in s.owners { if parent == 0 { draft_child = child; break } }
 	for o in s.overrides {
-		if o.view == 0 || bindings[o.key] == 1 { continue }
-		if first_unbound == 0 { first_unbound = o.view }
+		view := o.view == 0 ? draft_child : o.view
+		if view == 0 || bindings[o.key] == 1 { continue }
+		if first_unbound == 0 { first_unbound = view }
 		unbound[o.key] = true
 	}
 	first_highlight: u32
@@ -456,7 +459,8 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 		w := max(4,int(math.round(tile.rect.x1*f32(p.dpi)/72)))
 		h := max(4,int(math.round(tile.rect.y1*f32(p.dpi)/72)))
 		if w > 32767 || h > 32767 { return false }
-		pad = max(pad,2+int(math.ceil(ao_radius(2*camera_ortho_half_height(tile.cam)/f32(h)))))
+		radius,_ := ao_radius(job.snap.fit_bounds,tile.cam,f32(h))
+		pad = max(pad,2+int(math.ceil(radius)))
 		for y := 0; y < h; y += 1536 {
 			for x := 0; x < w; x += 1536 {
 				c := Chunk{i,x,y,min(1536,w-x),min(1536,h-y),w,h}

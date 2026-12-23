@@ -151,16 +151,29 @@ instr_color :: proc(text: string) -> (u32,bool) {
 }
 
 instr_override :: proc(s: ^Instr_State, view: u32, key: u64) -> (Instr_Override,int) {
-	if i,ok := s.override_index[{key,u64(view)}]; ok { return s.overrides[i],i }
+	owner := instr_owner(s,view)
+	if owner != view {
+		if i,ok := s.override_index[{key,u64(view)}]; ok {
+			if instr_empty_override(s.overrides[i]) { return s.overrides[i],-1 }
+			return s.overrides[i],i
+		}
+	}
+	if i,ok := s.override_index[{key,u64(owner)}]; ok {
+		o := s.overrides[i]
+		o.view = view
+		return o,i
+	}
 	return Instr_Override{key=key,view=view},-1
 }
 instr_append_override :: proc(s: ^Instr_State,o: Instr_Override) {
 	s.override_index[{o.key,u64(o.view)}] = len(s.overrides)
 	append(&s.overrides,o)
+	s.override_counts[o.view] += 1
 }
 
 instr_drop_override :: proc(s: ^Instr_State,i: int) {
 	o := s.overrides[i]
+	s.override_counts[o.view] -= 1
 	delete_key(&s.override_index,{o.key,u64(o.view)})
 	unordered_remove(&s.overrides,i)
 	if i < len(s.overrides) {
@@ -207,6 +220,8 @@ Instr_State :: struct {
 
 	views: [dynamic]Instr_View,
 	labels: map[u32]Instr_Number,
+	owners: map[u32]u32,
+	override_counts: map[u32]int,
 	override_index: map[[2]u64]int,
 	overrides: [dynamic]Instr_Override,
 	selected: map[u64]bool,
@@ -257,6 +272,9 @@ Instr_Object :: struct #align(8) {
 }
 
 Instr_Canvas :: struct {
+	wrapped: bool,
+	saved_zoom: f32,
+	saved_pan: Vec2_f64,
 	rect: Rect,
 	zoom: f32,
 	pan: Vec2_f64,
@@ -392,22 +410,22 @@ instr_host :: proc(s: ^Instr_State, pos: Vec2_f64) -> u32 {
 instr_canvas_fit :: proc(s: ^Instr_State) {
 	c := &s.board
 	if rect_width(c.rect) < 64 || rect_height(c.rect) < 90 { c.zoom = 0; return }
-	lo, hi := Vec2{1e20,1e20}, Vec2{-1e20,-1e20}
-	for v in s.views {
-		p := Vec2{f32(v.pos.x),f32(v.pos.y)}
-		lo.x,lo.y = min(lo.x,p.x),min(lo.y,p.y)
-		size := instr_size(v)
-		hi.x,hi.y = max(hi.x,p.x+size.x),max(hi.y,p.y+size.y)
+	proj := instr_projection(s)
+	lo,hi := Vec2_f64{1e30,1e30},Vec2_f64{-1e30,-1e30}
+	for v,i in s.views {
+		pt := v.pos+instr_shift(proj.views,i)
+		end := pt+Vec2_f64(instr_size(v))
+		for k in 0 ..< 2 { lo[k],hi[k] = min(lo[k],pt[k]),max(hi[k],end[k]) }
 	}
-	for o in s.objects {
+	for o,i in s.objects {
 		box := instr_object_bounds(o)
-		lo.x,lo.y = min(lo.x,f32(box.min.x)),min(lo.y,f32(box.min.y))
-		hi.x,hi.y = max(hi.x,f32(box.max.x)),max(hi.y,f32(box.max.y))
+		d := instr_shift(proj.objects,i)
+		for k in 0 ..< 2 { lo[k],hi[k] = min(lo[k],box.min[k]+d[k]),max(hi[k],box.max[k]+d[k]) }
 	}
-	if hi.x <= lo.x { return }
-	size := Vec2{rect_width(c.rect),rect_height(c.rect)}
-	c.zoom = clamp_f32(min((size.x-48)/(hi.x-lo.x),(size.y-72)/(hi.y-lo.y)),0.04,12)
-	c.pan = Vec2_f64((size-(hi+lo)*c.zoom)*0.5)/f64(c.zoom)
+	if hi.x <= lo.x || hi.y <= lo.y { return }
+	size := Vec2_f64{f64(rect_width(c.rect)),f64(rect_height(c.rect))}
+	c.zoom = f32(clamp(min((size.x-48)/(hi.x-lo.x),(size.y-72)/(hi.y-lo.y)),1e-12,12))
+	c.pan = (size/f64(c.zoom)-(hi+lo))*0.5
 }
 
 instr_annotation :: proc(kind: Instr_Kind) -> bool {
@@ -440,7 +458,12 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 	carried: []bool
 	if preview != {} { carried = instr_selected_pages(s) }
 	border :: proc(ui: ^UI_State, clip,r: Rect, col: u32, w: u32, fill: u32 = 0, radius: f32 = 0) {
-		ui_push_quad(&ui.draw_list,{rect={r.x0,r.y0,r.x1,r.y1},clip_rect={clip.x0,clip.y0,clip.x1,clip.y1},color=fill,border_color=col,flags_border=w<<20,corner_radius=radius})
+		flags := w<<20
+		if fill == 0 && radius == 0 && w > 0 {
+			ui.draw_list.hollow_frames = true
+			flags |= 16384
+		}
+		ui_push_quad(&ui.draw_list,{rect={r.x0,r.y0,r.x1,r.y1},clip_rect={clip.x0,clip.y0,clip.x1,clip.y1},color=fill,border_color=col,flags_border=flags,corner_radius=radius})
 	}
 	muted := ui_theme_color(ui,.Text_Muted)
 	accent := ui_theme_color(ui,.Selection_Outline)
@@ -459,9 +482,10 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 	} else if app.inspector_edit.field == .Map_Size {
 		if cmd,ok := app_inspector_command(app).(Cmd_Instr); ok { map_percent = cmd.delta.x }
 	}
-	for o in s.objects {
+	proj := instr_projection(s)
+	for o,object_index in s.objects {
 		if o.kind != .Page { continue }
-		pt := o.pos
+		pt := o.pos+instr_shift(proj.objects,object_index)
 		if instr_carried(carried,o.page) { pt += preview }
 		size := instr_paper(o.format)
 		r := instr_position(c,pt,{f32(size.x),f32(size.y)})
@@ -495,7 +519,7 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 			}
 		}
 		title := fmt.tprintf("Page %d%s",o.page,o.layout_locked ? " · Layout locked" : "")
-		ui_emit_text(ui,title,{r.x0,r.y0-20},muted,area)
+		if rect_width(r) >= 90 { ui_emit_text(ui,title,{r.x0,r.y0-20},muted,area) }
 		border(ui,area,r,pack_rgba8(145,147,154,255),1)
 		if s.selected[instr_object_id(o)] { border(ui,area,r,accent,2) }
 	}
@@ -506,7 +530,7 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 	for i in c.visible {
 		v := s.views[i]
 		if instr_preview_placement(&s.edit) && s.selected[u64(v.id)] { instr_place_view(s.edit.placement,&v) }
-		pt := v.pos
+		pt := v.pos+instr_shift(proj.views,i)
 		if s.selected[u64(v.id)] || instr_carried(carried,v.page) { pt += preview }
 		r := instr_position(c,pt,instr_size(v))
 		c.bounds[i] = r
@@ -540,6 +564,7 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 		base,index := instr_preview_object(s,i)
 		if base.kind == .Page { continue }
 		o := base
+		o.pos += instr_shift(proj.objects,index)
 		if instr_preview_placement(&s.edit) && s.selected[instr_object_id(o)] { instr_place_object(s.edit.placement,&o) }
 		pt := o.pos
 		if s.selected[instr_object_id(o)] || instr_carried(carried,o.page) { pt += preview }
@@ -562,7 +587,7 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 		}
 		if o.kind == .Callout {
 			if s.selected[instr_object_id(o)] { o.pos = pt }
-			instr_draw_callout(app,o,carried)
+			instr_draw_callout(app,o,carried,proj.views)
 			continue
 		}
 		if o.kind == .SVG {
@@ -606,7 +631,7 @@ Instr_Action :: enum {
 	Ghost_Installed, Ghost_Moved, Clear_Ghosts, Checkmark, Cross, Inset, Automatic_Maps, Preview_Maps, Draw_Rope, Toggle_Rope_Edit, Rope_Controls, Knot, Extrude, Insert_Knot, Delete_Knots, Dissolve, Toggle_Closed, Handle_Type, Insert_After, Used, Xray, Contacts, Features, Clear_Contacts, Rope, Rope_Point, Select_Rope, Edit_Rope, Remove_Rope,
 	New_Step, Duplicate, Select, All, Hide, Show, Ghost, Ghost_Unchanged, Reset, Match, Frame,
 	Orbit, Turntable, Pan, Zoom, Begin, Finish, Cancel, Add_Page, Place, Paginate,
-	Move, Move_Object, Fit, Box, Note, Arrow, Arrow_Point, Arrow_Fade, Assembly, Cycle,
+	Move, Move_Object, Fit, Overview, Box, Note, Arrow, Arrow_Point, Arrow_Fade, Assembly, Cycle,
 	Color, Material, Reset_Appearance, Begin_Note, Begin_Color, Begin_Engraving,
 	Commit_Camera, Match_Framing, Match_Camera, Reset_Roll, Front, Right, Top, Isometric, Reverse,
 	Select_Only, Delete, Insert, Clear_Selection, Renumber, Number_Pages,
@@ -653,6 +678,8 @@ instr_init :: proc(app: ^App_State) {
 	s.map_percent = 100
 	instr_usage_init(&s.usage,app.allocator)
 	s.inactive_selection = make([dynamic]bool,app.allocator)
+	s.owners = make(map[u32]u32,app.allocator)
+	s.override_counts = make(map[u32]int,app.allocator)
 	s.override_index = make(map[[2]u64]int,app.allocator)
 	s.selected = make(map[u64]bool,app.allocator)
 	s.rope_ids = make(map[u64]bool,app.allocator)
@@ -687,6 +714,8 @@ instr_destroy :: proc(s: ^Instr_State) {
 	instr_reset_board(s)
 	instr_usage_destroy(&s.usage)
 	delete(s.inactive_selection)
+	delete(s.owners)
+	delete(s.override_counts)
 	delete(s.override_index)
 	delete(s.details)
 	delete(s.map_styles)
@@ -710,13 +739,14 @@ instr_destroy :: proc(s: ^Instr_State) {
 	joint_clear(&s.joints)
 }
 
-instr_clear :: proc(s: ^Instr_State) {
+instr_clear :: proc(s: ^Instr_State,keep_overrides := false,keep_owners := false) {
 	s.leader = 0
 	instr_end_mating_preview(s)
 	instr_edit_end(s,false)
 	instr_clear_maps(&s.usage)
 	s.touching = false
-	clear(&s.override_index)
+	if !keep_owners { clear(&s.owners) }
+	if !keep_overrides { clear(&s.override_index); clear(&s.override_counts) }
 	clear(&s.details)
 	clear(&s.map_styles)
 	s.map_percent = 100
@@ -732,7 +762,7 @@ instr_clear :: proc(s: ^Instr_State) {
 	clear(&s.views)
 	clear(&s.labels)
 	s.next_object = 0
-	clear(&s.overrides)
+	if !keep_overrides { clear(&s.overrides) }
 	clear(&s.selected)
 	s.active, s.anchor, s.pages, s.prefix, s.next_id = 0, 0, 0, 0, 0
 	s.changed, s.dragging = false, false
@@ -962,9 +992,10 @@ instr_tiles :: proc(app: ^App_State, p: ^Render_Scene_Params) {
 	carried: []bool
 	if s.edit.offset != {} { carried = instr_selected_pages(s) }
 	paper := make([dynamic]Rect,context.temp_allocator)
-	for o in s.objects {
+	proj := instr_projection(s)
+	for o,object_index in s.objects {
 		if o.kind != .Page { continue }
-		pt := o.pos
+		pt := o.pos+instr_shift(proj.objects,object_index)
 		if instr_carried(carried,o.page) { pt += s.edit.offset }
 		size := instr_paper(o.format)
 		r := rect_intersect(c.rect,instr_position(c,pt,{f32(size.x),f32(size.y)}))
@@ -972,32 +1003,65 @@ instr_tiles :: proc(app: ^App_State, p: ^Render_Scene_Params) {
 	}
 	p.paper = paper[:]
 	if len(c.bounds) != len(s.views) { return }
-	out := make([dynamic]View_3D,context.temp_allocator)
+	out := make([dynamic]View_3D,0,len(c.visible),context.temp_allocator)
+	requests := make([]Board_Request,p.board.enabled ? len(c.visible)+len(s.objects)+instr_stationary_count(s) : 0,context.temp_allocator)
+	live := board_preview(app)
+	layout := p.content != nil && !app.renderer.atlas.retained
 	for i in c.visible {
 		area := c.bounds[i]
 		clip := rect_intersect(c.rect,area)
 		if rect_width(clip) < 1 || rect_height(clip) < 1 { continue }
 		if rect_width(area) <= 0 || rect_height(area) <= 0 { continue }
 
-		append(&out,instr_tile(app,i,area,true,p.content != nil))
+		v := s.views[i]
+		if p.board.enabled && !(live && i == s.active) && !(s.edit.canvas && s.selected[u64(v.id)] && s.edit.placement.delta.angle_deg != 0) {
+			k := board_key(s,p,v)
+			board_size(&k,&app.renderer,area)
+			requests[len(out)] = {k,i}
+			append(&out,View_3D{rect=area})
+		} else {
+			append(&out,instr_tile(app,i,area,true,layout))
+		}
 	}
+	parents: map[u32]int
 	for i in 0 ..< len(s.objects)+instr_stationary_count(s) {
 		base,index := instr_preview_object(s,i)
 		if base.kind != .Inset { continue }
 		o := base
+		o.pos += instr_shift(proj.objects,index)
 		if instr_preview_placement(&s.edit) && s.selected[instr_object_id(o)] { instr_place_object(s.edit.placement,&o) }
 		if s.selected[instr_object_id(o)] || instr_carried(carried,o.page) { o.pos += s.edit.offset }
 		r := instr_position(c,o.pos,Vec2(2*instr_object_half(o)))
 		clip := rect_intersect(c.rect,r)
-		if rect_width(clip) >= 1 && rect_height(clip) >= 1 { append(&out,instr_inset_tile(app,o,r,true,p.content != nil,index)) }
+		if rect_width(clip) < 1 || rect_height(clip) < 1 { continue }
+		if p.board.enabled {
+			if parents == nil {
+				parents = make(map[u32]int,context.temp_allocator)
+				for v,j in s.views { parents[v.id] = j }
+			}
+			x := instr_inset(o)
+			j,ok := parents[x.parent]
+			if !ok { continue }
+			if !live || j != s.active && !s.selected[instr_object_id(o)] {
+				k := board_key(s,p,s.views[j])
+				k.camera,k.wide = x.camera,false
+				if o.angle != 0 { camera_free_orbit(&k.camera,0,0,f32(o.angle)) }
+				board_size(&k,&app.renderer,r)
+				requests[len(out)] = {k,j}
+				append(&out,View_3D{rect=r,frame=instr_detail_frame(o)})
+				continue
+			}
+		}
+		append(&out,instr_inset_tile(app,o,r,true,layout,index))
 	}
 	p.tiles = out[:]
+	if p.board.enabled { board_schedule(app,p,requests[:len(out)]) }
 }
 
 instr_tile :: proc(app: ^App_State, index: int, area: Rect, preview := false,layout := false,inset: u32 = 0) -> View_3D {
 	p := Render_Scene_Params{curr_snap=app_get_snapshot(app)}
 	view_prepare(app,&p,index,preview,layout,inset)
-	return {area,p.cam,p.poses,p.curr_body_flags,p.effects,p.content,{}}
+	return {area,p.cam,p.poses,p.curr_body_flags,p.effects,p.content,{},0}
 }
 
 instr_draft :: proc(s: ^Instr_State) -> bool {
@@ -1202,6 +1266,7 @@ instr_directions :: proc(app: ^App_State, snap: ^Render_Snapshot) -> (axes: []Ve
 }
 
 instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
+	app.renderer.atlas.inputs_valid = false
 	if c.action == .Cancel { app.joint_job.resume_view = 0 }
 	s := &app.instr
 	s.changed = false
@@ -1227,6 +1292,12 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		s.leader = 0
 	}
 	defer if s.leader > 0 && instr_selected_callout(s) < 0 { s.leader = 0 }
+	if s.board.wrapped {
+		#partial switch c.action {
+		case .New_Step,.Insert_After,.Duplicate,.Duplicate_Objects,.Start_Edit,.Activate_Step,.Activate_Inset:
+			instr_unwrap(s,app.ui.input.mouse_pos)
+		}
+	}
 	layout_edit := s.edit.canvas && !s.edit.leader_drag
 	focus := rope_focus_id(s)
 	defer if s.changed && focus != 0 && s.rope_ids[focus] && rope_focus_id(s) != focus { rope_rebind(s,focus) }
@@ -1422,7 +1493,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		if s.changed && s.edit.rope && len(s.edit.copies) == 0 {
 			if len(s.edit.touched) == 0 || s.edit.extruding { rope_store(s,s.rope_edit-1,s.edit.path[:]) }
 			else {
-				path := rope_path(s,s.details[s.rope_edit-1])
+				path := rope_private(s,s.rope_edit-1)
 				for i in s.edit.touched { path[i] = s.edit.path[i] }
 			}
 			if s.edit.dissolving { rope_only(s,-1) }
@@ -1440,6 +1511,9 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		return instr_transform(app,Cmd_Instr{mode=.Reset,action=c.action})
 	case .Assembly:
 		clear(&s.selected)
+		for o in s.overrides {
+			if o.view == 0 { s.changed = true; instr_unshare(s,0); break }
+		}
 		for i := len(s.overrides)-1; i >= 0; i -= 1 {
 			if s.overrides[i].view == 0 { instr_drop_override(s,i); s.changed = true }
 		}
@@ -1462,19 +1536,10 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			if c.action == .Insert_After && d.kind == .Patch && d.radius == AUTO_MATING { continue }
 			if source != 0 && d.view == source && (c.action == .Duplicate || d.kind == .Rope || c.action == .Insert_After && d.kind != .Used) {
 				d.view = v.id
-				if d.kind == .Rope {
-					first,n := int(d.key),len(rope_path(s,d))
-					d.key = u64(len(s.knots))
-					resize(&s.knots,len(s.knots)+n)
-					copy(s.knots[int(d.key):],s.knots[first:first+n])
-				}
 				append(&s.details,d)
 			}
 		}
-		for i in 0 ..< len(s.overrides) {
-			o := s.overrides[i]
-			if o.view == source { o.view = v.id; instr_append_override(s,o) }
-		}
+		instr_inherit(s,v.id,source)
 		if c.action == .Duplicate && source != 0 {
 			for i in 0 ..< len(s.objects) {
 				o := s.objects[i]
@@ -1504,7 +1569,12 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		copy(s.views[at+1:],s.views[at:len(s.views)-1])
 		s.views[at] = v
 		if c.action == .New_Step && s.usage.valid {
+			front := len(s.views) > 1 && source == s.views[1].id
 			for &id,i in s.usage.first {
+				if front {
+					if id == source { id = v.id }
+					continue
+				}
 				if brep_body_is_flat_only(&snap.model,u32(i)) || !instr_shown(s,v.id,s.keys[i]) { continue }
 				id = v.id
 			}
@@ -1544,7 +1614,17 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	case .Select_Only:
 		if len(s.views) == 0 { return false }
 		instr_select(s,s.active,false,false)
-	case .Fit: instr_canvas_fit(s)
+	case .Fit:
+		s.board.wrapped = false
+		instr_canvas_fit(s)
+	case .Overview:
+		b := &s.board
+		if b.wrapped {
+			b.wrapped,b.zoom,b.pan = false,b.saved_zoom,b.saved_pan
+		} else {
+			b.wrapped,b.saved_zoom,b.saved_pan = true,b.zoom,b.pan
+			instr_canvas_fit(s)
+		}
 	case .Clear_Selection:
 		clear(&s.selected)
 	case .Delete:
@@ -1574,30 +1654,31 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		if s.changed { app_set_status(app,"Renumbered %d pages by step order",count) }
 		else { app_set_status(app,"No page numbers changed") }
 	case .Box:
+		proj := instr_projection(s)
 		if !c.add && !c.keep { clear(&s.selected) }
 		if !s.maps_disabled && !app.draw.parts_only {
 			instr_resolve_maps(app)
-			for page in s.objects {
+			for page,object_index in s.objects {
 				if page.kind != .Page { continue }
 				for sh in s.usage.pages[page.page].sheets {
 					f := instr_map_frame(s,sh)
-					if f.hidden || !box_select_matches(c.area,instr_map_rect(&s.board,f,page.pos),c.span) { continue }
+					if f.hidden || !box_select_matches(c.area,instr_map_rect(&s.board,f,page.pos+instr_shift(proj.objects,object_index)),c.span) { continue }
 					if c.keep { delete_key(&s.selected,sh.key) } else { s.selected[sh.key] = true }
 				}
 			}
 		}
 		for i in instr_candidates(s,c.area) {
 			v := s.views[i]
-			if box_select_matches(c.area,instr_position(&s.board,v.pos,instr_size(v)),c.span) {
+			if box_select_matches(c.area,instr_position(&s.board,v.pos+instr_shift(proj.views,i),instr_size(v)),c.span) {
 				if c.keep { delete_key(&s.selected,u64(v.id)); continue }
 				s.selected[u64(v.id)] = true
 				s.anchor = i
 			}
 		}
-		for o in s.objects {
+		for o,object_index in s.objects {
 			if o.kind == .Page || app.draw.parts_only && instr_annotation(o.kind) { continue }
 			b := instr_object_bounds(o)
-			if box_select_matches(c.area,instr_position(&s.board,b.min,Vec2(b.max-b.min)),c.span) {
+			if box_select_matches(c.area,instr_position(&s.board,b.min+instr_shift(proj.objects,object_index),Vec2(b.max-b.min)),c.span) {
 				if c.keep { delete_key(&s.selected,instr_object_id(o)) } else { s.selected[instr_object_id(o)] = true }
 			}
 		}
@@ -1720,7 +1801,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			if c.action == .Isolate {
 				if app.selected_parts[j] { continue }
 			} else if c.action != .Show_All && c.action != .Ghost_Unchanged && !app.selected_parts[j] { continue }
-			old,k := instr_override(s,v.id,key)
+			old,_ := instr_override(s,v.id,key)
 			o := old
 			#partial switch c.action {
 			case .Hide, .Isolate: o.visibility = BODY_FLAG_HIDDEN
@@ -1741,9 +1822,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			case .Reset_Appearance: o.color,o.material = 0,.Auto
 			}
 			if old == o { continue }
-			if k < 0 { instr_append_override(s,o) }
-			else if instr_empty_override(o) { instr_drop_override(s,k) }
-			else { s.overrides[k] = o }
+			instr_write_override(s,o)
 			if !draft && (old.visibility == BODY_FLAG_HIDDEN) != (o.visibility == BODY_FLAG_HIDDEN) {
 				s.usage.mapped = false
 				if s.usage.valid { instr_update_use(s,j) }
@@ -1905,25 +1984,36 @@ instr_has_data :: proc(s: ^Instr_State) -> bool {
 	return s.maps_disabled || s.map_percent != 100 || s.next_id != 0 || len(s.details) != 0 || len(s.objects) != 0 || len(s.overrides) != 0 || s.draft_camera.distance > 0
 }
 
-instr_capture :: proc(app: ^App_State, meta: ^Version_Meta) {
+instr_capture :: proc(app: ^App_State, meta: ^Version_Meta,step := false) {
 	s := &app.instr
 	if !instr_has_data(s) { return }
-	views,overrides := s.views[:],s.overrides[:]
+	views := s.views[:]
 	objects := s.objects[:]
 	sp := &app.vector_space.str_pool
+	prior: Instr_Record
+	previous_overrides: u32
+	if app.undo_cursor >= 0 {
+		prev := &app.undo_stack[app.undo_cursor].meta
+		if prev.external_masks != 0 { mem.copy(&prior,&prev.selected_bits[8],size_of(prior)) }
+		if prior.magic & INSTR_DIRECTORY != 0 {
+			if roots := str_pool_get(sp,prior.overrides); len(roots) == 8 { mem.copy(&previous_overrides,raw_data(roots),4) }
+		}
+		if !step || prior.magic & INSTR_DIRECTORY == 0 || prior.next_id+1 != s.next_id ||
+		   s.override_counts[s.next_id] > 0 { prior = {} }
+	}
 	rec := Instr_Record{
 		map_percent = s.map_percent,
-		map_styles = str_pool_intern(sp,string(mem.slice_to_bytes(s.map_styles[:]))),
-		knots = str_pool_intern(sp,string(mem.slice_to_bytes(s.knots[:]))),
+		map_styles = instr_pack_blocks(sp,s.map_styles[:],s.pages),
+		knots = instr_pack_blocks(sp,s.knots[:],s.pages),
 		magic = s.manual_maps ? 0x43534e49 : 0x44534e49, next_id = s.next_id, pages = s.pages, finalized = (s.assembly ? 2 : 0) | (s.maps_disabled ? 4 : 0),
 		draft_camera = s.draft_camera,
-		parts = str_pool_intern(sp,string(mem.slice_to_bytes(s.details[:]))),
-		objects = str_pool_intern(sp,string(mem.slice_to_bytes(objects))),
-		views = str_pool_intern(sp,string(mem.slice_to_bytes(views))),
-		overrides = instr_pack_overrides(sp,overrides),
+		parts = instr_pack_blocks(sp,s.details[:],s.pages),
+		objects = instr_pack_blocks(sp,objects,s.pages),
+		views = instr_pack_blocks(sp,views,s.pages),
+		overrides = instr_pack_owners(sp,s,prior.overrides,previous_overrides),
 	}
 	if len(s.map_styles) > 0 { rec.magic = s.manual_maps ? 0x45534e49 : 0x46534e49 }
-	rec.magic |= INSTR_BLOCKS
+	rec.magic |= INSTR_BLOCKS | INSTR_DIRECTORY
 	if len(views) > 0 { rec.active_id = views[s.active].id }
 	mem.copy(&meta.selected_bits[8],&rec,size_of(rec))
 }
@@ -1936,7 +2026,8 @@ instr_read_array :: proc(sp: ^String_Pool, id: u32, dst: ^[dynamic]$T) -> bool {
 	return true
 }
 
-instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
+instr_restore :: proc(app: ^App_State, meta: ^Version_Meta,undo_target := -1) {
+	app.renderer.atlas.inputs_valid = false
 	s := &app.instr
 	editing := s.rope_nodes
 	brush := s.highlight_mode
@@ -1971,7 +2062,38 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 		if len(s.views) > 0 { active = s.views[s.active].id }
 		for id in s.selected { ids[id] = true }
 	}
-	instr_clear(s)
+	keep_overrides,keep_owners := false,false
+	if app.restoring_undo && app.undo_cursor >= 0 && meta.external_masks != 0 {
+		old := &app.undo_stack[app.undo_cursor]
+		if old.curr_blob_id == app.curr_blob_id && old.meta.external_masks != 0 {
+			a,b: Instr_Record
+			mem.copy(&a,&old.meta.selected_bits[8],size_of(a))
+			mem.copy(&b,&meta.selected_bits[8],size_of(b))
+			if a.magic & b.magic & INSTR_DIRECTORY != 0 {
+				x := str_pool_get(&app.vector_space.str_pool,a.overrides)
+				y := str_pool_get(&app.vector_space.str_pool,b.overrides)
+				if len(x) == 8 && len(y) == 8 {
+					before,after: u32
+					mem.copy(&before,raw_data(x),4)
+					mem.copy(&after,raw_data(y),4)
+					keep_overrides = instr_patch_overrides(s,&app.vector_space.str_pool,before,after)
+					keep_owners = x[4:] == y[4:]
+					if !keep_owners && undo_target >= 0 && abs(undo_target-app.undo_cursor) == 1 {
+						link := app.undo_stack[max(undo_target,app.undo_cursor)].step_link
+						if link.child != 0 {
+							if undo_target < app.undo_cursor { delete_key(&s.owners,link.child) }
+							else { s.owners[link.child] = link.parent }
+							keep_owners = true
+						}
+					}
+				}
+			}
+		}
+	}
+	generation := s.generation
+	instr_clear(s,keep_overrides,keep_overrides && keep_owners)
+	if app.restoring_undo { s.generation = generation }
+	defer if app.restoring_undo && generation != 0 { instr_plate_inks(s) }
 
 	// A previous project's canvas pan can leave the restored selection offscreen.
 	if !app.restoring_undo {
@@ -1982,6 +2104,8 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 	if meta.external_masks == 0 { return }
 	rec: Instr_Record
 	mem.copy(&rec,&meta.selected_bits[8],size_of(rec))
+	directory := rec.magic & INSTR_DIRECTORY != 0
+	rec.magic &~= INSTR_DIRECTORY
 	blocked := rec.magic & INSTR_BLOCKS != 0
 	rec.magic &~= INSTR_BLOCKS
 	if rec.magic != 0x31534e49 && rec.magic != 0x32534e49 && rec.magic != 0x33534e49 && rec.magic != 0x34534e49 && rec.magic != 0x35534e49 && rec.magic != 0x36534e49 && rec.magic != 0x37534e49 && rec.magic != 0x38534e49 && rec.magic != 0x39534e49 && rec.magic != 0x41534e49 && rec.magic != 0x42534e49 && rec.magic != 0x43534e49 && rec.magic != 0x44534e49 && rec.magic != 0x45534e49 && rec.magic != 0x46534e49 { return }
@@ -1997,7 +2121,7 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 		for v in old {
 			append(&s.views,Instr_View{camera=v.camera,id=v.id,step=v.step,page=v.page,pos=v.pos,scale=v.scale,roll=v.roll})
 		}
-	} else if !instr_read_array(sp,rec.views,&s.views) { return }
+	} else if !instr_read_records(sp,rec.views,&s.views,directory,rec.pages) { return }
 	if rec.magic == 0x31534e49 {
 		legacy := make([dynamic]Instr_Override_V1,context.temp_allocator)
 		if !instr_read_array(sp,rec.overrides,&legacy) { return }
@@ -2014,11 +2138,13 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 		for o in old {
 			append(&s.overrides,Instr_Override{move=o.move,rotation=o.rotation,key=o.key,view=o.view,visibility=o.visibility,color=o.color,material=o.material})
 		}
+	} else if directory {
+		if !(keep_overrides && keep_owners) && !instr_read_owners(sp,rec.overrides,s,keep=keep_overrides) { instr_clear(s); return }
 	} else if blocked {
 		if !instr_override_blocks(sp,rec.overrides,&s.overrides,nil) { instr_clear(s); return }
 	} else if !instr_read_array(sp,rec.overrides,&s.overrides) { instr_clear(s); return }
 	if rec.magic >= 0x34534e49 {
-		if !instr_read_array(sp,rec.objects,&s.objects) { instr_clear(s); return }
+		if !instr_read_records(sp,rec.objects,&s.objects,directory,rec.pages) { instr_clear(s); return }
 	} else if rec.magic == 0x33534e49 {
 		old := make([dynamic]Instr_Object_V3,context.temp_allocator)
 		if !instr_read_array(sp,rec.objects,&old) { instr_clear(s); return }
@@ -2028,7 +2154,13 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 		if !instr_read_array(sp,rec.objects,&old) { instr_clear(s); return }
 		for o in old { append(&s.objects,Instr_Object{pos=o.pos,kind=o.kind,page=o.page,text=o.text}) }
 	}
-	for o,i in s.overrides { s.override_index[{o.key,u64(o.view)}] = i }
+	if !keep_overrides {
+		reserve(&s.override_index,len(s.overrides))
+		for o,i in s.overrides {
+			s.override_index[{o.key,u64(o.view)}] = i
+			s.override_counts[o.view] += 1
+		}
+	}
 	s.next_id,s.pages = rec.next_id,rec.pages
 	if rec.magic >= 0x35534e49 && rec.draft_camera.distance > 0 { s.draft_camera = rec.draft_camera }
 	else if len(s.views) > 0 { s.draft_camera = s.views[0].camera }
@@ -2043,22 +2175,31 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta) {
 		if ids[instr_object_id(o)] { s.selected[instr_object_id(o)] = true }
 	}
 	if rec.magic >= 0x45534e49 {
-		if !instr_read_array(sp,rec.map_styles,&s.map_styles) { instr_clear(s); return }
+		if !instr_read_records(sp,rec.map_styles,&s.map_styles,directory,rec.pages) { instr_clear(s); return }
 		for style,i in s.map_styles {
 			if !instr_map_valid(style) || style.key in s.usage.styles { instr_clear(s); return }
 			s.usage.styles[style.key] = i
 		}
 	}
 	for id in ids { if instr_is_map(id) { s.selected[id] = true } }
-	if rec.magic >= 0x38534e49 && !instr_read_array(sp,rec.parts,&s.details) { instr_clear(s); return }
+	if rec.magic >= 0x38534e49 && !instr_read_records(sp,rec.parts,&s.details,directory,rec.pages) { instr_clear(s); return }
 	if rec.magic < 0x43534e49 { for &d in s.details { d.color = 0 } }
 	if rec.magic >= 0x41534e49 {
-		if !instr_read_array(sp,rec.knots,&s.knots) || !rope_verify(s) { instr_clear(s); return }
+		if !instr_read_records(sp,rec.knots,&s.knots,directory,rec.pages) || undo_target < 0 && !rope_verify(s) { instr_clear(s); return }
 	} else {
 		for &d in s.details { if d.kind == .Rope { rope_import(s,&d) } }
 	}
-	if !rope_migrate_ids(s) { instr_clear(s); return }
-	order := instr_import_labels(s)
+	order: map[u32]int
+	if undo_target >= 0 && directory {
+		// In-memory snapshots already have logical rope IDs. Keep the
+		// allocator high water marks even when the last object was deleted.
+		entry := &app.undo_stack[undo_target]
+		s.next_object,s.next_rope = entry.next_object,entry.next_rope
+		if entry.has_suffixes { order = instr_import_labels(s) }
+	} else {
+		if !rope_migrate_ids(s) { instr_clear(s); return }
+		order = instr_import_labels(s)
+	}
 	if rec.magic < 0x36534e49 {
 		legacy := make([dynamic]Instr_Part,context.temp_allocator)
 		if !instr_read_array(sp,rec.parts,&legacy) { instr_clear(s); return }
@@ -2663,10 +2804,7 @@ instr_edit_end :: proc(s: ^Instr_State, commit: bool) {
 	if e.rope || e.drawing { delete(e.path); delete(e.source); delete(e.touched) }
 	if e.bodies != nil {
 		if commit {
-			for id,o in e.overrides {
-				if i,ok := s.override_index[id]; ok { s.overrides[i] = o }
-				else { instr_append_override(s,o) }
-			}
+			for _,o in e.overrides { instr_write_override(s,o) }
 		}
 		delete(e.overrides)
 		delete(e.bodies)
@@ -3072,11 +3210,6 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		}
 		if !s.edit.rope && s.changed { rope_store(s,s.rope_edit-1,path) }
 	}
-	if c.mode == .Reset {
-		for i := len(s.overrides)-1; i >= 0; i -= 1 {
-			if instr_empty_override(s.overrides[i]) { instr_drop_override(s,i) }
-		}
-	}
 	return true
 }
 
@@ -3205,7 +3338,7 @@ instr_edit_input :: proc(app: ^App_State, event: UI_Input) {
 		d := input.mouse_pos-e.start
 		if e.modified || canvas_drag_started(d) {
 			e.modified = true
-			e.leader_delta = Vec2_f64(d)/f64(max(s.board.zoom,0.001))
+			e.leader_delta = Vec2_f64(d)/f64(max(s.board.zoom,1e-12))
 		}
 		if input.mouse_left_up || !input.mouse_left && !input.mouse_left_dn {
 			_ = app_execute_command(app,Cmd_Instr{action=.Accept_Edit})
@@ -3343,31 +3476,28 @@ instr_edit_input :: proc(app: ^App_State, event: UI_Input) {
 INSTR_BLOCKS :: u32(1 << 31)
 OVERRIDES_PER_BLOCK :: 32
 
-instr_pack_overrides :: proc(sp: ^String_Pool,items: []Instr_Override) -> u32 {
+instr_pack_overrides :: proc(sp: ^String_Pool,items: []Instr_Override,previous: u32) -> u32 {
+	dir := str_pool_get(sp,previous)
 	ids := make([]u32,(len(items)+OVERRIDES_PER_BLOCK-1)/OVERRIDES_PER_BLOCK,context.temp_allocator)
 	for &id,i in ids {
 		start := i*OVERRIDES_PER_BLOCK
-		id = str_pool_intern(sp,string(mem.slice_to_bytes(items[start:min(len(items),start+OVERRIDES_PER_BLOCK)])))
+		data := mem.slice_to_bytes(items[start:min(len(items),start+OVERRIDES_PER_BLOCK)])
+		// The previous directory is immutable. Compare directly to avoid
+		// hashing unchanged blocks and probing the intern table again.
+		if i < len(dir)/4 {
+			mem.copy(&id,raw_data(dir[4*i:]),4)
+			if str_pool_get(sp,id) == string(data) { continue }
+		}
+		id = str_pool_intern(sp,string(data))
 	}
 	return str_pool_intern(sp,string(mem.slice_to_bytes(ids)))
 }
 
 instr_override_blocks :: proc(sp: ^String_Pool,id: u32,dst: ^[dynamic]Instr_Override,marks: []bool) -> bool {
-	dir := str_pool_get(sp,id)
-	if len(dir)%4 != 0 || (id != 0 && len(dir) == 0) { return false }
-	for i := 0; i < len(dir); i += 4 {
-		key: u32
-		mem.copy(&key,raw_data(dir[i:]),4)
-		data := str_pool_get(sp,key)
-		n := len(data)/size_of(Instr_Override)
-		if n == 0 || n > OVERRIDES_PER_BLOCK || len(data)%size_of(Instr_Override) != 0 ||
-		   (i+4 < len(dir) && n != OVERRIDES_PER_BLOCK) { return false }
-		if marks != nil { marks[key-1] = true }
-		if dst != nil {
-			start := len(dst^)
-			resize(dst,start+n)
-			mem.copy(&dst^[start],raw_data(data),len(data))
-		}
-	}
-	return true
+	return instr_decode_blocks(sp,id,dst,OVERRIDES_PER_BLOCK,marks)
+}
+
+instr_read_records :: proc(sp: ^String_Pool,id: u32,dst: ^[dynamic]$T,directory: bool,pages: u32) -> bool {
+	if directory { return instr_unpack_blocks(sp,id,dst,pages) }
+	return instr_read_array(sp,id,dst)
 }

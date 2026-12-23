@@ -195,7 +195,7 @@ instr_prepend_page :: proc(app: ^App_State,v: ^Instr_View,source: u32) {
 	}
 	if auto || free {
 		fits := true
-		if !s.manual_maps && !s.maps_disabled {
+		if !s.manual_maps && !s.maps_disabled && count > 0 && f64(len(app.vector_space.sheet_slots))*26 > size.y-12 {
 			instr_resolve_maps(app)
 			sheets := make(map[u32]bool,context.temp_allocator)
 			for sh in s.usage.pages[first].sheets { sheets[sh.id] = true }
@@ -244,6 +244,9 @@ instr_delete_selection :: proc(s: ^Instr_State) -> bool {
 			if s.details[i].kind == .Rope { rope_store(s,i,nil) }
 			ordered_remove(&s.details,i)
 		}
+	}
+	for v in s.views {
+		if s.selected[u64(v.id)] { instr_unshare(s,v.id) }
 	}
 	for i := len(s.overrides)-1; i >= 0; i -= 1 {
 		if s.selected[u64(s.overrides[i].view)] { instr_drop_override(s,i) }
@@ -379,6 +382,7 @@ instr_link :: proc(app: ^App_State,strips: []Rect,i,j: int,highlight: bool) {
 	s,ui := &app.instr,&app.ui
 	if i < 0 || j < 0 { return }
 	c := &s.board
+	if c.wrapped && s.views[i].page != s.views[j].page { return }
 	a,b := c.bounds[i],c.bounds[j]
 	// Always connect the same two frame edges, even when both are offscreen.
 	if max(a.x1,b.x1) < c.rect.x0 || min(a.x0,b.x0) > c.rect.x1 ||
@@ -397,6 +401,7 @@ instr_link :: proc(app: ^App_State,strips: []Rect,i,j: int,highlight: bool) {
 	p += d*(x+unit)
 	q -= d*(y+unit)
 	color := highlight ? ui_theme_color(ui,.Selection_Outline) : pack_rgba8(73,139,168,170)
+	if 4*unit < 1 { instr_guide(app,c.rect,p,q,unit,color,strips); return }
 	h := Vec2{-d.y,d.x}*(2.5*unit)
 	for segment in ([][2]Vec2{{p,q},{q-d*(4*unit)+h,q},{q-d*(4*unit)-h,q}}) {
 		instr_guide(app,c.rect,segment[0],segment[1],unit,color,strips)
@@ -617,18 +622,20 @@ instr_canvas_transform :: proc(s: ^Instr_State,c: Cmd_Instr,snap: Vector_Snap) -
 instr_pick_canvas :: proc(app: ^App_State,inp: UI_Input) -> bool {
 	s,m := &app.instr,inp.mouse_pos
 	c := &s.board
-	if instr_pick_leader(app,inp) { return true }
+	proj := instr_projection(s)
+	if !c.wrapped && instr_pick_leader(app,inp) { return true }
 	for layer in 0 ..< 3 {
 		if layer == 1 {
 			for i := len(s.views)-1; i >= 0; i -= 1 {
 				v := s.views[i]
-				if !rect_contains(instr_position(c,v.pos,instr_size(v)),m) { continue }
+				if !rect_contains(instr_position(c,v.pos+instr_shift(proj.views,i),instr_size(v)),m) { continue }
 				app_push_command(app,Cmd_Instr{action=inp.mouse_left_dbl ? .Activate_Step : .Select,id=v.id,add=inp.ctrl,span=inp.shift,keep=true})
 				return true
 			}
 		} else {
 			for i := len(s.objects)-1; i >= 0; i -= 1 {
 				o := s.objects[i]
+				o.pos += instr_shift(proj.objects,i)
 				if (o.kind == .Page) != (layer == 2) || app.draw.parts_only && instr_annotation(o.kind) { continue }
 				if o.kind == .Arrow {
 					world := canvas_world({c.rect.x0,c.rect.y0},c.pan,c.zoom,m)
@@ -691,7 +698,7 @@ instr_pick_canvas :: proc(app: ^App_State,inp: UI_Input) -> bool {
 
 instr_snap :: proc(s: ^Instr_State,mouse: Vec2_f64,snap: ^Vector_Snap) {
 	snap.found = false
-	best := 12.0/f64(max(s.board.zoom,0.01))
+	best := 12.0/f64(max(s.board.zoom,1e-12))
 	instr_snap_layout(s,mouse,snap,&best,false)
 }
 
@@ -737,7 +744,7 @@ instr_move_pivot :: proc(s: ^Instr_State) {
 
 instr_rotation_edge :: proc(app: ^App_State,mouse: Vec2_f64,base: f64) {
 	s := &app.instr
-	best := 14/f64(max(s.board.zoom,0.01))
+	best := 14/f64(max(s.board.zoom,1e-12))
 	a,b: Vec2_f64
 	for o in s.objects {
 		if !s.selected[instr_object_id(o)] || o.kind == .Page || o.kind == .Inset { continue }
@@ -869,7 +876,7 @@ instr_candidates :: proc(s: ^Instr_State,area: Rect,links := false) -> []int {
 	instr_blocks(s)
 	out := make([dynamic]int,context.temp_allocator)
 	for b,j in s.blocks {
-		if !s.edit.canvas || !b.moving {
+		if !s.board.wrapped && (!s.edit.canvas || !b.moving) {
 			r := instr_position(&s.board,b.lo,Vec2(b.hi-b.lo))
 			if r.x0 > area.x1+2 || r.x1 < area.x0-2 || r.y0 > area.y1+2 || r.y1 < area.y0-2 { continue }
 		}
@@ -893,4 +900,77 @@ instr_mark_moving :: proc(s: ^Instr_State,pages: []bool) {
 		s.blocks[i/INSTR_BLOCK].moving = true
 		if i > 0 { s.blocks[(i-1)/INSTR_BLOCK].moving = true }
 	}
+}
+
+// The overview is a projection only. Place pages in reading order, then
+// loose steps and loose artwork. Keep each page's local coordinates intact.
+Instr_Projection :: struct {
+	pages,views,objects: []Vec2_f64,
+}
+
+instr_projection :: proc(s: ^Instr_State) -> Instr_Projection {
+	if !s.board.wrapped { return {} }
+	count := int(s.pages)
+	size := Vec2_f64{180,180}
+	for v in s.views {
+		if v.page == 0 {
+			count += 1
+			extent := instr_size(v)
+			for i in 0 ..< 2 { size[i] = max(size[i],f64(extent[i])) }
+		}
+	}
+	for o in s.objects {
+		if o.page == 0 {
+			count += 1
+			box := instr_object_bounds(o)
+			for i in 0 ..< 2 { size[i] = max(size[i],box.max[i]-box.min[i]) }
+		}
+		if o.kind == .Page {
+			p := instr_paper(o.format)
+			for i in 0 ..< 2 { size[i] = max(size[i],p[i]) }
+		}
+	}
+	size += {32,42}
+	aspect := f64(rect_width(s.board.rect))/max(1,f64(rect_height(s.board.rect)))
+	cols := max(1,int(math.ceil(math.sqrt(f64(count)*aspect*size.y/size.x))))
+	at :: proc(i,n: int,cell: Vec2_f64) -> Vec2_f64 { return Vec2_f64{f64(i%n),f64(i/n)}*cell }
+	p := Instr_Projection{make([]Vec2_f64,int(s.pages)+1,context.temp_allocator),
+	                     make([]Vec2_f64,len(s.views),context.temp_allocator),make([]Vec2_f64,len(s.objects),context.temp_allocator)}
+	for o in s.objects {
+		if o.kind == .Page { p.pages[o.page] = at(int(o.page)-1,cols,size)-o.pos }
+	}
+	next := int(s.pages)
+	for v,i in s.views {
+		p.views[i] = p.pages[v.page]
+		if v.page == 0 { p.views[i] = at(next,cols,size)-v.pos; next += 1 }
+	}
+	for o,i in s.objects {
+		p.objects[i] = p.pages[o.page]
+		if o.page == 0 { p.objects[i] = at(next,cols,size)-instr_object_bounds(o).min; next += 1 }
+	}
+	return p
+}
+
+instr_shift :: proc(offsets: []Vec2_f64,i: int) -> Vec2_f64 {
+	if i < 0 || i >= len(offsets) { return {} }
+	return offsets[i]
+}
+
+instr_unwrap :: proc(s: ^Instr_State,anchor: Vec2) {
+	c := &s.board
+	p := instr_projection(s)
+	c.wrapped = false
+	for v,i in s.views {
+		if rect_contains(instr_position(c,v.pos+p.views[i],instr_size(v)),anchor) {
+			c.pan += p.views[i]
+			return
+		}
+	}
+	for o,i in s.objects {
+		if rect_contains(instr_position(c,o.pos+p.objects[i],Vec2(2*instr_object_half(o))),anchor) {
+			c.pan += p.objects[i]
+			return
+		}
+	}
+	c.zoom,c.pan = c.saved_zoom,c.saved_pan
 }

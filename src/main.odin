@@ -496,6 +496,16 @@ Async_Load_Kind :: enum u8 {
 }
 
 Async_Load_State :: struct {
+	mapping: Project_View,
+	gpu: Project_GPU,
+	preview: ^Project_Preview,
+	started: Timer,
+	cancelled: bool,
+	replacement: string,
+	preview_visible,vector_visible: bool,
+	project_loading: bool,
+	arrange_ready: bool,
+	analysis_ms,tessellation_ms: f64,
 	graphic: Instr_SVG_Data,
 	artwork, operands: []Draw_Curve,
 	operation: Path_Op,
@@ -521,6 +531,9 @@ Async_Load_State :: struct {
 	result_vs:           Vector_Space_State,
 	result_cache:        Vector_Cache,
 	result_baseline:     []Packed_Flat_Item,
+	baseline_meta:       Version_Meta,
+	checkpoint:          u32,
+	result_instr:        Instr_State,
 	owned_blobs:         [dynamic]BRep_Blob_Entry,
 	retired_undo:        [dynamic]Undo_Entry,
 	result_versions:     Version_Store,
@@ -557,21 +570,20 @@ Export_Job :: struct {
 
 Async_Save_State :: struct {
 	remember_path:    bool,
-	owns_pools:       bool,
+	next:             ^Async_Save_State, // UI-owned queue, in request order
 	in_flight:        bool,
 	done:             bool,
 	path_buf:         [260]u8,
 	path_len:         int,
 	saved_gen:        u64,
 	saved_version_id: u32,
-	parent_version_id: u32,
 	result_ok:        bool,
 	err_msg_buf:      [128]u8,
 	err_msg_len:      int,
 	str_pool:         String_Pool,
 	proj_pool:        Proj_Pool,
 	versions:         Version_Store,
-	items:            []Packed_Flat_Item,
+	item_count:       int,
 	blobs:            [dynamic]BRep_Blob_Entry,
 	ser_input:        PLYP2_Serialize_Input,
 }
@@ -581,6 +593,7 @@ MAX_UNDO_ENTRIES :: 128
 File_Dialog_Proc :: #type proc(ctx: rawptr, default_path: string, allocator: mem.Allocator) -> (path: string, ok: bool)
 
 BRep_Blob_Entry :: struct {
+	source: ^Project_Source,
 	id:    u32,
 	hash:  u64,
 	label: string,
@@ -594,6 +607,11 @@ Undo_Delta_Slot :: struct {
 }
 
 Undo_Entry :: struct {
+	step_link: Instr_Owner,
+	next_object: u32,
+	next_rope: u64,
+	has_suffixes: bool,
+	workspace_unchanged: bool,
 	gen:               u64,
 	meta:              Version_Meta,
 	curr_blob_id:      u32,
@@ -695,6 +713,7 @@ App_State :: struct {
 	pending_update:       ^Render_Snapshot,
 	async_load:           Async_Load_State,
 	async_save:           Async_Save_State,
+	prune_after_save:     bool,
 	close_state:          enum { None, Requested, Save_Failed },
 	flat_job:             Send_Flat_Job_Data,
 	draw: Draw_State,
@@ -714,6 +733,8 @@ App_State :: struct {
 	undo_cursor:          int,
 	undo_synced:          bool,
 	undo_revision:        u64,
+	checkpoint_id:        u32,
+	checkpoint_dirty:     [dynamic]bool,
 	next_undo_gen:        u64,
 	saved_entry_gen:      u64,
 	restoring_undo:       bool,
@@ -1518,6 +1539,7 @@ app_init :: proc(
 		brep_blobs    = make([dynamic]BRep_Blob_Entry, 0, 4, allocator),
 		undo_stack    = make([dynamic]Undo_Entry, 0, 32, allocator),
 		undo_cursor   = -1,
+		checkpoint_dirty = make([dynamic]bool,allocator),
 		pending_undo_deltas = make([dynamic]Undo_Delta_Slot, 0, 0, allocator),
 	}
 
@@ -1526,8 +1548,8 @@ app_init :: proc(
 	app.panels = &app.studio_panels[.Arrange]
 	panel_tree_init_default(app.panels)
 	panel_tree_init_default(&app.studio_panels[.Instructions], .Instructions)
-	vector_space_init(&app.vector_space, allocator)
-	version_store_init(&app.versions, allocator)
+	vector_space_init(&app.vector_space, allocator,project_columns)
+	version_store_init(&app.versions, allocator,project_columns)
 
 	defer if !ok {
 		io_worker_destroy(&app.io)
@@ -1558,6 +1580,11 @@ app_init :: proc(
 }
 
 async_load_cleanup_unconsumed :: proc(st: ^Async_Load_State, alloc: mem.Allocator) {
+	if st.result_instr.views.allocator.procedure != nil { instr_destroy(&st.result_instr) }
+	delete(st.replacement,alloc)
+	project_gpu_release(&st.gpu)
+	project_unmap(st.mapping)
+	if st.preview != nil { arena_destroy(&st.preview.arena); free(st.preview,alloc) }
 	vector_cache_destroy(&st.result_cache)
 	if st.result_baseline != nil { delete(st.result_baseline,alloc) }
 	for &entry in st.retired_undo {
@@ -1588,28 +1615,22 @@ async_load_cleanup_unconsumed :: proc(st: ^Async_Load_State, alloc: mem.Allocato
 	st^ = Async_Load_State{}
 }
 
-async_save_cleanup_unconsumed :: proc(st: ^Async_Save_State, alloc: mem.Allocator) {
+async_save_release :: proc(st: ^Async_Save_State,alloc: mem.Allocator) {
 	delete(st.ser_input.artwork.nodes,alloc)
 	delete(st.ser_input.artwork.edges,alloc)
 	st.ser_input.artwork = {}
-	if len(st.items) > 0 {
-		delete(st.items, alloc)
-		st.items = nil
+	delete(st.blobs)
+	st.blobs = nil
+}
+
+async_save_cleanup_unconsumed :: proc(st: ^Async_Save_State, alloc: mem.Allocator) {
+	for p := st; p != nil; {
+		next := p.next
+		async_save_release(p,alloc)
+		if p != st { free(p,alloc) }
+		p = next
 	}
-	if st.blobs != nil {
-		delete(st.blobs)
-		st.blobs = nil
-	}
-	if st.str_pool.allocator.procedure != nil {
-		str_pool_destroy(&st.str_pool)
-	}
-	if st.owns_pools && st.proj_pool.allocator.procedure != nil {
-		proj_pool_destroy(&st.proj_pool)
-	}
-	if st.owns_pools && st.versions.allocator.procedure != nil {
-		version_store_destroy(&st.versions)
-	}
-	st^ = Async_Save_State{}
+	st^ = {}
 }
 
 app_release_workspace :: proc(app: ^App_State) {
@@ -1682,6 +1703,7 @@ app_destroy :: proc(app: ^App_State) {
 	app_publish_snapshot(app, nil, false)
 	app_clear_undo_history(app)
 	delete(app.undo_stack)
+	delete(app.checkpoint_dirty)
 	delete(app.pending_undo_deltas)
 	delete(app.brep_blobs)
 	version_store_destroy(&app.versions)
@@ -2192,6 +2214,7 @@ app_build_render_params :: proc(
 	app: ^App_State,
 	vec2d_list: ^Vector_2D_Draw_List,
 	draw_list: ^UI_Draw_List,
+	progressive := false,
 ) -> Render_Scene_Params {
 	snap := app_get_snapshot(app)
 	p := Render_Scene_Params{
@@ -2212,19 +2235,39 @@ app_build_render_params :: proc(
 	}
 	r := &app.renderer
 	layout := draw_list != nil && app.studio == .Instructions && (app.instr.edit.canvas || app.instr.edit.rope || app.instr.edit.bodies != nil) && r.initialized && snap != nil
+	retain := false
+	if progressive && (r.occluded || r.suspended || r.rebuild_pending) { return p }
+	if progressive && draw_list != nil && app.studio == .Instructions && r.initialized && snap != nil &&
+	   len(app.instr.views) != 0 && min(r.width,r.height) >= 64 && rect_width(app.instr.board.rect) > 0 {
+		s := &app.instr
+		instr_prepare(app,snap)
+		p.plates,p.plate_key,p.score_swaps = s.plates[:],s.plate_key,s.score_swaps[:]
+		p.board.enabled = board_init(r)
+		if p.board.enabled {
+			score_refresh(app,snap,&p)
+			board_inputs(app,&p)
+			if p.has_design_rect && !layout && !board_preview(app) && len(s.rope_ids) == 0 && !app.draw.parts_only {
+				v := instr_work_view(app)
+				key := hash_bytes_simd(mem.slice_to_bytes(([]u64{p.board.poses[v.id],p.board.effects[v.id]})),r.atlas.selection)
+				if key != r.atlas.editor || !r.atlas.retained { layout_views_trim(r,0) }
+				r.atlas.editor,retain = key,true
+			}
+		}
+	}
 	if draw_list != nil {
 		r.layout_count = 0
 		instances := app.instr.edit.instances != nil
-		if !layout || r.layout_timer != app.instr.edit.timer || r.layout_instances != instances || r.uploaded_gen != snap.generation {
+		if (!layout && !retain) || retain != r.atlas.retained || r.layout_timer != app.instr.edit.timer || r.layout_instances != instances || r.uploaded_gen != snap.generation {
+			r.atlas.retained = retain
 			r.layout_instances = instances
 			layout_views_trim(r,0)
 			r.layout_timer = app.instr.edit.timer
 		}
 	}
-	view_prepare(app,&p,layout=layout)
+	if !p.board.enabled || p.has_design_rect { view_prepare(app,&p,layout=layout || retain) }
 	if draw_list != nil && snap != nil {
 		if app.studio == .Instructions { instr_tiles(app,&p) }
-		score_refresh(app,snap,&p)
+		if !p.board.enabled { score_refresh(app,snap,&p) }
 		layout_views_trim(r,r.layout_count)
 	}
 	return p
@@ -2380,6 +2423,15 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	app_consume_flat_job(app)
 	app_consume_async_save(app)
 	app_consume_async_load(app)
+	if app.async_load.project_loading {
+		for ev in input.keys[:input.key_count] {
+			if ev.vk == VK_ESCAPE { project_cancel_open(app) }
+			if ev.ctrl && (ev.vk == 'O' || ev.vk == 'R') { _ = app_execute_command(app,Cmd_Load_Project{}) }
+		}
+		_ = app_drain_commands(app)
+		project_loading_frame(app,input)
+		return
+	}
 	// Leave early Fusion arrivals queued until the first 3D-capable frame.
 	if app.renderer.pick_staging != nil { app_consume_server_ingest(app) }
 	if input.focus_lost {
@@ -2413,6 +2465,10 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	}
 	// Drain keyboard & queued commands BEFORE building UI so Esc / S / Ctrl+F / A take effect on the exact same frame (0 delay!)
 	_ = app_drain_commands(app)
+	if app.async_load.project_loading {
+		project_loading_frame(app,input)
+		return
+	}
 	if app.instr.rope_press.active { rope_drag(app,input) }
 	if app.instr.edit.mode != .None {
 		instr_edit_input(app,input)
@@ -2647,7 +2703,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	invalidate_vectors := late_commands && !app.renderer.vectors_valid
 
 	params_timer := timer_start()
-	rp := app_build_render_params(app, &vec2d_list, &app.ui.draw_list)
+	rp := app_build_render_params(app, &vec2d_list, &app.ui.draw_list, !app.headless)
 	app.profiler.sample.params = timer_elapsed_ms(params_timer)
 	if app.renderer.initialized {
 		render_draw_frame(&app.renderer, &rp)
@@ -2674,12 +2730,20 @@ startup: struct {
 	names: [32]string,
 	ms: [32]f64,
 	memory: [32]windows.PROCESS_MEMORY_COUNTERS_EX,
-	blobs, snapshots, undo, ui, targets: int,
+	blobs, mapped, snapshots, undo, ui, targets: int,
 	worker_reserved, worker_committed: uint,
+}
+
+project_timing: struct {
+	model,orbit,arrange: bool,
+	first_camera: Orbit_Camera,
+	mesh_ms,edges_ms,analysis_ms,tess_ms: f64,
+	requested: bool,
 }
 
 startup_mark :: proc(name: string) {
 	if !startup.enabled || startup.count >= len(startup.ms) { return }
+	if name == "open_request" { project_timing.requested = true }
 	i := startup.count
 	startup.ms[i] = timer_elapsed_ms(startup.start)
 	startup.names[i] = name
@@ -2693,7 +2757,8 @@ startup_mark :: proc(name: string) {
 startup_footprint :: proc(app: ^App_State) {
 	if !startup.enabled { return }
 	for b in app.brep_blobs {
-		startup.blobs += len(b.bytes)
+		if b.source != nil { startup.mapped += len(b.bytes) }
+		else { startup.blobs += len(b.bytes) }
 	}
 	if worker_pool_active_job(&app.pool) == .None {
 		for &lane in app.pool.lanes[:app.pool.lane_count] {
@@ -2718,14 +2783,14 @@ startup_footprint :: proc(app: ^App_State) {
 startup_report :: proc() -> bool {
 	sb: strings.Builder
 	strings.builder_init(&sb, context.temp_allocator)
-	fmt.sbprintln(&sb, "stage,elapsed_ms,private_bytes,resident_bytes,peak_private,peak_resident,owned_blobs,snapshot_used,undo_items,ui_bytes,target_bytes,mapped_blobs,worker_reserved,worker_committed")
+	fmt.sbprintln(&sb, "stage,elapsed_ms,private_bytes,resident_bytes,peak_private,peak_resident,owned_blobs,snapshot_used,undo_items,ui_bytes,target_bytes,mapped_blobs,worker_reserved,worker_committed,mesh_ms,edges_ms,analysis_ms,tess_ms")
 	for i in 0..<startup.count {
 		m := startup.memory[i]
 		fmt.sbprintf(&sb, "%s,%.4f,%d,%d,%d,%d", startup.names[i], startup.ms[i], m.PrivateUsage, m.WorkingSetSize, m.PeakPagefileUsage, m.PeakWorkingSetSize)
 		if i == startup.count-1 {
-			fmt.sbprintf(&sb, ",%d,%d,%d,%d,%d,%d,%d,%d\n", startup.blobs, startup.snapshots, startup.undo, startup.ui, startup.targets, 0, startup.worker_reserved, startup.worker_committed)
+			fmt.sbprintf(&sb, ",%d,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f\n", startup.blobs, startup.snapshots, startup.undo, startup.ui, startup.targets, startup.mapped, startup.worker_reserved, startup.worker_committed,project_timing.mesh_ms,project_timing.edges_ms,project_timing.analysis_ms,project_timing.tess_ms)
 		} else {
-			fmt.sbprintln(&sb, ",,,,,,,,")
+			fmt.sbprintln(&sb, ",,,,,,,,,,,,")
 		}
 	}
 	return os.write_entire_file(".build/startup.csv", transmute([]u8)strings.to_string(sb)) == nil

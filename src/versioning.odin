@@ -58,7 +58,25 @@ Legacy_Columns :: struct {
 	text_height_mm:  []f64,
 }
 
+History_Block :: [64]u32
+
+history_block_count :: proc(n: int) -> int { return (n+len(History_Block)-1)/len(History_Block) }
+
+history_block :: proc(v: ^Version_Store,b: History_Block) -> u32 {
+	if id,ok := v.block_index[b]; ok { return id }
+	id := u32(len(v.blocks))
+	append(&v.blocks,b)
+	v.block_index[b] = id
+	return id
+}
+
+history_row :: proc(v: ^Version_Store,start,i: int) -> u32 {
+	return v.blocks[v.refs[start+i/len(History_Block)]][i%len(History_Block)]
+}
+
 Version_Store :: struct {
+	blocks: [dynamic]History_Block,
+	block_index: map[History_Block]u32,
 	allocator:       mem.Allocator,
 	next_version_id: u32,
 	active_id:       u32,
@@ -80,30 +98,26 @@ Version_Store :: struct {
 	index: map[u64]u32,
 }
 
-soa_clone_dyn :: proc(dst, src: ^[dynamic]$T) {
-	if len(src^) > 0 {
-		resize(dst, len(src^))
-		copy(dst^[:], src^[:])
-	}
-}
-
-version_store_init :: proc(vstore: ^Version_Store, allocator := context.allocator) {
+version_store_init :: proc(vstore: ^Version_Store, allocator := context.allocator,storage: mem.Allocator = {}) {
+	columns := storage.procedure != nil ? storage : allocator
 	vstore^ = Version_Store{
 		allocator       = allocator,
-		ids             = make([dynamic]u32, 0, 16, allocator),
-		parent_ids      = make([dynamic]u32, 0, 16, allocator),
-		timestamps_unix = make([dynamic]i64, 0, 16, allocator),
-		triggers        = make([dynamic]Version_Trigger, 0, 16, allocator),
-		label_str_ids   = make([dynamic]u32, 0, 16, allocator),
-		content_hashes  = make([dynamic]u64, 0, 16, allocator),
-		curr_blob_ids   = make([dynamic]u32, 0, 16, allocator),
-		prev_blob_ids   = make([dynamic]u32, 0, 16, allocator),
-		metas           = make([dynamic]Version_Meta, 0, 16, allocator),
-		item_starts     = make([dynamic]u32, 0, 16, allocator),
-		item_counts     = make([dynamic]u32, 0, 16, allocator),
+		ids             = make([dynamic]u32, 0, 16, columns),
+		parent_ids      = make([dynamic]u32, 0, 16, columns),
+		timestamps_unix = make([dynamic]i64, 0, 16, columns),
+		triggers        = make([dynamic]Version_Trigger, 0, 16, columns),
+		label_str_ids   = make([dynamic]u32, 0, 16, columns),
+		content_hashes  = make([dynamic]u64, 0, 16, columns),
+		curr_blob_ids   = make([dynamic]u32, 0, 16, columns),
+		prev_blob_ids   = make([dynamic]u32, 0, 16, columns),
+		metas           = make([dynamic]Version_Meta, 0, 16, columns),
+		item_starts     = make([dynamic]u32, 0, 16, columns),
+		item_counts     = make([dynamic]u32, 0, 16, columns),
 	}
-	vstore.refs = make([dynamic]u32,allocator)
-	vstore.rows = make([dynamic]Packed_Flat_Item,allocator)
+	vstore.blocks = make([dynamic]History_Block,columns)
+	vstore.block_index = make(map[History_Block]u32,allocator)
+	vstore.refs = make([dynamic]u32,columns)
+	vstore.rows = make([dynamic]Packed_Flat_Item,columns)
 	vstore.index = make(map[u64]u32,allocator)
 }
 
@@ -119,6 +133,8 @@ version_store_destroy :: proc(vstore: ^Version_Store) {
 	delete(vstore.metas)
 	delete(vstore.item_starts)
 	delete(vstore.item_counts)
+	delete(vstore.blocks)
+	delete(vstore.block_index)
 	delete(vstore.refs)
 	delete(vstore.rows)
 	delete(vstore.index)
@@ -139,32 +155,11 @@ version_store_clear :: proc(vstore: ^Version_Store) {
 	clear(&vstore.metas)
 	clear(&vstore.item_starts)
 	clear(&vstore.item_counts)
+	clear(&vstore.blocks)
+	clear(&vstore.block_index)
 	clear(&vstore.refs)
 	clear(&vstore.rows)
 	clear(&vstore.index)
-}
-
-version_store_clone :: proc(src: ^Version_Store, allocator := context.allocator) -> Version_Store {
-	dst: Version_Store
-	version_store_init(&dst, allocator)
-	dst.next_version_id = src.next_version_id
-	dst.active_id = src.active_id
-	soa_clone_dyn(&dst.ids, &src.ids)
-	soa_clone_dyn(&dst.parent_ids, &src.parent_ids)
-	soa_clone_dyn(&dst.timestamps_unix, &src.timestamps_unix)
-	soa_clone_dyn(&dst.triggers, &src.triggers)
-	soa_clone_dyn(&dst.label_str_ids, &src.label_str_ids)
-	soa_clone_dyn(&dst.content_hashes, &src.content_hashes)
-	soa_clone_dyn(&dst.curr_blob_ids, &src.curr_blob_ids)
-	soa_clone_dyn(&dst.prev_blob_ids, &src.prev_blob_ids)
-	soa_clone_dyn(&dst.metas, &src.metas)
-	soa_clone_dyn(&dst.item_starts, &src.item_starts)
-	soa_clone_dyn(&dst.item_counts, &src.item_counts)
-
-	soa_clone_dyn(&dst.refs,&src.refs)
-	soa_clone_dyn(&dst.rows,&src.rows)
-	for h,id in src.index { dst.index[h] = id }
-	return dst
 }
 
 version_store_find :: proc(vstore: ^Version_Store, version_id: u32) -> int {
@@ -182,6 +177,7 @@ version_store_append :: proc(
 	trigger: Version_Trigger,
 	label: string,
 	timestamp_unix: i64,
+	base: int,dirty: []bool,
 ) -> u32 {
 	if vstore.next_version_id == max(u32) || len(vstore.refs)+vector_space_total_count(vs) > int(max(u32)) {
 		log_msg(.Error,"Cannot append version %d with %d references",vstore.next_version_id,len(vstore.refs))
@@ -198,11 +194,20 @@ version_store_append :: proc(
 	pair := [2]u32{curr_blob_id, 0}
 	h = hash_bytes_simd((^[8]u8)(&pair)[:], h)
 
-	for i in 0 ..< int(count) {
-		p := pack_workspace_item(vs, i)
-		h = hash_bytes_simd((^[size_of(Packed_Flat_Item)]u8)(&p)[:], h)
-		append(&vstore.refs,history_intern(vstore,p))
+	for i in 0..<history_block_count(int(count)) {
+		if base >= 0 && !dirty[i] {
+			ref := vstore.refs[int(vstore.item_starts[base])+i]
+			append(&vstore.refs,ref)
+			continue
+		}
+		block: History_Block
+		first := i*len(block)
+		for &id,j in block[:min(len(block),int(count)-first)] {
+			id = history_intern(vstore,pack_workspace_item(vs,first+j))
+		}
+		append(&vstore.refs,history_block(vstore,block))
 	}
+	h = hash_bytes_simd(mem.slice_to_bytes(vstore.refs[start:]),h ~ u64(count))
 
 	append(&vstore.ids, new_id)
 	append(&vstore.parent_ids, vstore.active_id)
@@ -227,7 +232,7 @@ version_store_extract_items :: proc(vstore: ^Version_Store, slot: int, vs: ^Vect
 	start := int(vstore.item_starts[slot])
 	count := int(vstore.item_counts[slot])
 	reserve(&vs.items, count)
-	for id in vstore.refs[start:start+count] { restore_workspace_item(vs,vstore.rows[id]) }
+	for i in 0..<count { restore_workspace_item(vs,vstore.rows[history_row(vstore,start,i)]) }
 }
 
 history_intern :: proc(v: ^Version_Store, item: Packed_Flat_Item) -> u32 {
@@ -274,24 +279,34 @@ legacy_row :: proc(it_soa: ^Legacy_Columns,idx: int) -> Packed_Flat_Item {
 		}
 }
 
-version_store_delete :: proc(vstore: ^Version_Store, version_id: u32) -> bool {
-	slot := version_store_find(vstore, version_id)
-	if slot < 0 {
-		return false
-	}
+version_store_delete :: proc(vstore: ^Version_Store, slot: int) {
+	version_id := vstore.ids[slot]
 	start := int(vstore.item_starts[slot])
-	count := int(vstore.item_counts[slot])
+	count := history_block_count(int(vstore.item_counts[slot]))
 
 	copy(vstore.refs[start:],vstore.refs[start+count:])
 	resize(&vstore.refs,len(vstore.refs)-count)
 	old := vstore.rows
-	vstore.rows = make([dynamic]Packed_Flat_Item,vstore.allocator)
+	vstore.rows = make([dynamic]Packed_Flat_Item,vstore.ids.allocator)
 	clear(&vstore.index)
 	remap := make([]u32,len(old),context.temp_allocator)
-	for &id in vstore.refs {
-		if remap[id] == 0 { remap[id] = history_intern(vstore,old[id])+1 }
-		id = remap[id]-1
+	blocks := vstore.blocks
+	vstore.blocks = make([dynamic]History_Block,vstore.ids.allocator)
+	clear(&vstore.block_index)
+	for n,i in vstore.item_counts {
+		if i == slot { continue }
+		at := int(vstore.item_starts[i])
+		if i > slot { at -= count }
+		for &ref,j in vstore.refs[at:][:history_block_count(int(n))] {
+			block := blocks[ref]
+			for &id in block[:min(len(block),int(n)-j*len(block))] {
+				if remap[id] == 0 { remap[id] = history_intern(vstore,old[id])+1 }
+				id = remap[id]-1
+			}
+			ref = history_block(vstore,block)
+		}
 	}
+	delete(blocks)
 	delete(old)
 	for &parent in vstore.parent_ids { if parent == version_id { parent = vstore.parent_ids[slot] } }
 	ordered_remove(&vstore.ids, slot)
@@ -312,7 +327,6 @@ version_store_delete :: proc(vstore: ^Version_Store, version_id: u32) -> bool {
 	if vstore.active_id == version_id {
 		vstore.active_id = (len(vstore.ids) > 0) ? vstore.ids[len(vstore.ids) - 1] : 0
 	}
-	return true
 }
 
 version_store_mark_proj_refs :: proc(vstore: ^Version_Store, id_to_slot: []i32, marks: []u8) {
@@ -340,7 +354,7 @@ PLYS_MAGIC      :: u32(0x53594C50) // "PLYS"
 PLYS_VERSION    :: u32(3)
 PLYP_MAGIC      :: u32(0x50594C50) // "PLYP"
 PLYP_VERSION_V1 :: u32(1)
-PLYP_VERSION    :: u32(4)
+PLYP_VERSION    :: u32(5)
 
 PLYP_FLAG_HAS_CURR_BRP0 :: u32(1 << 0)
 PLYP_FLAG_HAS_PREV_BRP0 :: u32(1 << 1)
@@ -1046,6 +1060,10 @@ plyp2_build_copy_plan :: proc(
 	plyp2_plan_slice(&task_list, &cursor, vs.item_counts[:])
 
 	plyp2_plan_slice(&task_list,&cursor,vs.refs[:])
+	block_count := new(u64,allocator)
+	block_count^ = u64(len(vs.blocks))
+	plyp2_plan_slice(&task_list,&cursor,([^]u64)(block_count)[:1])
+	plyp2_plan_slice(&task_list,&cursor,vs.blocks[:])
 	plyp2_plan_slice(&task_list,&cursor,vs.rows[:])
 	ver_size := cursor - ver_off
 
@@ -1147,6 +1165,51 @@ plyp2_blob_views :: proc(raw: []u8, hdr: PLYP2_Header, out: ^[dynamic]BRep_Blob_
 	return true
 }
 
+project_directory :: proc(raw: []u8,ver: u32,res: ^PLYP_Unpack_Result,failure: ^BRP0_Load_Error) -> (hdr: PLYP2_Header,ok: bool) {
+	if (ver != 2 && ver != 3 && ver != 4 && ver != PLYP_VERSION) || len(raw) < size_of(PLYP2_Header) {
+		return {}, false
+	}
+
+	mem.copy(&hdr, raw_data(raw), size_of(PLYP2_Header))
+	check_range :: proc(total: int, off, sz: u64) -> bool {
+		return off <= u64(total) && sz <= u64(total) - off
+	}
+	end_offset := u64(size_of(hdr))
+	sections := [?]struct {off,size: u64, err: BRP0_Load_Error}{
+		{hdr.string_pool_offset,hdr.string_pool_size,.Invalid_String_Pool},
+		{hdr.proj_pool_offset,hdr.proj_pool_size,.Invalid_Projection_Pool},
+		{hdr.scene_offset,hdr.scene_size,.Invalid_Scene_Record},
+		{hdr.versions_offset,hdr.versions_size,.Invalid_History},
+		{hdr.blobs_offset,hdr.blobs_size,.Invalid_Model_Table},
+	}
+	for sec in sections {
+		if !check_range(len(raw),sec.off,sec.size) || sec.off < end_offset || sec.off%8 != 0 {
+			log_msg(.Error,"%v offset %d size %d outside project (%d bytes, previous end %d)",sec.err,sec.off,sec.size,len(raw),end_offset)
+			if failure != nil { failure^ = sec.err }
+			return {},false
+		}
+		end_offset = sec.off+sec.size
+	}
+
+	if failure != nil { failure^ = .Invalid_Project_Layout }
+	if hdr.flags & PLYP_FLAG_LAYOUT != 0 {
+		if !check_range(len(raw),end_offset,size_of(PLYP_Layout)) { return {},false }
+		mem.copy(&res.layout,&raw[end_offset],size_of(PLYP_Layout))
+		end_offset += size_of(PLYP_Layout)
+	}
+	if failure != nil { failure^ = .Invalid_Studio_Data }
+	if hdr.flags & PLYP_FLAG_STUDIOS != 0 {
+		offset := (end_offset + 7) & ~u64(7)
+		if !check_range(len(raw),offset,size_of(PLYP_Studios)) { return {},false }
+		mem.copy(&res.studios, &raw[offset], size_of(PLYP_Studios))
+		if !studio_validate(&res.studios) {
+			return {}, false
+		}
+	}
+
+	return hdr,true
+}
+
 plyp_parse_and_unpack :: proc(
 	raw: []u8,
 	vs: ^Vector_Space_State,
@@ -1204,47 +1267,8 @@ plyp_parse_and_unpack :: proc(
 		return res, true
 	}
 
-	if (ver != 2 && ver != 3 && ver != PLYP_VERSION) || len(raw) < size_of(PLYP2_Header) {
-		return {}, false
-	}
-
-	hdr: PLYP2_Header
-	mem.copy(&hdr, raw_data(raw), size_of(PLYP2_Header))
-	check_range :: proc(total: int, off, sz: u64) -> bool {
-		return off <= u64(total) && sz <= u64(total) - off
-	}
-	end_offset := u64(size_of(hdr))
-	sections := [?]struct {off,size: u64, err: BRP0_Load_Error}{
-		{hdr.string_pool_offset,hdr.string_pool_size,.Invalid_String_Pool},
-		{hdr.proj_pool_offset,hdr.proj_pool_size,.Invalid_Projection_Pool},
-		{hdr.scene_offset,hdr.scene_size,.Invalid_Scene_Record},
-		{hdr.versions_offset,hdr.versions_size,.Invalid_History},
-		{hdr.blobs_offset,hdr.blobs_size,.Invalid_Model_Table},
-	}
-	for sec in sections {
-		if !check_range(len(raw),sec.off,sec.size) || sec.off < end_offset || sec.off%8 != 0 {
-			log_msg(.Error,"%v offset %d size %d outside project (%d bytes, previous end %d)",sec.err,sec.off,sec.size,len(raw),end_offset)
-			if failure != nil { failure^ = sec.err }
-			return {},false
-		}
-		end_offset = sec.off+sec.size
-	}
-
-	if failure != nil { failure^ = .Invalid_Project_Layout }
-	if hdr.flags & PLYP_FLAG_LAYOUT != 0 {
-		if !check_range(len(raw),end_offset,size_of(PLYP_Layout)) { return {},false }
-		mem.copy(&res.layout,&raw[end_offset],size_of(PLYP_Layout))
-		end_offset += size_of(PLYP_Layout)
-	}
-	if failure != nil { failure^ = .Invalid_Studio_Data }
-	if hdr.flags & PLYP_FLAG_STUDIOS != 0 {
-		offset := (end_offset + 7) & ~u64(7)
-		if !check_range(len(raw),offset,size_of(PLYP_Studios)) { return {},false }
-		mem.copy(&res.studios, &raw[offset], size_of(PLYP_Studios))
-		if !studio_validate(&res.studios) {
-			return {}, false
-		}
-	}
+	hdr,directory_ok := project_directory(raw,ver,&res,failure)
+	if !directory_ok { return {},false }
 
 	if failure != nil { failure^ = .Invalid_String_Pool }
 	// 1. String_Pool
@@ -1394,7 +1418,7 @@ plyp_parse_and_unpack :: proc(
 			if int(vstore.item_starts[i]) != end || n > 4_000_000 || vstore.metas[i].reserved_mode > 3 {
 				return {},false
 			}
-			end += int(n)
+			end += ver >= 5 ? history_block_count(int(n)) : int(n)
 		}
 		if end != tc || !known[vhdr.active_id] || hdr.active_version_id != vhdr.active_id {
 			log_msg(.Error,"History active %d, expected %d references, found %d",vhdr.active_id,tc,end)
@@ -1402,14 +1426,22 @@ plyp_parse_and_unpack :: proc(
 		}
 		if ver >= 4 {
 			if !bin_read_dyn_slice(&vr,&vstore.refs,tc) { return {},false }
+			if ver >= 5 {
+				bc,valid := bin_read_val(&vr,u64)
+				if !valid || bc > u64(tc) || !bin_read_dyn_slice(&vr,&vstore.blocks,int(bc)) { return {},false }
+				for block,i in vstore.blocks {
+					if block in vstore.block_index { return {},false }
+					vstore.block_index[block] = u32(i)
+				}
+				for ref in vstore.refs { if int(ref) >= len(vstore.blocks) { return {},false } }
+			}
 			n := (len(vr.data)-vr.pos)/size_of(Packed_Flat_Item)
 			rows: []Packed_Flat_Item
-			if n > tc || !bin_read_view(&vr,&rows,n) || vr.pos != len(vr.data) { return {},false }
-			for id,i in vstore.refs {
-				if int(id) >= n {
-					log_msg(.Error,"History reference %d points to row %d of %d",i,id,n)
-					return {},false
-				}
+			if n > tc*(ver >= 5 ? len(History_Block) : 1) || !bin_read_view(&vr,&rows,n) || vr.pos != len(vr.data) { return {},false }
+			if ver >= 5 {
+				for block in vstore.blocks { for id in block { if int(id) >= n { return {},false } } }
+			} else {
+				for id in vstore.refs { if int(id) >= n { return {},false } }
 			}
 			reserve(&vstore.rows,n)
 			for &row,i in rows {
@@ -1447,6 +1479,21 @@ plyp_parse_and_unpack :: proc(
 			}
 			reserve(&vstore.refs,tc)
 			for i in 0 ..< tc { append(&vstore.refs,history_intern(vstore,legacy_row(&cols,i))) }
+		}
+		if ver < 5 {
+			old := vstore.refs
+			vstore.refs = make([dynamic]u32,vstore.ids.allocator)
+			for n,i in vstore.item_counts {
+				at := int(vstore.item_starts[i])
+				vstore.item_starts[i] = u32(len(vstore.refs))
+				for j in 0..<history_block_count(int(n)) {
+					block: History_Block
+					first := j*len(block)
+					copy(block[:],old[at+first:at+min(int(n),first+len(block))])
+					append(&vstore.refs,history_block(vstore,block))
+				}
+			}
+			delete(old)
 		}
 	}
 

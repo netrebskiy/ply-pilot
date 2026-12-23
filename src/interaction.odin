@@ -344,6 +344,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			)
 		}
 		append(&items,
+			Palette_Item{"Toggle wrapped overview","",Cmd_Instr{action=.Overview}},
 			Palette_Item{"Frame canvas","Shift+F",Cmd_Instr{action=.Fit}},
 			Palette_Item{"Add page","",Cmd_Instr{action=.Add_Page,delta=instr_center(s,{400,200})}},
 			Palette_Item{"Add arrow","",Cmd_Instr{action=.Arrow,keep=true,delta=instr_center(s,{96,24})}},

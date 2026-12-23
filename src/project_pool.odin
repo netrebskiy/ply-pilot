@@ -13,6 +13,7 @@ Pool_Trace :: struct {
 	keep: []u8,
 	effects: map[u32]bool,
 	objects: map[u32]bool,
+	directories: map[[7]u32]bool,
 	valid: bool,
 }
 
@@ -82,6 +83,30 @@ pool_meta :: proc(t: ^Pool_Trace,m: Version_Meta) {
 	rec: Instr_Record
 	mem.copy(&rec,&bits[8],size_of(rec))
 	if rec.magic == 0 { return }
+	if rec.magic & INSTR_DIRECTORY != 0 {
+		format := rec.magic &~ (INSTR_DIRECTORY | INSTR_BLOCKS)
+		if rec.magic & INSTR_BLOCKS == 0 || (format != 0x43534e49 && format != 0x44534e49 &&
+		   format != 0x45534e49 && format != 0x46534e49) { t.valid = false; return }
+		key := [7]u32{rec.views,rec.objects,rec.parts,rec.knots,rec.map_styles,rec.overrides,rec.pages}
+		if t.directories[key] { return }
+		t.directories[key] = true
+		a := context.temp_allocator
+		s := Instr_State{views=make([dynamic]Instr_View,a),objects=make([dynamic]Instr_Object,a),
+			details=make([dynamic]Instr_Detail,a),knots=make([dynamic]Rope_Knot,a),
+			map_styles=make([dynamic]Instr_Map_Style,a),owners=make(map[u32]u32,a)}
+		pool_mark(t,rec.overrides)
+		if !instr_unpack_blocks(t.sp,rec.views,&s.views,rec.pages,t.marks) ||
+		   !instr_unpack_blocks(t.sp,rec.objects,&s.objects,rec.pages,t.marks) ||
+		   !instr_unpack_blocks(t.sp,rec.parts,&s.details,rec.pages,t.marks) ||
+		   !instr_unpack_blocks(t.sp,rec.knots,&s.knots,rec.pages,t.marks) ||
+		   !instr_unpack_blocks(t.sp,rec.map_styles,&s.map_styles,rec.pages,t.marks) ||
+		   !instr_read_owners(t.sp,rec.overrides,&s,t.marks) || !rope_verify(&s) {
+			t.valid = false
+			return
+		}
+		for o in s.objects { pool_instruction_object(t,o) }
+		return
+	}
 	magic := rec.magic &~ INSTR_BLOCKS
 	if magic >= 0x43534e49 && (len(str_pool_get(t.sp,rec.views))%size_of(Instr_View) != 0 ||
 	   len(str_pool_get(t.sp,rec.parts))%size_of(Instr_Detail) != 0 ||
@@ -104,21 +129,26 @@ pool_meta :: proc(t: ^Pool_Trace,m: Version_Meta) {
 	for r.pos < len(r.data) {
 		o,ok := bin_read_val(&r,Instr_Object)
 		if !ok { t.valid = false; return }
-		if o.kind == .Callout {
-			x := instr_callout(o)
-			pool_mark(t,x.extra)
-			if !instr_callout_valid(t.sp,x) { t.valid = false }
-		}
-		if o.kind == .SVG {
-			pool_mark(t,instr_svg(o).id)
-			if !instr_svg_blob_valid(t.sp,o) { t.valid = false }
-		}
+		pool_instruction_object(t,o)
+	}
+}
+
+pool_instruction_object :: proc(t: ^Pool_Trace,o: Instr_Object) {
+	if o.kind == .Callout {
+		x := instr_callout(o)
+		pool_mark(t,x.extra)
+		if !instr_callout_valid(t.sp,x) { t.valid = false }
+	}
+	if o.kind == .SVG {
+		pool_mark(t,instr_svg(o).id)
+		if !instr_svg_blob_valid(t.sp,o) { t.valid = false }
 	}
 }
 
 project_trace_pool :: proc(sp: ^String_Pool,v: ^Version_Store,m: Version_Meta,items: []Packed_Flat_Item,vs: ^Vector_Space_State,marks: []bool,pp: ^Proj_Pool = nil,keep: []u8 = nil) -> bool {
 	t := Pool_Trace{sp=sp,marks=marks,valid=true,warps=make(map[u32]bool,context.temp_allocator),objects=make(map[u32]bool,context.temp_allocator)}
 	t.pending = make([dynamic]u32,context.temp_allocator)
+	t.directories = make(map[[7]u32]bool,context.temp_allocator)
 	t.projections,t.keep,t.effects = pp,keep,make(map[u32]bool,context.temp_allocator)
 	pool_meta(&t,m)
 	for p in items { pool_item(&t,p) }

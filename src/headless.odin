@@ -138,12 +138,12 @@ verify_invariants :: proc(app: ^App_State) -> bool {
 		}
 		st := int(app.versions.item_starts[vi])
 		cnt := int(app.versions.item_counts[vi])
-		if st < 0 || cnt < 0 || st + cnt > total_vi {
+		if st < 0 || cnt < 0 || st + history_block_count(cnt) > total_vi {
 			log_msg(.Error, "Invariant violation: version v%d item slice [%d..%d) out of bounds (%d)", app.versions.ids[vi], st, st + cnt, total_vi)
 			return false
 		}
 		for k in st ..< st + cnt {
-			row := app.versions.rows[app.versions.refs[k]]
+			row := app.versions.rows[history_row(&app.versions,st,k-st)]
 			if row.kind == u8(Flat_Item_Kind.Part) {
 				pid := row.proj_id
 				if pid != PROJ_ID_NONE && proj_pool_slot(&app.vector_space.proj_pool, pid) < 0 {
@@ -294,7 +294,7 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 		joint_dump(&sb, &app.tab_slots)
 	}
 	strings.write_string(&sb,"  \"instructions\": {")
-	fmt.sbprintf(&sb,"\"views\": %d, \"parts\": %d, \"overrides\": %d, \"pages\": %d",len(app.instr.views),len(app.instr.keys),len(app.instr.overrides),app.instr.pages)
+	fmt.sbprintf(&sb,"\"views\": %d, \"parts\": %d, \"overrides\": %d, \"pages\": %d",len(app.instr.views),len(app.instr.keys),instr_override_count(&app.instr),app.instr.pages)
 	strings.write_string(&sb,"},\n")
 	fmt.sbprintf(&sb, "  \"studio\": \"%v\",\n", app.studio)
 	fmt.sbprintf(
@@ -607,7 +607,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		}
 		return false
 	case "expect_instructions":
-		actual := fmt.tprintf("%d %d %d %d",len(app.instr.views),len(app.instr.keys),len(app.instr.overrides),app.instr.pages)
+		actual := fmt.tprintf("%d %d %d %d",len(app.instr.views),len(app.instr.keys),instr_override_count(&app.instr),app.instr.pages)
 		if len(toks) == 5 && actual == trimmed[len(verb)+1:] { return true }
 		log_msg(.Error,"Views, parts, overrides, pages = %s",actual)
 		return false

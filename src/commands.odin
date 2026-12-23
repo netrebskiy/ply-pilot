@@ -35,6 +35,10 @@ bom_component_id :: proc(vs: ^Vector_Space_State, it: ^Flat_Item, model: ^BRP0_M
 // --- Command Execution ---
 
 app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
+	if app.async_load.project_loading {
+		if c,opening := cmd.(Cmd_Load_Project); opening { return app_load_project(app,c) }
+		return false
+	}
 	if app.studio == .Instructions {
 		if draw,ok := cmd.(Cmd_Draw); ok { return instr_art_command(app,draw) }
 	}
@@ -60,30 +64,14 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			return false
 		}
 	}
-	// Save borrows immutable arrays. Detach on any potentially mutating command.
-	if app.async_save.in_flight && !app.async_save.owns_pools {
-		#partial switch _ in cmd {
-		case Cmd_Set_Camera, Cmd_Orbit_Camera, Cmd_Pan_Camera, Cmd_Zoom_Camera, Cmd_Reset_Camera,
-		     Cmd_Frame_Selection, Cmd_End_Eagle, Cmd_Pan_Zoom_Vector, Cmd_Scroll_Mode,
-		     Cmd_Set_Font_Size, Cmd_Open_Palette, Cmd_Begin_KB_Insert, Cmd_Dismiss_Flat_Prompt,
-		     Cmd_Toggle_Outliner_Section, Cmd_Toggle_Vector_Branch, Cmd_Collapse_All_Child_Nodes,
-		     Cmd_Row_Visibility, Cmd_Toggle_Hide_Selected, Cmd_Toggle_Markings, Cmd_Toggle_Plywood, Cmd_Isolate_Selection, Cmd_Show_All,
-		     Cmd_Isolate_Laid, Cmd_Isolate_Unlaid, Cmd_Resize_Split, Cmd_Resize_Part_List,
-		     Cmd_Select_Tab, Cmd_Move_Tab, Cmd_Dock_Tab_Split, Cmd_Close_Tab, Cmd_Split_Panel,
-		     Cmd_Close_Panel, Cmd_Focus_Panel, Cmd_Focus_Panel_Cycle, Cmd_Focus_Panel_Dir,
-		     Cmd_Toggle_Zoom_Panel, Cmd_Open_View, Cmd_Toggle_Tab_Bar_Side, Cmd_Toggle_Pane_Search,
-		     Cmd_Reset_Layout, Cmd_Switch_Studio, Cmd_Open_Font_Menu, Cmd_Slot_Mode,
-		     Cmd_Begin_Flat_Face_Select,
-		     Cmd_Preview_Spacing, Cmd_Cancel_Spacing, Cmd_Toggle_Spacing,
-		     Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection, Cmd_Select_All_Parts,
-		     Cmd_Select_Component, Cmd_Select_Flat, Cmd_Select_Node, Cmd_Box_Select, Cmd_Check_Interference,
-		     Cmd_Hierarchy_Select_Step, Cmd_Enter_Radius_Select, Cmd_Select_Radius,
-		     Cmd_Profiler, Cmd_Diag_Dump, Cmd_Render_PNG, Cmd_Save_Project, Cmd_Save_BRP0,
-		     Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Copy_SVG, Cmd_Export_Config, Cmd_Export_Sheets, Cmd_Place_IDs, Cmd_Instr_PDF, Cmd_Instr_PNG:
-		case:
-			app.vector_space.proj_pool = proj_pool_clone(&app.vector_space.proj_pool, app.allocator)
-			app.versions = version_store_clone(&app.versions, app.allocator)
-			app.async_save.owns_pools = true
+	capture,ic_cmd := cmd.(Cmd_Instr)
+	creating_step := ic_cmd && (capture.action == .New_Step || capture.action == .Insert_After || capture.action == .Duplicate)
+	// A version deletion rewrites the shared history directory. Ordinary
+	// edits and checkpoints only append beyond the captured lengths.
+	if app.async_save.in_flight {
+		if _,deleting := cmd.(Cmd_Delete_Version); deleting {
+			app_set_status(app,"Wait for Save to finish before deleting a version")
+			return false
 		}
 	}
 	if app.flat_job.snap != nil || app.export_job.in_flight || app.joint_job.model != nil || app.analysis.pending {
@@ -116,6 +104,9 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			slot_set_mode(app,false)
 		}
 	}
+	// Pan and wheel events only change placement. Re-evaluate the sparse
+	// illustration inputs after other commands, including undo and checkout.
+	if _,navigation := cmd.(Cmd_Pan_Zoom_Vector); !navigation { app.renderer.atlas.inputs_valid = false }
 	app.command_count += 1
 	app.vector_space.pose_range = {}
 	if _, is_commit_tx := cmd.(Cmd_Commit_Transform); !is_commit_tx {
@@ -235,7 +226,7 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 			// Restore determines whether the new history cursor is exact.
 			if pose.y == 0 && !tracked_selection && len(app.pending_undo_deltas) == 0 {
 				#partial switch _ in cmd {
-				case Cmd_Undo, Cmd_Redo:
+				case Cmd_Undo, Cmd_Redo, Cmd_Instr, Cmd_Save_Project, Cmd_Create_Version, Cmd_Delete_Version:
 				case: app.undo_synced = false
 				}
 			}
@@ -263,7 +254,9 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		is_initial := len(app.undo_stack) == 0 && (app_is_model_load_command(cmd) || len(app.vector_space.items) == 0)
 		draw,is_draw := cmd.(Cmd_Draw)
 		node_edit := is_draw && app.draw.tool == .Nodes && (draw.action == .Transform || draw.action == .Point)
-		app_push_undo_snapshot(app,is_initial,pose=pose,node_edit=node_edit)
+		app_push_undo_snapshot(app,is_initial,pose=pose,node_edit=node_edit,instructions=ic_cmd,
+		                       step=creating_step,
+		                       inherit_instr=!ic_cmd && (pose.y > 0 || node_edit || len(app.pending_undo_deltas) > 0))
 	}
 	if app.flat_face_select_active && (app.flat_face_from_design ? app_selected_part_count(app) == 0 : app_selection(app).parts == 0) {
 		_, is_del := cmd.(Cmd_Delete_Selected_Flats)
@@ -1432,7 +1425,8 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		if app.studio == .Instructions {
 			b := &app.instr.board
 			if b.zoom <= 0 { return false }
-			canvas_navigate(&b.pan,&b.zoom,c.dpan_px,c.wheel_delta,c.zoom_pos-Vec2{b.rect.x0,b.rect.y0})
+			canvas_navigate(&b.pan,&b.zoom,c.dpan_px,c.wheel_delta,c.zoom_pos-Vec2{b.rect.x0,b.rect.y0},1e-12)
+			if b.wrapped && c.wheel_delta > 0 && b.zoom >= 0.9 { instr_unwrap(&app.instr,c.zoom_pos) }
 			return true
 		}
 		vr := app_vector_rect_or_default(app)
@@ -1570,9 +1564,9 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_publish_snapshot(app, nil, false)
 		app_clear_undo_history(app)
 		vector_space_destroy(&app.vector_space)
-		vector_space_init(&app.vector_space, app.allocator)
+		vector_space_init(&app.vector_space, app.allocator,project_columns)
 		version_store_destroy(&app.versions)
-		version_store_init(&app.versions, app.allocator)
+		version_store_init(&app.versions, app.allocator,project_columns)
 		app_set_project_path(app, "")
 		app_set_last_file(app, "")
 		app.last_export_len = 0
@@ -1613,9 +1607,7 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return app_restore_version(app, c)
 
 	case Cmd_Delete_Version:
-		if !version_store_delete(&app.versions, c.version_id) {
-			return false
-		}
+		if !app_delete_version(app,c.version_id) { return false }
 		app_prune_unused_resources(app, true)
 		app_set_status(app, "Deleted version v%d", c.version_id)
 		return true

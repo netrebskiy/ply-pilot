@@ -239,6 +239,7 @@ instr_rank_sheets :: proc(app: ^App_State) -> bool {
 	s,vs := &app.instr,&app.vector_space
 	u := &s.usage
 	if len(s.views) == 0 || len(vs.sheet_slots) == 0 { return false }
+	if len(vs.sheet_slots) == 1 && vs.items[vs.sheet_slots[0]].sheet_rank == 0 { return false }
 	snap := app_get_snapshot(app)
 	if snap == nil { return false }
 	if !u.ranks_dirty && u.valid && u.ranked_parts == vs.parts_revision && s.generation == snap.generation { return false }

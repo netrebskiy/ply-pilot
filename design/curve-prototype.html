@@ -1,0 +1,1166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ply Pilot · 3D cord study</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,CanvasText);--line:var(--border,light-dark(#d8dee6,#39414a));--soft:light-dark(#546576,#acbacb);--blue:light-dark(#115f9a,#84c9ff);--pale:color-mix(in srgb,var(--blue) 11%,transparent)}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.5 var(--font-sans,"Segoe UI",sans-serif)}
+main{max-width:1200px;margin:auto;container-type:inline-size}
+.row{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+header{margin:4px 0 10px}
+button{cursor:pointer;background:transparent;border:1px solid var(--line);border-radius:6px;font:500 13px/1.25 var(--font-sans,"Segoe UI",sans-serif);color:inherit;padding:7px 10px;white-space:nowrap;touch-action:manipulation}
+button:hover:enabled,button[aria-pressed=true]{background:var(--pale);color:var(--blue);border-color:var(--blue)}
+button:disabled{opacity:.42;cursor:default}
+button:focus-visible,summary:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+button kbd{color:var(--soft);font:12px var(--font-mono,monospace);margin-left:5px}
+#new{font-weight:600;color:var(--blue)}
+.push{margin-left:auto}
+#viewport{position:relative;border-radius:var(--radius,9px);overflow:hidden;isolation:isolate;background:#0e141d;color:#d4e0ed}
+canvas{display:block;width:100%;height:clamp(310px,59cqw,675px);outline:0;touch-action:none;user-select:none}
+#viewport:has(canvas:focus-visible){box-shadow:0 0 0 2px var(--blue)}
+.hud{position:absolute;left:13px;right:13px;display:flex;align-items:center;gap:9px;pointer-events:none;font:12px var(--font-mono,Consolas,monospace);text-shadow:0 1px 3px #020608}
+#top{top:12px}
+#mode{font:600 12px "Segoe UI",sans-serif;letter-spacing:.05em;text-transform:uppercase;color:#9edaff}
+#mode:before{content:'';display:inline-block;width:7px;height:7px;margin-right:7px;background:currentColor;border-radius:50%;vertical-align:1px}
+#bottom{bottom:10px;color:#aebed2}
+#read{color:#ffc476}
+#tip{position:absolute;pointer-events:none;color:#f6faff;background:#101a26f5;border:1px solid #64798f;border-radius:5px;padding:4px 8px;font:600 12px/1.5 "Segoe UI",sans-serif;box-shadow:0 3px 10px #02050944;white-space:nowrap}
+#layers{position:absolute;top:38px;background:#0a131eee;border:1px solid #516987;border-radius:6px;padding:8px 10px;font:12px/1.8 var(--font-mono,Consolas,monospace);pointer-events:none;color:#aabed1}
+#layers b{color:#ffbe6c}#layers s{opacity:.66}#layers small{display:block;letter-spacing:.08em;color:#88cfff}
+#tip small{font:11px/1.5 var(--font-mono,monospace);display:block;color:#a9d8ff}
+#tools{padding:9px 0;min-height:52px;border-bottom:1px solid var(--line)}
+#guide{padding:10px 0 8px;min-height:90px}
+#guide strong{font-size:15px}
+#detail{color:var(--soft);margin-top:2px;font-size:13px}
+#guide kbd,details kbd{font:600 12px var(--font-mono,monospace);color:var(--blue)}
+details{border-top:1px solid var(--line);font-size:13px;padding:8px 0}
+summary{cursor:pointer;font-weight:600}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:8px 16px;margin:12px 0}
+dd{margin:0;color:var(--soft)}
+dialog{max-width:min(94%,380px);min-width:min(90%,280px);border:1px solid var(--line);border-radius:10px;background:var(--background,Canvas);color:inherit;box-shadow:0 14px 60px #0005}
+dialog::backdrop{background:#04091677}
+dialog button{display:flex;width:100%;justify-content:space-between;margin:6px 0;padding:10px}
+[hidden]{display:none!important}
+@container(max-width:640px){button{font-size:12px;padding:7px 6px}button kbd{display:none}#top,#bottom{font-size:11px}#count{display:none}#guide{min-height:108px}}
+@container(max-width:440px){.row{gap:3px}button{padding:7px 5px}#tools{min-height:48px}.extra{display:none}#guide strong{font-size:14px}#detail{font-size:12px}#guide{min-height:115px}dl{grid-template-columns:1fr;gap:4px}dd{margin-bottom:6px}}
+</style>
+</head>
+<body>
+<main>
+<header class="row">
+<button id="new" data-cmd="new" title="Start a replacement cord. Esc keeps the current cord until the first placement.">＋ New rope</button>
+<button data-cmd="sample" title="Restore the sample cord and camera">Sample</button>
+<button data-cmd="cover" id="cover" title="Toggle a second obstruction in front of the brace">Cover</button>
+<button class="push" id="undo" data-cmd="undo" title="Undo (Ctrl+Z)">↶<span class="extra"> Undo</span></button>
+<button id="redo" data-cmd="redo" title="Redo (Ctrl+Shift+Z)">↷<span class="extra"> Redo</span></button>
+<button data-cmd="home" title="Return to the saved camera (Home)">Reset view</button>
+<button data-cmd="proof" id="proof">Proof<kbd>Tab</kbd></button>
+</header>
+<div id="viewport">
+<canvas id="view" tabindex="0" aria-label="Interactive three-dimensional cord. Drag the orange line to bend it. Right-drag to orbit. Keyboard controls below."></canvas>
+<div class="hud" id="top"><span id="mode"></span><span class="push" id="count"></span></div>
+<div class="hud" id="bottom"><span id="read"></span><span class="push" id="camera"></span></div>
+<div id="layers" hidden></div>
+<div id="tip" hidden></div>
+</div>
+<div class="row" id="tools"></div>
+<div id="guide" aria-live="polite"><strong id="lead"></strong><div id="detail"></div></div>
+<details><summary>Wheel shortcuts &amp; practice route</summary>
+<p>Click the viewport to focus it. Try <b>New rope</b>. Hover the upper left hole, tap <kbd>T</kbd> and click. Press <kbd>E</kbd> and click the upper right hole. Hold <kbd>Q</kbd> on the gold dot and scroll down until you reach the cord. Grab it, release Q and pull down. Scroll while dragging to add depth. Right-drag to inspect the result.</p>
+<dl>
+<dt><kbd>Q + wheel</kbd></dt><dd>Hold Q to ghost the first part. Scroll down to hide more layers, up to restore them. The stack stays fixed until you release Q. A grab survives release. Alternatively click Peek, then click the obstruction. Cover toggles a second obstruction.</dd>
+<dt><kbd>Drag + wheel</kbd></dt><dd>Down pushes the picked point away by 1 mm. Up brings it closer. Shift gives 0.1 mm steps. Type a signed depth during the drag for an exact change. Release for one undo step.</dd>
+<dt><kbd>S + wheel</kbd></dt><dd>During a drag, jump to front, middle and back positions along the view ray. Radius stops offset a face by the 2.5 mm cord radius. They apply only at the pick. They do not check clearance along a bend or around an edge.</dd>
+<dt><kbd>A + wheel</kbd></dt><dd>While pulling a span, shift the bend toward either end. While dragging a round handle, change its length along its current direction.</dd>
+<dt><kbd>W + wheel</kbd></dt><dd>During placement, hover a feature and hold W to browse its targets. One tick moves one choice. Release W and click to accept. Tap W or Shift W to step without scrolling.</dd>
+<dt><kbd>R</kbd> during pick</dt><dd>Hover a snap and tap R to pin or unpin it. Try the two upper holes. A mint circle marks the midpoint. Aim at it, scroll to adjust viewing depth, then click. References also offer axis alignment and intersections with faces. Only the two most recent references survive until this pick ends.</dd>
+<dt><kbd>Split + wheel</kbd></dt><dd>Choose Split or hold Ctrl. Hover a span and scroll to position the knot. Click to insert without changing the curve.</dd>
+<dt><kbd>F</kbd> · <kbd>E → F</kbd></dt><dd>Hover a curved span and press F to preview a circular bend. Scroll to change its radius. F again flips the arc. From an endpoint, E then F extends along its tangent. Scroll for length. Enter accepts either preview.</dd>
+<dt><kbd>R</kbd> in Edit</dt><dd>Rotate the whole cord about the selected control. Scroll in 5° increments, hold Shift for 0.5°, or type an angle. X, V or Z chooses an axis. Enter accepts.</dd>
+<dt><kbd>Drag</kbd></dt><dd>Pull a span, move a square anchor or adjust a round tangent handle. Straight bore spans have no handles. Click an anchor to select it.</dd>
+<dt><kbd>Ctrl + click</kbd></dt><dd>Insert a knot without changing the shape. Start dragging before pressing Ctrl to change depth instead. Depth moves along the viewing direction. Up moves away from you.</dd>
+<dt><kbd>E</kbd> · <kbd>T</kbd></dt><dd>Extend from the selected end. Hover a hole and toggle Through to place both centers. Click empty space to draw at the previous point’s viewing depth.</dd>
+<dt><kbd>G → C</kbd></dt><dd>Select a control, press G then C, click that control as the origin and click a new target. To practice, move the right endpoint to the lower hole.</dd>
+<dt><kbd>D</kbd> · <kbd>G → D</kbd></dt><dd>Hover a face, rim or edge during placement and press D. Scroll for distance along the face normal, bore axis or edge. Type a signed distance and press Enter for an exact offset. To move an existing control along a normal, press G then D and click the reference face.</dd>
+<dt><kbd>G</kbd> · <kbd>X V Z</kbd></dt><dd>Move the selected control freely. Constrain a move to X, Y (V) or Z. Type a distance or move the pointer, then click or press Enter.</dd>
+<dt><kbd>X-ray</kbd></dt><dd>Draw the hidden portions of the cord as dashes in Edit and Proof. The parts still block picking. Use Q to reach a hidden span.</dd>
+<dt><kbd>Right drag</kbd> · <kbd>Wheel</kbd></dt><dd>Orbit and zoom outside a wheel adjustment. The lower right corner identifies the wheel action. Middle-drag to pan. C twice stores the current view for Home. The Orbit button lets a primary pointer rotate the scene.</dd>
+<dt><kbd>Esc</kbd> · <kbd>Ctrl Z</kbd></dt><dd>Cancel the entire preview or undo one accepted edit. Ctrl Shift Z redoes. Space opens actions. Tab on the canvas toggles a clean view. Shift Tab leaves the canvas.</dd>
+</dl>
+<p>One illustration cord per session. Snaps set positions. They do not bind the cord to a part. The depth inset shows the selected location and does not test for collisions.</p>
+</details>
+</main>
+<dialog id="palette"><b>Actions</b><div id="actions"></div><button data-cmd="close">Close <kbd>Esc</kbd></button></dialog>
+<script>
+'use strict'
+const $=id=>document.getElementById(id), view=$('view'), ctx=view.getContext('2d')
+const clamp=(n,l,h)=>Math.max(l,Math.min(h,n))
+const add=(a,b)=>a.map((v,i)=>v+b[i]), sub=(a,b)=>a.map((v,i)=>v-b[i]), mul=(a,s)=>a.map(v=>v*s)
+const dot=(a,b)=>a.reduce((sum,v,i)=>sum+v*b[i],0), len=a=>Math.hypot(...a), dist=(a,b)=>len(sub(a,b))
+const lerp=(a,b,t)=>add(a,mul(sub(b,a),t)), unit=(axis,sign=1)=>[0,1,2].map(i=>i===axis?sign:0)
+const clone=o=>JSON.parse(JSON.stringify(o)), zero=[0,0,0], rad=Math.PI/180
+function foot(a,b,p){let d=sub(b,a);return dot(sub(p,a),d)/(dot(d,d)||1)}
+const mm=v=>(Math.round(v*10)/10).toFixed(1)+' mm'
+const center=[160,78,54], initial={a:30,b:16,zoom:1,pan:[0,0]}
+let cam=clone(initial), saved=clone(initial), right,up,away,scale,width,height,origin,dpr
+function orient(){
+ const a=cam.a*rad,b=cam.b*rad,c=Math.cos(a),s=Math.sin(a),h=Math.sin(b),k=Math.cos(b)
+ right=[c,-s,0];up=[s*h,c*h,k];away=[s*k,c*k,-h]
+ scale=Math.min(width/398,(height-44)/218)*cam.zoom
+ origin=add([width/2,height/2],cam.pan)
+}
+function project(p){
+ const v=sub(p,center)
+ return [origin[0]+dot(v,right)*scale,origin[1]-dot(v,up)*scale]
+}
+const delta3=(x,y)=>add(mul(right,x/scale),mul(up,-y/scale))
+function unproject(p,ref=center){return add(ref,delta3(...sub(p,project(ref))))}
+function box(name,lo,hi,holes=[],ply=0){
+ const b={name,lo,hi,holes,ply,faces:[],edges:[]}
+ for(let i=0;i<3;i++){
+  const j=(i+1)%3,k=(i+2)%3
+  for(const sign of [-1,1]){
+   const p=lo.slice();p[i]=sign<0?lo[i]:hi[i]
+   const u=unit(j,hi[j]-lo[j]),v=unit(k,hi[k]-lo[k])
+   const vertices=[p,add(p,u),add(add(p,u),v),add(p,v)]
+   let centroid=lerp(p,vertices[2],.5)
+   const rings=i===0?holes.map(([y,z,r])=>({p:[p[0],y,z],r})):[],area=len(u)*len(v)
+   let weight=area
+   for(const ring of rings){
+    const cut=Math.PI*ring.r**2
+    centroid=mul(sub(mul(centroid,weight),mul(ring.p,cut)),1/(weight-cut));weight-=cut
+   }
+   b.faces.push({b,i,j,k,sign,n:unit(i,sign),vertices,rings,centroid,id:name+i+sign})
+  }
+  for(const y of [lo[j],hi[j]])for(const z of [lo[k],hi[k]]){
+   let a=lo.slice();a[j]=y;a[k]=z
+   b.edges.push([a,add(a,unit(i,hi[i]-lo[i]))])
+  }
+ }
+ return b
+}
+const holes=[[78,78,12],[78,36,12]]
+const floor=box('Base',[0,0,-11],[320,156,0],[],2),left=box('Left',[22,8,0],[40,148,120],holes)
+const brace=box('Brace',[119,26,0],[155,44,121],[],1),board=box('Right',[280,8,0],[298,148,120],holes)
+const cover=box('Cover',[110,3,0],[137,15,103],[],1)
+const parts=[floor,left,board,brace,cover]
+const hasCover=()=>parts.includes(cover)
+const inBore=(b,p)=>b.holes.some(([y,z,r])=>Math.hypot(p[1]-y,p[2]-z)<r-.001)
+const facing=f=>dot(f.n,away)<-1e-6
+function onPlane(m,f){
+ const v=unproject(m)
+ return add(v,mul(away,(f.vertices[0][f.i]-v[f.i])/away[f.i]))
+}
+// Intersect the viewing ray with the slab, then skip empty intervals in its bores.
+function hitBox(b,p){
+ let a=-Infinity,z=Infinity
+ for(let i=0;i<3;i++){
+  if(Math.abs(away[i])<1e-8){if(p[i]<b.lo[i]||p[i]>b.hi[i])return Infinity;continue}
+  const u=(b.lo[i]-p[i])/away[i],v=(b.hi[i]-p[i])/away[i]
+  a=Math.max(a,Math.min(u,v));z=Math.min(z,Math.max(u,v))
+ }
+ if(z<a)return Infinity
+ for(const [y,h,r] of b.holes){
+  const dy=p[1]-y,dz=p[2]-h,vy=away[1],vz=away[2]
+  const A=vy*vy+vz*vz,B=dy*vy+dz*vz,C=dy*dy+dz*dz-r*r
+  if(A<1e-12){if(C<0)return Infinity;continue}
+  const disc=B*B-A*C
+  if(disc<=0)continue
+  const t=(-B-Math.sqrt(disc))/A,u=(-B+Math.sqrt(disc))/A
+  if(t<=a+1e-6&&u>a){a=u;if(a>=z)return Infinity}
+ }
+ return a
+}
+let behindCord=false,peek=false,held=false,stack=[],layer=0,ghosts=new Set(),peekAt=null
+let replacing=false,shape=null,browsing=null,refs=[],armRef=false,adjust=false,stops=false,slide=null,wheelValue=null
+const normal=v=>mul(v,1/(len(v)||1))
+const along=(p,n,t)=>add(p,mul(n,t))
+function clearPeek(){
+ stack=[];layer=0;ghosts.clear();peekAt=null
+}
+function setLayer(n){
+ layer=clamp(n,0,stack.length)
+ ghosts=new Set(stack.slice(0,layer))
+}
+function beginPeek(){
+ if(!mouse)return
+ const p=unproject(mouse)
+ const hits=parts.map(b=>({b,t:hitBox(b,p)})).filter(h=>Number.isFinite(h.t))
+ if(!hits.length)return
+ const c=mode==='edit'?pickCord(mouse,true):null
+ const limit=c?dot(sub(at(model.ks,c),p),away):Infinity
+ behindCord=!!c
+ stack=hits.filter(h=>h.t<limit-.08).sort((a,b)=>a.t-b.t).map(h=>h.b)
+ if(!stack.length)return
+ peekAt=mouse;setLayer(1)
+}
+function endBrowse(){browsing=null}
+function endHelpers(){
+ clearPeek();endBrowse();shape=null;replacing=false;refs=[];slide=null;wheelValue=null
+ adjust=stops=armRef=false
+}
+function front(m,skip=null){
+ let found=null,depth=Infinity,p=unproject(m)
+ for(const b of parts)if(b!==skip){
+  const t=hitBox(b,p)
+  if(t<depth){found=b;depth=t}
+ }
+ return found
+}
+const blocked=(p,skip=null)=>parts.some(b=>!ghosts.has(b)&&b!==skip&&hitBox(b,p)<-.08)
+const knot=p=>({p,i:null,o:null,straight:false})
+function join(a,b,straight=false){
+ a.o=lerp(a.p,b.p,1/3);b.i=lerp(a.p,b.p,2/3);a.straight=straight
+}
+function repair(ks){
+ for(let j=0;j<ks.length-1;j++)if(ks[j].straight)join(ks[j],ks[j+1],true)
+}
+function sample(){
+ const a=knot([22,78,78]),b=knot([40,78,78]),c=knot([280,78,78])
+ join(a,b,true);join(b,c);b.o[2]=c.i[2]=40
+ return {ks:[a,b,c],sel:{j:2,key:'p'}}
+}
+let model=sample(),past=[],future=[]
+function bez(a,b,t){
+ const s=1-t
+ return a.p.map((v,i)=>s*s*s*v+3*s*s*t*a.o[i]+3*s*t*t*b.i[i]+t*t*t*b.p[i])
+}
+function split(j,t){
+ let copy=clone(model),a=copy.ks[j],b=copy.ks[j+1]
+ const l=lerp(a.p,a.o,t),r=lerp(b.i,b.p,t),m=lerp(a.o,b.i,t)
+ const i=lerp(l,m,t),o=lerp(m,r,t)
+ a.o=l;b.i=r
+ copy.ks.splice(j+1,0,{p:lerp(i,o,t),i,o,straight:a.straight})
+ copy.sel={j:j+1,key:'p'};commit(copy)
+}
+function shift(ks,{j,key},d){
+ const k=ks[j]
+ for(const v of ['p','i','o'])if(k[v]&&(key==='p'||key===v))k[v]=add(k[v],d)
+ repair(ks)
+}
+function moved(control,d,bias=0){
+ const ks=clone(model.ks)
+ if(control.key==='span'){
+  const {j,t}=control,s=1-t,a=3*s*s*t,b=3*t*t*s,den=a*a+b*b
+  // Preserve the picked point while redistributing the bend between the handles.
+  ks[j].o=add(ks[j].o,mul(d,(a-b*bias)/den))
+  ks[j+1].i=add(ks[j+1].i,mul(d,(b+a*bias)/den))
+ }else shift(ks,control,d)
+ return {ks,sel:model.sel}
+}
+function at(ks,c){
+ return c.key==='span'?bez(ks[c.j],ks[c.j+1],c.t):ks[c.j][c.key]
+}
+function extend(points,through){
+ let ks=replacing?[]:clone(model.ks),back=ks.length>1&&model.sel.j===0
+ for(let i=0;i<points.length;i++){
+  const n=knot(points[i])
+  if(ks.length&&dist(ks[back?0:ks.length-1].p,n.p)<1e-5)continue
+  if(back){join(n,ks[0],through&&i>0);ks.unshift(n)}
+  else {if(ks.length)join(ks[ks.length-1],n,through&&i>0);ks.push(n)}
+ }
+ return {ks,sel:{j:back?0:ks.length-1,key:'p'}}
+}
+
+let mode='edit',mouse=null,drag=null,nav=null,hover=null,preview=null,choice=null
+let preset=0,armOffset=false,through=false,between=false,first=null,cycle=0,group='',axis=null,base=null,digits='',start=null
+let orbit=false,depth=false,insert=false,xray=false,savedHint=false,lastC=0,ctrl=false
+const isAdd=()=>mode==='new'||mode==='extend',picking=()=>isAdd()||mode==='target'||mode==='normal'
+const selected=()=>at(model.ks,model.sel)
+const canExtend=()=>model.sel.key==='p'&&(model.sel.j===0||model.sel.j===model.ks.length-1)
+const same=(a,b)=>a&&b&&a.key===b.key&&a.j===b.j
+function controls(ks){
+ const out=[]
+ ks.forEach((k,j)=>{
+  out.push({j,key:'p'})
+  if(k.i&&!ks[j-1].straight)out.push({j,key:'i'})
+  if(k.o&&!k.straight)out.push({j,key:'o'})
+ })
+ return out
+}
+function pickCord(m,throughParts=false){
+ let best=null,range=11
+ for(const c of controls(model.ks)){
+  const p=at(model.ks,c),d=dist(m,project(p))
+  if(d<range&&(throughParts||!blocked(p))){best=c;range=d}
+ }
+ if(best)return best
+ for(let j=0;j<model.ks.length-1;j++){
+  let a=model.ks[j],b=model.ks[j+1],prev=project(a.p)
+  for(let l=1;l<=80;l++){
+   const next=project(bez(a,b,l/80)),w=clamp(foot(prev,next,m),0,1),t=(l-1+w)/80
+   const p=bez(a,b,t),d=dist(m,project(p))
+   if(d<range&&(throughParts||!blocked(p))){best={j,key:'span',t:clamp(t,.025,.975)};range=d}
+   prev=next
+  }
+ }
+ return best
+}
+function ringPoints(r){
+ return Array.from({length:65},(_,i)=>add(r.p,[0,r.r*Math.cos(i*Math.PI/32),r.r*Math.sin(i*Math.PI/32)]))
+}
+function nearestOnRim(r,m){
+ let a=0,d=Infinity
+ const pt=t=>add(r.p,[0,r.r*Math.cos(t),r.r*Math.sin(t)])
+ for(let i=0;i<64;i++){
+  const t=i*Math.PI/32,v=dist(project(pt(t)),m)
+  if(v<d){d=v;a=t}
+ }
+ let step=Math.PI/64
+ for(let i=0;i<15;i++){
+  if(dist(m,project(pt(a-step)))<dist(m,project(pt(a+step))))a-=step
+  else a+=step
+  step*=.5
+ }
+ return pt(a)
+}
+// Temporary references vanish on commit or cancel.
+function pin(){
+ if(!choice||!picking()||mode==='normal')return
+ const p=choice.p,idx=refs.findIndex(r=>dist(r.p,p)<.001)
+ if(idx>=0)refs.splice(idx,1)
+ else {
+  refs.push({p,n:choice.n})
+  if(refs.length>2)refs.shift()
+ }
+ through=false;cycle=0;group='';endBrowse()
+}
+function tangent(){
+ if(mode!=='extend')return null
+ const k=model.ks[model.sel.j],h=k.i||k.o
+ if(h&&dist(h,k.p)>.0001)return normal(sub(k.p,h))
+}
+function track(m,source){
+ const pts=[]
+ function offer(name,p,n,from,priority){
+  const d=dist(project(p),m)
+  if(d<=(priority?12:6))pts.push({name,p,n,from,d,priority})
+ }
+ function guide(name,p,n,forward=false){
+  const a=project(p),b=project(along(p,n,100))
+  if(dist(a,b)<4)return
+  const t=foot(a,b,m)*100
+  if(forward&&t<=0)return
+  offer(name,along(p,n,t),n,p,0)
+ }
+ if(refs.length===2)offer('Midpoint A–B',lerp(refs[0].p,refs[1].p,.5),away,refs[0].p,3)
+ refs.forEach(({p,n},i)=>{
+  const label=i?'B':'A'
+  offer('Reference '+label,p,n||away,p,2)
+  if(n)guide(label+' direction',p,n)
+  for(let j=0;j<3;j++)guide(label+' · '+'XYZ'[j],p,unit(j))
+  if(n&&source.poly&&Math.abs(dot(n,source.n))>.00001){
+   const x=along(p,n,dot(sub(source.poly[0],p),source.n)/dot(n,source.n))
+   if(onMaterial(source.face,x))offer(label+' meets face',x,n,p,1)
+  }
+ })
+ const t=tangent()
+ if(t&&source.id==='free')guide('Continue tangent',selected(),t,true)
+ const candidates=pts.filter(x=>x.priority||source.id==='free'||source.poly)
+ candidates.sort((a,b)=>b.priority-a.priority||a.d-b.d)
+ if(!candidates.length)return source
+ const {name,p,n,from}=candidates[0]
+ return {id:'guide'+name,guide:[from,p],n,items:[[name,p]],depthGuide:true}
+}
+function onMaterial(f,p){
+ return [f.j,f.k].every(i=>p[i]>=f.b.lo[i]-.0001&&p[i]<=f.b.hi[i]+.0001)&&!inBore(f.b,p)
+}
+function feature(m){
+ let ref=first||(mode==='new'?null:selected()),face=null,edge=null,rim=null,rd=Infinity,ed=Infinity,fd=Infinity
+ for(const b of parts)if(!ghosts.has(b)){
+  for(const f of b.faces)if(facing(f)){
+   const q=onPlane(m,f),z=dot(q,away)
+   if(z<fd&&[f.j,f.k].every(i=>q[i]>=b.lo[i]&&q[i]<=b.hi[i])&&!inBore(b,q)&&!blocked(q,b)){
+    const outside=inBore(b,f.centroid)
+    const mid=lerp(f.vertices[0],f.vertices[2],.5)
+    const items=[['On face',q],[outside?'Centroid outside face':'Area centroid',f.centroid]]
+    if(dist(mid,f.centroid)>.0001)items.push(['Bounds center',mid])
+    if(ref){
+     const proj=along(ref,f.n,dot(sub(q,ref),f.n))
+     if(onMaterial(f,proj))items.push(['Projected origin',proj])
+    }
+    items.push(['Opposite face',along(q,f.n,b.lo[f.i]-b.hi[f.i])])
+    face={id:f.id,face:f,poly:f.vertices,n:f.n,items};fd=z
+   }
+   for(const r of f.rings){
+    if(dist(m,project(r.p))>scale*r.r+10)continue
+    const on=nearestOnRim(r,m),d=dist(project(on),m)
+    if((d<9||dist(q,r.p)<=r.r)&&d<rd&&!blocked(on,b)){
+     const far=add(r.p,mul(f.n,-(b.hi[0]-b.lo[0])))
+     rim={id:f.id+'ring'+r.p[2],ring:r,n:f.n,far,items:[['Near center',r.p],['Axis midpoint',lerp(r.p,far,.5)],['Far center',far],['On rim',on]]}
+     if(ref){
+      const [,y,z]=sub(ref,r.p),s=y*y+z*z
+      if(s>r.r*r.r+.001){
+       const a=r.r*r.r/s,h=r.r*Math.sqrt(s-r.r*r.r)/s
+       for(const sign of [1,-1])rim.items.push([sign>0?'Tangent A':'Tangent B',add(r.p,[0,y*a-sign*z*h,z*a+sign*y*h])])
+      }
+     }
+     rd=d
+    }
+   }
+   if(mode==='normal')continue
+   for(let i=0;i<4;i++){
+    const a=f.vertices[i],v=f.vertices[(i+1)%4],u=project(a),w=project(v)
+    const t=clamp(foot(u,w,m),0,1),on=lerp(a,v,t),d=dist(m,project(on))
+    if(d<8&&d<ed&&!blocked(on)){
+     const items=[['Edge midpoint',lerp(a,v,.5)],['On edge',on]]
+     if(ref){let s=foot(a,v,ref);if(s>0&&s<1)items.push(['Perpendicular foot',lerp(a,v,s)])}
+     items.push(['First endpoint',a],['Second endpoint',v])
+     if(dist(u,m)<6||dist(w,m)<6)items.unshift(...items.splice(t<.5?-2:-1,1))
+     edge={id:f.id+'edge'+i,edge:[a,v],n:normal(sub(v,a)),items};ed=d
+    }
+   }
+  }
+ }
+ if(mode==='normal')return rim||face
+ return rim||edge||face||{id:'free',items:[['Free point',unproject(m,ref||center)]]}
+}
+function activePick(){
+ if(!mouse)return null
+ let f=browsing?.feature||feature(mouse)
+ if(!f)return null
+ if(browsing&&!browsing.feature&&f.items.length>1)browsing.feature=f
+ if(!browsing&&mode!=='normal'&&!through&&!between)f=track(mouse,f)
+ if(group!==f.id){cycle=preset;group=f.id}
+ const count=f.items.length,index=((cycle%count)+count)%count
+ let [label,p]=f.items[index]
+ if(mode==='normal')label='Face normal'
+ let points=[p]
+ if(through&&f.ring&&!between){points=[f.ring.p,f.far];label='Through · 2 centers'}
+ if(between&&first){points=[lerp(first,p,.5)];label='Between · '+label}
+ return {...f,label,p,points,count,index}
+}
+function startShape(kind){
+ if(kind==='radius'){
+  if(hover?.key!=='span'||model.ks[hover.j].straight)return
+  const j=hover.j,a=model.ks[j],b=model.ks[j+1],chord=sub(b.p,a.p)
+  if(len(chord)<.001)return
+  const half=len(chord)*.5,u=normal(chord),mid=lerp(a.p,b.p,.5)
+  const bend=sub(bez(a,b,.5),mid)
+  let perp=along(bend,u,-dot(bend,u))
+  const h=clamp(len(perp)||half*.25,.01,half)
+  if(len(perp)<.0001){
+   const v=Math.abs(dot(u,up))>.99?right:up
+   perp=along(v,u,-dot(v,u))
+  }
+  shape={j,u,v:normal(perp),half,min:half,step:1,value:(half*half+h*h)/(2*h)}
+ }else if(kind==='rotate'){
+  shape={value:0,step:5,n:away,p:selected()}
+ }else if(kind==='tangent'){
+  const n=tangent()
+  if(!n)return
+  shape={value:15,min:.1,step:1,n,p:selected()}
+ }
+ mode=kind;digits='';endBrowse();clearPeek();held=peek=through=between=armRef=false;refs=[]
+}
+function shapeValue(){
+ return Math.max(shape.min??-Infinity,digits?(Number(digits)||0):shape.value)
+}
+function shapeText(){
+ return mode==='rotate'?shapeValue().toFixed(1)+'°':mm(shapeValue())
+}
+function shapePreview(){
+ const value=shapeValue(),{n,p}=shape
+ if(mode==='tangent')return extend([along(p,n,value)],false)
+ const copy=clone(model)
+ if(mode==='rotate'){
+  const c=Math.cos(value*rad),s=Math.sin(value*rad)
+  for(const k of copy.ks)for(const key of ['p','i','o'])if(k[key]){
+   const v=sub(k[key],p)
+   const cross=[n[1]*v[2]-n[2]*v[1],n[2]*v[0]-n[0]*v[2],n[0]*v[1]-n[1]*v[0]]
+   k[key]=add(p,add(add(mul(v,c),mul(cross,s)),mul(n,dot(n,v)*(1-c))))
+  }
+ }else{
+  // One cubic approximation of the minor circular arc. Both endpoints stay fixed.
+  const {j,u,v,half}=shape,a=copy.ks[j],b=copy.ks[j+1]
+  const angle=Math.asin(half/value),h=4*value*Math.tan(angle/2)/3
+  const forward=mul(u,h*Math.cos(angle)),side=mul(v,h*Math.sin(angle))
+  a.o=add(add(a.p,forward),side);b.i=add(sub(b.p,forward),side)
+ }
+ return copy
+}
+function update(){
+ preview=null;choice=null;hover=null
+ if(drag){preview=moved(drag.c,drag.d,drag.bias);return}
+ if(shape){preview=shapePreview();return}
+ if(nav||orbit||mode==='proof')return
+ if(mode==='edit'||mode==='origin'){
+  if(mouse)hover=slide||pickCord(mouse)
+  return
+ }
+ if(picking()){
+  choice=activePick()
+  if(!choice||mode==='normal'||armRef||armOffset||between&&!first||through&&!choice.ring)return
+  if(isAdd())preview=extend(choice.points,choice.points.length===2)
+  else preview=moved(model.sel,sub(choice.points[0],selected()))
+ }else if(mode==='offset'||mode==='distance'||mode==='move'){
+  const d=mouse&&start?delta3(...sub(mouse,start)):zero
+  let v=d
+  if(axis){
+   const u=[dot(right,axis),-dot(up,axis)]
+   const amount=digits?(Number(digits)||0):wheelValue!==null?wheelValue:!start||!mouse?0:dot(u,u)<.04?(start[1]-mouse[1])/scale:dot(sub(mouse,start),u)/dot(u,u)/scale
+   v=mul(axis,amount)
+  }
+  preview=mode==='offset'?extend([add(base,v)],false):moved(model.sel,v)
+ }
+}
+function reset(){
+ mode='edit';drag=null;hover=null;preview=null;choice=null;group='';preset=cycle=0;armOffset=false
+ endHelpers()
+ first=axis=base=start=null;digits=''
+ orbit=peek=held=depth=through=between=insert=false
+}
+function commit(next){
+ if(JSON.stringify(next.ks)!==JSON.stringify(model.ks)){
+  past.push(model);future=[];model=next
+ }
+ reset()
+}
+function offsetFromPick(){
+ if(!choice?.n)return
+ base=choice.p
+ axis=(choice.ring&&choice.index===2||choice.label==='Opposite face')?mul(choice.n,-1):choice.n
+ wheelValue=null;endBrowse()
+ start=mouse;digits='';mode='offset';through=between=armOffset=false;first=null
+}
+function accept(){
+ if(armRef){pin();armRef=false;return}
+ if(armOffset){offsetFromPick();return}
+ if(mode==='origin'){
+  if(same(hover,model.sel))mode='target'
+  return
+ }
+ if(mode==='normal'&&choice){
+  axis=choice.n;mode='distance';start=mouse;digits='';return
+ }
+ if(between&&!first&&choice){endBrowse();first=choice.p;group='';preset=0;return}
+ if(preview&&(!digits||Number.isFinite(Number(digits))))commit(preview)
+}
+const ice='#78cffe',amber='#ffaf43',mint='#76e3cb',ink='#101822',paper='#eef6ff'
+function path(points,fill,stroke,lw=1,dash=[],closed=false){
+ ctx.beginPath()
+ for(const p of points)ctx.lineTo(...p)
+ if(closed)ctx.closePath()
+ if(fill){ctx.fillStyle=fill;ctx.fill()}
+ if(stroke){ctx.setLineDash(dash);ctx.strokeStyle=stroke;ctx.lineWidth=lw;ctx.stroke();ctx.setLineDash([])}
+}
+function line(a,b,c,w=1,dash=[]){path([a,b],null,c,w,dash)}
+function disk(p,r,c,s,w=1.5){
+ ctx.beginPath();ctx.arc(...p,r,0,Math.PI*2)
+ if(c){ctx.fillStyle=c;ctx.fill()}
+ if(s){ctx.strokeStyle=s;ctx.lineWidth=w;ctx.stroke()}
+}
+function square(p,c){
+ ctx.fillStyle=ink;ctx.fillRect(p[0]-6,p[1]-6,12,12)
+ ctx.fillStyle=c;ctx.fillRect(p[0]-5,p[1]-5,10,10)
+ ctx.fillStyle=ink;ctx.fillRect(p[0]-2,p[1]-2,4,4)
+}
+function cross(p,c=amber){
+ disk(p,8,ink,c,1.6)
+ for(const v of [[11,0],[0,11]])line(sub(p,v),add(p,v),c,1.6)
+}
+function gradient(a,b,x,y){const g=ctx.createLinearGradient(...a,...b);g.addColorStop(0,x);g.addColorStop(1,y);return g}
+function wood(f){
+ const {b,vertices:v,i}=f,pp=v.map(project),[a,u,w,t]=pp,cap=i===b.ply
+ const light=i===2,shade=light?['#ffe5bf','#d3a671']:i===0?['#f6d9b0','#c69566']:['#eac28f','#bb8758']
+ path(pp,gradient(t,u,...(cap?shade:['#bd8957','#91613d'])),null,1,[],true)
+ ctx.save();ctx.clip()
+ if(cap){
+  const flip=b===brace||b===cover
+  for(let n=0;n<72;n++){
+   const k=(n+.37*Math.sin(n*3.4))/72
+   const v1=flip?lerp(a,t,k):lerp(a,u,k),v2=flip?lerp(u,w,k):lerp(t,w,k)
+   ctx.beginPath();ctx.moveTo(...v1)
+   const p=lerp(v1,v2,.34),q=lerp(v1,v2,.72)
+   ctx.bezierCurveTo(p[0]+3*Math.sin(n),p[1]+2*Math.cos(n),q[0]-2,q[1]-1,...v2)
+   ctx.strokeStyle=n%3?'#71422218':'#fff3dc44';ctx.lineWidth=.75;ctx.stroke()
+  }
+ }else{
+  const flip=f.j!==b.ply
+  for(let n=1;n<9;n++){
+   const k=n/9
+   line(flip?lerp(a,t,k):lerp(a,u,k),flip?lerp(u,w,k):lerp(t,w,k),n%2?'#ffe0a7af':'#5a382a9e',.85)
+  }
+ }
+ if(b===floor&&i===2){
+  ctx.shadowBlur=12*scale;ctx.shadowColor='#381e1099'
+  for(const board of parts.slice(1))if(!ghosts.has(board)){
+   const {lo:[x,y],hi:[r,s]}=board
+   path([[x,y,0],[r,y,0],[r+19,y+12,0],[r+19,s+12,0],[x,s,0]].map(project),'#51321a50')
+  }
+ }
+ ctx.restore()
+ path(pp,null,'#58372288',.8,[],true);line(t,w,'#fff4db9c',1)
+ for(const r of f.rings){
+  const rim=ringPoints(r).map(project),c=project(r.p),far=add(r.p,mul(f.n,-18))
+  ctx.save()
+  path(rim,gradient(sub(c,[7,9]),add(c,[10,8]),'#351c10','#92592e'),'#ffe0aa',1.4,[],true);ctx.clip()
+  path(ringPoints({p:far,r:r.r}).map(project),'#131a23','#432819',1.4)
+  ctx.restore()
+ }
+}
+function drawJig(){
+ const bg=gradient([0,0],[0,height],'#18212d','#0c1119')
+ ctx.fillStyle=bg;ctx.fillRect(0,0,width,height)
+ ctx.fillStyle='#b8dcff18'
+ for(let x=width%22/2;x<width;x+=22)for(let y=height%22/2;y<height;y+=22)ctx.fillRect(x,y,1.25,1.25)
+ ctx.save();ctx.shadowBlur=16;ctx.shadowOffsetY=10;ctx.shadowColor='#000b'
+ path([[0,0,-11],[320,0,-11],[320,156,-11],[0,156,-11]].map(project),'#05080f');ctx.restore()
+ const pair=away[0]<0?[left,board]:[board,left]
+ const middle=hasCover()?[brace,cover]:[brace]
+ if(away[1]<0)middle.reverse()
+ const order=Math.abs(away[0])>.68?[pair[0],...middle,pair[1]]:away[1]>=0?[...pair,...middle]:[...middle,...pair]
+ if(away[2]<=0)order.unshift(floor);else order.push(floor)
+ for(const b of order)if(!ghosts.has(b))for(const f of b.faces)if(facing(f))wood(f)
+ for(const ghost of ghosts){
+  for(const f of ghost.faces)if(facing(f))path(f.vertices.map(project),'#73c4ff1c',null)
+  for(const e of ghost.edges)line(...e.map(project),'#91d4ffbf',1,[4,4])
+ }
+}
+function sampleLine(ks){
+ const result=[]
+ for(let j=0;j<ks.length-1;j++){
+  const a=ks[j],b=ks[j+1],n=clamp(Math.ceil((dist(a.p,a.o)+dist(a.o,b.i)+dist(b.i,b.p))*scale/2),16,750)
+  for(let k=j?1:0;k<=n;k++)result.push(bez(a,b,k/n))
+ }
+ return result
+}
+function rope(ks,showHidden){
+ const pts=sampleLine(ks),r=clamp(2.5*scale,3,18)
+ if(!pts.length)return
+ let runs=[],run=null
+ for(const p of pts){
+  const hidden=blocked(p),xy=project(p)
+  if(!run||run.hidden!==hidden){
+   if(run)run.pts.push(xy)
+   run={pts:[],hidden};runs.push(run)
+  }
+  run.pts.push(xy)
+ }
+ for(const run of runs){
+  if(run.hidden){
+   if(showHidden){
+    path(run.pts,null,'#171008ae',4,[5,5]);path(run.pts,null,'#ffc47a',2,[5,5])
+   }
+  }else{
+   path(run.pts,null,'#3f200c',r*2+1.7)
+   path(run.pts,null,'#bb5514',r*2)
+   path(run.pts,null,'#ff9526',r*1.53)
+   path(run.pts.map(p=>sub(p,[0,r*.37])),null,'#ffe09d',r*.47)
+  }
+ }
+}
+function drawControls(ks,sel){
+ const list=controls(ks)
+ for(const c of list)if(c.key!=='p'){
+  const a=project(ks[c.j].p),b=project(at(ks,c))
+  line(a,b,ink,3);line(a,b,ice,1.45)
+ }
+ for(const c of list){
+  const p=at(ks,c),q=project(p),color=same(c,sel)?amber:c.key==='p'?paper:ice
+  const hidden=blocked(p)
+  ctx.globalAlpha=hidden?.47:1
+  if(same(c,hover)||same(c,sel))disk(q,9,null,same(c,hover)?mint:amber,1.4)
+  if(c.key==='p')square(q,color);else disk(q,4.7,color,ink)
+  ctx.globalAlpha=1
+ }
+}
+
+function depthView(data){
+ const p=at(data.ks,drag.c),orig=at(model.ks,drag.c)
+ const w=Math.min(245,width*.52),h=99,x=mouse[0]<width*.5?width-w-10:10,y=height-h-33
+ ctx.save();ctx.translate(x,y)
+ ctx.beginPath();ctx.roundRect(0,0,w,h,7);ctx.fillStyle='#0b1420f7';ctx.fill();ctx.strokeStyle='#607b97';ctx.lineWidth=1;ctx.stroke();ctx.clip()
+ const pts=sampleLine(data.ks),rel=q=>sub(q,orig)
+ let factor=Math.min((w-20)/336,26/Math.max(38,...pts.map(q=>Math.abs(dot(rel(q),away)))))
+ const pos=q=>[w/2+dot(rel(q),right)*factor,60-dot(rel(q),away)*factor]
+ line([0,60],[w,60],'#687a91',1,[3,4])
+ for(const part of parts.slice(1)){
+ const corners=part.faces.flatMap(f=>f.vertices).map(pos),xv=corners.map(a=>a[0]),yv=corners.map(a=>a[1])
+ ctx.fillStyle='#bf91677d'
+ ctx.fillRect(Math.min(...xv),Math.min(...yv),Math.max(...xv)-Math.min(...xv),Math.max(...yv)-Math.min(...yv))
+ }
+ path(sampleLine(model.ks).map(pos),null,'#9ca9bd',1,[3,3]);path(pts.map(pos),null,amber,2)
+ disk(pos(p),4,amber,ink)
+ ctx.fillStyle='#bfe5ff';ctx.font='600 11px Segoe UI, sans-serif'
+ const n=dot(drag.d,away)
+ ctx.fillText('DEPTH   '+mm(Math.abs(n))+(n<0?' closer':' away'),10,16)
+ ctx.fillStyle='#bdc8d6';ctx.font='11px Segoe UI, sans-serif';ctx.fillText('Viewer below',10,91)
+ ctx.restore()
+}
+function tooltip(a,label,subline=''){
+ const t=$('tip')
+ t.hidden=false;t.innerHTML=label+(subline?'<small>'+subline+'</small>':'')
+ const w=t.offsetWidth,h=t.offsetHeight
+ t.style.left=clamp(a[0]+16+w>width?a[0]-w-16:a[0]+16,5,width-w-5)+'px'
+ t.style.top=clamp(a[1]-h-12,6,height-h-6)+'px'
+}
+function guides(){
+ if(refs.length===2){
+  const pts=refs.map(r=>project(r.p))
+  line(...pts,ink,3);line(...pts,mint,1.5,[4,4])
+  disk(lerp(...pts,.5),5,ink,mint)
+ }
+ for(const [i,r] of refs.entries()){
+  const a=project(r.p)
+  cross(a,mint)
+  ctx.font='bold 12px Segoe UI, sans-serif'
+  ctx.lineWidth=3;ctx.strokeStyle=ink;ctx.fillStyle=mint
+  ctx.strokeText(i?'B':'A',a[0]+8,a[1]-9);ctx.fillText(i?'B':'A',a[0]+8,a[1]-9)
+ }
+ if(choice?.guide)line(...choice.guide.map(project),mint,1.7,[4,4])
+}
+function showLayers(){
+ const list=$('layers')
+ list.hidden=!stack.length||!!drag
+ if(list.hidden)return
+ list.style.left=peekAt[0]<width/2?'auto':'12px'
+ list.style.right=peekAt[0]<width/2?'12px':'auto'
+ const labels=[...stack.map(b=>b.name),behindCord?'Cord':'Beyond']
+ list.innerHTML='<small>PEEK · '+layer+' / '+stack.length+'</small>'+labels.map((name,i)=>i<layer?'<s>'+name+'</s>':i===layer?'<b>› '+name+'</b>':name).join('<br>')
+}
+function drawPick(){
+ const c=choice
+ guides()
+ if(first)cross(project(first),mint)
+ if(!c)return
+ if(c.poly)path(c.poly.map(project),'#4cbeff33',ice,1.6,[],true)
+ if(c.ring){
+  path(ringPoints(c.ring).map(project),null,ice,2)
+  line(project(c.ring.p),project(c.far),ice,1.6,[3,3])
+ }
+ if(c.edge){line(...c.edge.map(project),ink,4);line(...c.edge.map(project),ice,2.4)}
+ if(first){line(project(first),project(c.p),mint,1.7,[4,4]);cross(project(c.p),mint)}
+ for(const p of c.points)cross(project(p))
+ if(mode==='normal')line(project(c.p),project(add(c.p,mul(c.n,30))),mint,2)
+ const caption=between&&!first?'A · '+c.label:c.label
+ tooltip(mouse,caption,c.points.length===2?'Straight passage':c.count>1&&mode!=='normal'?(c.index+1)+' / '+c.count+'   W + wheel':c.depthGuide&&isAdd()?'Wheel for depth':'Click to pick')
+}
+const actions={
+ rotate:['Rotate','R'],flip:['Flip','F'],tangent:['Tangent','F'],
+ new:['New rope'],sample:['Load sample'],extend:['Extend','E'],move:['Move','G'],origin:['Snap move','C'],normal:['Normal','D'],
+ pin:['Pin','R'],through:['Through','T'],cycle:['Cycle','W'],between:['Between','B'],offset:['Offset','D'],peek:['Peek','Q'],
+ insert:['Split'],depth:['Depth'],orbit:['Orbit'],xray:['X-ray'],cancel:['Cancel','Esc'],accept:['Accept','↵'],
+ edit:['Edit','Tab'],proof:['Proof','Tab'],home:['Reset view'],save:['Save view','C C'],x:['X'],v:['Y','V'],z:['Z']
+}
+function buttons(list){
+ return list.map(id=>{
+  const [title,key]=actions[id],toggle={pin:armRef,offset:armOffset,through,between,peek:peek||held,insert,depth,orbit,xray,x:axis?.[0]===1,v:axis?.[1]===1,z:axis?.[2]===1}
+  return '<button data-cmd="'+id+'"'+(id in toggle?' aria-pressed="'+toggle[id]+'"':'')+(id==='extend'&&!canExtend()?' disabled title="Select an end anchor first"':'')+'>'+title+(id==='cycle'&&preset?' '+(preset+1):'')+(key?'<kbd>'+key+'</kbd>':'')+'</button>'
+ }).join('')
+}
+function options(){
+ if(drag)return ['cancel']
+ if(mode==='rotate')return ['x','v','z','accept','cancel']
+ if(mode==='radius')return ['flip','accept','cancel']
+ if(mode==='edit')return ['extend','move','rotate','peek','insert','depth','xray','orbit']
+ if(mode==='proof')return ['edit','xray','orbit','save']
+ if(mode==='move')return ['origin','normal','x','v','z','accept','cancel']
+ if(mode==='normal'||mode==='origin')return ['peek','cancel']
+ if(picking())return [...(isAdd()?['through']:[]),...(tangent()?['tangent']:[]),'cycle','pin','between',...(isAdd()?['offset']:[]),'peek','cancel']
+ return ['accept','cancel']
+}
+function instructions(){
+ if(nav||orbit)return ['Inspect the route','Drag to orbit. Use the wheel to zoom, middle-drag to pan or Home to reset. Toggle Orbit off to edit.']
+ if(mode==='rotate')return ['Rotate the cord around the selected control','Wheel in 5° steps or hold Shift for 0.5°. X, V and Z change the rotation axis. Type an angle and press Enter to accept.']
+ if(mode==='radius')return ['Round this span','Scroll to adjust the radius or type a value. F flips the bend. Minimum '+mm(shape.min)+' for this chord. Enter accepts a cubic approximation.']
+ if(mode==='tangent')return ['Extend along the endpoint tangent','Scroll to set the new length, hold Shift for tenths or type a distance. Enter adds the point.']
+ if(drag)return ['Shape and depth · one edit','Wheel down moves away by 1 mm. Shift gives 0.1 mm. S + wheel steps through surfaces. '+(drag.c.key==='p'?'Type an exact depth.':drag.c.key==='span'?'A + wheel shifts the bend between handles.':'A + wheel changes handle length.')+' Release to accept or Esc to cancel.']
+ if(stack.length)return [hover?'Grab the exposed cord':'Peek through the stack','Scroll down to hide one more part or up to restore it. Grab the cord before releasing Q. The wheel then controls depth.']
+ if(browsing)return ['Browse snap targets','Scroll either way while holding W. Release W over the feature to keep the preview, then click to place.']
+ if(armRef)return ['Pick a temporary reference','Choose a point to mark it. Add a second reference to reveal the midpoint.']
+ if(refs.length&&picking())return [refs.length===1?'Reference A captured':'Snap to the mint midpoint','Hover another feature and tap R to pin it. Aim at a guide or the midpoint. '+(isAdd()?'Scroll to change its depth, then click.':'Click to place the selected control.')]
+ if(peek&&!stack.length)return ['Click the part to peek through','Try the center brace. The next click will reach the cord behind it.']
+ if(armOffset)return ['Pick the base for the offset','Click a face, rim or edge. Scroll to change distance along the indicated direction.']
+ if(mode==='proof')return ['Inspect the instruction',xray?'X-ray shows hidden runs as dashes. Switch it off for a solid view. Tab resumes editing.':'Only the cord and solid parts remain. Press Tab to resume editing.']
+ if(mode==='origin')return ['Pick the move origin','Click the selected control with the gold ring. The next click will place it on a geometric target.']
+ if(mode==='normal')return ['Pick a reference face','Click a face to borrow its outward normal. Type a signed distance in millimeters, then press Enter.']
+ if(mode==='move')return ['Move the selected control','Press C to snap from the selected point or D to borrow a face normal. X, V and Z lock axes. Click or press Enter to accept.']
+ if(mode==='offset'||mode==='distance')return ['Set the offset','Scroll for 1 mm steps, hold Shift for tenths or type an exact distance. Enter accepts the offset. Esc discards it.']
+ if(between)return [first?'Pick the second reference':'Pick the first reference','The new point will land halfway between both 3D positions. W cycles the target under the pointer.']
+ if(preset)return ['Target '+(preset+1)+' on the next feature','Point at a rim, edge or face to preview this choice. Shorter lists wrap around. W cycles while hovering.']
+ if(through)return ['Click a hole to thread both centers','Hover a rim to preview its straight passage. Tap T to return to a single point.']
+ if(mode==='target')return ['Choose the destination','Try the lower right hole. W cycles targets on the feature. B picks a midpoint between two references.']
+ if(mode==='new')return ['Start at the upper left hole','Hover its rim and tap T to thread the panel, then click. W + wheel cycles targets. Tap R to pin temporary references. Esc restores the previous rope.']
+ if(mode==='extend')return ['Choose the next anchor','Hold W and scroll on a rim to browse targets. Tap R on two features to track their midpoint. D offsets from a snap. Click to place.']
+ if(insert)return ['Slide the new knot','Hover a span, scroll to slide along it, then click to split. Shift gives finer steps. The shape stays the same.']
+ if(depth)return ['Depth drag is on','Drag up on the cord to move it away from you. Drag down to bring it closer. Toggle Depth off to return to ordinary shaping.']
+ if(peek||held)return ['Aim at an obstruction','Move onto a part to start peeking. Release Q to restore shading.']
+ if(model.ks.length===1||model.ks.length===2&&model.ks[0].straight)return ['Extend the route','Press E and click the upper right hole. The existing anchor stays in place.']
+ if(hover&&hover.key==='span'&&model.ks[hover.j].straight)return ['Straight bore section','Drag an end square to change its direction. The passage itself stays straight.']
+ if(mouse&&[brace,cover].includes(front(mouse))&&!hover)return ['Reach behind the brace','Hold Q here and scroll down through the layers. Press on the exposed cord, release Q and drag.']
+ if(hover?.key==='span')return ['Pull the span or press F to round it','Drag and scroll to adjust depth. Hold A and scroll during a drag to bias the bend. Use Split and scroll to slide a new knot along the curve.']
+ if(xray&&!hover)return ['Dashes reveal hidden spans','Hold Q over the part to grab the cord through it. X-ray also affects the proof view.']
+ if(hover&&hover.key!=='span')return ['Adjust this '+(hover.key==='p'?'anchor':'handle'),'Drag it directly, or click to select. Press G then C to retarget it with the same snap choices used for drawing.']
+ return ['Try the wheel on the orange cord','Click the view to focus. Hold Q over the gold dot and scroll down to reach the cord. Grab it, release Q and scroll to change depth. Try E then W + wheel on a hole.']
+}
+function ui(data){
+ const modeTitle={radius:'Radius',rotate:'Rotate',tangent:'Tangent',new:'Add rope',edit:'Spline edit',extend:'Extend',move:'Move',origin:'Pick origin',target:'Snap move',normal:'Pick normal',distance:'Normal move',offset:'Offset',proof:'Proof'}
+ $('mode').textContent=nav||orbit?'Orbit':drag?(drag.deep?'Depth':'Shape'):modeTitle[mode]+(stack.length?'  /  Peek':'')
+ $('count').textContent=mode==='proof'?'':data.ks.length+' anchor'+(data.ks.length===1?'':'s')+'   ·   '+Math.max(0,data.ks.length-1)+' spans'
+ $('read').textContent=shape?shapeText():savedHint?'View saved':stack.length&&!drag?layer+' / '+stack.length+' hidden':mode==='proof'?'':drag?'Moved '+mm(len(drag.d)):axis?'Offset  '+(digits?digits+' mm':mm(dot(sub(mode==='offset'?selectedFrom(data):at(data.ks,model.sel),base||selected()),axis))):choice?choice.points[0].map(x=>x.toFixed(1)).join('  ')+' mm':mouse&&hover?(hover.key==='span'?'Ctrl + click to split':'Click to select'): 'Step 3D'
+ $('camera').textContent='Wheel · '+wheelAction()+(width>535?'   /   '+Math.round(cam.zoom*100)+'%':'')
+ $('cover').setAttribute('aria-pressed',hasCover())
+ showLayers()
+ $('undo').disabled=!past.length&&mode==='edit'&&!drag
+ $('redo').disabled=!future.length
+ $('proof').setAttribute('aria-pressed',mode==='proof')
+ $('new').setAttribute('aria-pressed',mode==='new')
+ const markup=buttons(options())
+ if($('tools').innerHTML!==markup)$('tools').innerHTML=markup
+ const [title,text]=instructions()
+ if($('lead').textContent!==title||$('detail').textContent!==text){
+  $('lead').textContent=title;$('detail').textContent=text
+ }
+}
+const selectedFrom=data=>at(data.ks,data.sel)
+function paint(){
+ orient();update()
+ const proof=mode==='proof',data=preview||(mode==='new'?{ks:[],sel:null}:model)
+ ctx.setTransform(dpr,0,0,dpr,0,0);ctx.lineCap='round';ctx.lineJoin='round'
+ drawJig()
+ $('tip').hidden=true
+ if(preview&&!isAdd()&&!replacing)path(sampleLine(model.ks).map(project),null,'#e8f1ff99',1.5,[4,5])
+ rope(data.ks,xray||drag||preview)
+ if(!proof){
+  drawControls(data.ks,data.sel)
+  if(mode==='edit'&&!nav&&!orbit&&!drag&&data.ks.length===3&&!stack.length&&!xray){
+   const p=bez(data.ks[1],data.ks[2],.5),a=project(p)
+   if(blocked(p)&&[cover,brace].includes(front(a))){
+    disk(a,8,'#102033ba','#fbd7a1',1.2);disk(a,3,amber,ink)
+   }
+  }
+  if(picking())drawPick()
+  if(shape){
+   const pos=mode==='radius'?bez(data.ks[shape.j],data.ks[shape.j+1],.5):mode==='rotate'?shape.p:selectedFrom(data)
+   if(mode==='rotate')line(project(along(pos,shape.n,-200)),project(along(pos,shape.n,200)),mint,1.6,[4,4])
+   cross(project(pos),mint)
+   tooltip(project(pos),shapeText(),digits?'Input '+digits+' · Enter':'Wheel · Enter to accept')
+  }
+  if(axis&&preview){
+   const p=base||selected(),q=mode==='offset'?selectedFrom(data):at(data.ks,model.sel)
+   line(project(add(p,mul(axis,-200))),project(add(p,mul(axis,200))),mint,1.3,[4,4])
+   cross(project(p),ice);cross(project(q))
+   tooltip(project(q),(digits?digits+' mm':mm(dot(sub(q,p),axis))),'Enter to accept')
+  }
+  if(peek&&!stack.length&&mouse){
+   const b=front(mouse)
+   if(b)for(const f of b.faces)if(facing(f))path(f.vertices.map(project),'#65caff33',ice,1,[],true)
+  }
+  if(drag){
+   const p=project(at(data.ks,drag.c));disk(p,5,amber,ink)
+   if(drag.deep||stops||drag.value||Math.abs(dot(drag.d,away))>.01)depthView(data)
+   if(drag.note||drag.value)tooltip(p,drag.note||drag.value+' mm','Release to apply')
+  }else if(hover&&mouse&&mode==='edit'&&!(peek&&!stack.length)){
+   const p=project(at(model.ks,hover))
+   if(hover.key==='span')disk(p,4,mint,ink)
+   if(slide)tooltip(p,'Split · '+(slide.t*100).toFixed(1)+'%','Wheel to slide')
+   else tooltip(mouse,hover.key==='span'?(insert||ctrl?'Insert anchor':model.ks[hover.j].straight?'Straight section':'Pull span'):hover.key==='p'?'Anchor '+(hover.j+1):'Tangent handle')
+  }else if(!nav&&!orbit&&mode==='edit'&&!stack.length&&mouse&&[cover,brace].includes(front(mouse)))tooltip(mouse,'Hold Q to peek')
+ }
+ view.style.cursor=nav||drag?'grabbing':orbit||hover?'grab':mode==='edit'||proof?'default':'crosshair'
+ ui(data)
+}
+
+function command(id){
+ const was=mode
+ savedHint=false
+ if(id==='close')return
+ if(id==='cover'){
+  clearPeek();held=peek=false
+  if(hasCover())parts.pop();else parts.push(cover)
+ }else if(id==='sample'){reset();commit(sample());model.sel={j:2,key:'p'};xray=false;cam=clone(initial);saved=clone(initial)}
+ else if(id==='undo'||id==='redo'){
+  const from=id==='undo'?past:future,to=id==='undo'?future:past
+  if(!drag&&(mode==='edit'||mode==='proof')&&from.length){to.push(model);model=from.pop()}
+  reset()
+ }else if(id==='home'){cam=clone(saved);orbit=false}
+ else if(id==='save'){saved=clone(cam);savedHint=true}
+ else if(id==='proof'){reset();if(was!=='proof')mode='proof'}
+ else if(id==='cancel'||id==='edit')reset()
+ else if(id==='orbit'){orbit=!orbit}
+ else if(id==='xray')xray=!xray
+ else if(id==='peek'){peek=!peek;clearPeek()}
+ else if(id==='rotate'||id==='tangent'||id==='radius')startShape(id)
+ else if(id==='flip'&&mode==='radius')shape.v=mul(shape.v,-1)
+ else if(id==='depth'){depth=!depth;insert=orbit=false}
+ else if(id==='insert'){insert=!insert;depth=orbit=false;slide=null}
+ else if(id==='pin'){armRef=!armRef;armOffset=between=through=false;first=null}
+ else if(id==='new'||id==='extend'&&canExtend()){reset();mode=id;replacing=id==='new'}
+ else if(id==='move'){reset();mode='move';start=mouse||project(selected())}
+ else if(id==='origin'||id==='normal'){reset();mode=id}
+ else if(id==='cycle'||id==='back'){through=false;if(!mouse){preset=(preset+1)%6;group=''}else{preset=0;cycle+=id==='cycle'?1:-1}}
+ else if(id==='through'&&isAdd()){through=!through;between=armRef=armOffset=false;first=null;preset=cycle=0}
+ else if(id==='between'&&picking()){armRef=false;between=!between;first=null;through=armOffset=false}
+ else if(id==='offset'&&isAdd()){
+  if(choice?.n)offsetFromPick()
+  else {armOffset=!armOffset;armRef=through=between=false;first=null}
+ }else if(['x','v','z'].includes(id)&&mode==='rotate'){
+  const i=['x','v','z'].indexOf(id)
+  shape.n=shape.n[i]===1?away:unit(i)
+ }else if(['x','v','z'].includes(id)&&mode==='move'){
+  const i=['x','v','z'].indexOf(id)
+  axis=axis?.[i]?null:unit(i);digits='';wheelValue=null
+ }else if(id==='accept')accept()
+ paint()
+}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button[data-cmd]')
+ if(!b)return
+ if($('palette').open)$('palette').close()
+ view.focus({preventScroll:true})
+ command(b.dataset.cmd)
+})
+function locate(e){
+ const r=view.getBoundingClientRect()
+ mouse=[e.clientX-r.left,e.clientY-r.top]
+ if(held&&!stack.length&&!drag)beginPeek()
+ if(slide&&e.type==='pointermove'&&dist(mouse,slide.origin)>6)slide=null
+}
+function movePointer(e){
+ const prev=mouse
+ locate(e)
+ if(nav){
+  const [x,y]=sub(mouse,nav.m)
+  if(nav.pan)cam.pan=add(nav.cam.pan,[x,y])
+  else {cam.a=nav.cam.a+x*.45;cam.b=clamp(nav.cam.b+y*.4,-88,88)}
+ }else if(drag&&prev){
+  const [x,y]=sub(mouse,prev)
+  if(x||y)drag.note=''
+  if(drag.deep&&y)drag.value=''
+  drag.d=add(drag.d,drag.deep?mul(away,-y/scale):delta3(x,y))
+ }
+ paint()
+}
+view.oncontextmenu=e=>e.preventDefault()
+view.onpointerdown=e=>{
+ if(nav||drag)return
+ view.focus({preventScroll:true});e.preventDefault()
+ locate(e);savedHint=false
+ view.setPointerCapture?.(e.pointerId)
+ if(e.button===2||e.button===1||orbit){
+  nav={cam:clone(cam),m:mouse,pan:e.button===1};paint();return
+ }
+ if(mode==='proof')return
+ if(peek&&!stack.length){beginPeek();paint();return}
+ update()
+ if(mode!=='edit'){accept();paint();return}
+ if(!hover)return
+ const c=hover
+ if(c.key==='span'){
+  if(e.ctrlKey||insert){split(c.j,c.t);paint();return}
+  if(model.ks[c.j].straight)return
+ }else model.sel=c
+ drag={c,d:zero,deep:depth,bias:0,note:'',value:''}
+ paint()
+}
+view.onpointermove=movePointer
+view.onpointerup=e=>{
+ if(nav||drag)movePointer(e)
+ if(nav)nav=null
+ if(drag){
+  if(len(drag.d)>.00001)commit(preview)
+  else drag=null
+ }
+ paint()
+}
+view.onpointercancel=()=>{drag=nav=null;paint()}
+view.onpointerleave=()=>{
+ if(nav||drag)return
+ slide=null
+ if(mode!=='move'&&mode!=='offset'&&mode!=='distance'){mouse=null;group=''}
+ paint()
+}
+// Scroll by geometry along the ray through the grabbed point. Ignore openings.
+function depthStop(dir){
+ const p=add(at(model.ks,drag.c),drag.d),hits=[]
+ for(const b of parts){
+  const pair=[]
+  for(const f of b.faces){
+   const cos=dot(away,f.n)
+   if(Math.abs(cos)<.0001)continue
+   const t=dot(sub(f.vertices[0],p),f.n)/cos
+   if(!onMaterial(f,along(p,away,t)))continue
+   const side=cos<0?'front':'back'
+   hits.push([t,b.name+' · '+side],[t+2.5/cos,b.name+' · '+side+' + radius'])
+   pair.push(t)
+  }
+  if(pair.length===2){
+   const t=(pair[0]+pair[1])*.5
+   if(!inBore(b,along(p,away,t)))hits.push([t,b.name+' · middle'])
+  }
+ }
+ const hit=hits.filter(([t])=>t*dir>.0001).sort((a,b)=>dir*(a[0]-b[0]))[0]
+ if(hit){drag.d=along(drag.d,away,hit[0]);drag.note=hit[1]}
+ else drag.note='No further surface'
+}
+function reshape(amount){
+ const {j,key}=drag.c
+ if(key==='span'){
+  drag.bias=clamp(drag.bias+amount*.1,-1,1)
+  drag.note='Bend bias '+Math.round(drag.bias*100)+'%'
+ }else if(key!=='p'){
+  const k=model.ks[j],v=add(sub(k[key],k.p),drag.d)
+  const length=Math.max(.1,len(v)+amount)
+  drag.d=sub(along(k.p,normal(v),length),k[key])
+  drag.note='Handle '+mm(length)
+ }
+}
+function wheelAction(){
+ if(drag){
+  if(adjust&&drag.c.key!=='p')return drag.c.key==='span'?'Bend bias':'Handle length'
+  return stops?'Depth stops':'Depth'
+ }
+ if(shape)return mode==='rotate'?'Angle':mode==='radius'?'Radius':'Length'
+ if(browsing)return 'Snap target'
+ if(held||peek&&stack.length)return 'Peek depth'
+ if(axis)return 'Offset'
+ if(mode==='edit'&&(insert||ctrl)&&hover?.key==='span')return 'Slide knot'
+ if(choice?.depthGuide&&isAdd()&&!between)return 'Guide depth'
+ return 'Zoom'
+}
+let scrollSum=0,lastTime=-Infinity,lastAction=''
+function onWheel(e){
+ e.preventDefault()
+ if(nav||(!drag&&e.ctrlKey&&!ctrl))return
+ if(!drag&&(!mouse||wheelAction()==='Zoom')){locate(e);update()}
+ const action=wheelAction()
+ // Shift can cause the browser to emit a horizontal wheel event.
+ const delta=e.deltaY||(e.shiftKey?e.deltaX:0)
+ if(!delta)return
+ if(action==='Zoom'){
+  const before=unproject(mouse)
+  cam.zoom=clamp(cam.zoom*Math.exp(-delta*(e.deltaMode?36:1)*.0014),.5,5)
+  orient();cam.pan=add(cam.pan,sub(mouse,project(before)))
+  paint();return
+ }
+ if(lastAction!==action||e.timeStamp-lastTime>180||scrollSum*delta<0)scrollSum=0
+ lastAction=action;lastTime=e.timeStamp
+ scrollSum+=delta
+ if(!e.deltaMode&&Math.abs(scrollSum)<32)return
+ scrollSum=0
+ const dir=Math.sign(delta),inc=dir*(e.shiftKey?.1:1)
+ if(drag){
+  drag.note='';drag.value=''
+  if(adjust&&drag.c.key!=='p')reshape(inc)
+  else if(stops)depthStop(dir)
+  else drag.d=along(drag.d,away,inc)
+ }else if(shape){
+  shape.value=Math.max(shape.min??-Infinity,shapeValue()+inc*shape.step);digits=''
+ }else if(browsing){
+  browsing.used=true;through=false;cycle+=dir
+ }else if(action==='Peek depth'){
+  setLayer(layer+dir)
+ }else if(action==='Slide knot'){
+  slide={...hover,origin:slide?.origin||mouse,t:clamp(hover.t+inc*.025,.005,.995)}
+ }else{
+  if(action==='Guide depth'){
+   offsetFromPick();axis=away;wheelValue=0
+  }
+  const distance=digits?Number(digits)||0:wheelValue??(preview?dot(sub(selectedFrom(preview),base||selected()),axis):0)
+  wheelValue=Math.round((distance+inc)*1e6)/1e6
+  digits=''
+ }
+ paint()
+}
+view.addEventListener('wheel',onWheel,{passive:false})
+
+window.addEventListener('blur',()=>{
+ held=ctrl=false
+ if(!peek)clearPeek()
+ endBrowse();adjust=stops=false;drag=nav=null;paint()
+})
+function typeDistance(value,k){
+ if(k==='backspace')return value.slice(0,-1)
+ if(k==='-')return value.startsWith('-')?value.slice(1):'-'+value
+ if((k!=='.'||!value.includes('.'))&&value.length<9)return value+k
+ return value
+}
+document.addEventListener('keydown',e=>{
+ if($('palette').open||e.altKey||e.metaKey)return
+ const k=e.key.toLowerCase()
+ if(e.target!==view&&(k==='tab'||k==='enter'||k===' '))return
+ if(e.ctrlKey&&(k==='z'||k==='y')){
+  e.preventDefault();command(k==='y'||e.shiftKey?'redo':'undo');return
+ }
+ if(k==='escape'){nav=null;command('cancel');return}
+ if(k==='control'){
+  ctrl=true
+  if(drag)drag.deep=true
+  paint();return
+ }
+ if(e.ctrlKey||nav||e.repeat&&!/^([0-9.\-]|backspace)$/.test(k))return
+ if(k==='q'&&(mode==='edit'||mode==='origin'||picking())){
+  held=true;if(!stack.length&&!drag)beginPeek();paint();return
+ }
+ if(drag){
+  if(k==='s')stops=true
+  if(k==='a')adjust=true
+  if(/^[0-9.\-]$/.test(k)||k==='backspace'){
+   e.preventDefault()
+   drag.value=typeDistance(drag.value,k)
+   drag.note=''
+   drag.d=along(drag.d,away,(Number(drag.value)||0)-dot(drag.d,away))
+  }
+  paint();return
+ }
+ if(k==='w'&&picking()&&mode!=='normal'&&!browsing){
+  browsing={feature:choice?.count>1?choice:null,used:false,reverse:e.shiftKey}
+  paint();return
+ }
+ if(k==='r'&&picking()){pin();paint();return}
+ if(k==='tab'&&!e.shiftKey){e.preventDefault();command('proof');return}
+ if(k==='home'){e.preventDefault();command('home');return}
+ if(k===' '){
+  e.preventDefault()
+  $('actions').innerHTML='<button data-cmd="new">Add 3D rope</button>'+buttons([...options(),'home','save'])
+  $('palette').showModal();return
+ }
+ if(mode==='proof')return
+ if((axis||shape)&&(/^[0-9.\-]$/.test(k)||k==='backspace')){
+  e.preventDefault()
+  digits=typeDistance(digits,k);wheelValue=null
+  paint();return
+ }
+ if(k==='enter')command('accept')
+ else if(k==='f'&&mode==='edit')command('radius')
+ else if(k==='f'&&mode==='radius')command('flip')
+ else if(k==='f'&&mode==='extend')command('tangent')
+ else if(k==='r'&&mode==='edit')command('rotate')
+ else if(mode==='edit'&&k==='e')command('extend')
+ else if(mode==='edit'&&k==='g')command('move')
+ else if(mode==='edit'&&k==='c'){
+  if(lastC&&performance.now()-lastC<800){command('save');lastC=0}
+  else lastC=performance.now()
+ }else if(mode==='move'&&k==='c')command('origin')
+ else if(mode==='move'&&k==='d')command('normal')
+ else if((mode==='move'||mode==='rotate')&&['x','v','z'].includes(k))command(k)
+ else if(isAdd()&&k==='d')command('offset')
+ else if(isAdd()&&k==='t')command('through')
+
+ else if(picking()&&k==='b')command('between')
+})
+document.addEventListener('keyup',e=>{
+ if(e.key==='Control'){ctrl=false;if(!insert)slide=null;if(drag)drag.deep=depth;paint()}
+ const k=e.key.toLowerCase()
+ if(k==='q'){held=false;if(!peek)clearPeek();paint()}
+ if(k==='w'&&browsing){
+  const {used,reverse}=browsing
+  endBrowse()
+  if(!used)command(reverse?'back':'cycle')
+  else paint()
+ }
+ if(k==='a'||k==='s'){if(k==='a')adjust=false;else stops=false;paint()}
+})
+function resize(){
+ width=view.clientWidth;height=view.clientHeight;dpr=Math.min(2,window.devicePixelRatio||1)
+ view.width=Math.round(width*dpr);view.height=Math.round(height*dpr);paint()
+}
+new ResizeObserver(resize).observe(view)
+resize()
+</script>
+</body>
+</html>
