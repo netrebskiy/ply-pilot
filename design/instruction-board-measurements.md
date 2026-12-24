@@ -2,6 +2,29 @@
 
 Use **Frame canvas** (Shift+F) for the authored layout and **Toggle wrapped overview** in the palette for a temporary page grid. Toggle back to restore the previous framing. Zooming into a step at 0.9 px/mm returns to authored coordinates with the pointer anchored on that step.
 
+## Orbit with a stationary canvas
+
+The renderer keys the published canvas separately from the Step 3D camera, hover and selection. When only the editor changes it clears the editor viewport and reuses canvas color, including native close-ups and vector artwork. A board that previously used the single-sample navigation surface is drawn once into the retained multisampled target on the first editor change. Tool overlays and UI still composite each frame. Moving the board, changing its content or editing a visible part can require new rendering.
+
+The [orbit probe](../src/tests_board_profile.odin) uses a fixed 960 × 1080 editor in a 1920 × 1080 hardware window, six captured steps and the same camera orbit in each condition. Each row measures 120 frames after 20 warmup frames. The closed condition leaves the canvas area empty. The probe includes canvas UI, excludes surrounding dock panels and measures consecutive Present returns. Other builds were active. Times are medians in milliseconds.
+
+| Linked parts | Visible steps | GPU before | GPU after | CPU after | Present interval after |
+|---|---|---|---|---|---|
+| 2,000 | Closed | 4.904 | 6.225 | 0.215 | 8.375 |
+| 2,000 | 6 at 192 px | 3.589 | 5.936 | 0.055 | 8.349 |
+| 2,000 | 2 at 620 px | 8.178 | 5.162 | 0.049 | 8.361 |
+| 2,000 | 1 at 960 px | 4.816 | 5.491 | 0.046 | 8.366 |
+| 5,000 | Closed | 6.156 | 6.043 | 0.399 | 8.350 |
+| 5,000 | 6 at 192 px | 6.090 | 5.914 | 0.067 | 8.341 |
+| 5,000 | 2 at 620 px | 9.127 | 6.075 | 0.056 | 8.344 |
+| 5,000 | 1 at 960 px | 6.742 | 6.314 | 0.055 | 8.343 |
+
+For both sizes, the two-close-up case fell from 360 mesh views to 120. The one-close-up case fell from 240 to 120. Each configuration drew only the editor mesh during the measured orbit and uploaded zero pose bytes. GPU time varies across runs even with the canvas closed. The test does not establish a 4 ms orbit budget or measure live model edits. Run after compiling shaders.
+
+```powershell
+odin test src -collection:ext=./ext -o:speed -out:.build/orbit-profile.exe -define:BOARD_PROFILE=true -define:ORBIT_PROFILE=true -define:ODIN_TEST_NAMES=main.profile_board -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_TRACK_MEMORY=false
+```
+
 ## Resolution and close-ups
 
 The board now uses 64 and 128 px cells for overviews. At 129–512 px it caches the exact rounded width and height. Larger steps and insets render directly from geometry into the retained multisampled scene. A stationary scene reuses those pixels before preparing poses. Changing the crop, camera or drawing inputs requires a fresh render. When a close-up cannot get an atlas slot it draws directly. A crowded overview can still show a 64 px preview while waiting for 128 px coverage. The 256 additional 128 px slots increase atlas storage from 32 to 48 MiB.

@@ -93,7 +93,7 @@ UI_Globals_CB :: struct #align(16) {
 	rotation, spacing: Vec2,
 	hover:         u32,
 	zoom_delta:    f32,
-	_pad: [2]u32,
+	ui_first,_pad: u32,
 }
 
 SSAO_Globals_CB :: struct #align(16) {
@@ -155,6 +155,7 @@ Vector_2D_Draw_List :: struct {
 
 #assert(size_of(Scene_Globals_CB) == 128)
 #assert(size_of(UI_Globals_CB) == 64)
+#assert(offset_of(UI_Globals_CB,viewport_size)==0 && offset_of(UI_Globals_CB,pan)==8 && offset_of(UI_Globals_CB,ui_first)==56)
 #assert(size_of(SSAO_Globals_CB) == 48)
 #assert(size_of(Outline_Globals_CB) == 48)
 #assert(size_of(Vector_2D_Vertex) == 20)
@@ -190,11 +191,15 @@ K3_Globals_CB :: struct #align(16) {
 	indexed, handles, filter, outline: u32,
 	palette: [4]u32,
 	stroke_hw: f32,
-	_pad0, _pad1, _pad2: u32,
+	gradient, _pad1, _pad2: u32,
 }
 
 #assert(size_of(K3_Curve_GPU) == 48)
 #assert(size_of(K3_Globals_CB) == 176)
+#assert(offset_of(K3_Globals_CB,gradient) == 164)
+#assert(offset_of(K3_Curve_GPU,uv) == 16)
+#assert(offset_of(K3_Curve_GPU,color) == 40)
+#assert(offset_of(K3_Curve_GPU,kind_flags) == 44)
 
 K3_Range :: struct {
 	first, lines, curves: u32,
@@ -218,11 +223,13 @@ K3_Draw :: struct {
 	color: u32,
 	stroke_hw: f32,
 	curve_steps: u32,
+	gradient: u32,
 	indexed: bool,
 	palette: [4]u32,
 }
 
 K3_SVG_Shape :: struct {
+	fill_gradient,stroke_gradient: u32,
 	span: K3_Range,
 	fill, stroke: u32,
 	width: f64,
@@ -231,6 +238,7 @@ K3_SVG_Shape :: struct {
 
 K3_SVG_Entry :: struct {
 	hash: u64,
+	tint: u32,
 	first, count: u32,
 }
 
@@ -286,7 +294,8 @@ K3_Frame_List :: struct {
 	map_epoch: u64,
 	svg_pool_len: int,
 	svg_shapes: [dynamic]K3_SVG_Shape,
-	svg_entries: map[u32]K3_SVG_Entry,
+	svg_entries: map[u64]K3_SVG_Entry,
+	ink_slots: map[[3]u32]Ink_Slot,
 	ribbons: map[u32]Instr_Ribbon,
 	lettering: map[u64]K3_Range,
 	note_box,callout_box: K3_Range,
@@ -317,6 +326,7 @@ k3_frame_destroy :: proc(k3: ^K3_Frame_List) {
 	delete(k3.dirty)
 	delete(k3.svg_shapes)
 	delete(k3.svg_entries)
+	delete(k3.ink_slots)
 	delete(k3.ribbons)
 	delete(k3.lettering)
 
@@ -345,7 +355,8 @@ k3_frame_begin :: proc(k3: ^K3_Frame_List, allocator: mem.Allocator) {
 		k3.draws = make([dynamic]K3_Draw,allocator)
 		k3.dirty = make([dynamic]int,allocator)
 		k3.svg_shapes = make([dynamic]K3_SVG_Shape,allocator)
-		k3.svg_entries = make(map[u32]K3_SVG_Entry,allocator)
+		k3.svg_entries = make(map[u64]K3_SVG_Entry,allocator)
+		k3.ink_slots = make(map[[3]u32]Ink_Slot,allocator)
 		k3.ribbons = make(map[u32]Instr_Ribbon,allocator)
 		k3.lettering = make(map[u64]K3_Range,allocator)
 
@@ -369,6 +380,7 @@ k3_finalize_frame_hash :: proc(k3: ^K3_Frame_List, vr: Rect) {
 }
 
 Render_Scene_Params :: struct {
+	identity_poses: bool,
 	highlight_edge: u32, // One-based model edge. Zero disables the highlight.
 	disable_ao: bool,
 	print_background: enum { Studio, Transparent },
@@ -455,15 +467,18 @@ gpu_timer_begin :: proc(r: ^D3D11_Renderer) -> ^GPU_Timer {
 			r.profile.gpu_ms = f64(end-start)*ms
 			when #config(BOARD_PROFILE,false) {
 				prev := start
+				r.profile.stages = {}
 				for i in 0..<3 {
 					v: u64
 					if q.queries[10] == nil { break }
-					if r.ctx->GetData(cast(^d3d11.IAsynchronous)q.queries[8+i],&v,size_of(v),1)==0 {
-						r.profile.stages[i] = f64(v-prev)*ms
-						prev = v
+					if r.ctx->GetData(cast(^d3d11.IAsynchronous)q.queries[8+i],&v,size_of(v),1)!=0 || v<prev || v>end {
+						r.profile.stages = {}
+						break
 					}
+					r.profile.stages[i] = f64(v-prev)*ms
+					prev = v
+					if i==2 { r.profile.stages[3] = f64(end-prev)*ms }
 				}
-				r.profile.stages[3] = f64(end-prev)*ms
 			}
 			if q.ambient {
 				a,b: u64
@@ -505,12 +520,12 @@ Design_Key :: struct {
 D3D11_Renderer :: struct {
 	design_key: Design_Key,
 	design_valid: bool,
-	clear_vector_ps: ^d3d11.IPixelShader,
 	paper_ps: ^d3d11.IPixelShader,
 	atlas: Board_Atlas,
 	editor_key: Design_Key,
 	editor_canvas: Rect,
-	board_single: bool,
+	board_single,board_valid: bool,
+	board_hash: u64,
 	timers: [6]GPU_Timer,
 	timer_index: int,
 	profile: Frame_Profile,
@@ -553,6 +568,7 @@ D3D11_Renderer :: struct {
 	pick_staging:          ^d3d11.ITexture2D,
 
 	// UI Pipeline
+	glass: UI_Glass,
 	ui_vs:                 ^d3d11.IVertexShader,
 	ui_ps:                 ^d3d11.IPixelShader,
 	ui_cb:                 ^d3d11.IBuffer,
@@ -590,6 +606,7 @@ D3D11_Renderer :: struct {
 	guide_vb:              ^d3d11.IBuffer,
 	vectors_valid:         bool,
 	vector_pixels_valid:   bool,
+	vector_grid:           Vec3,
 	vector_constants:      UI_Globals_CB,
 	vector_guides_hash:    u64,
 	vec2d_instances:       ^d3d11.IBuffer,
@@ -977,8 +994,6 @@ render_init_common :: proc(r: ^D3D11_Renderer, font: ^UI_Font) -> bool {
 	// GPU SSAO shaders
 	paper_blob :: #load("../.build/shaders/paper_blob.cso")
 	if r.device->CreatePixelShader(raw_data(paper_blob), len(paper_blob), nil, &r.paper_ps) < 0 { return false }
-	clear_blob :: #load("../.build/shaders/clear_blob.cso")
-	if r.device->CreatePixelShader(raw_data(clear_blob), len(clear_blob), nil, &r.clear_vector_ps) < 0 { return false }
 	ssao_vs_blob :: #load("../.build/shaders/ssao_vs_blob.cso")
 	if r.device->CreateVertexShader(raw_data(ssao_vs_blob), len(ssao_vs_blob), nil, &r.ssao_vs) < 0 { return false }
 
@@ -1279,7 +1294,6 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 
 	safe_release(&r.ssao_cb)
 	safe_release(&r.ssao_ps)
-	safe_release(&r.clear_vector_ps)
 	safe_release(&r.paper_ps)
 	safe_release(&r.ssao_vs)
 
@@ -1296,6 +1310,7 @@ render_destroy :: proc(r: ^D3D11_Renderer) {
 	}
 	safe_release(&r.ui_cb)
 	safe_release(&r.warp_cb)
+	glass_destroy(&r.glass)
 	safe_release(&r.ui_ps)
 	safe_release(&r.ui_vs)
 
@@ -1803,12 +1818,17 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	key.flags = hash_bytes_simd(mem.slice_to_bytes(p.effects.patches),key.flags)
 	single := p.board.enabled && rect_width(p.canvas) > 0 && !p.has_vector_rect &&
 	          (p.k3 == nil || !p.k3.active) && (p.vec2d_list == nil || p.vec2d_list.count == 0)
+	if p.disable_ao { key.flags ~= 0x44129b }
 	editor := key
+	// The Step 3D camera, hover and selection do not affect the published
+	// views. Start the canvas hash with shared rendering inputs only.
+	key.flags = hash_bytes_simd(mem.slice_to_bytes(([]u64{r.uploaded_gen,p.plate_key,p.board.ink,
+		u64(p.hide_markings),u64(p.disable_ao),u64(p.disable_stock),u64(p.print_background)})))
 	for tile,i in p.tiles {
 		if tile.image == 0 || tile.frame.size > 0 { single = false }
 		if tile.image != 0 {
 			key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Rect{tile.rect})),key.flags ~ u64(tile.image+1))
-			if tile.frame.size > 0 { key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Detail_Frame{tile.frame})),key.flags) }
+			if tile.frame.size > 0 { key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Step_Frame{tile.frame})),key.flags) }
 			continue
 		}
 		if i < len(p.board.requests) && p.board.requests[i].key.tier != 0 {
@@ -1816,7 +1836,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			key.flags = hash_bytes_simd(mem.slice_to_bytes(([]u64{k.model,k.plates,k.poses,k.effects,k.score,k.markings})),key.flags)
 			key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Orbit_Camera{k.camera})),key.flags)
 			key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Rect{tile.rect})),key.flags)
-			if tile.frame.size > 0 { key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Detail_Frame{tile.frame})),key.flags) }
+			if tile.frame.size > 0 { key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Step_Frame{tile.frame})),key.flags) }
 			continue
 		}
 		key.flags = hash_bytes_simd(mem.slice_to_bytes(tile.effects.ropes),key.flags)
@@ -1825,11 +1845,9 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		pair := [2]u64{key.flags,body_key(tile.flags,tile.poses,tile.content)}
 		key.flags = fnv64a_bytes(mem.slice_to_bytes(pair[:]))
 		key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Rect{tile.rect})),key.flags)
-		if tile.frame.size > 0 { key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Detail_Frame{tile.frame})),key.flags) }
+		if tile.frame.size > 0 { key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Step_Frame{tile.frame})),key.flags) }
 		key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Orbit_Camera{tile.cam})),key.flags)
 	}
-	single = single && board_surface(r)
-	if single { key.flags ~= 0xced978 }
 	key.flags = hash_bytes_simd(mem.slice_to_bytes(p.paper),key.flags)
 	if r.score_generation != p.score_generation {
 		r.design_valid = false
@@ -1855,12 +1873,25 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	}
 	r.score_link_count = (!p.hide_markings && len(p.score_gpu.links) > 0 && r.score_parts_buf.srv != nil && r.score_links_buf.srv != nil && r.score_curves_buf.srv != nil) ? u32(len(p.score_gpu.links)) : 0
 	key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Rect{p.canvas})),key.flags)
-	key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Vec3{p.grid})),key.flags)
+	if !p.has_vector_rect { key.flags = hash_bytes_simd(mem.slice_to_bytes(([]Vec3{p.grid})),key.flags) }
+	key.flags = hash_bytes_simd(mem.slice_to_bytes(p.board.dims),key.flags)
 	if !p.has_vector_rect && p.k3 != nil && p.k3.active {
 		key.flags = hash_bytes_simd(mem.slice_to_bytes(([]u64{p.k3.frame_hash})),key.flags)
 	}
-	if p.disable_ao { key.flags ~= 0x44129b }
-	keep_editor := single == r.board_single && p.board.enabled && r.design_valid && r.editor_key == editor &&
+	// Preserve both panes in the MSAA scene when only Step 3D changes.
+	// The single-sample navigation surface also contains transient UI, so
+	// promote it once before retaining a stationary board across orbits.
+	split := p.board.enabled && p.has_design_rect && !p.has_vector_rect && p.print_background == .Studio &&
+	         rect_width(p.canvas)>0 && rect_height(p.canvas)>0 &&
+	         (rect_width(rect_intersect(p.canvas,p.design_rect))<=0 || rect_height(rect_intersect(p.canvas,p.design_rect))<=0)
+	same_board := split && r.board_valid && r.design_valid && r.board_hash == key.flags &&
+	              p.design_rect == r.editor_key.design && len(p.board.jobs)==0
+	keep_board := same_board && !r.board_single
+	if same_board && (!r.board_single || r.editor_key != editor) { single = false }
+	single = single && board_surface(r)
+	r.board_hash,r.board_valid = key.flags,split
+	key.flags = hash_bytes_simd(mem.slice_to_bytes(([]u64{editor.flags,u64(single)})),key.flags)
+	keep_editor := p.board.enabled && r.design_valid && r.editor_key == editor &&
 	               r.editor_canvas == p.canvas && rect_width(p.canvas) > 0 &&
 	               (len(p.board.jobs) == 0 || p.board.scratch_inside)
 	r.editor_key,r.editor_canvas,r.board_single = editor,p.canvas,single
@@ -1881,7 +1912,10 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			for &job in p.board.jobs { board_render(r,p,&job) }
 			render_bind_poses(r,p.poses,p.plates,p.content,p.plate_key)
 		}
-		if !keep_editor { r.ctx->ClearRenderTargetView(r.msaa_rtv, &clear_col) }
+		if !keep_editor {
+			if keep_board { render_canvas_grid(r,p.design_rect,{}) }
+			else { r.ctx->ClearRenderTargetView(r.msaa_rtv, &clear_col) }
+		}
 		if design && !keep_editor { r.ctx->ClearDepthStencilView(r.msaa_dsv, {.DEPTH}, 1.0, 0) }
 	}
 
@@ -1914,10 +1948,12 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 			}
 		}
 		if p.draw_curr_3d && p.curr_snap != nil && r.mesh_index_count > 0 {
-			zn, zf = render_update_scene_cb(r, p.cam, vw / vh, p.selected_face, p.hovered_face, 0, p.curr_body_flags,p.content)
+			zn, zf = render_update_scene_cb(r, p.cam, vw / vh, p.selected_face, p.hovered_face, 0, p.curr_body_flags,p.content,identity=p.identity_poses)
 			r.ctx->OMSetDepthStencilState(r.ds_3d, 0)
 			r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
+			when #config(ACTIVE_PROFILE,false) { if timer != nil && timer.queries[10] != nil { r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[8]) } }
 			render_view_mesh(r,p.effects,p.cam,vw/vh,p.curr_body_flags,false,p.content)
+			when #config(ACTIVE_PROFILE,false) { if timer != nil && timer.queries[10] != nil { r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[9]) } }
 			r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, r.msaa_dsv)
 			drew_solid = true
 		}
@@ -1943,6 +1979,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 				render_update_scene_cb(r,p.cam,vw/vh,p.selected_face,p.hovered_face,0,p.curr_body_flags,p.content,p.highlight_edge)
 			}
 			render_view_edges(r,p,false)
+			when #config(ACTIVE_PROFILE,false) { if timer != nil && timer.queries[10] != nil { r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[10]) } }
 		}
 
 		// Union selected triangles without scene depth so overlapping faces tint only once.
@@ -2010,7 +2047,7 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		r.ctx->ClearRenderTargetView(r.atlas.target,&clear_col)
 		if p.has_design_rect { board_resolve(r,p.design_rect,p.design_rect) }
 		render_board_layers(r,p)
-	} else if !reuse && (len(p.tiles) > 0 || rect_width(p.canvas) > 0) {
+	} else if !reuse && !keep_board && (len(p.tiles) > 0 || rect_width(p.canvas) > 0) {
 		board_native(p)
 		r.ctx->OMSetRenderTargets(1,&r.msaa_rtv,r.msaa_dsv)
 		render_board_layers(r,p)
@@ -2034,26 +2071,19 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		guides = hash_bytes_simd(transmute([]u8)list.verts[list.base_count:list.count])
 	}
 	keep_vectors := reuse && stable && list.reuse && r.vector_pixels_valid &&
-	                list.constants == r.vector_constants && guides == r.vector_guides_hash &&
+	                p.grid == r.vector_grid && list.constants == r.vector_constants && guides == r.vector_guides_hash &&
 	                ((p.k3 == nil || !p.k3.active) ? r.k3_last_hash == 0 : (p.k3.frame_hash != 0 && p.k3.frame_hash == r.k3_last_hash))
 	r.vector_pixels_valid = stable
 	if stable {
+		r.vector_grid = p.grid
 		r.vector_constants, r.vector_guides_hash = list.constants, guides
 		r.k3_last_hash = (p.k3 != nil && p.k3.active) ? p.k3.frame_hash : 0
 	} else {
 		r.k3_last_hash = 0
 	}
-	if reuse && p.has_vector_rect && !keep_vectors {
-		sc := d3d11.RECT{left = i32(p.vector_rect.x0), top = i32(p.vector_rect.y0), right = i32(p.vector_rect.x1), bottom = i32(p.vector_rect.y1)}
-		r.ctx->RSSetState(r.rs_vec2d_scissor)
-		r.ctx->RSSetScissorRects(1, &sc)
-		r.ctx->OMSetDepthStencilState(r.ds_ui, 0)
-		r.ctx->OMSetBlendState(r.bs_opaque, nil, 0xffffffff)
-		r.ctx->IASetInputLayout(nil)
-		r.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
-		r.ctx->VSSetShader(r.ssao_vs, nil, 0)
-		r.ctx->PSSetShader(r.clear_vector_ps, nil, 0)
-		r.ctx->Draw(3, 0)
+	if p.has_vector_rect && !keep_vectors && (reuse || p.grid.z > 0) {
+		render_canvas_grid(r,p.vector_rect,p.grid)
+		r.ctx->RSSetViewports(1,&full_vp)
 	}
 
 	r.profile.stroke_instances = 0
@@ -2193,13 +2223,13 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 	if p.k3 != nil && p.k3.active {
 		if p.has_vector_rect && !keep_vectors {
 			render_k3_pass(r, p.vector_rect, p.k3, timer)
-		} else if !p.has_vector_rect && !reuse && rect_width(p.canvas) > 0 {
+		} else if !p.has_vector_rect && !reuse && !keep_board && rect_width(p.canvas) > 0 {
 			render_k3_pass(r, p.canvas, p.k3, timer)
 		}
 	}
 
 	r.profile.vector_submit_ms = timer_elapsed_ms(submit)-r.profile.design_submit_ms
-	when #config(BOARD_PROFILE,false) { if timer != nil && timer.queries[10] != nil { r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[8]) } }
+	when #config(BOARD_PROFILE,false) && !#config(ACTIVE_PROFILE,false) { if timer != nil && timer.queries[10] != nil { r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[8]) } }
 	// Resolve 4x MSAA scene -> final 1x RGBA8 target before crisp pixel-snapped UI pass
 	r.ctx->OMSetRenderTargets(0, nil, nil)
 	if !single && r.headless {
@@ -2212,14 +2242,14 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		}
 	}
 
-	when #config(BOARD_PROFILE,false) { if timer != nil && timer.queries[10] != nil { r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[9]) } }
+	when #config(BOARD_PROFILE,false) && !#config(ACTIVE_PROFILE,false) { if timer != nil && timer.queries[10] != nil { r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[9]) } }
 	output := single ? r.atlas.target : r.rtv
 	if p.k3 != nil {
 		start := timer_start()
 		for &overlay,index in p.k3.overlays { render_vector_overlay(r,&overlay,index,output) }
 		r.profile.vector_submit_ms += timer_elapsed_ms(start)
 	}
-	when #config(BOARD_PROFILE,false) { if timer != nil && timer.queries[10] != nil { r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[10]) } }
+	when #config(BOARD_PROFILE,false) && !#config(ACTIVE_PROFILE,false) { if timer != nil && timer.queries[10] != nil { r.ctx->End(cast(^d3d11.IAsynchronous)timer.queries[10]) } }
 	// --- Pass 2: Single-Draw-Call Pixel-Snapped UI Overlay ---
 	r.ctx->OMSetRenderTargets(1, &output, nil)
 	if p.ui_draw_list != nil && p.ui_draw_list.count > 0 {
@@ -2253,7 +2283,47 @@ render_draw_frame :: proc(r: ^D3D11_Renderer, p: ^Render_Scene_Params) {
 		}
 		r.ctx->PSSetSamplers(0, 1, &r.font_samp)
 
-		r.ctx->DrawInstanced(dl.hollow_frames ? 10 : 4, u32(q_count), 0, 0)
+		// Graph silhouettes stay resident across local edits. Draw them before
+		// the ordinary UI stream, which contains detail arrows and chrome.
+		set_ui :: proc(r: ^D3D11_Renderer,offset: Vec2,base: u32 = 0) {
+			mapped: d3d11.MAPPED_SUBRESOURCE
+			if r.ctx->Map(r.ui_cb,0,.WRITE_DISCARD,{},&mapped)>=0 {
+				cb := cast(^UI_Globals_CB)mapped.pData
+				cb^ = {viewport_size={f32(r.width),f32(r.height)},pan=offset,ui_first=base}
+				r.ctx->Unmap(r.ui_cb,0)
+			}
+		}
+		for g:=dl.graphs; g!=nil; g=g.next {
+			g.uploaded = 0
+			if g.count==0 { continue }
+			if g.gpu.key!=g.generation {
+				full := len(g.ranges)==0 || g.gpu.key+1!=g.generation || g.count>g.gpu.capacity
+				span := full ? [2]int{0,g.count} : g.ranges[0]
+				g.uploaded = (span[1]-span[0])*size_of(UI_Quad)
+				if render_scene_buffer(r,&g.gpu,g.quads[:g.count],g.generation,&span)==nil { continue }
+				if !full {
+					for change in g.ranges[1:] {
+						render_scene_range(r,&g.gpu,change[0],g.quads[change[0]:change[1]])
+						g.uploaded += (change[1]-change[0])*size_of(UI_Quad)
+					}
+				}
+			}
+			set_ui(r,Vec2(g.center-g.painted_center))
+			r.ctx->VSSetShaderResources(0,1,&g.gpu.srv)
+			r.ctx->DrawInstanced(4,u32(g.count),0,0)
+		}
+		if dl.graphs!=nil { set_ui(r,{}); r.ctx->VSSetShaderResources(0,1,&r.ui_quad_srv) }
+		vertices: u32 = dl.hollow_frames ? 10 : 4
+		base := 0
+		for index in dl.glass_starts {
+			split := index-first
+			if split<0 || split>=q_count { continue }
+			if split>base { r.ctx->DrawInstanced(vertices,u32(split-base),0,0) }
+			set_ui(r,{},u32(split))
+			glass_draw(r,output,dl.quads[index].rect)
+			base = split
+		}
+		r.ctx->DrawInstanced(vertices,u32(q_count-base),0,0)
 
 		null_srv: ^d3d11.IShaderResourceView = nil
 		r.ctx->VSSetShaderResources(0, 1, &null_srv)
@@ -2822,6 +2892,7 @@ render_k3_pass :: proc(r: ^D3D11_Renderer, vr: Rect, k3: ^K3_Frame_List,timer: ^
 	r.ctx->OMSetRenderTargets(1, &r.msaa_rtv, r.k3_dsv)
 	r.ctx->ClearDepthStencilView(r.k3_dsv, {.STENCIL}, 1.0, 0)
 	r.ctx->VSSetShaderResources(0, 1, &r.k3_srv)
+	if k3.instructions_mode { r.ctx->PSSetShaderResources(0,1,&r.k3_srv) }
 
 	cb := k3.cb
 	cb.viewport_size = {f32(r.width),f32(r.height)}
@@ -2839,10 +2910,12 @@ render_k3_pass :: proc(r: ^D3D11_Renderer, vr: Rect, k3: ^K3_Frame_List,timer: ^
 			r.ctx->RSSetScissorRects(1,&clip)
 			active = clip
 		}
+		cb.gradient = d.gradient
 		ds := r.k3_ds[d.op]
 		// A read mask selects which of the three set bits to test; nonzero cover tests against 0.
 		r.ctx->OMSetDepthStencilState(ds != nil ? ds : r.ds_ui, d.op == .Cover_Nonzero ? 0 : 7)
 		if d.op == .Cover || d.op == .Cover_Nonzero || d.op == .Tint {
+			cb.screen_origin,cb.rotation = d.pose.origin,d.pose.rotation
 			cb.cover_rect = {d.cover.x0,d.cover.y0,d.cover.x1,d.cover.y1}
 			cb.fill_color = k3_unpack_color_f4(d.color)
 			if d.op != .Tint { cb.fill_color.w *= cb.dim_alpha }
@@ -2911,6 +2984,7 @@ render_k3_pass :: proc(r: ^D3D11_Renderer, vr: Rect, k3: ^K3_Frame_List,timer: ^
 	r.ctx->OMSetRenderTargets(1,&r.msaa_rtv,nil)
 	empty: [3]^d3d11.IShaderResourceView
 	r.ctx->VSSetShaderResources(0,len(empty),&empty[0])
+	if k3.instructions_mode { r.ctx->PSSetShaderResources(0,1,&empty[0]) }
 	return true
 }
 
@@ -3102,7 +3176,7 @@ render_tiles :: proc(r: ^D3D11_Renderer,p: ^Render_Scene_Params,tiles: []View_3D
 			mapped: d3d11.MAPPED_SUBRESOURCE
 			if r.ctx->Map(r.detail_cb,0,.WRITE_DISCARD,{},&mapped) < 0 { continue }
 			cb := cast(^[2]Vec4)mapped.pData
-			cb^ = {{center.x,center.y,0.5*rect_width(tile.rect),f.radius*scale},{f.width*scale,f.shadow*scale,0,0}}
+			cb^ = {{center.x,center.y,0.5*rect_width(tile.rect),f.radius*scale},{f.width*scale,f.shadow*scale,0.5*rect_height(tile.rect),0}}
 			r.ctx->Unmap(r.detail_cb,0)
 			r.ctx->PSSetConstantBuffers(1,1,&r.detail_cb)
 			bg := d3d11.VIEWPORT{TopLeftX=back.x0,TopLeftY=back.y0,Width=rect_width(back),Height=rect_height(back),MaxDepth=1}
@@ -3148,21 +3222,25 @@ render_tiles :: proc(r: ^D3D11_Renderer,p: ^Render_Scene_Params,tiles: []View_3D
 	}
 }
 
+render_canvas_grid :: proc(r: ^D3D11_Renderer,area: Rect,grid: Vec3) {
+	mapped: d3d11.MAPPED_SUBRESOURCE
+	if r.ctx->Map(r.ssao_cb,0,.WRITE_DISCARD,{},&mapped) < 0 { return }
+	cb := cast(^SSAO_Globals_CB)mapped.pData
+	cb^ = {vp_rect={grid.x,grid.y,grid.z,0}}
+	r.ctx->Unmap(r.ssao_cb,0)
+	r.ctx->PSSetConstantBuffers(0,1,&r.ssao_cb)
+	vp := d3d11.VIEWPORT{TopLeftX=area.x0,TopLeftY=area.y0,Width=rect_width(area),Height=rect_height(area),MaxDepth=1}
+	r.ctx->RSSetViewports(1,&vp)
+	render_paper(r,true)
+}
+
 render_board_layers :: proc(r: ^D3D11_Renderer,p: ^Render_Scene_Params) {
 	if rect_width(p.canvas) > 0 && p.print_background == .Studio {
 		set_rect :: proc(r: ^D3D11_Renderer, area: Rect) {
 			vp := d3d11.VIEWPORT{TopLeftX=area.x0,TopLeftY=area.y0,Width=rect_width(area),Height=rect_height(area),MaxDepth=1}
 			r.ctx->RSSetViewports(1,&vp)
 		}
-		mapped: d3d11.MAPPED_SUBRESOURCE
-		if r.ctx->Map(r.ssao_cb,0,.WRITE_DISCARD,{},&mapped) >= 0 {
-			cb := cast(^SSAO_Globals_CB)mapped.pData
-			cb^ = {vp_rect={p.grid.x,p.grid.y,p.grid.z,0}}
-			r.ctx->Unmap(r.ssao_cb,0)
-		}
-		r.ctx->PSSetConstantBuffers(0,1,&r.ssao_cb)
-		set_rect(r,p.canvas)
-		render_paper(r,true)
+		render_canvas_grid(r,p.canvas,p.grid)
 		if p.board.enabled {
 			board_draw(r,nil,p.canvas,p.paper)
 		} else {
@@ -3179,5 +3257,6 @@ render_board_layers :: proc(r: ^D3D11_Renderer,p: ^Render_Scene_Params) {
 			if cached { board_draw(r,p.tiles[first:i],p.canvas) }
 			else { render_tiles(r,p,p.tiles[first:i],p.canvas) }
 		}
+		if len(p.board.dims) > 0 { board_dim(r,p.canvas,p.board.dims) }
 	}
 }

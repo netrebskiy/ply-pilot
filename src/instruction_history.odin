@@ -12,11 +12,15 @@ instr_owner :: proc(s: ^Instr_State,id: u32) -> u32 {
 
 // A child stores only differences, including an explicit empty value when
 // it clears a nonempty inherited record. No lookup follows a chain.
-instr_inherit :: proc(s: ^Instr_State,id,source: u32) {
-	if len(s.overrides) == 0 { return }
+instr_inherit_base :: proc(s: ^Instr_State,id,source: u32) -> (copy_deltas: bool) {
+	if len(s.overrides) == 0 { return false }
 	owner := instr_owner(s,source)
 	s.owners[id] = owner
-	if source == owner || s.override_counts[source] == 0 { return }
+	return source != owner && s.override_counts[source] > 0
+}
+
+instr_inherit :: proc(s: ^Instr_State,id,source: u32) {
+	if !instr_inherit_base(s,id,source) { return }
 	for i in 0..<len(s.overrides) {
 		o := s.overrides[i]
 		if o.view == source { o.view = id; instr_append_override(s,o) }
@@ -62,6 +66,10 @@ instr_unshare :: proc(s: ^Instr_State,id: u32) {
 }
 
 instr_write_override :: proc(s: ^Instr_State,o: Instr_Override) {
+	old,_ := instr_override(s,o.view,o.key)
+	// Children retain their previous effective pose even when their owner
+	// changes. Material, tint and ghosting do not change the silhouette.
+	if o.view != 0 && instr_bounds_changed(old,o) { instr_invalidate_bounds(s,o.view) }
 	remove := instr_empty_override(o)
 	if parent,shared := s.owners[o.view]; shared {
 		base,_ := instr_override(s,parent,o.key)
@@ -69,7 +77,6 @@ instr_write_override :: proc(s: ^Instr_State,o: Instr_Override) {
 		remove = o == base
 	} else if len(s.owners) > 0 {
 		// Preserve the old value for every child still inheriting this key.
-		old,_ := instr_override(s,o.view,o.key)
 		for child,owner in s.owners {
 			if owner != o.view || ([2]u64{o.key,u64(child)}) in s.override_index { continue }
 			old.view = child
@@ -87,9 +94,14 @@ instr_write_override :: proc(s: ^Instr_State,o: Instr_Override) {
 INSTR_DIRECTORY :: u32(1<<8)
 INSTR_GROUP :: 8
 
-instr_pack_blocks :: proc(sp: ^String_Pool,items: []$T,pages: u32 = 0) -> u32 {
+instr_pack_blocks :: proc(sp: ^String_Pool,items: []$T,pages: u32 = 0,previous: u32 = 0,dirty: []bool = nil) -> u32 {
 	ids := make([]u32,(len(items)+INSTR_GROUP-1)/INSTR_GROUP,context.temp_allocator)
+	if previous!=0 && len(dirty)==len(ids) {
+		dir := str_pool_get(sp,previous)
+		if len(dir)==len(ids)*4 && len(ids)>0 { mem.copy(raw_data(ids),raw_data(dir),len(dir)) }
+	}
 	for &id,i in ids {
+		if id!=0 && !dirty[i] { continue }
 		start := i*INSTR_GROUP
 		block := items[start:min(len(items),start+INSTR_GROUP)]
 		when T == Instr_View || T == Instr_Object {
@@ -261,5 +273,42 @@ instr_patch_overrides :: proc(s: ^Instr_State,sp: ^String_Pool,old,new_id: u32) 
 			s.override_counts[o.view] += 1
 		}
 	}
+	return true
+}
+
+// Non-structural edits mark individual blocks. History stores
+// blocks in reverse order, while the canvas uses forward, larger blocks.
+art_changed_slot :: proc(s: ^Instr_State,slot: int) {
+	if len(s.object_edits)>0 { s.object_edits[(len(s.objects)-1-slot)/INSTR_GROUP] = true }
+	if s.art_index.count==len(s.objects) { s.art_index.blocks[slot/INSTR_BLOCK].dirty = true }
+}
+
+instr_restore_art :: proc(s: ^Instr_State,sp: ^String_Pool,before,after: Instr_Record) -> bool {
+	same := before
+	same.objects = after.objects
+	if same!=after || before.finalized&8==0 || s.place.preset!=.None || s.edit.mode!=.None { return false }
+	old,next := str_pool_get(sp,before.objects),str_pool_get(sp,after.objects)
+	if len(old)!=len(next) || len(old)!=4*((len(s.objects)+INSTR_GROUP-1)/INSTR_GROUP) { return false }
+	// Both directories belong to in-memory undo entries. On any structural
+	// mismatch the caller will restore the entire snapshot through the decoder.
+	for i := 0; i<len(next); i+=4 {
+		if next[i:i+4]==old[i:i+4] { continue }
+		id: u32
+		mem.copy(&id,raw_data(next[i:]),4)
+		raw := str_pool_get(sp,id)
+		end := len(s.objects)-i/4*INSTR_GROUP
+		n := min(end,INSTR_GROUP)
+		if len(raw)!=n*size_of(Instr_Object) { return false }
+		group: [INSTR_GROUP]Instr_Object
+		mem.copy(&group,raw_data(raw),len(raw))
+		for &o,j in group[:n] {
+			slot := end-j-1
+			if o.id!=s.objects[slot].id || o.kind!=s.objects[slot].kind { return false }
+			if o.page!=0 { o.page = after.pages+1-o.page }
+			s.objects[slot] = o
+			art_changed_slot(s,slot)
+		}
+	}
+	s.board.dirty,s.usage.mapped = true,false
 	return true
 }

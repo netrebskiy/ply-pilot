@@ -10,7 +10,7 @@ import "core:testing"
 
 // Off is Normal. Nodes is the idle Edit tool between construction gestures.
 Draw_Tool :: enum { Off, Prefix, Line, Rectangle, Pen, Circle, Arc, Nodes, Trim, Extend, Offset, Mirror, Contours, Text, Profile }
-Auto_Select :: enum { Components, Sheets, Text, Nodes, Everything }
+Auto_Select :: enum { Components, Sheets, Text, Nodes, Everything, Same_Type }
 Draw_Action :: enum { Import, Combine, Topology, Frame_Source, Connected, Auto_Select, All, Box, Transform, Tool, Begin, Mode, Point, Select, Layer, Delete, Delete_Nodes, Copy, Bind, Unbind, Join_Style, Offset_Distance }
 Draw_Join :: enum { Corner, Round, Bevel }
 Draw_Kind :: enum u8 { Line, Cubic, Arc, Circle }
@@ -2309,20 +2309,26 @@ draw_auto_select :: proc(app: ^App_State, filter: Auto_Select, projection: ^Vect
 	vs := projection
 	if vs == nil { vs = canvas_space(app) }
 	scoped := false
+	expand := filter == .Same_Type
+	items: bit_set[Flat_Item_Kind]
+	curves: bit_set[Draw_Kind]
 	for &it in vs.items {
 		if it.selected {
 			scoped = true
-			break
+			if !expand { break }
+			items += {it.kind}
 		}
 	}
-	if !scoped {
+	if expand || !scoped {
 		for &c in vs.curves {
 			if art_selected(&c) || c.targets != 0 {
 				scoped = true
-				break
+				if !expand { break }
+				curves += {c.kind}
 			}
 		}
 	}
+	if expand && !scoped { return }
 	// Keep an explicit point selection intact when filtering it by Nodes or Everything.
 	if scoped && filter == .Everything {
 		app_set_status(app,"Auto select  /  Kept current selection")
@@ -2332,13 +2338,14 @@ draw_auto_select :: proc(app: ^App_State, filter: Auto_Select, projection: ^Vect
 	vs.selected_item = FLAT_ITEM_NONE
 	count := 0
 	for &it, i in vs.items {
-		eligible := !scoped || it.selected
+		eligible := expand || !scoped || it.selected
 		selected := false
 		if eligible {
 			switch filter {
 			case .Components: selected = it.kind == .Part
 			case .Sheets: selected = it.kind == .Sheet
 			case .Text: selected = it.kind == .Label
+			case .Same_Type: selected = it.kind in items && !arrange_hidden(vs,&it)
 			case .Everything: selected = it.kind != .Group
 			case .Nodes:
 			}
@@ -2352,7 +2359,7 @@ draw_auto_select :: proc(app: ^App_State, filter: Auto_Select, projection: ^Vect
 	base := len(vs.items)
 	for &c, i in vs.curves {
 		art := c.group == 0
-		eligible := (!scoped || art_selected(&c)) && !app.draw.parts_only
+		eligible := (expand || !scoped || art_selected(&c)) && !app.draw.parts_only
 		selected := false
 		targets, mask := u8(0), u8(0)
 		if nodes && art && !art_warp_output(&c) {
@@ -2363,8 +2370,11 @@ draw_auto_select :: proc(app: ^App_State, filter: Auto_Select, projection: ^Vect
 				targets = c.kind == .Circle ? 1 : 3
 				mask = targets
 			}
-		} else if eligible && filter == .Everything && art {
+		} else if eligible && art && (filter == .Everything || expand && c.kind in curves) {
 			selected = true
+			if expand && projection != nil {
+				targets,mask = EDIT_STROKE,c.kind == .Circle ? 5 : 3
+			}
 		}
 		if art_selected(&c) != selected || c.targets != targets || c.nodes != mask {
 			vector_note_selection(vs, base + i)
@@ -3570,6 +3580,20 @@ test_auto_select_keys :: proc(t: ^testing.T) {
 	input.keys[1].vk = 'T'
 	app_process_keyboard(&app,input)
 	testing.expect(t,vector_space_selected_count(vs) == 0 && !app.vec_pattern.active)
+	input.keys[1].vk = 'E'
+	app_process_keyboard(&app,input)
+	testing.expect(t,vector_space_selected_count(vs) == 0)
+	sheet := vs.items[0].id
+	for _ in 0..<3 {
+		if !testing.expect(t,app_execute_command(&app,Cmd_Add_Label{parent_id=sheet,text_height_mm=6,anchor=.Free})) { return }
+	}
+	testing.expect(t,app_execute_command(&app,Cmd_Select_Flat{flat_id=sheet,additive=true}))
+	vs.hidden[vs.items[len(vs.items)-2].id] = true
+	app_process_keyboard(&app,input)
+	testing.expect(t,!app.auto_select_pending && vector_space_selected_count(vs) >= 3)
+	for it in vs.items {
+		testing.expect(t,it.selected == (it.kind == .Sheet || it.kind == .Label && !vs.hidden[it.id]))
+	}
 }
 
 draw_finish_solve :: proc(app: ^App_State) {

@@ -685,8 +685,7 @@ app_build_view_contents :: proc(
 					clip_rect={view_rect.x0,view_rect.y0,view_rect.x1,view_rect.y1},color=pack_rgba8(12,16,22,86)})
 			}
 			radius := f32(0)
-			if o := instr_selected_detail(&app.instr); o != nil {
-				frame := instr_detail_frame(o^)
+			if frame := step_crop(app,instr_work_view(app)); frame.size > 0 {
 				radius = rect_width(r)*frame.radius/frame.size
 			}
 			guide := UI_Quad{rect={r.x0,r.y0,r.x1,r.y1},clip_rect={view_rect.x0,view_rect.y0,view_rect.x1,view_rect.y1},corner_radius=radius}
@@ -699,13 +698,13 @@ app_build_view_contents :: proc(
 		}
 		ui.has_design_rect = rect_width(ui.design_rect) > 0 && rect_height(ui.design_rect) > 0
 
+	case .Connections_Graph:
+		n := &app.panels.nodes[panel_id]
+		graph_panel(app,n.tabs[n.selected_tab].view_id,view_rect)
 	case .Vector_Space:
 		// Always render Vector Space immediately (initial 12x12" Sheet A + Label A visible on Frame 1)
 		ui.vector_rect = view_rect
 		ui.has_vector_rect = true
-		vs := &app.vector_space
-		origin_px := vector_mm_to_screen(vs, view_rect, {0, 0})
-		ui_push_bullet_grid(ui, view_rect, origin_px, canvas_dot_step(vs.zoom))
 
 	case .Instructions_Canvas:
 		if !app.async_load.in_flight { instr_canvas(app,panel_id,view_rect); return }
@@ -963,8 +962,9 @@ app_build_view_contents :: proc(
 			return
 		}
 		_ = ui_signal_from_box(ui,sc)
+		// The floating color picker handles dismissal against its own bounds.
 		if ui.input.focus_lost || ui.input.mouse_left_dn && !rect_contains(sc.rect,ui.input.mouse_pos) {
-			app.instr.editing_color,app.instr.editing_note,app.instr.material_open = false,false,false
+			app.instr.editing_note,app.instr.material_open = false,false
 		}
 		if app.studio == .Instructions { instr_panel(app,panel_id); return }
 		draw_inspector(app,panel_id)
@@ -1061,6 +1061,7 @@ app_build_view_contents :: proc(
 				}
 				ui_pop_parent(ui)
 
+				if !same_kind || sel_cnt>1 && sel_it!=nil && sel_it.kind==.Label { arrange_union(app,panel_id); return }
 				if !has_group && .Movable in summary.all_capabilities {
 					ui_section_header(ui, fmt.tprintf("insp_tr_h_%d", panel_id), "POSITION", "mm")
 					_ = ui_card_begin(ui, fmt.tprintf("###insp_tr_card_%d", panel_id))
@@ -1164,49 +1165,11 @@ app_build_view_contents :: proc(
 							legacy := TEXT_FONTS
 							family = legacy[sel_it.text_style & TEXT_FONT_MASK]
 						}
-						open := app.font_menu_item == sel_it.id
-						picker := ui_button(ui,fmt.tprintf("%s###font_%d",family,panel_id),0,open)
-						picker.box.pref_size = {ui_pct(1,0),ui_em(ui,1.95)}
-						picker.box.flags += {.Clip}
-						picker.box.text_align_center = false
-						picker.box.bg_color = open ? ui_theme_color(ui,.Selected) : 0
-						ui_push_parent(ui,picker.box)
-						ui_spacer(ui)
-						_ = ui_icon_box(ui,fmt.tprintf("###font_chevron_%d",panel_id),.Chevron_Down,ui_theme_color(ui,.Text_Muted))
-						ui_pop_parent(ui)
-						if open { app.font_catalog.anchor = picker.box }
-						if picker.clicked {
-							if cmd := app_inspector_command(app); cmd != nil { app_push_command(app,cmd) }
-							app.inspector_edit.field = .None
-							app_push_command(app,Cmd_Open_Font_Menu{})
-						}
-
-						format := ui_make_box(ui,fmt.tprintf("###text_format_%d",panel_id),{})
-						format.pref_size = {ui_pct(1,0),ui_em(ui,1.95)}
-						format.child_layout_axis = .X
-						format.gap = 4
-						ui_push_parent(ui,format)
-						for flag,i in ([2]u8{TEXT_BOLD,TEXT_ITALIC}) {
-							active := sel_it.text_style & flag != 0
-							style := ui_mini_icon_button(ui,fmt.tprintf("###style_%d_%d",panel_id,i),
-								i == 0 ? .Bold : .Italic,ui_theme_color(ui,active ? .Text_Accent : .Text))
-							style.box.pref_size[0] = ui_em(ui,2.25)
-							style.box.icon_size = math.round(ui.font_size*1.12)
-							style.box.bg_color = active ? ui_theme_color(ui,.Selected) : 0
-							if style.clicked { app_push_command(app,Cmd_Format_Text{mask=flag,value=active ? 0 : flag}) }
-						}
-						ui_spacer(ui)
-						for icon,i in ([3]UI_Icon{.Align_Left,.Align_Center,.Align_Right}) {
-							value := u8(i)<<4
-							active := sel_it.text_style & TEXT_ALIGN_MASK == value
-							align := ui_mini_icon_button(ui,fmt.tprintf("###text_align_%d_%d",panel_id,i),
-								icon,ui_theme_color(ui,active ? .Text_Accent : .Text))
-							align.box.pref_size[0] = ui_em(ui,2.25)
-							align.box.icon_size = math.round(ui.font_size*1.12)
-							align.box.bg_color = active ? ui_theme_color(ui,.Selected) : 0
-							if align.clicked { app_push_command(app,Cmd_Format_Text{mask=TEXT_ALIGN_MASK,value=value}) }
-						}
-						ui_pop_parent(ui)
+						inspector_font_button(app,panel_id,sel_it.id,family)
+						inspector_text_format(app,panel_id,
+							{first={n=sel_it.text_style&TEXT_BOLD!=0 ? 1 : 0}},
+							{first={n=sel_it.text_style&TEXT_ITALIC!=0 ? 1 : 0}},
+							{first={n=2*text_alignment(sel_it.text_style)}},false)
 						insp_field_row(app,panel_id,sel_it.id,.Label_Height,"Height (mm)")
 						insp_field_row(app, panel_id, sel_it.id, .Label_Parent, "Parent", mixed_parent ? "Mixed" : par_disp)
 						anc_str := mixed_anchor ? "Mixed" : (sel_it.label_anchor == .Bottom_Right ? "Bottom-Right" : "Free")
@@ -1656,6 +1619,7 @@ view_kind_icon :: proc(kind: View_Kind) -> UI_Icon {
 	case .Vector_Space: return .Layout
 	case .Outliner: return .Tree
 	case .Inspector: return .Sliders
+	case .Connections_Graph: return .Connections
 	case .Joint_Features: return .Link
 	case .Versions: return .History
 	case .BOM, .Profiler: return .Table
@@ -1748,16 +1712,13 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 				if tab.kind == .Step_3D {
 					s := &app.instr
 					if instr_draft(s) { title = "Step 3D · Base view" }
+					else if s.views[s.active].unnumbered { title = "Step 3D · Unnumbered" }
 					else if s.views[s.active].id == 1 { title = "Step 3D · Base view" }
 					else if len(s.views) > 0 { title = fmt.tprintf("Step 3D · Step %s",instr_number_text(instr_number(s,s.active))) }
 					if instr_has_rope(s) && s.rope_nodes { title = fmt.tprintf("%s · Edit spline",title) }
 					if !instr_draft(s) {
 						v := s.views[s.active]
 						id := u64(v.id)
-						if o := instr_selected_detail(s); o != nil {
-							title = "Step 3D · Detail view"
-							v.camera,id = instr_inset(o^).camera,instr_object_id(o^)
-						}
 						if s.preview_view == id && s.preview_camera != v.camera {
 							title = fmt.tprintf("%s · C C to commit",title)
 						}
@@ -1776,8 +1737,8 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 
 				ui_push_parent(ui, tbtn)
 				_ = ui_icon_box(ui, "", view_kind_icon(tab.kind), color, m.icon, m.icon)
-				show_title := !narrow || is_sel
-				over_close := show_title && can_close && tsig.hovering && ui.input.mouse_pos.x >= tbtn.rect.x1-m.icon-m.pad
+				show_title := tab.kind != .Connections_Graph && (!narrow || is_sel)
+				over_close := (show_title || tab.kind == .Connections_Graph) && can_close && tsig.hovering && ui.input.mouse_pos.x >= tbtn.rect.x1-m.icon-m.pad
 				if show_title {
 					label := ui_label(ui, "")
 					label.label = title
@@ -1786,7 +1747,7 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 					label.pref_size[1] = ui_pct(1, 0)
 					label.padding.x = m.pad
 				}
-				if show_title && can_close {
+				if (show_title || tab.kind == .Connections_Graph) && can_close {
 					_ = ui_icon_box(ui, "", .Close, ui_theme_color(ui, over_close ? .Text : .Text_Muted), m.icon, m.icon-2)
 				}
 				ui_pop_parent(ui)
@@ -1854,6 +1815,7 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 		}
 
 		// Per-pane Ctrl+F search bar (reuses unified ui_text_input_box widget)
+		if n.tab_count>0 && n.tabs[n.selected_tab].kind==.Connections_Graph { n.search_open = false }
 		if n.search_open {
 			sq := ui_text_input_str(&n.search_input)
 			vk := (n.tab_count > 0) ? n.tabs[n.selected_tab].kind : View_Kind.Design_Space
@@ -1996,19 +1958,14 @@ app_build_panel_tree_ui :: proc(app: ^App_State, content_box: ^UI_Box) {
 		// Floating mini-pane preview following cursor (Image 1)
 		fw := f32(210)
 		fh := f32(130)
-		fp := ui_make_box(ui, "###drag_preview_card", {
-			.Floating_X, .Floating_Y, .Draw_Background, .Draw_Border, .Draw_Drop_Shadow, .Clip,
-		})
+		fp := ui_popup(ui, "###drag_preview_card")
 		fp.fixed_pos = {math.round(ui.input.mouse_pos.x + 14), math.round(ui.input.mouse_pos.y + 12)}
 		fp.pref_size = {ui_px(fw, 1.0), ui_px(fh, 1.0)}
 		fp.child_layout_axis = .Y
-		fp.bg_color = pack_rgba8(14, 14, 16, 228)
 		fp.border_color = pack_rgba8(160, 160, 172, 230)
-		fp.border_px = 1.0
-		fp.corner_radius = 2.0
 		ui_push_parent(ui, fp)
 		{
-			hdr := ui_make_box(ui, fmt.tprintf("%s###drag_prev_hdr", view_kind_title(ui.drag_tab.kind)), {.Draw_Background, .Draw_Border, .Draw_Text})
+			hdr := ui_make_box(ui, fmt.tprintf("%s###drag_prev_hdr", ui.drag_tab.kind==.Connections_Graph ? "" : view_kind_title(ui.drag_tab.kind)), {.Draw_Background, .Draw_Border, .Draw_Text})
 			hdr.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.5, 1.0)}
 			hdr.padding = {6, 2}
 			hdr.bg_color = ui_theme_color(ui, .Toolbar)
@@ -2062,7 +2019,7 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 	if app.flat_face_select_active && ui.has_design_rect {
 		dr := ui.design_rect
 		ui_push_parent(ui, ui.floating_root)
-		hud := ui_make_box(ui, "###ds_flat_face_hud", {.Floating_X, .Floating_Y, .Draw_Background, .Draw_Border, .Draw_Drop_Shadow})
+		hud := ui_popup(ui, "###ds_flat_face_hud")
 		prev_w := rect_width(hud.rect)
 		if prev_w < 10 { prev_w = 240 }
 		hx := clamp(math.round(dr.x1 - prev_w - 10), dr.x0 + 8, max(dr.x0 + 8, dr.x1 - prev_w - 8))
@@ -2071,10 +2028,7 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 		hud.child_layout_axis = .X
 		hud.padding = {4, 4}
 		hud.gap = 6
-		hud.bg_color = ui_theme_color(ui, .Floating)
 		hud.border_color = ui_theme_color(ui, .Selection_Outline)
-		hud.border_px = 1.0
-		hud.corner_radius = 2.0
 		ui_push_parent(ui, hud)
 		if ui_button(ui, "Cancel (Esc)###ds_cancel_flat_face", 0, false).clicked {
 			app_push_command(app, Cmd_Stop_Flat_Face_Select{cancel = true})
@@ -2092,18 +2046,13 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 		mw := min(ui.input.viewport_w - 48, math.round(ui.font_size * 34.0))
 		mx := math.round((ui.input.viewport_w - mw) * 0.5)
 		my := math.round(ui.titlebar_h + ui.font_size * 2.5)
-		mdl := ui_make_box(ui, "###flat_prompt_modal", {
-			.Floating_X, .Floating_Y, .Draw_Background, .Draw_Border, .Draw_Drop_Shadow, .Clip,
-		})
+		mdl := ui_popup(ui, "###flat_prompt_modal")
 		mdl.fixed_pos = {mx, my}
 		mdl.pref_size = {ui_px(mw, 1.0), ui_children_sum(1.0)}
 		mdl.child_layout_axis = .Y
 		mdl.padding = {12, 10}
 		mdl.gap = 8
-		mdl.bg_color = ui_theme_color(ui, .Floating)
 		mdl.border_color = ui_theme_color(ui, .Warning)
-		mdl.border_px = 1.0
-		mdl.corner_radius = 2.0
 
 		ui_push_parent(ui, mdl)
 		hdr := ui_label(ui, fmt.tprintf("Non-Lay-Flattable Parts Marked (%d)###fp_hdr", app.flat_prompt.invalid_count), false, 1.45)
@@ -2144,6 +2093,7 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 	// Pick-in-3D banner or Re-link Candidate Picker modal
 	// Unified Reusable Palette Widget (Image 2: Command Palette, Add Tab Palette, etc.)
 	if app.palette.kind == .None { return }
+	if app.palette.kind == .Scratch { scratch_dropdown(app); return }
 
 	ui_push_parent(ui, ui.floating_root)
 	anchor := app.palette.anchor
@@ -2166,19 +2116,13 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 		pal_y = below >= height || below >= above ? anchor.y1 : max(f32(0), anchor.y0-height)
 	}
 
-	pal := ui_make_box(ui, "###unified_palette", {
-		.Floating_X, .Floating_Y, .Draw_Background, .Draw_Border, .Draw_Drop_Shadow, .Clip,
-	})
+	pal := ui_popup(ui, "###unified_palette")
 	pal.fixed_pos = {pal_x, pal_y}
 	pal.pref_size = {ui_px(pal_w, 1.0), ui_children_sum(1.0)}
 	pal.child_layout_axis = .Y
 	pad := anchored ? m.pad : f32(6)
 	pal.padding = {pad, pad}
 	pal.gap = anchored ? 0 : 3
-	pal.bg_color = ui_theme_color(ui, .Floating)
-	pal.border_color = ui_theme_color(ui, .Border_Focused)
-	pal.border_px = 1.0
-	pal.corner_radius = 2.0
 
 	if (ui.input.mouse_left_dn || ui.input.mouse_right_dn || ui.input.mouse_middle_dn) &&
 	   !rect_contains(pal.rect, ui.input.mouse_pos) {
@@ -2211,6 +2155,7 @@ app_build_floating_overlays :: proc(app: ^App_State) {
 			rsig := ui_signal_from_box(ui, row)
 
 			ui_push_parent(ui, row)
+			if c,ok := item.cmd.(Cmd_Instr); ok && c.action==.Begin_Artwork { art_palette_sample(app,c,idx-first,row_h-4) }
 			lbl := ui_label(ui, fmt.tprintf("%s###pal_t_%d", item.title, idx), false, 1.35)
 			lbl.text_color = is_sel ? ui_theme_color(ui, .Text_Accent) : ui_theme_color(ui, .Text)
 			ui_spacer(ui)
@@ -2253,7 +2198,15 @@ inspector_scrub_command :: proc(ed: ^Inspector_Edit_State) -> Command {
 app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Draw_List) {
 	if (app.fx.field > 1 || app.fx.scrub != 0) && effect_preview(app,vr,dl) { return }
 	ed := &app.inspector_edit
-	if app.scaling_text || ed.field == .Label_Text {
+	if ed.field==.Label_Text && app_selection(app).sel_cnt>1 && arrange_edit_current(app,ed.arrange_stamp) {
+		vs := &app.vector_space
+		vs.preview_text = ui_text_input_str(&ed.input)
+		defer vs.preview_text = ""
+		app_emit_vector_space_geometry(app,vr,dl)
+		draw_canvas(app,vr)
+		return
+	}
+	if app.scaling_text || ed.field == .Label_Text && arrange_edit_current(app,ed.arrange_stamp) {
 		vs := &app.vector_space
 		if it := selected_text(app); it != nil {
 			vs.preview_items = make(map[int]^Flat_Item,1,context.temp_allocator)
@@ -2315,7 +2268,7 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 	#partial switch c in cmd {
 	case Cmd_Edit_Selected:
 		if edit,ok := evaluate_numeric_edit(app,c); ok && edit.changed {
-			ed.previewing,vs.preview_slots,vs.preview_curves = true,app_selection(app).curve_slots[:],edit.curves
+			ed.previewing,vs.preview_slots,vs.preview_curves = true,app_selection(app).curve_slots[:len(edit.curves)],edit.curves
 			preview_numeric_items(app,edit)
 		}
 	case Cmd_Set_Sheet_Rank:
@@ -2344,9 +2297,71 @@ app_emit_inspector_preview :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D_Dra
 	draw_canvas(app,vr)
 }
 
+Search_Dropdown :: struct {
+	list: ^UI_Box,
+	row_h: f32,
+	first,last: int,
+}
+
+search_dropdown_begin :: proc(ui: ^UI_State,key,hint: string,field: ^UI_Text_Input,anchor: Rect,count,cursor: int,reveal: bool,corner := false) -> (Search_Dropdown,bool) {
+	row_h := math.round(ui.font_size*1.85)
+	search_h := math.round(ui.font_size*2.1)
+	width := min(max(rect_width(anchor),math.round(ui.font_size*18)),max(f32(1),ui.input.viewport_w-12))
+	below,above := ui.input.viewport_h-anchor.y1-10,anchor.y0-10
+	max_height := min(search_h+16+9*row_h,max(row_h+search_h+16,max(above,below)))
+	height := min(search_h+16+row_h*f32(max(count,1)),max_height)
+	x := clamp_f32(anchor.x1-width,6,max(6,ui.input.viewport_w-width-6))
+	y := below >= height || below >= above ? anchor.y1+4 : anchor.y0-height-4
+	if corner {
+		// Anchor the search field once for the full list. Filtering can then
+		// shrink the results without moving the field or switching sides.
+		y = below>=max_height || below>=above ? anchor.y1+4 : anchor.y0-max_height-4
+		x = anchor.x1+width+10<=ui.input.viewport_w ? anchor.x1+4 : anchor.x0-width-4
+		x = clamp_f32(x,6,max(6,ui.input.viewport_w-width-6))
+		y = clamp_f32(y,6,max(6,ui.input.viewport_h-max_height-6))
+	}
+	if ui.input.focus_lost || (ui.input.mouse_left_dn || ui.input.mouse_right_dn || ui.input.mouse_middle_dn) &&
+	   !rect_contains({x,y,x+width,y+height},ui.input.mouse_pos) {
+		ui.animating = true
+		return {},false
+	}
+	ui_push_parent(ui,ui.floating_root)
+	popup := ui_popup(ui, fmt.tprintf("###%s_popup",key))
+	popup.fixed_pos = {x,y}
+	popup.pref_size = {ui_px(width,1),ui_px(height,1)}
+	popup.child_layout_axis = .Y
+	popup.padding,popup.gap = {6,6},4
+	ui_push_parent(ui,popup)
+	search := ui_text_input_box(ui,fmt.tprintf("%s_search",key),field,"",hint,"",true,ui_px(search_h,1),2)
+	search.flags += {.Draw_Background}
+	search.bg_color = 0
+	list := ui_make_box(ui,fmt.tprintf("###%s_results",key),{.Clip,.Scroll_Y,.Allow_Overflow_Y})
+	list_h := height-search_h-16
+	list.pref_size = {ui_pct(1,0),ui_px(list_h,1)}
+	list.child_layout_axis = .Y
+	_ = ui_signal_from_box(ui,list)
+	if reveal {
+		top := f32(cursor)*row_h
+		list.view_off_y = clamp_f32(list.view_off_y,max(0,top+row_h-list_h),top)
+		list.view_off_target_y = list.view_off_y
+	}
+	ui_push_parent(ui,list)
+	first := min(count,int(list.view_off_y/row_h))
+	last := min(count,first+int(math.ceil(list_h/row_h))+1)
+	ui_skip_rows(ui,first,row_h)
+	return {list,row_h,first,last},true
+}
+
+search_dropdown_end :: proc(ui: ^UI_State,d: Search_Dropdown,count: int) {
+	ui_skip_rows(ui,count-d.last,d.row_h)
+	ui_pop_parent(ui)
+	ui_pop_parent(ui)
+	ui_pop_parent(ui)
+}
+
 app_font_popup :: proc(app: ^App_State) {
 	ui,c := &app.ui,&app.font_catalog
-	if c.anchor == nil || app.font_menu_item != app.vector_space.selected_item || ui.input.focus_lost {
+	if c.anchor == nil || app.font_menu_item != PROPERTY_FONT && (app.font_menu_item != app.vector_space.selected_item || !arrange_edit_current(app,app.font_stamp)) || ui.input.focus_lost {
 		app.font_menu_item = 0
 		return
 	}
@@ -2359,51 +2374,17 @@ app_font_popup :: proc(app: ^App_State) {
 		ui.animating = true
 	}
 	c.cursor = clamp(c.cursor,0,max(0,len(names)-1))
-	row_h := math.round(ui.font_size*1.85)
-	search_h := math.round(ui.font_size*2.1)
-	width := min(max(rect_width(anchor),math.round(ui.font_size*18)),max(f32(1),ui.input.viewport_w-12))
-	below,above := ui.input.viewport_h-anchor.y1-10,anchor.y0-10
-	height := min(search_h+16+row_h*f32(clamp(len(names),1,9)),max(row_h+search_h+16,max(above,below)))
-	x := clamp_f32(anchor.x1-width,6,max(6,ui.input.viewport_w-width-6))
-	y := below >= height || below >= above ? anchor.y1+4 : anchor.y0-height-4
-	if (ui.input.mouse_left_dn || ui.input.mouse_right_dn || ui.input.mouse_middle_dn) &&
-	   !rect_contains({x,y,x+width,y+height},ui.input.mouse_pos) {
-		app.font_menu_item = 0
-		ui.animating = true
-		return
-	}
-	ui_push_parent(ui,ui.floating_root)
-	popup := ui_make_box(ui,"###font_popup",{.Floating_X,.Floating_Y,.Draw_Background,.Draw_Border,.Draw_Drop_Shadow,.Clip})
-	popup.fixed_pos = {x,y}
-	popup.pref_size = {ui_px(width,1),ui_px(height,1)}
-	popup.child_layout_axis = .Y
-	popup.padding,popup.gap = {6,6},4
-	popup.bg_color = ui_theme_color(ui,.Floating)
-	popup.border_color = ui_theme_color(ui,.Border_Focused)
-	popup.border_px,popup.corner_radius = 1,3
-	ui_push_parent(ui,popup)
-	search := ui_text_input_box(ui,"font_search",&c.search,"","Find font...","",true,ui_px(search_h,1),2)
-	search.flags += {.Draw_Background}
-	search.bg_color = 0
-	list := ui_make_box(ui,"###font_results",{.Clip,.Scroll_Y,.Allow_Overflow_Y})
-	list_h := height-search_h-16
-	list.pref_size = {ui_pct(1,0),ui_px(list_h,1)}
-	list.child_layout_axis = .Y
-	_ = ui_signal_from_box(ui,list)
-	if c.reveal && ready {
-		top := f32(c.cursor)*row_h
-		list.view_off_y = clamp_f32(list.view_off_y,max(0,top+row_h-list_h),top)
-		list.view_off_target_y = list.view_off_y
-		c.reveal = false
-	}
-	ui_push_parent(ui,list)
+	hint := "Find font..."
+	if app.font_menu_item==PROPERTY_FONT { hint = fmt.tprintf("Find font · %s",property_breakdown(app,.Font)) }
+	d,ok := search_dropdown_begin(ui,"font",hint,&c.search,anchor,len(names),c.cursor,c.reveal && ready)
+	if !ok { app.font_menu_item = 0; return }
+	defer search_dropdown_end(ui,d,len(names))
+	if ready { c.reveal = false }
+	row_h := d.row_h
 	if len(names) == 0 {
 		_ = ui_label(ui,ready ? "No matching fonts" : "Loading fonts...",true,1.6)
 	} else {
-		first := min(len(names),int(list.view_off_y/row_h))
-		last := min(len(names),first+int(math.ceil(list_h/row_h))+1)
-		ui_skip_rows(ui,first,row_h)
-		for i in first..<last {
+		for i in d.first..<d.last {
 			row := ui_button(ui,fmt.tprintf("%s###font_option_%d",names[i],i),0,i == c.cursor)
 			row.box.pref_size = {ui_pct(1,0),ui_px(row_h,1)}
 			row.box.text_align_center = false
@@ -2421,26 +2402,25 @@ app_font_popup :: proc(app: ^App_State) {
 				_ = ui_icon_box(ui,"###font_current",.Check,ui_theme_color(ui,.Text_Accent))
 				ui_pop_parent(ui)
 			}
-			if row.clicked && rect_contains(list.rect,ui.input.mouse_pos) {
-				app_push_command(app,Cmd_Format_Text{family=names[i],mask=TEXT_FONT_MASK})
+			if row.clicked && rect_contains(d.list.rect,ui.input.mouse_pos) {
+				property_choose_font(app,names[i])
 				app.font_menu_item = 0
 			}
 		}
-		ui_skip_rows(ui,len(names)-last,row_h)
 	}
-	ui_pop_parent(ui)
-	ui_pop_parent(ui)
-	ui_pop_parent(ui)
 }
 
-status_hint :: proc(ui: ^UI_State, key, action: string) {
-	cap := ui_label(ui, "")
+ui_shortcut_key :: proc(ui: ^UI_State, cap: ^UI_Box, key: string) {
 	cap.label = key
-	cap.flags += {.Draw_Border}
+	cap.flags += {.Draw_Border, .Draw_Text}
 	cap.border_color = ui_theme_color(ui, .Border_Focused)
 	cap.border_px = 1
 	cap.pref_size[0] = ui_text_dim(0, 1)
 	cap.pref_size[1] = ui_px(ui_chrome(ui).bar - 4)
+}
+
+status_hint :: proc(ui: ^UI_State, key, action: string) {
+	ui_shortcut_key(ui, ui_label(ui, ""), key)
 	label := ui_label(ui, "", true)
 	label.label = action
 	label.padding.x = 0
@@ -2461,6 +2441,10 @@ app_status_bar :: proc(app: ^App_State, mouse: Vec2) {
 	ui_push_parent(ui, bar)
 	defer ui_pop_parent(ui)
 
+	if panel_is_leaf(app.panels,app.panels.focused) {
+		n := &app.panels.nodes[app.panels.focused]
+		if n.tab_count>0 && n.tabs[n.selected_tab].kind==.Connections_Graph { return }
+	}
 	title := ui_label(ui, "###st_pane")
 	title.label = h.title
 	title.padding = {}
@@ -2473,6 +2457,9 @@ app_status_bar :: proc(app: ^App_State, mouse: Vec2) {
 	// Keep the first two actions and live operation state ahead of diagnostics.
 	reserve := min(space,widths[0]+widths[1]+2*m.bar)
 	notice := app.notice != .Hidden ? app_get_status(app) : ""
+	if app.studio==.Instructions && app.instr.property.hover!=.None && !app.instr.step_scope {
+		if scope := property_breakdown(app,app.instr.property.hover); scope!="" { notice = scope }
+	}
 	if app.async_save.in_flight { notice = "Saving..." }
 	if notice != "" { reserve += min(space/3,ui_measure_text(&ui.font,notice).x+3*m.pad) }
 
@@ -2502,9 +2489,7 @@ app_status_bar :: proc(app: ^App_State, mouse: Vec2) {
 			more.pref_size[1] = ui_pct(1,0)
 			if rect_contains(more.rect,mouse) {
 				ui_push_parent(ui,ui.floating_root)
-				tip := ui_make_box(ui,"",{.Floating_X,.Floating_Y,.Draw_Background,.Draw_Border,.Clip})
-				tip.bg_color = ui_theme_color(ui,.Floating)
-				tip.border_px = 1
+				tip := ui_popup(ui, "")
 				tip.child_layout_axis = .Y
 				tip.pref_size = {ui_em(ui,18),ui_children_sum()}
 				tip.fixed_pos = {max(f32(0),min(more.rect.x0,ui.input.viewport_w-tip.pref_size[0].value)),
@@ -2550,6 +2535,7 @@ app_status_bar :: proc(app: ^App_State, mouse: Vec2) {
 }
 
 app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Draw_List, pointer_consumed := true) {
+	if len(app.graphs)>0 { graph_prune(app) }
 	app.instr.board.bounds = nil
 	app.instr.board.rect = {}
 	ui := &app.ui
@@ -2565,7 +2551,8 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 		}
 	}
 	app.font_catalog.anchor = nil
-	if app.font_menu_item != 0 || app.palette.kind != .None {
+	app.color_picker.anchor = nil
+	if app.instr.editing_color || app.font_menu_item != 0 || app.palette.kind != .None {
 		// Route pointer events exclusively to the floating list.
 		ui.input.mouse_pos = {-10000,-10000}
 		ui.input.mouse_wheel = 0
@@ -2636,7 +2623,7 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 	if !app.fx.visible { app.fx.picking,app.fx.field = false,0 }
 	// Resolve row hover before drawing Arrange regardless of dock order.
 	if ui.has_vector_rect {
-		if !pointer_consumed && app.palette.kind == .None { app_canvas_pointer(app,input) }
+		if !pointer_consumed && !app.instr.editing_color && app.palette.kind == .None { app_canvas_pointer(app,input) }
 		section := timer_start()
 		if app.async_load.project_loading {
 			app_emit_vector_space_geometry(app,ui.vector_rect,vec2d_list)
@@ -2661,5 +2648,10 @@ app_build_ui :: proc(app: ^App_State, input: UI_Input, vec2d_list: ^Vector_2D_Dr
 		ui.input = input
 		app_font_popup(app)
 	}
+	if app.instr.editing_color {
+		ui.input = input
+		color_popup(app)
+	}
+	if app.scratch.open || app.palette.kind==.Scratch { scratch_draw(app) }
 	ui_finish_frame(ui)
 }

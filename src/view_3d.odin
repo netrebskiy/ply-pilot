@@ -13,13 +13,14 @@ View_3D :: struct {
 	flags: []u32,
 	effects: Instr_Effects,
 	content: ^Layout_View,
-	frame: Detail_Frame,
+	frame: Step_Frame,
 	image: int, // zero is live, negative awaits coverage, positive indexes the board atlas
 }
 
 // Retain visible GPU buffers for one edit. Picking and print use independent
 // scene data. Only active-step slots need a packed set of moving poses.
 Layout_View :: struct {
+	identity_poses: bool,
 	id: u64,
 	flags,poses,rope_buffer: Scene_Buffer,
 	rope_changes: [2]int,
@@ -85,7 +86,7 @@ layout_pose_preview :: proc(s: ^Instr_State,slot: ^Layout_View,snap: ^Render_Sna
 	slot.pose_key = hash_bytes_simd(mem.slice_to_bytes(slot.updates),slot.pose_base)
 }
 
-view_prepare :: proc(app: ^App_State,p: ^Render_Scene_Params,index := -1,preview := true,layout := false,inset: u32 = 0) {
+view_prepare :: proc(app: ^App_State,p: ^Render_Scene_Params,index := -1,preview := true,layout := false) {
 	snap := p.curr_snap
 	if snap == nil { return }
 	steps := app.studio == .Instructions || index >= 0
@@ -100,10 +101,11 @@ view_prepare :: proc(app: ^App_State,p: ^Render_Scene_Params,index := -1,preview
 		if rim := app.instr.edit.rim; index < 0 && preview && rim.found { p.highlight_edge = rim.edge_id+1 }
 		view := index < 0 ? instr_work_view(app) : app.instr.views[index]
 		if layout {
-			slot := layout_view(app,u64(view.id) | u64(inset)<<32)
+			slot := layout_view(app,u64(view.id))
 			p.content = slot
 			if slot.poses.srv != nil && slot.flags.srv != nil {
 				p.effects = slot.effects
+				p.identity_poses = slot.identity_poses
 				if len(slot.moving) > 0 { layout_pose_preview(&app.instr,slot,snap,view.id) }
 				if k := p.effects.editing_rope; k != 0 && len(app.instr.edit.copies) > 0 && app.instr.edit.rope {
 					rope_copy_lines(&app.instr,p.effects.ropes[k-1:])
@@ -148,6 +150,8 @@ view_prepare :: proc(app: ^App_State,p: ^Render_Scene_Params,index := -1,preview
 			for &line in p.effects.ropes { line[3].w = 16384 }
 		}
 		if slot := p.content; slot != nil {
+			slot.identity_poses = p.identity_poses && app.instr.edit.bodies == nil
+			p.identity_poses = slot.identity_poses
 			slot.flag_key = hash_bytes_simd(mem.slice_to_bytes(p.curr_body_flags))
 			slot.pose_key = hash_bytes_simd(mem.slice_to_bytes(p.poses))
 			if app.instr.edit.bodies != nil && view.id == instr_work_view(app).id {
@@ -190,7 +194,7 @@ view_camera :: proc(app: ^App_State) -> ^Orbit_Camera {
 
 instr_camera :: proc(s: ^Instr_State,v: Instr_View) -> ^Orbit_Camera {
 	if v.id == 0 { s.draft_camera = v.camera; return &s.draft_camera }
-	s.preview_view,s.preview_camera = instr_camera_id(s,v),v.camera
+	s.preview_view,s.preview_camera = u64(v.id),v.camera
 	return &s.preview_camera
 }
 

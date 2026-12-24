@@ -1,14 +1,14 @@
 package main
 
 import "core:math"
-import "core:mem"
 
 // A leader selection is local to a single selected canvas label. Ordinals
 // start at one so zero always means the whole label.
 instr_selected_callout :: proc(s: ^Instr_State) -> int {
 	if len(s.selected) == 1 {
-		for o,i in s.objects {
-			if o.kind == .Callout && s.selected[instr_object_id(o)] { return i }
+		for id in s.selected {
+			if id>>32!=1 { return -1 }
+			if i := property_slot(s,id); i>=0 && s.objects[i].kind==.Callout { return i }
 		}
 	}
 	return -1
@@ -34,6 +34,7 @@ instr_select_leader :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	i := instr_selected_callout(s)
 	if i < 0 { return false }
 	x := instr_callout(s.objects[i])
+	if s.objects[i].arrow_hidden && c.id!=0 { return false }
 	n := instr_dot_count(&app.vector_space.str_pool,x)
 	if int(c.id) > n { return false }
 	s.leader = int(c.id)
@@ -45,37 +46,85 @@ instr_select_leader :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	return true
 }
 
+instr_current_leader :: proc(app: ^App_State) -> (slot,at: int,member: Instr_Callout,ok: bool) {
+	s,sp := &app.instr,&app.vector_space.str_pool
+	slot = instr_selected_callout(s)
+	if slot<0 || s.objects[slot].arrow_hidden { return }
+	link := instr_callout(s.objects[slot])
+	at = s.leader
+	if at==0 && link.extra==0 { at = 1 }
+	member,ok = instr_leader_at(sp,link,at)
+	return
+}
+
+instr_leader_fits :: proc(app: ^App_State,o: Instr_Object,member: Instr_Callout) -> bool {
+	if member.offset=={} { return true }
+	if !instr_offset_valid(member.offset) { return false }
+	instr_resolve_maps(app)
+	j,found := app.instr.usage.order[member.parent]
+	if !found { return false }
+	_,visible := instr_callout_anchor(app,app.instr.views[j],member,instr_object_center(o),true)
+	return visible
+}
+
+property_set_pointer :: proc(app: ^App_State,o: Instr_Object,x: ^Instr_Callout,k: Property_Key,v: Property_Value) -> bool {
+	old := x.offset
+	if v.text=="reset" { x.offset = {} }
+	else { x.offset[k==.Pointer_X ? 0 : 1] = v.n }
+	return old==x.offset || instr_leader_fits(app,o,x^)
+}
+
+// An object contributes one Inspector row even when its pointers differ.
+// Keep secondary dots temporary until the entire selection validates.
+property_pointer_plan :: proc(app: ^App_State,o: Instr_Object,req: ^Property_Request,at: int) -> (change: Property_Change,ok: bool) {
+	sp := &app.vector_space.str_pool
+	x := instr_callout(o)
+	count := instr_dot_count(sp,x)
+	if at>count { return }
+	axis := req.key==.Pointer_X ? 0 : 1
+	change.object = o
+	it := instr_callout_dots(sp,x)
+	extra_changed := false
+	if count>1 && at!=1 { change.dots = make([]Instr_Dot,count-1,context.temp_allocator) }
+	for n := 1; n<=count; n+=1 {
+		if n>1 && !instr_next_dot(&it,&x) { return }
+		if at==0 || at==n {
+			old := x.offset
+			v,valid := property_parse(req.key,req.text,{n=old[axis]})
+			if !valid || !property_set_pointer(app,o,&x,req.key,v) { return }
+			if x.offset!=old {
+				if n==1 { instr_set_callout(&change.object,x) }
+				else { extra_changed = true }
+			}
+		}
+		if at==1 { break }
+		if n>1 { change.dots[n-2] = {x.key,x.anchor,x.offset} }
+	}
+	if !extra_changed { change.dots = nil }
+	return change,true
+}
+
 instr_edit_leader :: proc(app: ^App_State,action: Instr_Action,delta: Vec2_f64) -> bool {
 	s,sp := &app.instr,&app.vector_space.str_pool
-	i := instr_selected_callout(s)
-	if i < 0 { return false }
+	i,at,member,ok := instr_current_leader(app)
+	if !ok { return false }
 	o := &s.objects[i]
 	link := instr_callout(o^)
 	n := instr_dot_count(sp,link)
-	at := s.leader
-	if at == 0 && n == 1 { at = 1 }
-	member,ok := instr_leader_at(sp,link,at)
-	if !ok { return false }
 	if action == .Remove_Leader {
 		if n < 2 { app_set_status(app,"Select the label to delete the last leader"); return false }
 	} else {
 		offset := action == .Reset_Leader ? Vec2_f64{} : member.offset+delta
-		if !instr_offset_valid(offset) { return false }
 		if offset == member.offset { return true }
 		member.offset = offset
-		if offset != {} {
-			instr_resolve_maps(app)
-			j,found := s.usage.order[link.parent]
-			if !found { return false }
-			if _,visible := instr_callout_anchor(app,s.views[j],member,false); !visible {
-				app_set_status(app,"Keep the endpoint inside its step")
-				return false
-			}
+		if !instr_leader_fits(app,o^,member) {
+			app_set_status(app,"Keep the endpoint inside its step")
+			return false
 		}
 	}
 	if at == 1 && action != .Remove_Leader {
 		// The inline endpoint has no effect on the shared pool record.
-		mem.copy(&o.text[0],&member,size_of(member))
+		instr_set_callout(o,member)
 		s.changed = true
 		return true
 	}
@@ -128,7 +177,7 @@ instr_ungroup_callouts :: proc(app: ^App_State) -> bool {
 		if x.parent != v.id { continue }
 		it := instr_callout_dots(sp,x)
 		for {
-			dot,visible := instr_callout_anchor(app,v,x,false)
+			dot,visible := instr_callout_anchor(app,v,x,instr_object_center(o),false)
 			if !visible { dot = instr_object_center(o) }
 			callout_reserve(&layout,o,dot)
 			if i == index || !instr_next_dot(&it,&x) { break }
@@ -138,7 +187,7 @@ instr_ungroup_callouts :: proc(app: ^App_State) -> bool {
 	it := instr_callout_dots(sp,link)
 	x := link
 	for instr_next_dot(&it,&x) {
-		dot,visible := instr_callout_anchor(app,v,x,false)
+		dot,visible := instr_callout_anchor(app,v,x,instr_object_center(original),false)
 		if visible { callout_block_dot(&layout,dot) }
 		append(&layout.targets,Callout_Target{link=x,dot=dot,hidden=!visible})
 	}
@@ -176,7 +225,8 @@ instr_ungroup_callouts :: proc(app: ^App_State) -> bool {
 		instr_pack_callout(app,&o,job.link,nil)
 		append(&s.objects,o)
 		s.selected[instr_object_id(o)] = true
-		callout_reserve(&layout,o,job.hidden ? pos : job.dot)
+		dot,visible := instr_callout_anchor(app,v,job.link,pos,false)
+		callout_reserve(&layout,o,visible ? dot : pos)
 	}
 	s.changed,s.leader = true,0
 	app_set_status(app,"Ungrouped %d callouts · %d need manual placement",len(layout.targets)+1,fallback)
@@ -185,12 +235,13 @@ instr_ungroup_callouts :: proc(app: ^App_State) -> bool {
 
 // Give the nearest dot priority over a line that passes through it. A line
 // click selects the same leader without moving the dot to the pointer.
-instr_pick_leader :: proc(app: ^App_State,input: UI_Input) -> bool {
+instr_pick_leader :: proc(app: ^App_State,input: UI_Input,handles_only := false) -> bool {
 	s,c := &app.instr,&app.instr.board
 	if input.ctrl || input.shift || app.draw.parts_only || c.zoom <= 0 { return false }
 	i := instr_selected_callout(s)
 	if i < 0 { return false }
 	o := s.objects[i]
+	if o.arrow_hidden { return false }
 	x := instr_callout(o)
 	instr_resolve_maps(app)
 	j,ok := s.usage.order[x.parent]
@@ -200,7 +251,7 @@ instr_pick_leader :: proc(app: ^App_State,input: UI_Input) -> bool {
 	best_dot,best_line := max(7.0/f64(c.zoom),CALLOUT_RADIUS),4.0/f64(c.zoom)
 	dot,line := 0,0
 	for n := 1; ; n += 1 {
-		if p,visible := instr_callout_anchor(app,s.views[j],x,false); visible {
+		if p,visible := instr_callout_anchor(app,s.views[j],x,instr_object_center(o),false); visible {
 			if dist := draw_len(mouse-p); dist < best_dot { dot,best_dot = n,dist }
 			if dot == 0 {
 				d := instr_callout_leader(o,p).b-p
@@ -210,7 +261,7 @@ instr_pick_leader :: proc(app: ^App_State,input: UI_Input) -> bool {
 		}
 		if !instr_next_dot(&it,&x) { break }
 	}
-	if dot == 0 && line == 0 { return false }
+	if dot == 0 && (handles_only || line == 0) { return false }
 	app_push_command(app,Cmd_Instr{action=.Select_Leader,id=u32(dot != 0 ? dot : line),
 	                             keep=dot != 0 && !input.mouse_left_up,delta={input.mouse_pos.x,input.mouse_pos.y,0}})
 	return true

@@ -2,7 +2,7 @@ package main
 
 // All HLSL shaders are embedded as raw string literals for instant startup and zero runtime file I/O.
 
-// Arrange blends a UI quad. Instructions draws the grid under printable pages.
+// Both canvases draw dots behind their content.
 CANVAS_DOTS_HLSL :: `
 float4 canvas_dot(float2 pos, float3 grid) {
 	float2 cell = frac((pos - grid.xy) / grid.z + 0.5) - 0.5;
@@ -11,19 +11,21 @@ float4 canvas_dot(float2 pos, float3 grid) {
 }
 `
 
-UI_SHADER_HLSL :: CANVAS_DOTS_HLSL + `
+UI_SHADER_HLSL :: `
 cbuffer UI_Globals : register(b0) {
-	float2 viewport_size;
+	float2 viewport_size : packoffset(c0.x);
+	float2 graph_pan : packoffset(c0.z);
+	uint ui_first : packoffset(c3.z);
 };
 
 struct UI_Quad_GPU {
 	float4 rect;          // x0, y0, x1, y1 (screen px)
 	float4 clip_rect;     // x0, y0, x1, y1 (screen px)
-	float4 uv_rect;       // u0, v0, u1, v1 (or origin.xy, step_px, unused for bullet grid)
+	float4 uv_rect;       // u0, v0, u1, v1
 	uint   color;         // RGBA8
 	uint   border_color;  // RGBA8
 	float  corner_radius; // px
-	uint   flags_border;  // low 16 bits = flags (bit 0: glyph, bit 1: shadow, bit 2: bullet grid), high 16 bits = border_px * 16
+	uint   flags_border;  // low 16 bits = flags (bit 0: glyph, bit 1: shadow, bit 3: icon), high 16 bits = border_px * 16
 };
 
 StructuredBuffer<UI_Quad_GPU> g_quads : register(t0);
@@ -62,7 +64,11 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 		float2(0.0, 1.0),
 	};
 
-	UI_Quad_GPU q = g_quads[iid];
+	UI_Quad_GPU q = g_quads[ui_first+iid];
+	if (q.flags_border & 224u) {
+		q.rect += graph_pan.xyxy;
+		q.uv_rect += graph_pan.xyxy;
+	}
 	float2 t = CORNERS[min(vid,3u)];
 	float2 px = lerp(q.rect.xy, q.rect.zw, t);
 	// A hollow square frame needs only the ring within the AA footprint.
@@ -73,6 +79,16 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 		float width = float(q.flags_border >> 16u)/16.0 + 1;
 		float2 pad = min(width,0.5*(q.rect.zw-q.rect.xy)) * (vid & 1u);
 		px = lerp(q.rect.xy+pad,q.rect.zw-pad,t);
+	}
+	// Graph fills use two horizontal spans. Strokes use an oriented AA strip.
+	if (q.flags_border & 128u) {
+		px = lerp(lerp(q.rect.xy,q.rect.zw,t.x),lerp(q.uv_rect.xy,q.uv_rect.zw,t.x),t.y);
+	} else if (q.flags_border & 64u) {
+		px.x = lerp(lerp(q.rect.x,q.rect.z,t.x),lerp(q.uv_rect.x,q.uv_rect.z,t.x),t.y);
+	} else if (q.flags_border & 32u) {
+		float2 d = q.rect.zw-q.rect.xy;
+		d /= max(length(d),0.00001);
+		px = lerp(q.rect.xy,q.rect.zw,t.x) + ((2*t.x-1)*d+(2*t.y-1)*float2(-d.y,d.x))*(q.corner_radius+1);
 	}
 	float2 ndc;
 	ndc.x = (px.x / max(viewport_size.x, 1.0)) * 2.0 - 1.0;
@@ -96,6 +112,49 @@ VS_Out vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 float rounded_box_sdf(float2 p, float2 half_size, float r) {
 	float2 q = abs(p) - half_size + float2(r, r);
 	return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+
+// Separable Gaussian, sigma 6 px, radius 14. Pair adjacent taps with the
+// linear clamp sampler. The intermediate texture is local to the popup.
+Texture2D<float4> backdrop : register(t2);
+float3 glass_filter(float2 p, float2 axis) {
+	uint w,h;
+	backdrop.GetDimensions(w,h);
+	float2 pixel = 1.0 / float2(w,h);
+	float2 uv = p * pixel;
+	// The reusable textures can be larger than this particular popup.
+	float4 rect = g_quads[ui_first].rect;
+	float2 extent = min(ceil(rect.zw),viewport_size) - max(floor(rect.xy),0);
+	float2 hi = (extent - 0.5) * pixel;
+	float3 c = backdrop.SampleLevel(g_samp,uv,0).rgb * 0.06754018;
+	static const float2 taps[] = {
+		float2(1.489585,0.13049887),
+		float2(3.475714,0.11368594),
+		float2(5.461880,0.08869234),
+		float2(7.448104,0.06196459),
+		float2(9.434408,0.03876838),
+		float2(11.420811,0.02172131),
+		float2(13.407333,0.01089848)
+	};
+	[unroll] for (int i=0;i<7;i++) {
+		float2 d = axis * pixel * taps[i].x;
+		c += taps[i].y * (backdrop.SampleLevel(g_samp,uv-d,0).rgb +
+		                  backdrop.SampleLevel(g_samp,min(uv+d,hi),0).rgb);
+	}
+	return c;
+}
+
+float4 glass_x(float4 pos : SV_POSITION) : SV_TARGET {
+	return float4(glass_filter(pos.xy,float2(1,0)),1);
+}
+
+float4 glass_y(VS_Out i) : SV_TARGET {
+	if (any(i.pos.xy<i.clip_rect.xy) || any(i.pos.xy>i.clip_rect.zw)) discard;
+	float2 p = i.pos.xy-i.rect.xy;
+	float2 half_size = (i.rect.zw-i.rect.xy)*0.5;
+	if (rounded_box_sdf(p-half_size,half_size,i.corner_radius)>0) discard;
+	return float4(glass_filter(i.pos.xy-max(floor(i.rect.xy),0),float2(0,1)),1);
 }
 
 float sd_seg(float2 p, float2 a, float2 b) {
@@ -250,6 +309,16 @@ float eval_ui_icon_sdf(uint id, float2 p, float st) {
 		float2 q = float2(p.y < 0 ? p.x : -p.x,abs(p.y)-0.42);
 		float knob = length(q-float2(0.31,0));
 		d = min(abs(knob-0.24),max(sd_seg(q,float2(-0.77,0),float2(0.77,0)),0.24-knob))-st;
+	} else if (id == 40u) { // Eyedropper
+		float2 q = float2(p.x+p.y,p.y-p.x)*0.707107;
+		float tube = abs(sd_box_2d(q-float2(0,0.28),float2(0.16,0.43)))-st;
+		d = min(tube,min(sd_seg(q,float2(0,-0.76),float2(0,-0.25))-0.23,
+		                 sd_seg(q,float2(-0.37,-0.19),float2(0.37,-0.19))-st));
+		d = min(d,sd_seg(q,float2(0,0.71),float2(0,0.94))-st);
+	} else if (id == 41u) { // Connections
+		float2 q = float2(p.x,abs(p.y));
+		float2 a = float2(-0.57,0), b = float2(0.52,0.56);
+		d = min(min(length(q-a),length(q-b))-0.24,sd_seg(q,a,b)-st);
 	} else if (id == 39u) { // History
 		float hands = min(sd_seg(p,float2(0,-0.41),float2(0,0)),sd_seg(p,float2(0,0),float2(0.29,0.19)));
 		d = min(abs(length(p)-0.77),hands)-st;
@@ -264,6 +333,12 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 		clip_pos.x > i.clip_rect.z || clip_pos.y > i.clip_rect.w) {
 		discard;
 	}
+	if (i.flags & 192u) return i.color;
+	if (i.flags & 32u) {
+		float4 col = i.color;
+		col.a *= saturate(i.corner_radius+0.5-sd_seg(i.px_pos,i.rect.xy,i.rect.zw));
+		return col;
+	}
 	if ((i.flags & 1u) != 0u) {
 		float cov = g_font.Sample(g_samp, i.uv);
 		float4 col = i.color;
@@ -274,11 +349,32 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 		return col;
 	}
 
-	if ((i.flags & 4u) != 0u) {
-		return canvas_dot(i.px_pos, i.uv_rect.xyz);
-	}
-
 	float2 center = 0.5 * (i.rect.xy + i.rect.zw);
+
+	if (i.flags & 16u) {
+		float radius = (i.rect.z-i.rect.x)*0.5;
+		float2 p = (i.px_pos-center)/radius;
+		float r = length(p);
+		float h = atan2(p.x,-p.y)/6.2831853;
+		float3 ring = saturate(abs(frac(h+float3(0,2./3.,1./3.))*6-3)-1);
+		// Inverse rotation into the same local frame used by color_wheel.
+		float2 rot = i.uv_rect.xy;
+		float2 q = float2(dot(p,rot),dot(p,float2(-rot.y,rot.x)));
+		float v = (q.y+0.82)/1.23;
+		float c = v*0.5+q.x/1.420282;
+		float edge = min(1-v,min(c,v-c))*1.23;
+		float3 rgb = r > 0.83 ? ring : saturate(v-c+c*i.color.rgb);
+		float a = saturate(0.5+radius*max(edge,min(r-0.84,1-r)));
+		[unroll] for (int j=0;j<2;j++) {
+			float2 pos = j == 0 ? float2(0.796743,0.46) : i.uv_rect.zw;
+			float d = (length(q-pos)-0.069)*radius;
+			rgb = lerp(rgb,0,saturate(1.8-d));
+			rgb = lerp(rgb,1,saturate(0.6-d));
+			rgb = lerp(rgb,j == 0 ? i.color.rgb : i.border_color.rgb,saturate(-1.2-d));
+			a = max(a,saturate(1.8-d));
+		}
+		return float4(rgb,a);
+	}
 
 	if ((i.flags & 8u) != 0u) {
 		float icon_sz = max(i.uv_rect.z, 8.0);
@@ -353,10 +449,10 @@ DETAIL_FRAME_HLSL :: `
 cbuffer DetailFrame : register(b1) {
 	float2 detail_center;
 	float detail_half, detail_radius;
-	float detail_width, detail_shadow;
+	float detail_width, detail_shadow, detail_half_height, detail_pad;
 };
 float detail_distance(float2 p) {
-	float2 q = abs(p - detail_center) - (detail_half - detail_radius);
+	float2 q = abs(p - detail_center) - (float2(detail_half,detail_half_height) - detail_radius);
 	return length(max(q,0)) + min(max(q.x,q.y),0) - detail_radius;
 }
 void detail_clip(float2 p) {
@@ -1094,9 +1190,6 @@ float4 clear_paper(float4 pos : SV_POSITION) : SV_TARGET {
 	float3 ink = float3(78,101,116)/255;
 	return float4((cover + (ink-1)*border)/max(alpha,0.0001),alpha);
 }
-float4 clear_vector() : SV_TARGET {
-	return float4(0.035, 0.035, 0.043, 1.0);
-}
 
 cbuffer SSAO_Globals : register(b0) {
 	float4 vp_rect;      // x0, y0, w, h
@@ -1108,8 +1201,10 @@ cbuffer SSAO_Globals : register(b0) {
 	float radius_px, radius_mm;
 };
 float4 canvas_grid(float4 pos : SV_POSITION) : SV_TARGET {
+	float4 bg = float4(0.035,0.035,0.043,1);
+	if (vp_rect.z <= 0) return bg;
 	float4 ink = canvas_dot(pos.xy, vp_rect.xyz);
-	return float4(lerp(clear_vector().rgb, ink.rgb, ink.a), 1.0);
+	return float4(lerp(bg.rgb, ink.rgb, ink.a), 1.0);
 }
 
 Texture2DMS<float> g_depth : register(t0);
@@ -1228,7 +1323,8 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 `
 
 VECTOR_2D_SHADER_HLSL :: `
-cbuffer UI_Globals : register(b0) {
+// Match UI_Globals_CB. The UI pass uses the same pan slot for graph_pan.
+cbuffer Vector_Globals : register(b0) {
 	float2 viewport_size;
 	float2 pan;
 	float2 pivot;
@@ -1349,7 +1445,8 @@ cbuffer K3_Globals : register(b0) {
 	uint indexed_art, handles, node_filter, outline;
 	uint4 palette;
 	float stroke_hw;
-	uint3 _k3_pad;
+	uint gradient_index;
+	uint2 _k3_pad;
 };
 
 struct K3_Curve_GPU {
@@ -1459,10 +1556,37 @@ K3_Cover_Out vs_cover(uint vid : SV_VertexID) {
 	return o;
 }
 
+float4 k3_gradient(float2 px) {
+	K3_Curve_GPU g = g_k3_curves[gradient_index-1];
+	float2 local = k3_rot((px-screen_origin)/zoom,rotation*float2(1,-1))/dot(rotation,rotation);
+	float2 v = local-g.ab.xy;
+	float2 p = float2(dot(v,g.uv.xy),dot(v,g.uv.zw));
+	float t = p.x;
+	if (g.kind_flags != 0) {
+		float2 focus = g.ab.zw, d = p-focus;
+		float a = max(1e-7,1-dot(focus,focus)), b = dot(d,focus);
+		t = (b+sqrt(b*b+a*dot(d,d)))/a;
+	}
+	// Upper bound retains hard transitions at equal offsets.
+	uint lo = gradient_index, end = lo+g.color, hi = end;
+	[loop] while (lo < hi) {
+		uint mid = (lo+hi)/2;
+		if (g_k3_curves[mid].ab.x <= t) lo = mid+1;
+		else hi = mid;
+	}
+	K3_Curve_GPU left = g_k3_curves[max(lo,gradient_index+1)-1];
+	K3_Curve_GPU right = g_k3_curves[min(lo,end-1)];
+	float u = saturate((t-left.ab.x)/max(1e-20,right.ab.x-left.ab.x));
+	float4 c = lerp(k3_unpack_rgba8(left.color),k3_unpack_rgba8(right.color),u);
+	c.a *= dim_alpha;
+	return c;
+}
+
 float4 ps_cover(K3_Cover_Out i) : SV_TARGET {
 	if (i.px.x < clip_rect.x || i.px.x > clip_rect.z || i.px.y < clip_rect.y || i.px.y > clip_rect.w) {
 		discard;
 	}
+	[branch] if (gradient_index != 0) return k3_gradient(i.pos.xy);
 	return fill_color;
 }
 
@@ -1694,6 +1818,7 @@ float4 ps_stroke(K3_Stroke_Out i) : SV_TARGET {
 	}
 	float alpha = saturate(0.5 - d);
 	if (alpha <= 0.001) discard;
+	[branch] if (gradient_index != 0) i.color = k3_gradient(i.pos.xy);
 	return float4(i.color.rgb, i.color.a * alpha);
 }
 `
@@ -1713,6 +1838,13 @@ Vertex board_vs(uint v : SV_VertexID, uint i : SV_InstanceID) {
     o.uv = lerp(q.uv.xy,q.uv.zw,t);
     o.bounds = q.bounds;
     return o;
+}
+float4 board_dim(Vertex v) : SV_TARGET {
+    float radius = v.bounds.z;
+    float2 q = abs(v.uv) - v.bounds.xy + radius;
+    float d = length(max(q,0)) + min(max(q.x,q.y),0) - radius;
+    float3 bg = v.bounds.w > 0 ? float3(1,1,1) : float3(9,9,11)/255;
+    return float4(bg,abs(v.bounds.w)*(1-smoothstep(-0.75,0.75,d)));
 }
 float4 board_ps(Vertex v) : SV_TARGET {
     detail_clip(v.pos.xy);

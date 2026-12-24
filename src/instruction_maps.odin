@@ -1,6 +1,5 @@
 package main
 
-import "core:fmt"
 import "core:math"
 import "core:slice"
 
@@ -130,39 +129,6 @@ instr_map_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	return found
 }
 
-instr_map_inspector :: proc(app: ^App_State,panel: u32) -> bool {
-	s,ui := &app.instr,&app.ui
-	if len(s.selected) != 1 { return false }
-	for key in s.selected {
-		if !instr_is_map(key) { return false }
-		instr_resolve_maps(app)
-		if !s.selected[key] { return false }
-		x := instr_map_style(s,key)
-		idx := vector_space_find_by_id(&app.vector_space,u32(key))
-		if idx < 0 { return false }
-		buf: [2]u8
-		ui_section_header(ui,"sheet_map","SHEET MAP","")
-		insp_kv_row(ui,"###map_sheet","Sheet",sheet_rank_to_str(app.vector_space.items[idx].sheet_rank,&buf))
-		insp_kv_row(ui,"###map_source","Parts",s.manual_maps ? "Manual" : "Automatic")
-		insp_field_row(app,panel,0,.Map_Size,"All maps (%)")
-		_ = ui_label(ui,"Selected map",true)
-		row := ui_make_box(ui,"###map_sizes",{})
-		row.pref_size = {ui_pct(1,0),ui_children_sum(1)}
-		row.child_layout_axis = .X
-		ui_push_parent(ui,row)
-		for pct in ([4]int{50,75,100,125}) {
-			btn := ui_icon_button(ui,fmt.tprintf("%d%%###map_scale_%d",pct,pct),.None,x.scale*100 == f64(pct),false,false)
-			if btn.clicked { app_push_command(app,Cmd_Instr{action=.Map_Scale,delta={f32(pct),0,0}}) }
-		}
-		ui_pop_parent(ui)
-		if insp_checkbox(ui,"###map_tab",!x.no_tab,label="Sheet letter") { app_push_command(app,Cmd_Instr{action=.Map_Tab}) }
-		if insp_checkbox(ui,"###map_outlines",!x.no_outlines,label="Other part outlines") { app_push_command(app,Cmd_Instr{action=.Map_Outlines}) }
-		_ = ui_label(ui,"G · Move map    X · Hide",true)
-		return true
-	}
-	return false
-}
-
 // Use the same local transform for picking, publication, and canvas previews.
 // The first four lines are always the sheet frame.
 Instr_Map_Frame :: struct {
@@ -173,6 +139,7 @@ Instr_Map_Frame :: struct {
 
 instr_map_frame :: proc(s: ^Instr_State,sh: Instr_Sheet,preview_percent: f32 = 0) -> Instr_Map_Frame {
 	x := instr_map_style(s,sh.key)
+	if s.proposal.valid { if m,ok := s.proposal.maps[sh.key]; ok { x = m } }
 	size := sh.dim
 	if !x.no_tab { size.x += sh.tab.x; size.y = max(size.y,sh.tab.y) }
 	// Scale the packed group around the paper margin. Keep manual offsets
@@ -272,7 +239,8 @@ instr_map_box :: proc(c: ^Instr_Canvas,b: BBox2_f64,origin: Vec2_f64) -> Rect {
 	return {lo.x0,lo.y0,hi.x0,hi.y0}
 }
 
-instr_map_conflict :: proc(s: ^Instr_State) -> u32 {
+instr_map_conflict :: proc(app: ^App_State) -> u32 {
+	s := &app.instr
 	if s.maps_disabled || s.manual_maps { return 0 }
 	boxes := make([][]BBox2_f64,int(s.pages)+1,context.temp_allocator)
 	for page in s.objects {
@@ -296,7 +264,7 @@ instr_map_conflict :: proc(s: ^Instr_State) -> u32 {
 	}
 	for o in s.objects {
 		if o.kind == .Page { continue }
-		for b in boxes[o.page] { if draw_overlaps(b,instr_object_bounds(o)) { return o.page } }
+		for b in boxes[o.page] { if ink_intersection(&app.vector_space,o,b) { return o.page } }
 	}
 	return 0
 }

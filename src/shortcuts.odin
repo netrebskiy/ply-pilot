@@ -24,7 +24,7 @@ VISUAL_KEYS := [?]struct { hint: Shortcut, cmd: Command }{
 Auto_Key :: struct { hint: Shortcut, filter: Auto_Select }
 AUTO_KEYS := [?]Auto_Key{
 	{{"C","Components"},.Components}, {{"S","Sheets"},.Sheets}, {{"T","Text"},.Text},
-	{{"V","Nodes"},.Nodes}, {{"A","Everything"},.Everything},
+	{{"V","Nodes"},.Nodes}, {{"A","Everything"},.Everything}, {{"E","Same type"},.Same_Type},
 }
 
 canvas_auto_keys :: proc(app: ^App_State) -> []Auto_Key {
@@ -88,9 +88,11 @@ transform_hints :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 	case .Move:
 		h.title = fmt.tprintf("Move%s  %.2f, %.2f mm",axis,preview.delta_mm.x,preview.delta_mm.y)
 		hints(h,{"X/V","Axis"},{"C","Snap"},{"Q","Midpoint"})
-		if !e.page_selected { hints(h,{"Hold R","Rotate"},{"F","Flip"},{"Hold A","Align edge"}) }
-		if e.canvas { hints(h,{"Shift","Lock direction"},{"Hold D","Reorder steps"}) }
-		else { hints(h,{"Ctrl","Free"}) }
+		if !e.map_selected { hints(h,{"Hold R","Rotate"},{"F","Flip"},{"Hold A","Align edge"}) }
+		if e.canvas {
+			hints(h,{"Shift","Lock direction"})
+			if !instr_copying(e) { hints(h,{"Hold D","Reorder steps"}) }
+		} else { hints(h,{"Ctrl","Free"}) }
 	case .Rotate:
 		if app.vec_rot_align.active {
 			h.title = "Align edge"
@@ -246,6 +248,21 @@ draw_hints :: proc(app: ^App_State,h: ^Shortcut_Bar) {
 
 instruction_hints :: proc(app: ^App_State,h: ^Shortcut_Bar,canvas: bool) {
 	s := &app.instr
+	if s.place.edit!=0 {
+		h.title = s.place.stamp.kind==.Frame ? "Edit box" : "Edit artwork"
+		hints(h,{"Drag","Move handle"},{"Tab","Exit edit"},{"Esc",s.place.handle==0 ? "Exit edit" : "Cancel drag"})
+		return
+	}
+	if canvas && s.place.persistent && !app.scratch.open {
+		h.title = "Place artwork"
+		hints(h,{"Shift+A","Change asset"},{"Ctrl+Z","Undo"},{"Esc","Stop placing"})
+		return
+	}
+	if s.inserting_page {
+		h.title = "Insert page"
+		hints(h,{"Click","Insert at gap"},{"Esc","Cancel"})
+		return
+	}
 	switch s.prefix {
 	case 'D':
 		h.title = "Copy objects"
@@ -255,7 +272,7 @@ instruction_hints :: proc(app: ^App_State,h: ^Shortcut_Bar,canvas: bool) {
 		hints(h,{"A","Auto"},{"L","Aligned"},{"F","Free"},{"V","Vector"},{"Esc","Cancel"})
 	case 'G':
 		h.title = "Select"
-		hints(h,{"C","Same component"},{"T","Same thickness"},{"S","Same sheet"},{"V","Invert"},{"A","All visible"},{"Esc","Cancel"})
+		hints(h,{"E","Same type"},{"C","Same component"},{"T","Same thickness"},{"S","Same sheet"},{"V","Invert"},{"A","All visible"},{"Esc","Cancel"})
 	case 'V':
 		h.title = "Visibility"
 		hints(h,{"E","Isolate"},{"A","Show all"},{"D","Hide"},{"S","Show"},{"G","Ghost"})
@@ -278,8 +295,8 @@ instruction_hints :: proc(app: ^App_State,h: ^Shortcut_Bar,canvas: bool) {
 		}
 		hints(h,{"G","Move"},{"R","Rotate"},{"A","Align"},{"S","Scale"},{"Shift+S","Spacing"},{"C","Camera"},{"V","Visibility"},{"D","Copy"},{"Shift+G","Select"})
 		if !canvas && instr_has_rope(s) { hints(h,{"Tab","Edit spline"}) }
-		if canvas { hints(h,{"Tab","Edit"},{"Shift+1/2/3","Modes"}) }
-		if canvas { hints(h,{"X","Delete"},{"Shift+Q","Paginate"},{"Shift+D","Duplicate artwork"},{"T","Duplicate step"}) }
+		if canvas { hints(h,{"Shift+A","Asset scratch"},{"Tab","Edit"},{"Shift+1/2/3","Modes"}) }
+		if canvas { hints(h,{"X","Delete"},{"Shift+Q","Paginate"},{"Shift+D","Duplicate"}) }
 		hints(h,{"Shift+F","Fit"},{"Space","Commands"})
 	}
 }
@@ -309,7 +326,7 @@ resolve_shortcuts :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 		h.title = "Joint feature"
 		hints(h,{"Enter","Apply"},{"Esc","Cancel"})
 	case .Text_Palette:
-		h.title = app.palette.kind == .Studio ? "Studio" : app.palette.kind == .Add_Tab ? "Add tab" : "Commands"
+		h.title = app.palette.kind==.Scratch ? "Choose asset" : app.palette.kind == .Studio ? "Studio" : app.palette.kind == .Add_Tab ? "Add tab" : "Commands"
 		hints(h,{"Up/Down","Navigate"},{"Enter","Choose"},{"Esc","Close"})
 		if app.palette.kind == .Add_Tab { hints(h,{"Ctrl+Enter","Split"}) }
 	case .Text_Pane_Search:
@@ -325,7 +342,7 @@ resolve_shortcuts :: proc(app: ^App_State, h: ^Shortcut_Bar) {
 		hints(h,{"Up/Down","Navigate"},{"Enter","Choose"},{"Esc","Close"})
 	case .Text_Inspector:
 		h.title = "Inspector"
-		if app.inspector_edit.field == .Label_Text { hints(h,{"Ctrl+Enter","Apply"},{"Enter","New line"}) }
+		if app.inspector_edit.input.multiline { hints(h,{"Ctrl+Enter","Apply"},{"Enter","New line"}) }
 		else { hints(h,{"Enter","Apply"}) }
 		hints(h,{"Esc","Cancel"})
 	case .Modal_Instr_Edit: instruction_edit_hints(app,h)

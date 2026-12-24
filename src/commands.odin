@@ -106,7 +106,11 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	}
 	// Pan and wheel events only change placement. Re-evaluate the sparse
 	// illustration inputs after other commands, including undo and checkout.
-	if _,navigation := cmd.(Cmd_Pan_Zoom_Vector); !navigation { app.renderer.atlas.inputs_valid = false }
+	#partial switch _ in cmd {
+	case Cmd_Pan_Zoom_Vector,Cmd_Orbit_Camera,Cmd_Pan_Camera,Cmd_Zoom_Camera:
+		// Navigation only changes the canvas transform or unpublished camera.
+	case: app.renderer.atlas.inputs_valid = false
+	}
 	app.command_count += 1
 	app.vector_space.pose_range = {}
 	if _, is_commit_tx := cmd.(Cmd_Commit_Transform); !is_commit_tx {
@@ -129,6 +133,11 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 	}
 	old_tool,old_owner := app.draw.tool,app.vector_space.warp.owner
 	old_revision := app.vector_space.revision
+	if ic_cmd && app.undo_synced && app.undo_cursor>=0 && (capture.action==.Fit_Box || capture.action==.Artwork && capture.id!=0 ||
+	   capture.action==.Property && capture.property!=nil && capture.property.key not_in VIEW_PROPERTIES) {
+		app.instr.object_edits = make([]bool,(len(app.instr.objects)+INSTR_GROUP-1)/INSTR_GROUP,context.temp_allocator)
+	}
+	defer app.instr.object_edits = nil
 	ok := app_execute_command_inner(app, cmd)
 	if ok && app.draw.parts_only {
 		#partial switch _ in cmd {
@@ -257,6 +266,12 @@ app_execute_command :: proc(app: ^App_State, cmd: Command) -> bool {
 		app_push_undo_snapshot(app,is_initial,pose=pose,node_edit=node_edit,instructions=ic_cmd,
 		                       step=creating_step,
 		                       inherit_instr=!ic_cmd && (pose.y > 0 || node_edit || len(app.pending_undo_deltas) > 0))
+	}
+	// The text tool opens its Inspector before the creation snapshot is pushed.
+	if ok && app.inspector_edit.field==.Label_Text {
+		if c,drawing := cmd.(Cmd_Draw); drawing && c.action==.Point && old_tool==.Text {
+			app.inspector_edit.arrange_stamp = arrange_edit_stamp(app)
+		}
 	}
 	if app.flat_face_select_active && (app.flat_face_from_design ? app_selected_part_count(app) == 0 : app_selection(app).parts == 0) {
 		_, is_del := cmd.(Cmd_Delete_Selected_Flats)
@@ -401,6 +416,8 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 	case Cmd_Check_Interference:
 		return interference_check(app)
+	case Cmd_Scan_Connections:
+		return joint_detect(app,JOINT_DEFAULT_CLEARANCE,true)
 	case Cmd_Detect_Tab_Slots:
 		return joint_detect(app, c.clearance_mm)
 	case Cmd_Clear_Selection:
@@ -829,6 +846,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Select_Flat:
+		for _,g in app.graphs {
+			if !g.pending_pick && !c.additive { for &node in g.nodes { node.local = false } }
+			g.pending_pick = false
+		}
 		vs := &app.vector_space
 		idx := vector_space_find_by_id(vs,c.flat_id)
 		if idx < 0 {
@@ -964,14 +985,20 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Open_Font_Menu:
-		vs := &app.vector_space
-		idx := vector_space_find_by_id(vs,vs.selected_item)
-		if idx < 0 || vs.items[idx].kind != .Label { return false }
+		if c.artwork {
+			app.instr.property = {key=.Font,stamp=property_stamp(app)}
+			app.font_menu_item = PROPERTY_FONT
+		} else {
+			vs := &app.vector_space
+			found := false
+			for i in app_selection(app).item_slots { if vs.items[i].kind == .Label { found = true; break } }
+			if !found { return false }
+			app.font_menu_item,app.font_stamp = vs.selected_item,arrange_edit_stamp(app)
+		}
 		catalog := &app.font_catalog
 		font_catalog_open(catalog,app.allocator,app.headless)
 		ui_text_input_set(&catalog.search,c.query)
 		catalog.cursor,catalog.reveal = 0,true
-		app.font_menu_item = vs.selected_item
 		return true
 
 	case Cmd_Format_Text:
@@ -1023,13 +1050,13 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		bulk := c.item_id == FLAT_ITEM_NONE
 		found := false
 		for &it in vs.items {
-			if !(bulk ? it.selected : it.id == c.item_id) { continue }
+			if !(bulk ? it.selected && it.kind == .Label : it.id == c.item_id) { continue }
 			if it.kind != .Label { return false }
 			found = true
 		}
 		if !found { return false }
 		for &it in vs.items {
-			if !(bulk ? it.selected : it.id == c.item_id) { continue }
+			if !(bulk ? it.selected && it.kind == .Label : it.id == c.item_id) { continue }
 			if it.label_anchor == .Bottom_Right && c.anchor == .Free && it.parent_id != FLAT_ITEM_NONE {
 				if pidx := vector_space_find_by_id(vs, it.parent_id); pidx >= 0 {
 					p_size := flat_item_local_size_mm(vs, &vs.items[pidx])
@@ -1055,14 +1082,14 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		}
 		found := false
 		for &it in vs.items {
-			if !(bulk ? it.selected : it.id == c.item_id) { continue }
+			if !(bulk ? it.selected && it.kind == .Label : it.id == c.item_id) { continue }
 			if (bulk && it.kind != .Label) || it.id == c.parent_id ||
 			   (c.parent_id != FLAT_ITEM_NONE && flat_item_is_descendant_of(vs, c.parent_id, it.id)) { return false }
 			found = true
 		}
 		if !found { return false }
 		for &it in vs.items {
-			if !(bulk ? it.selected : it.id == c.item_id) { continue }
+			if !(bulk ? it.selected && it.kind == .Label : it.id == c.item_id) { continue }
 			w_pos, w_rot := flat_item_world_pose(vs, &it)
 			w_center := w_pos + flat_item_local_size_mm(vs, &it) * 0.5
 			it.parent_id = c.parent_id
@@ -1439,6 +1466,10 @@ app_execute_command_inner :: proc(app: ^App_State, cmd: Command) -> bool {
 		return true
 
 	case Cmd_Open_Palette:
+		if c.kind==.None && app.palette.kind==.Scratch && app.studio==.Instructions {
+			app.scratch.open,app.scratch.held,app.scratch.hot = true,false,app.scratch.edit
+			app.scratch.mouse = app.ui.input.mouse_pos
+		}
 		if c.kind == .None || (app.palette.kind == c.kind && c.kind == .Command) {
 			app.palette.kind = .None
 		} else {
@@ -2174,6 +2205,7 @@ app_select_part :: proc(app: ^App_State,snap: ^Render_Snapshot,body: u32,additiv
 	if app.studio != .Instructions && app_is_body_hidden_in_design(app, body) {
 		return true
 	}
+	if app.studio == .Instructions { app.instr.step_scope,app.instr.manual_scope = true,false }
 	app.last_part_in_design = true
 	// Single selection by default; Ctrl-held persistent toggle when additive=true
 	if !additive {

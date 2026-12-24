@@ -9,13 +9,17 @@ import "core:slice"
 studio_allows_view :: proc(studio: Studio_Kind, kind: View_Kind) -> bool {
 	#partial switch kind {
 	case .Step_3D, .Instructions_Canvas: return studio == .Instructions
-	case .Design_Space, .Vector_Space, .Joint_Features: return studio == .Arrange
+	case .Design_Space, .Vector_Space, .Connections_Graph, .Joint_Features: return studio == .Arrange
 	}
 	return true
 }
 
 studio_activate :: proc(app: ^App_State, studio: Studio_Kind) {
 	if app.instr.edit.rope || app.instr.edit.canvas { app.gesture = {} }
+	app.scratch.open = false
+	artwork_cancel(app)
+	instr_cancel_page_insert(&app.instr)
+	property_cancel(app)
 	app.instr.rope_press = {}
 	instr_edit_end(&app.instr,false)
 	app.instr.highlight_mode,app.instr.highlight_hover = .Off,0
@@ -80,6 +84,7 @@ studio_key :: proc(scan: u32) -> u32 {
 	case scan >= 44 && scan <= 47: return u32(keys[scan-29])
 	case scan == 21: return 'Y'
 	case scan == 38: return 'L'
+	case scan == 41: return VK_OEM_3
 	case scan == 48: return 'B'
 	case scan == 49: return 'N'
 	case scan == 57: return VK_SPACE
@@ -103,7 +108,12 @@ Instr_View :: struct #align(8) {
 	camera: Orbit_Camera,
 	id, step, page, square: u32,
 	pos: Vec2_f64,
-	scale, roll: f64,
+	scale: f64,
+	// Reuse the legacy roll slot. Bit zero of finalized identifies this layout.
+	frame_style: u32,
+	shape: Step_Shape,
+	shadow, unnumbered: bool,
+	_pad: u8,
 }
 Instr_Part :: struct #align(8) {
 	offset: Vec3_f64,
@@ -183,6 +193,15 @@ instr_drop_override :: proc(s: ^Instr_State,i: int) {
 }
 
 Instr_State :: struct {
+	page_style: Instr_Page_Style,
+	place: Artwork_Pending,
+	property: Property_Edit,
+	property_slots: map[u64]int,
+	art_index: Art_Index,
+	thumbnails: []Art_Thumbnail,
+	object_edits: []bool, // Borrowed only during a non-structural command.
+	proposal: Property_Preview,
+	manual_scope, step_scope: bool,
 	leader: int,
 	joints: Joint_Results,
 	highlight_mode: Highlight_Mode,
@@ -199,12 +218,16 @@ Instr_State :: struct {
 	color_action: Instr_Action,
 	color_id: u32,
 	board: Instr_Canvas,
+	inserting_page: bool,
+	insert_overview: bool,
+	insert_zoom: f32,
+	insert_pan: Vec2_f64,
 	objects: [dynamic]Instr_Object,
 	next_object: u32,
 	details: [dynamic]Instr_Detail,
 	rope_edit: int,
 	rope_ids: map[u64]bool,
-	next_rope, active_inset: u64,
+	next_rope: u64,
 	copy_visibility: bool,
 	controls,segments: map[int]bool,
 	rope_press: Rope_Press,
@@ -212,6 +235,9 @@ Instr_State :: struct {
 	blocks: [dynamic]Instr_Block,
 	indexed: int,
 	frame_bounds: [dynamic]Rect,
+	part_bounds: map[u32]Step_Bounds,
+	callout_edges: map[[2]u32]Callout_Edge,
+	changed_bounds: map[u32]bool,
 	rope_nodes: bool,
 	manual_maps,maps_disabled: bool,
 	map_percent: f32,
@@ -244,7 +270,7 @@ Instr_State :: struct {
 
 // Coordinates are millimeters in a shared, unbounded workspace. Page ownership
 // affects publishing only. Moving an illustration never reorders construction.
-Instr_Kind :: enum u32 {Page, Note, Arrow, Check, Cross, Inset, SVG, Callout}
+Instr_Kind :: enum u32 {Page, Note, Arrow, Check, Cross, Inset, SVG, Callout, Frame, Divider, Chevron, Text}
 Instr_Object_V2 :: struct #align(8) { pos: Vec2_f64, kind: Instr_Kind, page: u32, text: [96]u8 }
 Instr_Object_V3 :: struct #align(8) {
 	pos: Vec2_f64,
@@ -259,10 +285,16 @@ Instr_Grid :: enum u32 { Four, Pair, Hero, Six }
 
 Instr_Object :: struct #align(8) {
 	format: Instr_Format,
-	grid: Instr_Grid,
+	// Notes reuse the page-only grid word, preserving the full legacy text buffer.
+	using extra: struct #raw_union {
+		grid: Instr_Grid,
+		note_style: u32,
+		pointer_id: u32, // SVG and Text only. Stable ID of the attached arrow.
+	},
 	layout_locked: bool,
 	callout_paper: bool, // formerly reserved, zero for existing annotations
-	_pad: [2]u8,
+	arrow_hidden: bool, // Reserved byte in older records. Keep linked geometry when switched off.
+	_pad: u8,
 	id: u32,
 	pos: Vec2_f64,
 	scale, angle: f64,
@@ -341,7 +373,7 @@ instr_layout :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	}
 	if page.layout_locked { app_set_status(app,"Page %d layout is locked",c.id); return false }
 	if c.action == .Page_Format {
-		if c.format > .Letter_Portrait { return false }
+		if c.format > .Letter_Portrait || !page_style_fits(s.page_style,c.format) { return false }
 		s.changed = page.format != c.format
 		page.format = c.format
 		return true
@@ -389,15 +421,25 @@ instr_layout :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	return true
 }
 
-instr_add_page :: proc(s: ^Instr_State, pos: Vec2_f64) {
+instr_add_page :: proc(s: ^Instr_State,format := Instr_Format.Booklet,grid := Instr_Grid.Four) {
+	pos := Vec2_f64{PAGE_AXIS_MM-instr_paper(format).x/2,0}
+	for i := len(s.objects)-1; i >= 0; i -= 1 {
+		prev := s.objects[i]
+		if prev.kind != .Page { continue }
+		pos.y = prev.pos.y+instr_paper(prev.format).y+PAGE_GAP_MM
+		break
+	}
 	s.pages += 1
 	s.next_object += 1
-	append(&s.objects,Instr_Object{kind=.Page,page=s.pages,pos=pos,id=s.next_object})
+	append(&s.objects,Instr_Object{kind=.Page,page=s.pages,id=s.next_object,pos=pos,format=format,extra={grid=grid}})
 	s.changed = true
 }
 
 instr_host :: proc(s: ^Instr_State, pos: Vec2_f64) -> u32 {
-	for i := len(s.objects)-1; i >= 0; i -= 1 {
+	indexed := s.art_index.count==len(s.objects)
+	n := indexed ? len(s.art_index.pages) : len(s.objects)
+	for j := n-1; j >= 0; j -= 1 {
+		i := indexed ? s.art_index.pages[j] : j
 		o := s.objects[i]
 		if o.kind != .Page { continue }
 		d := pos-o.pos
@@ -418,6 +460,7 @@ instr_canvas_fit :: proc(s: ^Instr_State) {
 		for k in 0 ..< 2 { lo[k],hi[k] = min(lo[k],pt[k]),max(hi[k],end[k]) }
 	}
 	for o,i in s.objects {
+		if o.kind==.Arrow && o.arrow_hidden { continue }
 		box := instr_object_bounds(o)
 		d := instr_shift(proj.objects,i)
 		for k in 0 ..< 2 { lo[k],hi[k] = min(lo[k],box.min[k]+d[k]),max(hi[k],box.max[k]+d[k]) }
@@ -429,7 +472,7 @@ instr_canvas_fit :: proc(s: ^Instr_State) {
 }
 
 instr_annotation :: proc(kind: Instr_Kind) -> bool {
-	return kind != .Page && kind != .Inset
+	return kind != .Page
 }
 
 instr_fade :: proc(ui: ^UI_State,first: int,opacity: f32) {
@@ -438,10 +481,6 @@ instr_fade :: proc(ui: ^UI_State,first: int,opacity: f32) {
 		q.border_color = ui_apply_alpha(q.border_color,1-opacity)
 	}
 }
-
-INSTR_STEP_EM :: 14
-INSTR_STEP_X :: 6
-INSTR_STEP_Y :: 20
 
 instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 	ui,s := &app.ui,&app.instr
@@ -453,27 +492,22 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 		if len(s.views)+len(s.objects) > 0 { instr_canvas_fit(s) }
 	}
 	app_canvas_pointer(app,ui.input,panel)
+	s.proposal = property_proposal(app)
+	defer s.proposal = {}
 	if app.renderer.initialized { instr_vector_begin(app) }
 	preview := s.edit.offset
-	carried: []bool
-	if preview != {} { carried = instr_selected_pages(s) }
-	border :: proc(ui: ^UI_State, clip,r: Rect, col: u32, w: u32, fill: u32 = 0, radius: f32 = 0) {
+	border :: proc(ui: ^UI_State, clip,r: Rect, col: u32, w: u32, radius: f32 = 0) {
 		flags := w<<20
-		if fill == 0 && radius == 0 && w > 0 {
+		if radius == 0 && w > 0 {
 			ui.draw_list.hollow_frames = true
 			flags |= 16384
 		}
-		ui_push_quad(&ui.draw_list,{rect={r.x0,r.y0,r.x1,r.y1},clip_rect={clip.x0,clip.y0,clip.x1,clip.y1},color=fill,border_color=col,flags_border=flags,corner_radius=radius})
+		ui_push_quad(&ui.draw_list,{rect={r.x0,r.y0,r.x1,r.y1},clip_rect={clip.x0,clip.y0,clip.x1,clip.y1},border_color=col,flags_border=flags,corner_radius=radius})
 	}
 	muted := ui_theme_color(ui,.Text_Muted)
 	accent := ui_theme_color(ui,.Selection_Outline)
 	editing := app.draw.tool == .Nodes
-	// Tiles are rendered below the UI. Blend them toward their backing surface,
-	// then fade only the overlaid labels and strokes, never the veil itself.
-	dim_tile :: proc(ui: ^UI_State,area,r: Rect,page: u32,radius: f32 = 0) {
-		bg := page == 0 ? pack_rgba8(9,9,11,255) : u32(0xffffffff)
-		border(ui,area,r,0,0,ui_apply_alpha(bg,CANVAS_EDIT_ALPHA),radius)
-	}
+	helpers := !app.hide_canvas_helpers
 	labels := ui.draw_list.count
 	strips := make([dynamic]Rect,context.temp_allocator)
 	map_percent := s.map_percent
@@ -483,27 +517,28 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 		if cmd,ok := app_inspector_command(app).(Cmd_Instr); ok { map_percent = cmd.delta.x }
 	}
 	proj := instr_projection(s)
-	for o,object_index in s.objects {
-		if o.kind != .Page { continue }
+	for object_index in art_index(app).pages {
+		o := property_preview(app,s.objects[object_index])
 		pt := o.pos+instr_shift(proj.objects,object_index)
-		if instr_carried(carried,o.page) { pt += preview }
 		size := instr_paper(o.format)
 		r := instr_position(c,pt,{f32(size.x),f32(size.y)})
 		if !instr_box_hit(area,{r.x0-3,r.y0-24,max(r.x1+3,r.x0+210),r.y1+3}) { continue }
+		paper := o
+		paper.pos = pt
+		if app.renderer.initialized && property_page(app).width>0 { ink_canvas(app,paper,page_ink(o,property_page(app),false)) }
 		if !s.maps_disabled && instr_box_hit(area,r) && app_get_snapshot(app) != nil {
 			instr_resolve_maps(app)
 			m := &s.usage.pages[o.page]
-			delta := instr_carried(carried,o.page) ? Vec2_f64{} : preview
-			stack := instr_map_stack(s,m,map_percent,delta,c.zoom)
+			stack := instr_map_stack(s,m,map_percent,preview,c.zoom)
 			shadow := make([dynamic]BBox2_f64,context.temp_allocator)
 			for layer,j in stack {
 				box := instr_map_rect(c,layer.frame,pt)
 				if !instr_box_hit(area,box) { continue }
-				append(&strips,box)
+				if helpers { append(&strips,box) }
 				instr_map_shadow(stack,j,&shadow)
 				instr_draw_map(app,m,layer,pt,shadow[:])
 				if s.selected[m.sheets[layer.index].key] && !editing && !app.draw.parts_only {
-					border(ui,area,{box.x0-3,box.y0-3,box.x1+3,box.y1+3},accent,2)
+					border(ui,area,{box.x0-3,box.y0-3,box.x1+3,box.y1+3},s.property.hover in MAP_PROPERTIES ? 0xff12b8ff : accent,2)
 				}
 				if layer.frame.no_tab { continue }
 				buf: [2]u8
@@ -518,68 +553,87 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 				}
 			}
 		}
-		title := fmt.tprintf("Page %d%s",o.page,o.layout_locked ? " · Layout locked" : "")
-		if rect_width(r) >= 90 { ui_emit_text(ui,title,{r.x0,r.y0-20},muted,area) }
-		border(ui,area,r,pack_rgba8(145,147,154,255),1)
-		if s.selected[instr_object_id(o)] { border(ui,area,r,accent,2) }
+		if helpers {
+			if rect_width(r) >= 90 {
+				title,heading := instr_page_heading(app,o,r)
+				ui_emit_text(ui,title,{heading.x0,heading.y0},muted,area)
+			}
+			border(ui,area,r,pack_rgba8(145,147,154,255),1)
+		}
+		if s.selected[instr_object_id(o)] { border(ui,area,r,s.property.hover in property_keys(o,{}) ? 0xff12b8ff : accent,2) }
 	}
 	if editing { instr_fade(ui,labels,CANVAS_EDIT_ALPHA) }
-	resize(&s.frame_bounds,len(s.views))
+	resize(&s.frame_bounds,len(s.views)+len(s.edit.step_copies))
 	c.bounds = s.frame_bounds[:]
-	c.visible = instr_candidates(s,area,true)
-	for i in c.visible {
-		v := s.views[i]
-		if instr_preview_placement(&s.edit) && s.selected[u64(v.id)] { instr_place_view(s.edit.placement,&v) }
+	c.visible = instr_candidates(s,area,helpers)
+	for slot in 0..<len(c.visible)+len(s.edit.step_copies) {
+		v,i,bounds,moving := instr_canvas_view(s,slot)
 		pt := v.pos+instr_shift(proj.views,i)
-		if s.selected[u64(v.id)] || instr_carried(carried,v.page) { pt += preview }
+		if moving { pt += preview }
 		r := instr_position(c,pt,instr_size(v))
-		c.bounds[i] = r
+		c.bounds[bounds] = r
 		if !instr_box_hit(area,r) { continue }
-		if editing {
-			dim_tile(ui,area,r,v.page)
-		} else if s.selected[u64(v.id)] {
-			border(ui,area,r,accent,2)
-		} else { border(ui,area,r,ui_apply_alpha(muted,rect_contains(r,ui.input.mouse_pos) ? 0.32 : 0.8),1) }
-		if !instr_draft(s) && i == s.active {
-			border(ui,area,{r.x0-4,r.y0-4,r.x1+4,r.y1+4},0xff289cef,2)
+		if step_styled(v) || s.proposal.valid && v.id in s.proposal.frames {
+			v.pos = pt
+			o := step_paint(app,v)
+			proposal: Property_Change
+			if s.proposal.valid { proposal = s.proposal.frames[v.id] }
+			// Step and paper object IDs are independent namespaces.
+			ink_canvas(app,o,ink_geometry(&app.vector_space,o,proposal=proposal),layer=2)
+		}
+		if helpers && !editing {
+			active := len(s.selected) > 0 && !instr_draft(s) && i == s.active
+			color := active ? u32(0xff289cef) : ui_apply_alpha(muted,rect_contains(r,ui.input.mouse_pos) ? 0.32 : 0.8)
+			instr_step_guide(app,area,r,color)
+		}
+		if !editing && moving {
+			hover := s.property.hover
+			highlight := hover == .Step || hover in VIEW_PLACEMENT
+			if !highlight && hover in VIEW_PROPERTIES {
+				o := step_paint(app,v)
+				highlight = hover in property_keys(o,art_style(&app.vector_space.str_pool,o))
+			}
+			border(ui,area,instr_step_pick_rect(app,v,r),highlight ? 0xff12b8ff : accent,2)
 		}
 		if i < len(s.mating_preview) {
 			n := s.mating_preview[i]
 			text := n < 0 ? "Authored" : fmt.tprintf("%d joints",n)
 			instr_canvas_text(app,{r.x0+5,r.y1-6},14,0,text,0xff903500,rect_intersect(area,r))
 		}
-		if number := instr_number(s,i); number.step != 0 && c.zoom > 0.44 {
-			ink := v.page == 0 ? ui_theme_color(ui,.Text) : u32(0xff262626)
-			scale := c.zoom*f32(25.4/72)
-			baseline := Vec2{r.x0,r.y0}+Vec2{INSTR_STEP_X,INSTR_STEP_Y}*scale
-			em := INSTR_STEP_EM*scale
-			text := instr_number_text(number)
-			clip := rect_intersect(r,{baseline.x-em*0.25,baseline.y-em*1.2,baseline.x+em*f32(len(text)),baseline.y+em*0.4})
-			if instr_box_hit(area,clip) { instr_canvas_text(app,baseline,em,0,text,ink,clip) }
-		}
 	}
-	instr_links(app,strips[:])
+	if helpers { instr_links(app,strips[:]) }
 	arrow_slot := 0
-	for i in 0 ..< len(s.objects)+instr_stationary_count(s) {
+	anchors: map[u32]Instr_Object
+	for i in art_candidates(app,&anchors) {
 		base,index := instr_preview_object(s,i)
-		if base.kind == .Page { continue }
-		o := base
+		if base.kind == .Page || s.place.handle!=0 && s.place.edit==base.id { continue }
+		o := property_preview(app,base)
+		if o.kind==.Arrow && o.arrow_hidden { continue }
 		o.pos += instr_shift(proj.objects,index)
-		if instr_preview_placement(&s.edit) && s.selected[instr_object_id(o)] { instr_place_object(s.edit.placement,&o) }
+		moves := s.selected[instr_object_id(o)] || len(s.edit.copies)>0 && o.id in anchors
+		if instr_preview_placement(&s.edit) && moves && !instr_scale_with_parent(s,o) { instr_place_object(s.edit.placement,&o) }
 		pt := o.pos
-		if s.selected[instr_object_id(o)] || instr_carried(carried,o.page) { pt += preview }
+		if moves { pt += preview }
+		if s.property.hover != .None && s.selected[instr_object_id(o)] && s.property.hover in property_keys(o,property_style(&app.vector_space.str_pool,o)) {
+			b := ink_bounds(&app.vector_space,o)
+			r := instr_position(c,b.min+pt-o.pos,Vec2(b.max-b.min))
+			border(ui,area,{r.x0-6,r.y0-6,r.x1+6,r.y1+6},0xff12b8ff,2)
+		}
 		if o.kind == .Arrow {
 			arrow := o
 			arrow.pos = pt
+			if symbol,linked := anchors[o.id]; linked { symbol_follow(symbol,&arrow) }
 			instr_draw_arrow(app,arrow,index,arrow_slot)
 			arrow_slot += 1
 			continue
 		}
 		if o.kind != .Callout {
 			o.pos = pt
-			if !instr_object_visible(c,o) { continue }
+			if o.kind == .Frame {
+				b := ink_bounds(&app.vector_space,o)
+				if !instr_box_hit(area,instr_position(c,b.min,Vec2(b.max-b.min))) { continue }
+			} else if !instr_object_visible(c,o) { continue }
 		}
-		if editing && o.kind == .Inset { dim_tile(ui,area,instr_position(c,pt,Vec2(2*instr_object_half(o))),o.page,instr_detail_frame(o).radius*c.zoom) }
 		first := ui.draw_list.count
 		defer {
 			if editing { instr_fade(ui,first,CANVAS_EDIT_ALPHA) }
@@ -587,7 +641,7 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 		}
 		if o.kind == .Callout {
 			if s.selected[instr_object_id(o)] { o.pos = pt }
-			instr_draw_callout(app,o,carried,proj.views)
+			instr_draw_callout(app,o,proj.views,i<instr_stationary_count(s))
 			continue
 		}
 		if o.kind == .SVG {
@@ -595,22 +649,27 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 			instr_draw_svg(app,o)
 			continue
 		}
-		if o.kind == .Check || o.kind == .Cross || o.kind == .Inset {
-			if o.kind != .Inset {
-				o.pos = pt
-				for l in instr_symbol_strokes(o) {
-					a := canvas_screen({area.x0,area.y0},c.pan,c.zoom,l.a)
-					b := canvas_screen({area.x0,area.y0},c.pan,c.zoom,l.b)
-					overlay_line(app,area,a,b,ui_apply_alpha(l.color,1-app.k3.cb.dim_alpha),max(1.2,f32(l.width)*c.zoom))
-				}
+		styled_note := o.kind == .Note && (o.note_style!=0 || s.proposal.valid && o.id in s.proposal.objects && s.property.key==.Text_Height)
+		if o.kind >= .Frame || styled_note {
+			change: Property_Change
+			if s.proposal.valid { change = s.proposal.objects[o.id] }
+			opacity := app.k3.cb.dim_alpha
+			ink_canvas(app,o,ink_geometry(&app.vector_space,o,proposal=change),opacity)
+			if s.selected[instr_object_id(o)] && !app.draw.parts_only && !(s.place.edit==o.id && o.kind==.Frame) {
+				b := instr_object_bounds(o)
+				r := instr_position(c,b.min,Vec2(b.max-b.min))
+				border(ui,area,{r.x0-3,r.y0-3,r.x1+3,r.y1+3},accent,1)
 			}
-			if s.selected[instr_object_id(o)] {
-				r := instr_position(c,pt,Vec2(2*instr_object_half(o)))
-				if o.kind == .Inset {
-					radius := instr_detail_frame(o).radius*c.zoom
-					border(ui,area,{r.x0-3,r.y0-3,r.x1+3,r.y1+3},accent,2,0,radius > 0 ? radius+3 : 0)
-				} else { border(ui,area,r,accent,2) }
+			continue
+		}
+		if o.kind == .Check || o.kind == .Cross {
+			o.pos = pt
+			for l in instr_symbol_strokes(o) {
+				a := canvas_screen({area.x0,area.y0},c.pan,c.zoom,l.a)
+				b := canvas_screen({area.x0,area.y0},c.pan,c.zoom,l.b)
+				overlay_line(app,area,a,b,ui_apply_alpha(l.color,1-app.k3.cb.dim_alpha),max(1.2,f32(l.width)*c.zoom))
 			}
+			if s.selected[instr_object_id(o)] { border(ui,area,instr_position(c,pt,Vec2(2*instr_object_half(o))),accent,2) }
 			continue
 		}
 		if o.kind == .Note {
@@ -619,7 +678,16 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 			instr_label(app,o,string(o.text[:n]))
 		}
 	}
+	if app.renderer.initialized {
+		for i in art_index(app).pages {
+			o := property_preview(app,s.objects[i])
+			o.pos += instr_shift(proj.objects,i)
+			if instr_object_visible(c,o) { ink_canvas(app,o,page_ink(o,property_page(app),true,&app.vector_space),layer=1) }
+		}
+		artwork_preview(app)
+	}
 	if app.renderer.initialized && len(app.k3.draws) > 0 { k3_finalize_frame_hash(&app.k3,area) }
+	if s.inserting_page { instr_page_preview(app) }
 	if editing { draw_edit_overlay(app,area) }
 	if editing || s.edit.canvas { instr_edit_guides(app,area) }
 	if len(s.views)+len(s.objects) == 0 {
@@ -628,9 +696,9 @@ instr_canvas :: proc(app: ^App_State, panel: u32, area: Rect) {
 }
 
 Instr_Action :: enum {
-	Ghost_Installed, Ghost_Moved, Clear_Ghosts, Checkmark, Cross, Inset, Automatic_Maps, Preview_Maps, Draw_Rope, Toggle_Rope_Edit, Rope_Controls, Knot, Extrude, Insert_Knot, Delete_Knots, Dissolve, Toggle_Closed, Handle_Type, Insert_After, Used, Xray, Contacts, Features, Clear_Contacts, Rope, Rope_Point, Select_Rope, Edit_Rope, Remove_Rope,
+	Ghost_Installed, Ghost_Moved, Clear_Ghosts, Checkmark, Cross, Automatic_Maps, Preview_Maps, Draw_Rope, Toggle_Rope_Edit, Rope_Controls, Knot, Extrude, Insert_Knot, Delete_Knots, Dissolve, Toggle_Closed, Handle_Type, Insert_After, Used, Xray, Contacts, Features, Clear_Contacts, Rope, Rope_Point, Select_Rope, Edit_Rope, Remove_Rope,
 	New_Step, Duplicate, Select, All, Hide, Show, Ghost, Ghost_Unchanged, Reset, Match, Frame,
-	Orbit, Turntable, Pan, Zoom, Begin, Finish, Cancel, Add_Page, Place, Paginate,
+	Orbit, Turntable, Pan, Zoom, Begin, Finish, Cancel, Add_Page, Begin_Insert_Page, Insert_Page, Place, Paginate,
 	Move, Move_Object, Fit, Overview, Box, Note, Arrow, Arrow_Point, Arrow_Fade, Assembly, Cycle,
 	Color, Material, Reset_Appearance, Begin_Note, Begin_Color, Begin_Engraving,
 	Commit_Camera, Match_Framing, Match_Camera, Reset_Roll, Front, Right, Top, Isometric, Reverse,
@@ -638,14 +706,13 @@ Instr_Action :: enum {
 	Select_Object, Page_Format, Reflow, Layout_Lock, Edit_Note, Preflight, Cancel_Print,
 	Transform, Start_Edit, Accept_Edit, Cancel_Edit, Reset_Pose,
 	Detect_Joints, Normal, Reverse_Normal, Joint_Offset, Tree_Select, Tree_Toggle,
-	Isolate, Show_All, Reset_Position, Reset_Rotation, Reset_Scale, Visible, Invert, Deselect, Same_Component, Same_Thickness, Same_Sheet,
+	Isolate, Show_All, Reset_Position, Reset_Rotation, Reset_Scale, Visible, Invert, Deselect, Same_Component, Same_Thickness, Same_Sheet, Same_Type,
 	Fade, Toggle_Rope, Rope_Color, Engraving, Restore_Camera, Align_Face, Toggle_Arrow_Edit, Transform_Arrows, Begin_Arrow_Color, Arrow_Color, Arrow_Width,
-	Detail_Width, Detail_Shadow, Detail_Shape,
-	Activate_Step, Activate_Inset, Copy_Selected, Copy_Backward, Copy_Forward, Toggle_Copy_Visibility,
+	Activate_Step, Copy_Selected, Copy_Backward, Copy_Forward, Toggle_Copy_Visibility,
 	Import_SVG, Callout, Select_Map, Map_Scale, Map_Tab, Map_Outlines, Reset_Map, Restore_Maps, Disable_Maps, Enable_Maps, Delete_Maps, Xray_Intensity, Auto_Callouts, Map_Size, Preview_Contacts, All_Contacts, Selected_Contacts, Combine_Callouts,
 	Highlight_Faces, Paint_Highlights, End_Highlights, Highlight_Color, Toggle_Highlight, Paint_Highlight, Remove_Highlight, Recolor_Highlights,
 	Ungroup_Callouts, Select_Leader, Offset_Leader, Reset_Leader, Remove_Leader,
-	Duplicate_Objects,
+	Duplicate_Objects, Artwork, Begin_Artwork, Property, Page_Style, Fit_Box, Toggle_Helpers, Scratch, Assign_Asset, Pick_Asset, Move_Asset,
 }
 
 Cmd_Instr :: struct {
@@ -654,6 +721,9 @@ Cmd_Instr :: struct {
 	world: bool,
 	displacement,axis_point: Vec3_f64,
 	degrees: f64,
+	preset: Artwork_Preset,
+	points: []Vec2_f64,
+	property: ^Property_Request,
 	graphic: ^Instr_SVG_Data,
 	curve_edit: ^Cmd_Draw,
 	action: Instr_Action,
@@ -690,6 +760,9 @@ instr_init :: proc(app: ^App_State) {
 	s.segments = make(map[int]bool,app.allocator)
 	s.blocks = make([dynamic]Instr_Block,app.allocator)
 	s.frame_bounds = make([dynamic]Rect,app.allocator)
+	s.part_bounds = make(map[u32]Step_Bounds,app.allocator)
+	s.callout_edges = make(map[[2]u32]Callout_Edge,app.allocator)
+	s.changed_bounds = make(map[u32]bool,app.allocator)
 	s.objects = make([dynamic]Instr_Object,app.allocator)
 	s.views = make([dynamic]Instr_View, app.allocator)
 	s.labels = make(map[u32]Instr_Number,app.allocator)
@@ -710,6 +783,11 @@ instr_reset_board :: proc(s: ^Instr_State) {
 }
 
 instr_destroy :: proc(s: ^Instr_State) {
+	delete(s.place.points)
+	delete(s.property_slots)
+	delete(s.thumbnails)
+	delete(s.art_index.blocks)
+	delete(s.art_index.pages)
 	instr_edit_end(s,false)
 	instr_reset_board(s)
 	instr_usage_destroy(&s.usage)
@@ -724,6 +802,9 @@ instr_destroy :: proc(s: ^Instr_State) {
 	delete(s.segments)
 	delete(s.blocks)
 	delete(s.frame_bounds)
+	delete(s.part_bounds)
+	delete(s.callout_edges)
+	delete(s.changed_bounds)
 	delete(s.objects)
 	delete(s.views)
 	delete(s.labels)
@@ -739,7 +820,14 @@ instr_destroy :: proc(s: ^Instr_State) {
 	joint_clear(&s.joints)
 }
 
-instr_clear :: proc(s: ^Instr_State,keep_overrides := false,keep_owners := false) {
+instr_clear :: proc(s: ^Instr_State,keep_overrides := false,keep_owners := false,keep_bounds := false) {
+	s.inserting_page,s.insert_overview = false,false
+	if !keep_bounds { clear(&s.part_bounds) }
+	clear(&s.callout_edges)
+	clear(&s.changed_bounds)
+	delete(s.place.points)
+	s.art_index.count = -1
+	s.place,s.property,s.page_style,s.manual_scope,s.step_scope = {},{},{},false,false
 	s.leader = 0
 	instr_end_mating_preview(s)
 	instr_edit_end(s,false)
@@ -754,7 +842,7 @@ instr_clear :: proc(s: ^Instr_State,keep_overrides := false,keep_owners := false
 	s.indexed = -1
 	s.manual_maps,s.maps_disabled,s.rope_nodes,s.usage.valid,s.usage.mapped = false,false,false,false,false
 	rope_clear_selection(s)
-	s.active_inset,s.next_rope = 0,0
+	s.next_rope = 0
 	clear(&s.objects)
 	s.assembly, s.editing_note, s.editing_color, s.material_open = false,false,false,false
 	s.highlight_mode,s.highlight_hover = .Off,0
@@ -957,6 +1045,7 @@ instr_number :: proc(s: ^Instr_State, i: int) -> Instr_Number {
 }
 
 instr_number_text :: proc(n: Instr_Number) -> string {
+	if n.step == 0 { return "—" }
 	buf: [16]u8
 	start := len(buf)
 	for k := n.suffix; k > 0; k = (k-1)/26 {
@@ -985,82 +1074,57 @@ instr_select :: proc(s: ^Instr_State, index: int, add, span: bool) {
 instr_tiles :: proc(app: ^App_State, p: ^Render_Scene_Params) {
 	s := &app.instr
 	c := &s.board
+	s.proposal = property_proposal(app)
+	defer s.proposal = {}
 	if c.zoom <= 0 || rect_width(c.rect) <= 0 || rect_height(c.rect) <= 0 { return }
 	p.canvas = c.rect
 	origin := canvas_screen({c.rect.x0,c.rect.y0},c.pan,c.zoom,{})
 	p.grid = {origin.x,origin.y,canvas_dot_step(c.zoom)}
-	carried: []bool
-	if s.edit.offset != {} { carried = instr_selected_pages(s) }
 	paper := make([dynamic]Rect,context.temp_allocator)
 	proj := instr_projection(s)
-	for o,object_index in s.objects {
-		if o.kind != .Page { continue }
+	for object_index in art_index(app).pages {
+		o := property_preview(app,s.objects[object_index])
 		pt := o.pos+instr_shift(proj.objects,object_index)
-		if instr_carried(carried,o.page) { pt += s.edit.offset }
 		size := instr_paper(o.format)
 		r := rect_intersect(c.rect,instr_position(c,pt,{f32(size.x),f32(size.y)}))
 		if rect_width(r) > 0 && rect_height(r) > 0 { append(&paper,r) }
 	}
 	p.paper = paper[:]
-	if len(c.bounds) != len(s.views) { return }
-	out := make([dynamic]View_3D,0,len(c.visible),context.temp_allocator)
-	requests := make([]Board_Request,p.board.enabled ? len(c.visible)+len(s.objects)+instr_stationary_count(s) : 0,context.temp_allocator)
+	if len(c.bounds) != len(s.views)+len(s.edit.step_copies) { return }
+	count := len(c.visible)+len(s.edit.step_copies)
+	out := make([dynamic]View_3D,0,count,context.temp_allocator)
+	requests := make([]Board_Request,p.board.enabled ? count : 0,context.temp_allocator)
+	dims := make([dynamic][3]Vec4,context.temp_allocator)
+	editing := app.draw.tool == .Nodes
 	live := board_preview(app)
 	layout := p.content != nil && !app.renderer.atlas.retained
-	for i in c.visible {
-		area := c.bounds[i]
+	for slot in 0..<count {
+		v,i,bounds,moving := instr_canvas_view(s,slot)
+		area := c.bounds[bounds]
 		clip := rect_intersect(c.rect,area)
 		if rect_width(clip) < 1 || rect_height(clip) < 1 { continue }
 		if rect_width(area) <= 0 || rect_height(area) <= 0 { continue }
 
-		v := s.views[i]
-		if p.board.enabled && !(live && i == s.active) && !(s.edit.canvas && s.selected[u64(v.id)] && s.edit.placement.delta.angle_deg != 0) {
+		frame := step_crop(app,v)
+		if editing { append(&dims,board_dim_quad(c.rect,area,clip,v.page,frame.radius*c.zoom)) }
+		if p.board.enabled && !(live && i == s.active) && !(s.edit.canvas && moving && s.edit.placement.delta.angle_deg != 0) {
 			k := board_key(s,p,v)
 			board_size(&k,&app.renderer,area)
 			requests[len(out)] = {k,i}
 			append(&out,View_3D{rect=area})
 		} else {
-			append(&out,instr_tile(app,i,area,true,layout))
+			append(&out,instr_tile(app,i,area,moving || len(s.edit.step_copies)==0,layout))
 		}
+		out[len(out)-1].frame = frame
 	}
-	parents: map[u32]int
-	for i in 0 ..< len(s.objects)+instr_stationary_count(s) {
-		base,index := instr_preview_object(s,i)
-		if base.kind != .Inset { continue }
-		o := base
-		o.pos += instr_shift(proj.objects,index)
-		if instr_preview_placement(&s.edit) && s.selected[instr_object_id(o)] { instr_place_object(s.edit.placement,&o) }
-		if s.selected[instr_object_id(o)] || instr_carried(carried,o.page) { o.pos += s.edit.offset }
-		r := instr_position(c,o.pos,Vec2(2*instr_object_half(o)))
-		clip := rect_intersect(c.rect,r)
-		if rect_width(clip) < 1 || rect_height(clip) < 1 { continue }
-		if p.board.enabled {
-			if parents == nil {
-				parents = make(map[u32]int,context.temp_allocator)
-				for v,j in s.views { parents[v.id] = j }
-			}
-			x := instr_inset(o)
-			j,ok := parents[x.parent]
-			if !ok { continue }
-			if !live || j != s.active && !s.selected[instr_object_id(o)] {
-				k := board_key(s,p,s.views[j])
-				k.camera,k.wide = x.camera,false
-				if o.angle != 0 { camera_free_orbit(&k.camera,0,0,f32(o.angle)) }
-				board_size(&k,&app.renderer,r)
-				requests[len(out)] = {k,j}
-				append(&out,View_3D{rect=r,frame=instr_detail_frame(o)})
-				continue
-			}
-		}
-		append(&out,instr_inset_tile(app,o,r,true,layout,index))
-	}
+	p.board.dims = dims[:]
 	p.tiles = out[:]
 	if p.board.enabled { board_schedule(app,p,requests[:len(out)]) }
 }
 
-instr_tile :: proc(app: ^App_State, index: int, area: Rect, preview := false,layout := false,inset: u32 = 0) -> View_3D {
+instr_tile :: proc(app: ^App_State, index: int, area: Rect, preview := false,layout := false) -> View_3D {
 	p := Render_Scene_Params{curr_snap=app_get_snapshot(app)}
-	view_prepare(app,&p,index,preview,layout,inset)
+	view_prepare(app,&p,index,preview,layout)
 	return {area,p.cam,p.poses,p.curr_body_flags,p.effects,p.content,{},0}
 }
 
@@ -1075,10 +1139,6 @@ instr_work_view :: proc(app: ^App_State) -> Instr_View {
 	if !instr_draft(s) {
 		v := s.views[s.active]
 		id := u64(v.id)
-		if o := instr_selected_detail(s); o != nil {
-			v.camera,v.roll,v.square = instr_inset(o^).camera,o.angle,1
-			id = instr_object_id(o^)
-		}
 		if s.preview_view == id { v.camera = s.preview_camera }
 		return v
 	}
@@ -1094,7 +1154,6 @@ instr_frame_rect :: proc(view: Instr_View, area: Rect) -> Rect {
 
 instr_viewport_camera :: proc(view: Instr_View, area: Rect) -> Orbit_Camera {
 	cam := view.camera
-	if view.roll != 0 { camera_free_orbit(&cam,0,0,f32(view.roll)) }
 	if view.id != 0 && rect_width(area) > 1 && rect_height(area) > 1 {
 		height := max(f32(1),rect_height(instr_frame_rect(view,area)))
 		cam.distance = camera_ortho_half_height(cam)*rect_height(area)/(0.42*height)
@@ -1105,8 +1164,9 @@ instr_viewport_camera :: proc(view: Instr_View, area: Rect) -> Orbit_Camera {
 instr_view_camera :: proc(app: ^App_State,p: ^Render_Scene_Params,index: int,preview: bool,base: Instr_View) {
 	s := &app.instr
 	view := base
+	if preview && index>=0 { view = property_step(s,view) }
 	if preview && s.edit.canvas && s.edit.modified && s.edit.placement.delta.angle_deg != 0 && s.selected[u64(view.id)] {
-		view.roll += s.edit.placement.delta.angle_deg*math.PI/180
+		instr_canvas_rotate_camera(&view.camera,s.edit.placement)
 	}
 	p.cam = instr_viewport_camera(view,index < 0 ? p.design_rect : Rect{})
 	p.selected_face, p.hovered_face = max(u32), max(u32)
@@ -1140,6 +1200,9 @@ instr_gpu_pose :: proc(o: Instr_Override,b: BBox_f64) -> (pose: Instr_Pose_GPU) 
 instr_appearance :: proc(app: ^App_State,p: ^Render_Scene_Params,index: int,preview: bool,view: Instr_View) {
 	s := &app.instr
 	p.poses = make([]Instr_Pose_GPU,len(s.keys),context.temp_allocator)
+	// Only the live editor may bypass vertex transforms. Publication and
+	// picking continue to consume the complete pose array.
+	p.identity_poses = index < 0 && preview && len(s.keys) > 0
 	tint: u32
 	live := false
 	if preview && s.editing_color && s.color_action == .Color && (index < 0 || !instr_draft(s) && index == s.active) {
@@ -1154,6 +1217,7 @@ instr_appearance :: proc(app: ^App_State,p: ^Render_Scene_Params,index: int,prev
 		if live && app.selected_parts[i] { o.color = tint }
 		p.curr_body_flags[i] = o.visibility & (BODY_FLAG_HIDDEN | 1024)
 		p.poses[i] = instr_gpu_pose(o,p.curr_snap.body_fit[i].fit)
+		if p.identity_poses && p.poses[i] != (Instr_Pose_GPU{rotation={0,0,0,1}}) { p.identity_poses = false }
 		// Separate edge selection from Arrange's full-surface selection mask.
 		if index < 0 && app.selected_parts[i] { p.curr_body_flags[i] |= 2048 }
 	}
@@ -1162,6 +1226,8 @@ instr_appearance :: proc(app: ^App_State,p: ^Render_Scene_Params,index: int,prev
 		for member in s.edit.instances { p.curr_body_flags[member.body] |= 2048 }
 	}
 	instr_effects(app,p,view.id,preview,index < 0 && preview)
+	e := &p.effects
+	p.identity_poses = p.identity_poses && !e.motion && !e.xray && !e.rope_xray && len(e.ropes)==0 && len(e.patches)==0
 }
 
 instr_frame :: proc(app: ^App_State, snap: ^Render_Snapshot, view: ^Instr_View) {
@@ -1212,7 +1278,10 @@ instr_selection :: proc(app: ^App_State, snap: ^Render_Snapshot, action: Instr_A
 		} else if id,ok := hosts[u32(i)]; ok { return id }
 		return FLAT_ITEM_NONE
 	}
-	related := action != .Visible && action != .Invert
+	related := action != .Visible && action != .Invert && action != .Same_Type
+	parts := action != .Same_Type || app_selected_part_count(app) != 0
+	ropes := action != .Same_Type || len(s.rope_ids) != 0
+	if !parts && !ropes { return true }
 	if related {
 		for i in 0 ..< len(s.keys) {
 			if !app.selected_parts[i] || !instr_visible(s,snap,i) { continue }
@@ -1222,12 +1291,12 @@ instr_selection :: proc(app: ^App_State, snap: ^Render_Snapshot, action: Instr_A
 	}
 	app.selected_face = max(u32)
 	for i in 0 ..< len(s.keys) {
-		yes := instr_visible(s,snap,i)
+		yes := parts && instr_visible(s,snap,i)
 		if action == .Invert { yes = yes && !app.selected_parts[i] }
 		if related { yes = yes && (app.selected_parts[i] || groups[group(s,snap,action,hosts,i)]) }
 		app.selected_parts[i] = yes
 	}
-	if !related && !instr_draft(s) && !app.draw.parts_only {
+	if ropes && !related && !instr_draft(s) && !app.draw.parts_only {
 		for d in s.details {
 			if d.kind != .Rope || d.view != s.views[s.active].id { continue }
 			id := rope_id(d)
@@ -1266,7 +1335,9 @@ instr_directions :: proc(app: ^App_State, snap: ^Render_Snapshot) -> (axes: []Ve
 }
 
 instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
-	app.renderer.atlas.inputs_valid = false
+	if c.action != .Toggle_Helpers && !(c.action == .Property && c.property != nil && c.property.key in VIEW_PROPERTIES) {
+		app.renderer.atlas.inputs_valid = false
+	}
 	if c.action == .Cancel { app.joint_job.resume_view = 0 }
 	s := &app.instr
 	s.changed = false
@@ -1285,16 +1356,23 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	if s.edit.mode != .None && c.action != .Cancel_Edit && c.action != .Accept_Edit && c.action != .Detect_Joints { return false }
 	#partial switch c.action {
 	case .Draw_Rope,.Rope,.Edit_Rope,.Select_Rope,.Toggle_Rope_Edit,.Rope_Controls:
+		s.step_scope,s.manual_scope = true,false
 		if !rope_editing(app) && (app.draw.tool == .Nodes || app.draw.parts_only) { _ = instr_art_command(app,{action=.Tool,tool=.Off}) }
 	}
 	#partial switch c.action {
-	case .Select_Object,.Select,.Box,.All,.Clear_Selection,.Select_Only,.Select_Map,.Start_Edit,.Callout,.Combine_Callouts:
+	case .New_Step,.Insert_After,.Duplicate,.Select_Object,.Select,.Box,.All,.Clear_Selection,.Select_Only,.Select_Map,.Callout,.Combine_Callouts:
+		property_cancel(app)
+		s.manual_scope,s.step_scope = false,false
 		s.leader = 0
+	case .Start_Edit: s.leader = 0
 	}
 	defer if s.leader > 0 && instr_selected_callout(s) < 0 { s.leader = 0 }
+	if c.action == .Begin_Insert_Page && !s.inserting_page {
+		s.insert_overview,s.insert_pan,s.insert_zoom = s.board.wrapped,s.board.pan,s.board.zoom
+	}
 	if s.board.wrapped {
 		#partial switch c.action {
-		case .New_Step,.Insert_After,.Duplicate,.Duplicate_Objects,.Start_Edit,.Activate_Step,.Activate_Inset:
+		case .New_Step,.Insert_After,.Duplicate,.Duplicate_Objects,.Start_Edit,.Activate_Step,.Begin_Insert_Page,.Add_Page,.Insert_Page:
 			instr_unwrap(s,app.ui.input.mouse_pos)
 		}
 	}
@@ -1303,6 +1381,19 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	defer if s.changed && focus != 0 && s.rope_ids[focus] && rope_focus_id(s) != focus { rope_rebind(s,focus) }
 	defer {
 		if s.changed {
+			if c.action == .Page_Format || c.action == .Number_Pages || c.action == .Delete ||
+			   c.action == .Property && c.property != nil && c.property.key == .Format {
+				instr_flow_pages(s)
+			}
+			if c.action==.Move_Object {
+				symbol_follow_commit(s,s.objects[c.id])
+			} else if c.action==.Move || c.action==.Insert || c.action==.Transform && c.canvas || c.action==.Accept_Edit && layout_edit {
+				for key in s.selected {
+					if key>>32!=1 { continue }
+					if slot := property_slot(s,key); slot>=0 { symbol_follow_commit(s,s.objects[slot]) }
+				}
+			}
+			if c.action != .Property && c.action != .Page_Style && !(c.action==.Artwork && c.id!=0) { s.art_index.count = -1 }
 			if s.highlight_mode!=.Off { s.edit.pick_requested = false }
 			instr_end_mating_preview(s)
 			if c.action != .Number_Pages && c.action != .Transform_Arrows && c.action != .Map_Size && c.action != .Map_Scale && c.action != .Map_Tab &&
@@ -1321,22 +1412,26 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 				s.usage.mapped = false
 			case .Insert_After,.Duplicate,.Delete,.Insert:
 				s.usage.valid,s.usage.mapped = false,false
-			case .Place,.Paginate,.Reflow,.Page_Format,.Add_Page:
+			case .Place,.Paginate,.Reflow,.Page_Format,.Add_Page,.Insert_Page:
 				s.usage.mapped = false
 			}
 		}
 	}
 	switch c.action {
+	case .Scratch: return scratch_open(app,app.ui.input.mouse_pos,false)
+	case .Assign_Asset,.Move_Asset: return scratch_assign(app,c)
+	case .Pick_Asset: return scratch_pick(app,int(c.id)-1)
+	case .Fit_Box: return artwork_fit_box(app)
+	case .Artwork: return artwork_commit(app,c)
+	case .Begin_Artwork: return artwork_begin(app,c)
+	case .Property: return property_commit(app,c.property)
+	case .Page_Style:
+		s.manual_scope = true
+		if !c.keep { page_style_set(s,c.id == 1 ? framed_page() : Instr_Page_Style{}) }
+		return true
 	case .Activate_Step:
 		for v,i in s.views {
 			if v.id == c.id || c.id == 0 && s.selected[u64(v.id)] { instr_activate(s,i); return true }
-		}
-		return false
-	case .Activate_Inset:
-		if int(c.id) >= len(s.objects) || s.objects[c.id].kind != .Inset { return false }
-		o := s.objects[c.id]
-		for v,i in s.views {
-			if v.id == instr_inset(o).parent { instr_activate(s,i,instr_object_id(o)); return true }
 		}
 		return false
 	case .Toggle_Copy_Visibility:
@@ -1445,6 +1540,13 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			if !instr_visible(s,snap,int(id)) { hide = false }
 		}
 		return instr_apply(app,{action=hide ? .Hide : .Show})
+	case .Same_Type:
+		property_cancel(app)
+		s.manual_scope,s.step_scope = false,!c.canvas
+		if !c.canvas { return instr_selection(app,snap,c.action) }
+		s.leader = 0
+		instr_select_same_type(app)
+		return true
 	case .Visible, .Invert, .Deselect, .Same_Component, .Same_Thickness, .Same_Sheet:
 		return instr_selection(app,snap,c.action)
 	case .Ghost_Installed,.Ghost_Moved,.Clear_Ghosts,.Used,.Xray,.Xray_Intensity,.Fade,.Toggle_Rope,.Rope_Color,.Rope,.Rope_Point,.Select_Rope,.Edit_Rope,.Remove_Rope:
@@ -1477,8 +1579,8 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			if c.action == .Cancel_Edit || delta == {} { return true }
 			return instr_edit_leader(app,.Offset_Leader,delta)
 		}
-		s.changed = c.action == .Accept_Edit && s.edit.valid && (s.edit.modified || len(s.edit.copies) > 0)
-		if s.changed && len(s.edit.copies) > 0 { instr_duplicate_commit(app) }
+		s.changed = c.action == .Accept_Edit && s.edit.valid && (s.edit.modified || instr_copying(&s.edit))
+		if s.changed && instr_copying(&s.edit) { instr_duplicate_commit(app) }
 		if s.changed && s.edit.drawing {
 			app_clear_part_selection(app)
 			d := Instr_Detail{kind=.Rope,view=s.views[s.active].id,key=u64(len(s.knots)),face=2,radius=1}
@@ -1501,7 +1603,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		}
 		if s.changed && s.edit.canvas {
 			if s.edit.insert { s.usage.valid,s.usage.mapped = false,false }
-			s.changed = len(s.edit.copies) > 0
+			s.changed = instr_copying(&s.edit)
 			if s.edit.mode != .Move || s.edit.placement.delta.angle_deg != 0 { instr_place_commit(s,s.edit.placement) }
 			if s.edit.mode == .Move && !instr_move_selection(s,s.edit.offset,s.edit.insert,s.edit.before) { return false }
 		}
@@ -1518,7 +1620,6 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			if s.overrides[i].view == 0 { instr_drop_override(s,i); s.changed = true }
 		}
 		rope_clear_selection(s)
-		s.active_inset = 0
 		s.assembly = true
 		s.highlight_mode = .Off
 		s.preview_view = 0
@@ -1529,8 +1630,11 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		at := c.action == .New_Step ? 0 : v.id == 0 ? len(s.views) : s.active+1
 		source := v.id
 		s.next_id += 1
+		if c.action != .Duplicate { v.frame_style,v.shape,v.shadow,v.unnumbered = 0,.Rectangle,false,false }
 		v.id,v.step,v.square = s.next_id,s.next_id,1
-		if c.action == .New_Step { instr_prepend_page(app,&v,source) } else { instr_place_new(s,&v) }
+		instr_invalidate_bounds(s,v.id)
+		if c.action == .New_Step { instr_prepend_page(app,&v,source) }
+		else { instr_place_new(app,&v,c.action == .Insert_After) }
 		for i in 0 ..< len(s.details) {
 			d := s.details[i]
 			if c.action == .Insert_After && d.kind == .Patch && d.radius == AUTO_MATING { continue }
@@ -1553,23 +1657,13 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 					append(&s.objects,o)
 					continue
 				}
-				if o.kind != .Inset { continue }
-				x := instr_inset(o)
-				if x.parent != source { continue }
-				x.parent = v.id
-				instr_pack_inset(&o,x)
-				o.pos += v.pos-s.views[s.active].pos
-				o.page = instr_host(s,instr_object_center(o))
-				s.next_object += 1
-				o.id = s.next_object
-				append(&s.objects,o)
 			}
 		}
 		append(&s.views,Instr_View{})
 		copy(s.views[at+1:],s.views[at:len(s.views)-1])
 		s.views[at] = v
 		if c.action == .New_Step && s.usage.valid {
-			front := len(s.views) > 1 && source == s.views[1].id
+			front := len(s.views) > 1 && source == s.views[1].id && !s.views[1].unnumbered
 			for &id,i in s.usage.first {
 				if front {
 					if id == source { id = v.id }
@@ -1614,6 +1708,8 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	case .Select_Only:
 		if len(s.views) == 0 { return false }
 		instr_select(s,s.active,false,false)
+	case .Toggle_Helpers:
+		app.hide_canvas_helpers = !app.hide_canvas_helpers
 	case .Fit:
 		s.board.wrapped = false
 		instr_canvas_fit(s)
@@ -1669,15 +1765,24 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		}
 		for i in instr_candidates(s,c.area) {
 			v := s.views[i]
-			if box_select_matches(c.area,instr_position(&s.board,v.pos+instr_shift(proj.views,i),instr_size(v)),c.span) {
+			r := instr_position(&s.board,v.pos+instr_shift(proj.views,i),instr_size(v))
+			if instr_box_hit(c.area,r) && box_select_matches(c.area,instr_step_pick_rect(app,v,r),c.span) {
 				if c.keep { delete_key(&s.selected,u64(v.id)); continue }
 				s.selected[u64(v.id)] = true
 				s.anchor = i
 			}
 		}
 		for o,object_index in s.objects {
-			if o.kind == .Page || app.draw.parts_only && instr_annotation(o.kind) { continue }
-			b := instr_object_bounds(o)
+			if o.kind == .Page || o.kind==.Arrow && o.arrow_hidden || app.draw.parts_only && instr_annotation(o.kind) { continue }
+			b := ink_bounds(&app.vector_space,o)
+			if c.span && (o.kind == .Frame || o.kind == .Divider) {
+				board := &s.board
+				origin := Vec2{board.rect.x0,board.rect.y0}
+				shift := instr_shift(proj.objects,object_index)
+				lo := canvas_world(origin,board.pan,board.zoom,{c.area.x0,c.area.y0})-shift
+				hi := canvas_world(origin,board.pan,board.zoom,{c.area.x1,c.area.y1})-shift
+				if !ink_intersection(&app.vector_space,o,{lo,hi}) { continue }
+			}
 			if box_select_matches(c.area,instr_position(&s.board,b.min+instr_shift(proj.objects,object_index),Vec2(b.max-b.min)),c.span) {
 				if c.keep { delete_key(&s.selected,instr_object_id(o)) } else { s.selected[instr_object_id(o)] = true }
 			}
@@ -1687,15 +1792,13 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	case .Move_Object:
 		if int(c.id) >= len(s.objects) { return false }
 		o := &s.objects[c.id]
+		if o.kind == .Page { return false }
 		d := Vec2_f64{f64(c.delta.x),f64(c.delta.y)}
 		o.pos += d
-		if o.kind == .Page {
-			for &v in s.views { if v.page == o.page { v.pos += d } }
-			for &child in s.objects { if child.kind != .Page && child.page == o.page && (child.kind != .Callout || s.selected[instr_object_id(child)]) { child.pos += d } }
-		} else { o.page = instr_host(s,instr_object_center(o^)) }
+		o.page = instr_host(s,instr_object_center(o^))
 		s.changed = true
 	case .Toggle_Arrow_Edit:
-		return instr_art_command(app,{action=.Tool,tool=app.draw.tool == .Nodes ? .Off : .Nodes})
+		return instr_art_command(app,{action=.Tool,tool=app.draw.tool == .Nodes || s.place.edit!=0 ? .Off : .Nodes})
 	case .Transform_Arrows:
 		if c.curve_edit == nil || app.draw.tool != .Nodes { return false }
 		vs := canvas_space(app)
@@ -1714,8 +1817,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		}
 		s.changed = true
 	case .Arrow_Point,.Arrow_Fade,.Arrow_Color,.Arrow_Width: return instr_arrow_edit(s,c)
-	case .Detail_Width,.Detail_Shadow,.Detail_Shape: return instr_detail_edit(s,c)
-	case .Checkmark,.Cross,.Inset: return instr_add_symbol(app,c)
+	case .Checkmark,.Cross: return instr_add_symbol(app,c)
 	case .Import_SVG: return instr_import_svg(app,c)
 	case .Arrow, .Note:
 		pt := Vec2_f64{f64(c.delta.x),f64(c.delta.y)}
@@ -1741,7 +1843,17 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	case .Preflight:
 		return instr_preflight(app) != .Unavailable
 	case .Add_Page:
-		instr_add_page(s,{f64(c.delta.x),f64(c.delta.y)})
+		return instr_blank_page(app,s.pages+1)
+	case .Begin_Insert_Page:
+		if s.pages == 0 { return instr_blank_page(app,1) }
+		artwork_cancel(app)
+		property_cancel(app)
+		if app.draw.tool == .Nodes { _ = instr_art_command(app,{action=.Tool,tool=.Off}) }
+		s.inserting_page,s.prefix = true,0
+		app_set_status(app,"Click a gap to insert a page · Esc to cancel")
+		return true
+	case .Insert_Page:
+		return instr_blank_page(app,c.id)
 	case .Page_Format, .Layout_Lock, .Reflow:
 		return instr_layout(app,c)
 	case .Place:
@@ -1752,11 +1864,9 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		}
 	case .Paginate:
 		slot := 0
-		right := f64(0)
-		for o in s.objects { if o.kind == .Page { right = max(right,o.pos.x+instr_paper(o.format).x+52) } }
 		for &v in s.views {
 			if v.page != 0 { continue }
-			if slot%4 == 0 { instr_add_page(s,{right+f64((slot/4)%2)*452,f64(slot/8)*262}) }
+			if slot%4 == 0 { instr_add_page(s) }
 			instr_cell(s,s.objects[len(s.objects)-1],.Four,slot%4,&v)
 			slot += 1
 		}
@@ -1779,7 +1889,12 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		ui_text_input_set(&s.note,label)
 		s.note.mark = 0
 	case .Hide, .Show, .Ghost, .Ghost_Unchanged, .Reset, .Color, .Material, .Reset_Appearance, .Isolate, .Show_All:
-		if c.action == .Ghost_Unchanged && (instr_draft(s) || s.active == 0) { return true }
+		previous := s.active-1
+		if c.action == .Ghost_Unchanged {
+			if instr_draft(s) { return true }
+			for previous >= 0 && s.views[previous].unnumbered { previous -= 1 }
+			if previous < 0 { return true }
+		}
 		if c.action == .Isolate && len(s.rope_ids) == 0 && app_selected_part_count(app) == 0 { return true }
 		if !instr_draft(s) && (c.action == .Hide || c.action == .Show || c.action == .Show_All || c.action == .Isolate || c.action == .Reset) {
 			hide := c.action == .Hide || c.action == .Isolate
@@ -1810,7 +1925,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			case .Ghost, .Ghost_Unchanged:
 				if c.action == .Ghost_Unchanged {
 					if o.visibility == BODY_FLAG_HIDDEN || o.visibility == 1024 { continue }
-					prev,_ := instr_override(s,s.views[s.active-1].id,key)
+					prev,_ := instr_override(s,s.views[previous].id,key)
 					if prev.visibility == BODY_FLAG_HIDDEN || prev.move != o.move || prev.stretch != o.stretch ||
 					   prev.rotation != o.rotation && prev.rotation != -o.rotation ||
 					   prev.color != o.color || prev.material != o.material { continue }
@@ -1837,22 +1952,14 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		if c.action == .Cancel {
 			app.design_orbiting,app.design_panning = false,false
 			if instr_draft(s) { s.draft_camera = s.draft_before }
-			else { s.preview_view,s.preview_camera = instr_camera_id(s,s.views[s.active]),s.draft_before }
+			else { s.preview_view,s.preview_camera = u64(s.views[s.active].id),s.draft_before }
 		}
 		s.dragging,s.touching = false,false
 	case .Commit_Camera:
 		if instr_draft(s) { return false }
 		cam := instr_work_view(app).camera
-		if o := instr_selected_detail(s); o != nil {
-			x := instr_inset(o^)
-			if x.camera != cam {
-				x.camera,s.changed = cam,true
-				instr_pack_inset(o,x)
-			}
-		} else {
-			for &v,i in s.views {
-				if instr_target(s,i) && v.camera != cam { v.camera,s.changed = cam,true }
-			}
+		for &v,i in s.views {
+			if instr_target(s,i) && v.camera != cam { v.camera,s.changed = cam,true }
 		}
 		s.preview_view = 0
 		app_set_status(app,"Camera committed")
@@ -1890,7 +1997,7 @@ instr_apply :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 				if !view_camera_preset(app,snap,cam,c.action) { return false }
 			}
 			if !draft && !matching {
-				s.preview_view,s.preview_camera = instr_camera_id(s,work),work.camera
+				s.preview_view,s.preview_camera = u64(work.id),work.camera
 			} else {
 				if draft { s.draft_camera = cam^ }
 				if matching && old != cam^ { s.changed = true }
@@ -1923,7 +2030,7 @@ instr_verify :: proc(s: ^Instr_State) -> bool {
 		objects[o.id] = true
 		if o.kind == .Arrow {
 			a := instr_arrow(o)
-			if !(a.width > 0 && a.width < 1e6) { return false }
+			if a.head > .Square || !(a.width > 0 && a.width < 1e6) { return false }
 			for p in a.points { if !valid_xy(p) { return false } }
 		}
 		if !valid_xy(o.pos) || o.page > s.pages { return false }
@@ -1932,7 +2039,7 @@ instr_verify :: proc(s: ^Instr_State) -> bool {
 			if o.page != pages || o.format > .Letter_Portrait || o.grid > .Six { return false }
 		} else if o.kind == .SVG {
 			if !instr_svg_valid(o) { return false }
-		} else if o.kind > .Callout { return false }
+		} else if o.kind > .Text { return false }
 	}
 	if pages != s.pages { return false }
 	for style in s.map_styles { if !instr_map_valid(style) { return false } }
@@ -1950,12 +2057,7 @@ instr_verify :: proc(s: ^Instr_State) -> bool {
 			x := instr_callout(o)
 			if !seen[x.parent] || !valid_xy(x.parent_center) || !fit_point_valid(x.anchor) { return false }
 		}
-		if o.kind == .Inset {
-			x := instr_inset(o)
-			if x.shape > .Circle || !(x.width >= 0 && x.width <= 100) { return false }
-			if !seen[x.parent] || !(x.camera.distance > 0 && x.camera.distance <= max(f32)) { return false }
-			for q in x.camera.target { if !(math.abs(q) <= max(f32)) { return false } }
-		}
+		if o.kind == .Inset { return false }
 	}
 	for d in s.details {
 		if d.color != 0 && d.color >> 24 != 1 { return false }
@@ -1981,7 +2083,7 @@ instr_verify :: proc(s: ^Instr_State) -> bool {
 }
 
 instr_has_data :: proc(s: ^Instr_State) -> bool {
-	return s.maps_disabled || s.map_percent != 100 || s.next_id != 0 || len(s.details) != 0 || len(s.objects) != 0 || len(s.overrides) != 0 || s.draft_camera.distance > 0
+	return s.page_style != {} || s.maps_disabled || s.map_percent != 100 || s.next_id != 0 || len(s.details) != 0 || len(s.objects) != 0 || len(s.overrides) != 0 || s.draft_camera.distance > 0
 }
 
 instr_capture :: proc(app: ^App_State, meta: ^Version_Meta,step := false) {
@@ -1991,11 +2093,12 @@ instr_capture :: proc(app: ^App_State, meta: ^Version_Meta,step := false) {
 	objects := s.objects[:]
 	sp := &app.vector_space.str_pool
 	prior: Instr_Record
-	previous_overrides: u32
+	previous_overrides,previous_objects: u32
 	if app.undo_cursor >= 0 {
 		prev := &app.undo_stack[app.undo_cursor].meta
 		if prev.external_masks != 0 { mem.copy(&prior,&prev.selected_bits[8],size_of(prior)) }
 		if prior.magic & INSTR_DIRECTORY != 0 {
+			if prior.pages==s.pages && prior.finalized&8!=0 { previous_objects = prior.objects }
 			if roots := str_pool_get(sp,prior.overrides); len(roots) == 8 { mem.copy(&previous_overrides,raw_data(roots),4) }
 		}
 		if !step || prior.magic & INSTR_DIRECTORY == 0 || prior.next_id+1 != s.next_id ||
@@ -2008,11 +2111,18 @@ instr_capture :: proc(app: ^App_State, meta: ^Version_Meta,step := false) {
 		magic = s.manual_maps ? 0x43534e49 : 0x44534e49, next_id = s.next_id, pages = s.pages, finalized = (s.assembly ? 2 : 0) | (s.maps_disabled ? 4 : 0),
 		draft_camera = s.draft_camera,
 		parts = instr_pack_blocks(sp,s.details[:],s.pages),
-		objects = instr_pack_blocks(sp,objects,s.pages),
+		objects = instr_pack_blocks(sp,objects,s.pages,previous_objects,s.object_edits),
 		views = instr_pack_blocks(sp,views,s.pages),
 		overrides = instr_pack_owners(sp,s,prior.overrides,previous_overrides),
 	}
 	if len(s.map_styles) > 0 { rec.magic = s.manual_maps ? 0x45534e49 : 0x46534e49 }
+	// Bits 0 and 3 gate step styles and artwork. The upper bits reference the manual style.
+	rec.finalized |= 9
+	if s.page_style != {} {
+		id := art_intern(sp,s.page_style)
+		assert(id < 1<<28)
+		rec.finalized |= id<<4
+	}
 	rec.magic |= INSTR_BLOCKS | INSTR_DIRECTORY
 	if len(views) > 0 { rec.active_id = views[s.active].id }
 	mem.copy(&meta.selected_bits[8],&rec,size_of(rec))
@@ -2027,6 +2137,7 @@ instr_read_array :: proc(sp: ^String_Pool, id: u32, dst: ^[dynamic]$T) -> bool {
 }
 
 instr_restore :: proc(app: ^App_State, meta: ^Version_Meta,undo_target := -1) {
+	property_cancel(app)
 	app.renderer.atlas.inputs_valid = false
 	s := &app.instr
 	editing := s.rope_nodes
@@ -2040,11 +2151,11 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta,undo_target := -1) {
 	previous_id: u64
 	if keep_camera {
 		previous = instr_work_view(app)
-		previous_id = instr_camera_id(s,previous)
+		previous_id = u64(previous.id)
 	}
 	defer if keep_camera {
 		if previous.id == 0 && instr_draft(s) { s.draft_camera = previous.camera }
-		else if !instr_draft(s) && previous_id == instr_camera_id(s,s.views[s.active]) {
+		else if !instr_draft(s) && previous_id == u64(s.views[s.active].id) {
 			s.preview_view,s.preview_camera = previous_id,previous.camera
 			s.highlight_mode = brush
 		}
@@ -2070,6 +2181,8 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta,undo_target := -1) {
 			mem.copy(&a,&old.meta.selected_bits[8],size_of(a))
 			mem.copy(&b,&meta.selected_bits[8],size_of(b))
 			if a.magic & b.magic & INSTR_DIRECTORY != 0 {
+				if undo_target>=0 && abs(undo_target-app.undo_cursor)==1 && app.undo_stack[max(undo_target,app.undo_cursor)].art_patch &&
+				   instr_restore_art(s,&app.vector_space.str_pool,a,b) { return }
 				x := str_pool_get(&app.vector_space.str_pool,a.overrides)
 				y := str_pool_get(&app.vector_space.str_pool,b.overrides)
 				if len(x) == 8 && len(y) == 8 {
@@ -2090,9 +2203,20 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta,undo_target := -1) {
 			}
 		}
 	}
+	step_scope,manual := s.step_scope,s.manual_scope
 	generation := s.generation
-	instr_clear(s,keep_overrides,keep_overrides && keep_owners)
-	if app.restoring_undo { s.generation = generation }
+	// Adjacent instruction snapshots record exactly which effective poses
+	// changed. Camera and frame shape are checked on lookup.
+	keep_bounds := false
+	if app.restoring_undo && undo_target >= 0 && app.undo_cursor >= 0 && abs(undo_target-app.undo_cursor)==1 {
+		change := &app.undo_stack[max(undo_target,app.undo_cursor)]
+		keep_bounds = change.workspace_unchanged
+		if keep_bounds {
+			for id in change.changed_bounds { delete_key(&s.part_bounds,id) }
+		}
+	}
+	instr_clear(s,keep_overrides,keep_overrides && keep_owners,keep_bounds)
+	if app.restoring_undo { s.generation,s.step_scope,s.manual_scope = generation,step_scope,manual }
 	defer if app.restoring_undo && generation != 0 { instr_plate_inks(s) }
 
 	// A previous project's canvas pan can leave the restored selection offscreen.
@@ -2119,9 +2243,21 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta,undo_target := -1) {
 		old := make([dynamic]Instr_View_V5,context.temp_allocator)
 		if !instr_read_array(sp,rec.views,&old) { return }
 		for v in old {
-			append(&s.views,Instr_View{camera=v.camera,id=v.id,step=v.step,page=v.page,pos=v.pos,scale=v.scale,roll=v.roll})
+			cam := v.camera
+			if v.roll != 0 { camera_free_orbit(&cam,0,0,f32(v.roll)) }
+			append(&s.views,Instr_View{camera=cam,id=v.id,step=v.step,page=v.page,pos=v.pos,scale=v.scale})
 		}
 	} else if !instr_read_records(sp,rec.views,&s.views,directory,rec.pages) { return }
+	if rec.finalized & 9 != 9 {
+		for &v in s.views {
+			roll: f64
+			mem.copy(&roll,&v.frame_style,size_of(roll))
+			v.frame_style,v.shape,v.shadow,v.unnumbered,v._pad = 0,.Rectangle,false,false,0
+			if roll != 0 { camera_free_orbit(&v.camera,0,0,f32(roll)) }
+		}
+	} else {
+		for v in s.views { if !step_style_valid(sp,v) { instr_clear(s); return } }
+	}
 	if rec.magic == 0x31534e49 {
 		legacy := make([dynamic]Instr_Override_V1,context.temp_allocator)
 		if !instr_read_array(sp,rec.overrides,&legacy) { return }
@@ -2162,14 +2298,33 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta,undo_target := -1) {
 		}
 	}
 	s.next_id,s.pages = rec.next_id,rec.pages
+	if rec.finalized & 8 != 0 && rec.finalized>>4 != 0 {
+		if !art_read(sp,rec.finalized>>4,&s.page_style) || !page_style_valid(s,s.page_style) { instr_clear(s); return }
+	}
 	if rec.magic >= 0x35534e49 && rec.draft_camera.distance > 0 { s.draft_camera = rec.draft_camera }
 	else if len(s.views) > 0 { s.draft_camera = s.views[0].camera }
 	for &o,i in s.objects {
+		if o.kind == .Inset {
+			if rec.finalized & 9 == 9 { instr_clear(s); return }
+			x := instr_inset(o)
+			x.step,x.wide,x.radius = false,false,0
+			instr_pack_inset(&o,x)
+		}
+		if rec.finalized & 8 == 0 {
+			if o.kind == .Note { o.note_style = 0 }
+			if o.kind == .SVG { g := instr_svg(o); g.tint = 0; mem.copy(&o.text[0],&g,size_of(g)) }
+			if o.kind == .Inset { x := instr_inset(o); x._reserved = 0; instr_pack_inset(&o,x) }
+			if o.kind > .Callout { instr_clear(s); return }
+		}
+		if !art_valid(sp,o) { instr_clear(s); return }
 		if o.kind == .Callout && !instr_callout_valid(sp,instr_callout(o)) { instr_clear(s); return }
 		if o.kind == .SVG && !instr_svg_blob_valid(sp,o) { instr_clear(s); return }
 		if rec.magic < 0x38534e49 {
 			o.id = u32(i+1)
 			if o.kind == .Arrow { o.text = {} }
+		}
+		if o.kind==.Arrow && i>0 && rec.magic>=0x38534e49 {
+			symbol_restore_pointer(sp,&s.objects[i-1],&o)
 		}
 		s.next_object = max(s.next_object,o.id)
 		if ids[instr_object_id(o)] { s.selected[instr_object_id(o)] = true }
@@ -2213,18 +2368,15 @@ instr_restore :: proc(app: ^App_State, meta: ^Version_Meta,undo_target := -1) {
 			}
 		}
 	}
+	if rec.finalized & 9 != 9 && !step_import_insets(s,sp) { instr_clear(s); return }
 	s.maps_disabled = rec.finalized & 4 != 0
+	instr_flow_pages(s)
 	if rec.map_percent >= 10 && rec.map_percent <= 500 { s.map_percent = rec.map_percent }
 	if len(s.views) == 0 { s.assembly = rec.finalized & 2 != 0; return }
 	found := false
 	for v,i in s.views {
 		if ids[u64(v.id)] { s.selected[u64(v.id)] = true }
 		if v.id == active { s.active,s.anchor,found = i,i,true }
-	}
-	if found && previous_id >> 32 != 0 {
-		for o in s.objects {
-			if o.kind == .Inset && instr_object_id(o) == previous_id { s.active_inset = previous_id; break }
-		}
 	}
 	if !found {
 		for v,i in s.views { if v.id == rec.active_id { s.active,s.anchor = i,i; break } }
@@ -2271,47 +2423,9 @@ instr_ink_field :: proc(app: ^App_State,panel: u32) {
 	insp_color_picker(app,panel,"Engraving",.Engraving,value,value == 0)
 }
 
-instr_appearance_options :: proc(app: ^App_State,panel: u32,parts: int) {
-	ui,s := &app.ui,&app.instr
-	faded,xray,first_xray := 0,0,0
-	mixed := false
-	for d,k in s.details {
-		if d.view != s.views[s.active].id { continue }
-		if d.kind == .Rope {
-			if !rope_selected(s,d) { continue }
-			if d.face & ROPE_FADE != 0 { faded += 1 }
-			if d.face & ROPE_XRAY == 0 { continue }
-		} else {
-			if d.kind != .Fade && d.kind != .Xray { continue }
-			i,ok := s.body_index[d.key]
-			if !ok || !app.selected_parts[i] { continue }
-			if d.kind == .Fade { faded += 1; continue }
-		}
-		if xray == 0 { first_xray = k }
-		else if xray_intensity(d) != xray_intensity(s.details[first_xray]) { mixed = true }
-		xray += 1
-	}
-	for action,j in ([2]Instr_Action{.Fade,.Xray}) {
-		n := j == 0 ? faded : xray
-		label := j == 0 ? "Fade" : "X-ray highlight"
-		inline_value := action == .Xray && xray > 0
-		if inline_value {
-			row := ui_make_box(ui,fmt.tprintf("###xray_%d",panel),{})
-			row.child_layout_axis,row.gap = .X,2
-			row.pref_size = {ui_pct(1,0),ui_em(ui,1.65)}
-			ui_push_parent(ui,row)
-			label = ""
-		}
-		if insp_checkbox(ui,fmt.tprintf("###part_option_%d_%d",panel,j),n == parts,n > 0 && n < parts,label) { app_push_command(app,Cmd_Instr{action=action,keep=true,add=n != parts}) }
-		if inline_value {
-			insp_field_row(app,panel,u32(first_xray),.Xray_Intensity,"X-ray intensity (%)",mixed_value=mixed)
-			ui_pop_parent(ui)
-		}
-	}
-}
-
 instr_panel :: proc(app: ^App_State, panel: u32) {
 	ui, s := &app.ui, &app.instr
+	if s.property.stamp!=0 && s.property.stamp!=property_stamp(app) { property_cancel(app) }
 	if s.editing_note {
 		ui_section_header(ui,"note_prop","NOTE","",.Tag)
 		_ = ui_text_input_box(ui,"instr_note",&s.note,"","Type text, Tab to confirm","",true,ui_em(ui,1.9,1))
@@ -2326,131 +2440,11 @@ instr_panel :: proc(app: ^App_State, panel: u32) {
 		_ = ui_label(ui,"Ctrl+click removes · Esc finishes",true)
 		return
 	}
-	if instr_has_rope(s) {
-		if total := len(s.rope_ids)+app_selected_part_count(app); total > 1 && !s.rope_nodes {
-			ui_section_header(ui,"mixed","STEP 3D","")
-			_ = ui_label(ui,fmt.tprintf("%d selected objects",total))
-			instr_appearance_options(app,panel,total)
-			return
-		}
-		d := s.details[s.rope_edit-1]
-		ui_section_header(ui,"rope","3D ROPE","")
-		insp_field_row(app,panel,u32(s.rope_edit),.Rope_Diameter,"Diameter")
-		insp_field_row(app,panel,u32(s.rope_edit),.Rope_Start,"Geometry Start (%)")
-		insp_field_row(app,panel,u32(s.rope_edit),.Rope_End,"Geometry End (%)")
-		color := d.color == 0 ? u32(0xce8a42) : d.color
-		insp_color_picker(app,panel,"Color",.Rope_Color,color,false,u32(s.rope_edit))
-		instr_appearance_options(app,panel,len(s.rope_ids)+app_selected_part_count(app))
-		_ = ui_label(ui,s.rope_nodes ? "Edit · Spline controls" : "Object · Whole curve",true)
+	if s.manual_scope || !s.step_scope && property_panel(app,panel) {
+		if s.manual_scope { property_manual_panel(app,panel) }
 		return
 	}
-	if instr_map_inspector(app,panel) { return }
-	if marks := instr_marks(s); len(marks) == 1 && len(s.selected) == 1 {
-		o := s.objects[marks[0]]
-		if o.kind == .Inset {
-			x,id := instr_inset(o),u32(marks[0])
-			ui_section_header(ui,"instr_detail","DETAIL VIEW","")
-			insp_field_row(app,panel,id,.Detail_Width,"Border (mm)")
-			row := ui_make_box(ui,"###detail_shapes",{})
-			row.pref_size = {ui_pct(1,0),ui_children_sum(1)}
-			row.child_layout_axis = .X
-			ui_push_parent(ui,row)
-			for shape in Detail_Shape {
-				btn := ui_icon_button(ui,fmt.tprintf("%v###detail_shape_%d",shape,u32(shape)),.None,x.shape == shape,false,false)
-				if btn.clicked { app_push_command(app,Cmd_Instr{action=.Detail_Shape,id=id,axis=u32(shape)}) }
-			}
-			ui_pop_parent(ui)
-			if insp_checkbox(ui,"###detail_shadow",x.shadow,label="Shadow") { app_push_command(app,Cmd_Instr{action=.Detail_Shadow,id=id}) }
-			_ = ui_label(ui,"C C · Save camera    C R · Reset",true)
-			return
-		}
-		if o.kind == .Callout {
-			instr_resolve_maps(app)
-			ui_section_header(ui,"callout","PART CALLOUT","")
-			link := instr_callout(o)
-			insp_kv_row(ui,"###part_id","Part ID",instr_callout_text(app,link))
-			count := instr_dot_count(&app.vector_space.str_pool,link)
-			insp_kv_row(ui,"###part_targets","Parts",fmt.tprintf("%d",count))
-			if x,ok := instr_leader_at(&app.vector_space.str_pool,link,s.leader); ok {
-				d := x.offset+s.edit.leader_delta
-				insp_kv_row(ui,"###leader","Leader",fmt.tprintf("%d of %d",s.leader,count))
-				insp_kv_row(ui,"###offset","Offset",fmt.tprintf("%.2f, %.2f mm",d.x,d.y))
-				if count > 1 { _ = ui_label(ui,"X · Remove leader",true) }
-			} else {
-				_ = ui_label(ui,"G · Move label    S · Scale",true)
-				_ = ui_label(ui,"Drag a dot to offset it",true)
-				if count > 1 { _ = ui_label(ui,"Space · Ungroup callouts",true) }
-			}
-			return
-		}
-		if o.kind == .SVG {
-			ui_section_header(ui,"instr_svg","SVG ARTWORK","")
-			size := instr_object_half(o)*2
-			insp_kv_row(ui,"###svg_size","Size",fmt.tprintf("%.1f × %.1f mm",size.x,size.y))
-			insp_kv_row(ui,"###svg_angle","Rotation",fmt.tprintf("%.1f°",o.angle*180/math.PI))
-			return
-		}
-		if o.kind == .Arrow {
-			a := instr_arrow(o)
-			id := u32(marks[0])
-			ui_section_header(ui,"instr_arrow","ARROW","")
-			if insp_checkbox(ui,fmt.tprintf("###arrow_fade_%d",panel),a.fade,label="Fade") {
-				app_push_command(app,Cmd_Instr{action=.Arrow_Fade,id=id})
-			}
-			insp_field_row(app,panel,id,.Arrow_Width,"Width")
-			insp_color_picker(app,panel,"Color",.Arrow_Color,a.color,false,id)
-			_ = ui_label(ui,app.draw.tool == .Nodes ? "Tab · Finish editing" : "Tab · Edit curve",true)
-			return
-		}
-		if o.kind == .Page {
-			ui_section_header(ui,"instr_paper","PAGE","")
-			size := instr_paper(o.format)
-			insp_kv_row(ui,fmt.tprintf("###page_size_%d",panel),fmt.tprintf("Page %d",o.page),fmt.tprintf("%.1f × %.1f mm",size.x,size.y))
-			insp_kv_row(ui,fmt.tprintf("###page_lock_%d",panel),"Layout",o.layout_locked ? "Locked" : "Unlocked")
-			if !s.maps_disabled { insp_field_row(app,panel,0,.Map_Size,"All maps (%)") }
-			return
-		}
-	}
-	parts := app_selected_part_count(app)
-	draft := instr_draft(s)
-	scope := draft ? "Base view" : "Active step"
-	_ = ui_label(ui,fmt.tprintf("%s   ·   %d %s###summary_%d",scope,parts,parts == 1 ? "part" : "parts",panel))
-	if parts == 0 {
-		if !s.maps_disabled { insp_field_row(app,panel,0,.Map_Size,"All maps (%)") }
-		_ = ui_label(ui,"Select parts in Step 3D",true)
-		return
-	}
-	instr_prepare(app,app_get_snapshot(app))
-	first: Instr_Override
-	mixed_color,mixed_material := false,false
-	view := instr_work_view(app)
-	have := false
-	for key,i in s.keys {
-		if !app.selected_parts[i] { continue }
-		o,_ := instr_override(s,view.id,key)
-		if !have { first,have = o,true }
-		mixed_color = mixed_color || first.color != o.color
-		mixed_material = mixed_material || first.material != o.material
-	}
-	if !have { return }
-	insp_color_picker(app,panel,"Part color",.Color,first.color,mixed_color)
-	instr_ink_field(app,panel)
-	if !draft {
-		instr_appearance_options(app,panel,parts)
-	}
-	material,_ := insp_value(ui,fmt.tprintf("###material_%d",panel),"Material",mixed_material ? "Mixed" : fmt.tprintf("%v",first.material),menu=true)
-	if material.clicked {
-		s.material_open = !s.material_open
-		s.editing_color = false
-	}
-	if s.material_open {
-		for m in Instr_Material {
-			if ui_list_item(ui,fmt.tprintf("%v###material_%d_%d",m,panel,u32(m)),!mixed_material && m == first.material).clicked {
-				app_push_command(app,Cmd_Instr{action=.Material,id=u32(m)})
-				s.material_open = false
-			}
-		}
-	}
+	property_step_panel(app,panel)
 }
 
 instr_canvas_active :: proc(app: ^App_State, node: ^Panel_Node, mouse: Vec2) -> bool {
@@ -2462,11 +2456,12 @@ instr_canvas_active :: proc(app: ^App_State, node: ^Panel_Node, mouse: Vec2) -> 
 
 instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: Vec2) -> bool {
 	s := &app.instr
+	canvas := instr_canvas_active(app,node,mouse)
 	if ev.vk == VK_ESCAPE {
 		if s.prefix != 0 { s.prefix = 0; return true }
-		if s.leader != 0 { s.leader = 0; return true }
+		if !canvas && s.leader != 0 { s.leader = 0; return true }
 
-		if !s.dragging && instr_has_rope(s) && !instr_canvas_active(app,node,mouse) {
+		if !s.dragging && instr_has_rope(s) && !canvas {
 			if s.rope_nodes {
 				rope_only(s,-1)
 				app.draw.mode = 1
@@ -2479,10 +2474,10 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 		app.ui.box_select = {}
 		s.prefix = 0
 		if s.dragging { app_push_command(app,Cmd_Instr{action=.Cancel}) }
+		else if canvas { app_push_command(app,Cmd_Instr{action=.Clear_Selection}) }
 		return true
 	}
 	cmd: Cmd_Instr
-	canvas := instr_canvas_active(app,node,mouse)
 	if !canvas && instr_has_rope(s) && s.rope_nodes && !ev.shift {
 		if s.prefix == 'H' {
 			s.prefix = 0
@@ -2512,6 +2507,10 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 			}
 		}
 	}
+	if ev.shift && !ev.ctrl && ev.vk == 'E' && s.prefix == 0 {
+		if !ev.repeated { app_push_command(app,Cmd_Instr{action=ev.alt ? .Insert_After : .New_Step}) }
+		return true
+	}
 	if ev.alt {
 		if !ev.ctrl && !ev.repeated {
 			switch ev.vk {
@@ -2535,11 +2534,6 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 		}
 		return true
 	}
-	if ev.shift && !ev.ctrl && ev.vk == 'E' {
-		s.prefix = 0
-		app_push_command(app,Cmd_Instr{action=.New_Step})
-		return true
-	}
 	if s.prefix != 0 {
 		prefix := s.prefix
 		s.prefix = 0
@@ -2553,6 +2547,7 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 			}
 		} else if prefix == 'G' {
 			switch ev.vk {
+			case 'E': cmd.action,cmd.canvas = .Same_Type,canvas
 			case 'C': cmd.action = .Same_Component
 			case 'T': cmd.action = .Same_Thickness
 			case 'S': cmd.action = .Same_Sheet
@@ -2614,8 +2609,6 @@ instr_key :: proc(app: ^App_State, ev: UI_Key_Event, node: ^Panel_Node, mouse: V
 		case 'Q':
 			if !canvas || !ev.shift { return true }
 			cmd.action = .Paginate
-		case 'T':
-			cmd.action = .Duplicate
 		case 'E':
 			if canvas && s.pages > 0 { cmd = {action=.Place,id=s.pages} }
 			else { return false }
@@ -2639,6 +2632,7 @@ Instr_Edit :: struct {
 	leader_delta: Vec2_f64,
 	instances: [dynamic]Instr_Instance,
 	copies: []int, // Source indices in details (3D) or objects (canvas).
+	step_copies: []int, // Source view indices in reading order.
 	was_editing_rope: bool,
 	reference: u32,
 	pick: enum { None, Axis, Locked, Origin, Destination },
@@ -2665,13 +2659,14 @@ Instr_Edit :: struct {
 	pivot, guide: Vec3_f64,
 	individual, awaiting_joint: bool,
 	preview_mm: f32,
+	preview_bounds: Step_Bounds,
 	distance: f64,
 	direction: Vec3_f64,
 	joint: int,
 	mode: Instr_Mode,
 	canvas, valid, modified, hold, confirm: bool,
 	offset: Vec2_f64,
-	pop,insert,turning,page_selected: bool,
+	pop,insert,turning,map_selected: bool,
 	turn_base: f64,
 	before: u32,
 	axis: u32,
@@ -2769,10 +2764,11 @@ instr_pose_bounds :: proc(b: BBox_f64, o: Instr_Override) -> BBox_f64 {
 }
 
 instr_object_half :: proc(o: Instr_Object) -> Vec2_f64 {
+	if o.kind >= .Frame { return art_payload(o).size*0.5*art_scale(o) }
 	if o.kind == .Callout { return Vec2_f64{7,3.5}*(o.scale == 0 ? 1 : o.scale) }
 	if o.kind == .SVG { return instr_svg(o).size*0.5*(o.scale == 0 ? 1 : o.scale) }
 	if o.kind == .Page { return instr_paper(o.format)*0.5 }
-	if o.kind == .Inset { return Vec2_f64{30,30}*(o.scale == 0 ? 1 : o.scale) }
+	if o.kind == .Inset { return Vec2_f64{30,instr_inset(o).wide ? 14 : 30}*(o.scale == 0 ? 1 : o.scale) }
 	if o.kind == .Check || o.kind == .Cross { return Vec2_f64{6,6}*(o.scale == 0 ? 1 : o.scale) }
 	return Vec2_f64{48,12}*(o.scale == 0 ? 1 : o.scale)
 }
@@ -2792,7 +2788,10 @@ instr_edit_restore :: proc(s: ^Instr_State) {
 		s.edit.placement.delta,s.edit.placement.align = {},.None
 		return
 	}
-	if s.edit.bodies != nil { clear(&s.edit.overrides) }
+	if s.edit.bodies != nil {
+		clear(&s.edit.overrides)
+		s.edit.preview_bounds.id = 0
+	}
 }
 
 instr_edit_end :: proc(s: ^Instr_State, commit: bool) {
@@ -2800,11 +2799,14 @@ instr_edit_end :: proc(s: ^Instr_State, commit: bool) {
 	if e.mode == .None { return }
 	if !commit && e.was_editing_rope { s.rope_nodes = true }
 	if len(e.copies) > 0 { delete(e.copies,e.allocator) }
+	if len(e.step_copies) > 0 { delete(e.step_copies,e.allocator) }
 	if !commit && e.canvas { instr_edit_restore(s) }
 	if e.rope || e.drawing { delete(e.path); delete(e.source); delete(e.touched) }
 	if e.bodies != nil {
 		if commit {
 			for _,o in e.overrides { instr_write_override(s,o) }
+			// The last preview already projected exactly these poses.
+			if b := e.preview_bounds; b.id != 0 { s.part_bounds[b.id] = b }
 		}
 		delete(e.overrides)
 		delete(e.bodies)
@@ -2818,7 +2820,6 @@ instr_edit_begin :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	s := &app.instr
 	if c.mode == .None || c.mode == .Reset { return false }
 	count := 0
-	pages: []bool
 	map_selected := false
 	if c.canvas {
 		count = len(s.selected)
@@ -2826,8 +2827,7 @@ instr_edit_begin :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 			if instr_is_map(id) { map_selected = true; break }
 		}
 		if map_selected && c.mode != .Move { app_set_status(app,"Use the Inspector to size sheet maps"); return false }
-		pages = instr_selected_pages(s)
-		if pages != nil && c.mode != .Move { return false }
+		if instr_selected_pages(s) != nil { app_set_status(app,"Pages are positioned automatically"); return false }
 	} else if instr_has_rope(s) {
 		if rope_hidden(s.details[s.rope_edit-1]) { return false }
 		if s.rope_nodes && len(s.controls) == 0 && !c.span { app_set_status(app,"Select spline controls or press Tab for the whole rope"); return false }
@@ -2867,8 +2867,8 @@ instr_edit_begin :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 		return true
 	}
 	if c.canvas {
-		e.page_selected = map_selected || pages != nil
-		instr_mark_moving(s,pages)
+		e.map_selected = map_selected
+		instr_mark_moving(s)
 		if c.mode != .Move { e.placement.ref = instr_reference(s) }
 		b := e.placement.ref
 		canvas_gesture_begin(&app.gesture,canvas_world({s.board.rect.x0,s.board.rect.y0},s.board.pan,s.board.zoom,e.start),(b.min+b.max)*0.5)
@@ -2897,7 +2897,7 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	s.changed = false
 	if c.relative && (int(c.reference) > len(s.keys) || c.mode != .Move || c.canvas || instr_has_rope(s) || instr_draft(s)) { return false }
 	if c.world && c.canvas { return false }
-	if c.canvas { return instr_canvas_transform(s,c,app.vec_snap) }
+	if c.canvas { return instr_canvas_transform(app,c,app.vec_snap) }
 	Target :: struct { idx, slot: int, pos, half: Vec3_f64, o: Instr_Override }
 	rope := instr_has_rope(s)
 	if c.world {
@@ -2983,7 +2983,6 @@ instr_transform :: proc(app: ^App_State, c: Cmd_Instr) -> bool {
 	targets := make([]Target,count,context.temp_allocator)
 	{
 		view := instr_work_view(app)
-		if view.roll != 0 { camera_free_orbit(&view.camera,0,0,f32(view.roll)) }
 		right,up,fwd := camera_basis(view.camera)
 		x := Vec3_f64{f64(right.x),f64(right.y),f64(right.z)}
 		y := -Vec3_f64{f64(up.x),f64(up.y),f64(up.z)}

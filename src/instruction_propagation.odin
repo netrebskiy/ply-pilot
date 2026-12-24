@@ -2,14 +2,14 @@ package main
 
 import "core:slice"
 
-instr_activate :: proc(s: ^Instr_State,index: int,inset := u64(0)) {
-	if s.active != index || s.assembly || s.active_inset != inset {
+instr_activate :: proc(s: ^Instr_State,index: int) {
+	if s.active != index || s.assembly {
 		s.preview_view,s.rope_nodes = 0,false
 		s.highlight_mode,s.highlight_hover = .Off,0
 		rope_only(s,-1)
 	}
 	focus := rope_focus_id(s)
-	s.active,s.assembly,s.active_inset = index,false,inset
+	s.active,s.assembly = index,false
 	rope_rebind(s,focus)
 }
 

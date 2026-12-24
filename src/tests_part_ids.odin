@@ -514,8 +514,9 @@ test_instruction_export_panel :: proc(t: ^testing.T) {
 	if !testing.expect(t,found) { return }
 	testing.expect(t,app_execute_command(&app,Cmd_Open_View{panel_id=id,view_kind=.Export}))
 	s := &app.instr
-	instr_add_page(s,{})
-	instr_add_page(s,{500,0})
+	instr_add_page(s)
+	instr_add_page(s)
+	instr_flow_pages(s)
 	_,page := instr_export_pages(s)
 	testing.expect_value(t,page,u32(0))
 	s.selected[instr_object_id(s.objects[1])] = true

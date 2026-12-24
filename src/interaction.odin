@@ -8,6 +8,7 @@ import "core:strings"
 import "core:unicode"
 
 Arrange_Selection :: struct {
+	signature: u64,
 	any_capabilities, all_capabilities: Item_Capabilities,
 	can_align: bool,
 	flip_target: u32,
@@ -63,12 +64,13 @@ selection_summarize :: proc(app: ^App_State) {
 	vs,sel := &app.vector_space,&app.selection
 	clear(&sel.frames)
 	clear(&sel.receivers)
-	sel^ = {valid=true,flip_target=FLAT_ITEM_NONE,revision=vs.revision,snapshot=app_get_snapshot(app),items=raw_data(vs.items),count=len(vs.items),
+	sel^ = {valid=true,signature=vs.revision+1,flip_target=FLAT_ITEM_NONE,revision=vs.revision,snapshot=app_get_snapshot(app),items=raw_data(vs.items),count=len(vs.items),
 	        curves=raw_data(vs.curves),curve_count=len(vs.curves),first=-1,first_curve=-1,
 	        has_parts=sel.has_parts,parented_art=sel.parented_art,same_kind=true,same_group=true,
 	        frames=sel.frames,item_slots=sel.item_slots,curve_slots=sel.curve_slots,receivers=sel.receivers}
 	for i in sel.item_slots {
 		it := &vs.items[i]
+		sel.signature = property_mix(sel.signature,u64(it.id))
 		caps := item_capabilities(it)
 		if sel.first < 0 { sel.first = i; sel.all_capabilities = caps }
 		sel.all_capabilities &= caps
@@ -87,6 +89,7 @@ selection_summarize :: proc(app: ^App_State) {
 	}
 	for i in sel.curve_slots {
 		c := &vs.curves[i]
+		sel.signature = property_mix(sel.signature,1<<32|u64(c.id))
 		if sel.first_curve < 0 { sel.first_curve = i }
 		if c.group != 0 { sel.bound_art += 1 }
 		else if !art_warp_output(c) { sel.free_art += 1 }
@@ -270,6 +273,10 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 	items := make([dynamic]Palette_Item, 0, 40, allocator)
 	target := (app.palette.target_panel == PANEL_NULL) ? app.panels.focused : app.palette.target_panel
 
+	if app.palette.kind == .Scratch {
+		scratch_palette(app,&items)
+		return items[:]
+	}
 	if app.palette.kind == .Add_Tab {
 		for kind in View_Kind {
 			if !studio_allows_view(app.studio, kind) { continue }
@@ -321,6 +328,16 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			Palette_Item{"Invert visible object selection","Ctrl+Shift+A",Cmd_Instr{action=.Invert}},
 			Palette_Item{"Detect assembly joints","",Cmd_Instr{action=.Detect_Joints}},
 		)
+		if app.draw.tool == .Nodes || rope_editing(app) {
+			append(&items,Palette_Item{"Select same curve types","Shift+G E",Cmd_Draw{action=.Auto_Select,filter=.Same_Type}})
+		} else {
+			if len(s.selected) > 0 {
+				append(&items,Palette_Item{"Select same types on canvas","Shift+G E",Cmd_Instr{action=.Same_Type,canvas=true}})
+			}
+			if parts > 0 || instr_has_rope(s) {
+				append(&items,Palette_Item{"Select same types in Step 3D","Shift+G E",Cmd_Instr{action=.Same_Type}})
+			}
+		}
 		append(&items,Palette_Item{"Show all objects","V A",Cmd_Instr{action=.Show_All}})
 		if !instr_draft(s) && s.active > 0 {
 			append(&items,Palette_Item{"Ghost unchanged parts","V F",Cmd_Instr{action=.Ghost_Unchanged}})
@@ -343,17 +360,22 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 				Palette_Item{"Select parts on same sheet","Shift+G S",Cmd_Instr{action=.Same_Sheet}},
 			)
 		}
+		append(&items,Palette_Item{"Asset scratch","Shift+A",Cmd_Instr{action=.Scratch}})
+		artwork_palette(app,&items)
 		append(&items,
 			Palette_Item{"Toggle wrapped overview","",Cmd_Instr{action=.Overview}},
+			Palette_Item{"Toggle canvas helpers","`",Cmd_Instr{action=.Toggle_Helpers}},
 			Palette_Item{"Frame canvas","Shift+F",Cmd_Instr{action=.Fit}},
-			Palette_Item{"Add page","",Cmd_Instr{action=.Add_Page,delta=instr_center(s,{400,200})}},
+			Palette_Item{"Add page","",Cmd_Instr{action=.Add_Page}},
+			Palette_Item{"Insert page","",Cmd_Instr{action=.Begin_Insert_Page}},
 			Palette_Item{"Add arrow","",Cmd_Instr{action=.Arrow,keep=true,delta=instr_center(s,{96,24})}},
 			Palette_Item{"Import SVG artwork...","",Cmd_Instr{action=.Import_SVG,keep=true}},
 			Palette_Item{"Add note","",Cmd_Instr{action=.Begin_Note}},
 		)
 		append(&items,
 			Palette_Item{"New step","Shift+E",Cmd_Instr{action=.New_Step}},
-			Palette_Item{"Duplicate step","T",Cmd_Instr{action=.Duplicate}},
+			Palette_Item{"New step next to current","Alt+Shift+E",Cmd_Instr{action=.Insert_After}},
+			Palette_Item{"Duplicate step","",Cmd_Instr{action=.Duplicate}},
 		)
 		marks := instr_marks(s)
 		maps := 0
@@ -363,7 +385,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			if canvas { n = len(s.selected) }
 			else { n = rope_editing(app) ? len(s.controls) : instr_has_rope(s) ? 1 : parts }
 			if n == 0 { continue }
-			if canvas && instr_can_copy_art(s,marks) || !canvas && instr_has_rope(s) {
+			if canvas && instr_can_copy_canvas(s,marks) || !canvas && instr_has_rope(s) {
 				m := app.ui.input.mouse_pos
 				append(&items,Palette_Item{canvas ? "Duplicate canvas objects" : "Duplicate 3D ropes","Shift+D",
 				       Cmd_Instr{action=.Duplicate_Objects,canvas=canvas,keep=true,delta={m.x,m.y,0}}})
@@ -387,12 +409,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 					break
 				}
 			}
-			for o,i in s.objects {
-				if o.kind == .Inset && s.selected[instr_object_id(o)] {
-					append(&items,Palette_Item{"Activate detail view","",Cmd_Instr{action=.Activate_Inset,id=u32(i)}})
-					break
-				}
-			}
+
 		}
 		if len(s.views) > 0 && !s.assembly {
 			for v in s.views {
@@ -418,7 +435,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 				Palette_Item{"Copy objects to previous steps","D B",Cmd_Instr{action=.Copy_Backward}},
 				Palette_Item{"Copy objects to following steps","D F",Cmd_Instr{action=.Copy_Forward}},
 				Palette_Item{s.copy_visibility ? "Copy visibility · On" : "Copy visibility · Off","D V",Cmd_Instr{action=.Toggle_Copy_Visibility}},
-				Palette_Item{instr_selected_detail(s) != nil ? "Commit detail view camera" : "Commit camera to selected steps","C C",Cmd_Instr{action=.Commit_Camera}},
+				Palette_Item{"Commit camera to selected steps","C C",Cmd_Instr{action=.Commit_Camera}},
 				Palette_Item{"Match orientation","",Cmd_Instr{action=.Match}},
 				Palette_Item{"Match framing","C S",Cmd_Instr{action=.Match_Framing}},
 				Palette_Item{"Match camera","C D",Cmd_Instr{action=.Match_Camera}},
@@ -455,7 +472,6 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		}
 		if !instr_draft(s) {
 			append(&items,Palette_Item{"Add 3D rope","",Cmd_Instr{action=.Draw_Rope}},
-				Palette_Item{"Add detail view from current camera","",Cmd_Instr{action=.Inset,keep=true}},
 				Palette_Item{"Add checkmark","",Cmd_Instr{action=.Checkmark,keep=true}},
 				Palette_Item{"Add incorrect mark","",Cmd_Instr{action=.Cross,keep=true}},
 				Palette_Item{"Edit highlighted faces","",Cmd_Instr{action=.Highlight_Faces}},
@@ -502,11 +518,13 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 			link := instr_callout(s.objects[marks[0]])
 			if link.extra != 0 {
 				append(&items,Palette_Item{"Ungroup part ID callouts","",Cmd_Instr{action=.Ungroup_Callouts}})
+			}
+			if !s.objects[marks[0]].arrow_hidden && link.extra != 0 {
 				next := 1+s.leader%instr_dot_count(&app.vector_space.str_pool,link)
 				append(&items,Palette_Item{"Select next callout leader","",Cmd_Instr{action=.Select_Leader,id=u32(next)}})
 				if s.leader > 0 { append(&items,Palette_Item{"Remove selected leader","X",Cmd_Instr{action=.Remove_Leader}}) }
 			}
-			if s.leader > 0 || link.extra == 0 {
+			if !s.objects[marks[0]].arrow_hidden && (s.leader > 0 || link.extra == 0) {
 				append(&items,Palette_Item{"Reset leader endpoint","",Cmd_Instr{action=.Reset_Leader}})
 			}
 		}
@@ -572,6 +590,8 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 	if !found_joints { joint_target,_,_ = panel_find_view(app.panels,.Inspector) }
 	append(&items,
 		Palette_Item{"Place Part ID Labels","",Cmd_Place_IDs{}},
+		Palette_Item{"Connections graph","",Cmd_Open_View{panel_id=PANEL_NULL,view_kind=.Connections_Graph}},
+		Palette_Item{"Scan assembly connections","",Cmd_Scan_Connections{}},
 		Palette_Item{"Joint Features","",Cmd_Open_View{panel_id=joint_target,view_kind=.Joint_Features}},
 		Palette_Item{"Undo", "Ctrl+Z", Cmd_Undo{}},
 		Palette_Item{"Redo", "Ctrl+Shift+Z", Cmd_Redo{}},
@@ -623,6 +643,7 @@ app_build_palette_items :: proc(app: ^App_State, allocator := context.temp_alloc
 		Palette_Item{"Add Sheet (12x12\")", "", Cmd_Add_Sheet{size_mm = {DEFAULT_SHEET_MM, DEFAULT_SHEET_MM}}},
 		Palette_Item{"Delete Selected Vector Items", "X", Cmd_Delete_Selected_Flats{}},
 		Palette_Item{"Select All Parts", "", Cmd_Select_All_Parts{}},
+		Palette_Item{"Select Same Types", "Shift+G E", Cmd_Draw{action=.Auto_Select,filter=.Same_Type}},
 		Palette_Item{"Deselect All", "Esc", Cmd_Clear_Selection{}},
 		Palette_Item{"Export LightBurn...", "", Cmd_Export_Sheets{format=.LightBurn}},
 		Palette_Item{"Send to LightBurn", "", Cmd_Export_Sheets{format=.Send}},
@@ -2096,7 +2117,7 @@ inspector_number :: proc(it: ^Flat_Item, field: Inspector_Field) -> (f64, bool) 
 }
 
 insp_instruction_length :: proc(field: Inspector_Field) -> bool {
-	return field == .Detail_Width || field == .Arrow_Width || field == .Rope_Diameter || field == .Rope_Start || field == .Rope_End || field == .Xray_Intensity || field == .Map_Size
+	return field == .Arrow_Width || field == .Rope_Diameter || field == .Rope_Start || field == .Rope_End || field == .Xray_Intensity || field == .Map_Size
 }
 
 inspector_numeric :: proc(field: Inspector_Field) -> bool {
@@ -2107,6 +2128,7 @@ app_inspector_begin_edit :: proc(app: ^App_State, field: Inspector_Field, item_i
 	app.font_menu_item = 0
 	app.instr.editing_color = false
 	app.inspector_edit.field = field
+	app.inspector_edit.arrange_stamp = app.studio==.Arrange ? arrange_edit_stamp(app) : 0
 	app.inspector_edit.item_id = item_id
 	app.inspector_edit.input.multiline = field == .Label_Text
 	numeric := inspector_numeric(field) && !insp_instruction_length(field)
@@ -2129,10 +2151,6 @@ insp_length_command :: proc(field: Inspector_Field,id: u32,value: f64) -> Comman
 		if !(value >= 0 && value <= 100) { return nil }
 		return Cmd_Instr{action=.Rope_Point,id=field == .Rope_Start ? 5 : 6,delta={f32(value),0,0}}
 	}
-	if field == .Detail_Width {
-		if !(value >= 0 && value <= 100) { return nil }
-		return Cmd_Instr{action=.Detail_Width,id=id,delta={f32(value),0,0}}
-	}
 	if !(value > 0) { return nil }
 	if field == .Arrow_Width { return Cmd_Instr{action=.Arrow_Width,id=id,delta={f32(value),0,0}} }
 	return Cmd_Instr{action=.Rope_Point,id=4,delta={f32(value/2),0,0}}
@@ -2140,7 +2158,8 @@ insp_length_command :: proc(field: Inspector_Field,id: u32,value: f64) -> Comman
 
 app_inspector_command :: proc(app: ^App_State) -> Command {
 	ed := &app.inspector_edit
-	if ed.field == .None { return nil }
+	if ed.field == .None || !arrange_edit_current(app,ed.arrange_stamp) { return nil }
+	if ed.field == .Entity_Property { return property_command(app,ui_text_input_str(&ed.input)) }
 
 	txt := ui_text_input_str(&ed.input)
 	if insp_instruction_length(ed.field) {
@@ -2151,9 +2170,6 @@ app_inspector_command :: proc(app: ^App_State) -> Command {
 		} else if ed.field == .Xray_Intensity {
 			if int(id) >= len(s.details) || !xray_target(app,int(id)) { return nil }
 			old = xray_intensity(s.details[id])
-		} else if ed.field == .Detail_Width {
-			if int(id) >= len(s.objects) || s.objects[id].kind != .Inset || !s.selected[instr_object_id(s.objects[id])] { return nil }
-			old = f64(instr_inset(s.objects[id]).width)
 		} else if ed.field == .Arrow_Width {
 			if int(id) >= len(s.objects) || s.objects[id].kind != .Arrow || !s.selected[instr_object_id(s.objects[id])] { return nil }
 			old = instr_arrow(s.objects[id]).width
@@ -2198,7 +2214,7 @@ app_inspector_command :: proc(app: ^App_State) -> Command {
 	}
 
 	switch ed.field {
-	case .None, .Arrow_Width, .Rope_Diameter, .Rope_Start, .Rope_End, .Detail_Width, .Xray_Intensity, .Map_Size:
+	case .Entity_Property, .None, .Arrow_Width, .Rope_Diameter, .Rope_Start, .Rope_End, .Xray_Intensity, .Map_Size:
 	case .Pos_X, .Pos_Y, .Rot_Deg, .Sheet_W, .Sheet_H, .Label_Height:
 		if !it.selected || txt == "$" { return nil }
 		// Accepting the displayed value must preserve any hidden precision.
@@ -2213,7 +2229,7 @@ app_inspector_command :: proc(app: ^App_State) -> Command {
 		}
 
 	case .Label_Text:
-		if it.selected && strings.trim_space(txt) != "" && txt != flat_item_name(&app.vector_space,it) {
+		if it.selected && strings.trim_space(txt) != "" && (app_selection(app).sel_cnt>1 || txt != flat_item_name(&app.vector_space,it)) {
 			return Cmd_Format_Text{content=fmt.tprintf("%s",txt)}
 		}
 	case .Label_Parent:
@@ -2283,21 +2299,21 @@ app_route_stage_text :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Ev
 		return true
 	case .Text_Instr_Note:
 		s := &app.instr
-		if ke.vk == VK_ESCAPE { s.editing_note, s.editing_color = false, false }
+		if s.editing_color {
+			color_key(app,ke^)
+			input_event_consume(ev)
+			return true
+		}
+		if ke.vk == VK_ESCAPE { s.editing_note = false }
 		else if ke.vk == VK_TAB || ke.vk == VK_RETURN {
 			label := ui_text_input_str(&s.note)
-			if s.editing_color {
-				if _, ok := instr_color(label); !ok { app_set_status(app, "Use #RRGGBB or Auto"); input_event_consume(ev); return true }
-				app_push_command(app, Cmd_Instr{action = s.color_action, id = s.color_id, text = label})
-			} else {
-				if len(label) > 96 { app_set_status(app, "Note exceeds 96 bytes"); input_event_consume(ev); return true }
-				if label != "" {
-					cmd := Cmd_Instr{action = .Note, text = strings.clone(label, context.temp_allocator), delta = instr_center(s, {96, 24})}
-					if s.note_target >= 0 { cmd.action, cmd.id = .Edit_Note, u32(s.note_target) }
-					app_push_command(app, cmd)
-				}
+			if len(label) > 96 { app_set_status(app, "Note exceeds 96 bytes"); input_event_consume(ev); return true }
+			if label != "" {
+				cmd := Cmd_Instr{action = .Note, text = strings.clone(label, context.temp_allocator), delta = instr_center(s, {96, 24})}
+				if s.note_target >= 0 { cmd.action, cmd.id = .Edit_Note, u32(s.note_target) }
+				app_push_command(app, cmd)
 			}
-			s.editing_note, s.editing_color = false, false
+			s.editing_note = false
 		} else { _, _ = ui_text_input_handle_key(&s.note, ke^) }
 		input_event_consume(ev)
 		return true
@@ -2325,6 +2341,7 @@ app_route_stage_text :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Ev
 		input_event_consume(ev)
 		return true
 	case .Text_Palette:
+		if app.palette.kind==.Scratch { app.scratch.reveal = true }
 		if ke.vk == VK_ESCAPE {
 			app_push_command(app, Cmd_Open_Palette{kind = .None})
 		} else if ke.vk == VK_UP {
@@ -2420,7 +2437,7 @@ app_route_stage_text :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Ev
 			names := font_menu_results(&app.font_catalog)
 			if len(names) > 0 {
 				name := names[min(app.font_catalog.cursor, len(names)-1)]
-				app_push_command(app, Cmd_Format_Text{family = name, mask = TEXT_FONT_MASK})
+				property_choose_font(app,name)
 				app.font_menu_item = 0
 			}
 		} else if _, changed := ui_text_input_handle_key(&app.font_catalog.search, ke^); changed {
@@ -2435,7 +2452,7 @@ app_route_stage_text :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Ev
 			return true
 		}
 		if ke.vk == VK_RETURN {
-			if app.inspector_edit.field == .Label_Text && !ke.ctrl {
+			if app.inspector_edit.input.multiline && !ke.ctrl {
 				_ = ui_text_input_insert_str(&app.inspector_edit.input, "\n")
 			} else {
 				app_inspector_commit_edit(app)
@@ -2488,6 +2505,12 @@ app_route_stage_text :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Ev
 app_route_stage_modal :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_Event, focused_node: ^Panel_Node, input: UI_Input) -> bool {
 	if ev.consumed || ev.kind != .Key { return false }
 	ke := &ev.key
+	if app.scratch.open {
+		scratch_key(app,ke^)
+		input_event_consume(ev)
+		return true
+	}
+	if modal == .None && !ke.ctrl && !ke.alt && graph_key(app,ke.vk) { input_event_consume(ev); return true }
 	if modal == .None && ke.vk == VK_ESCAPE && (app.design_lmb_down || app.vec_lmb_down || app.instr.rope_press.active) {
 		app.design_lmb_down,app.vec_lmb_down = false,false
 		app.ui.box_select,app.instr.rope_press = {},{}
@@ -2593,9 +2616,39 @@ app_route_stage_modal :: proc(app: ^App_State, modal: Active_Modal, ev: ^Input_E
 		return true
 	}
 	if app.studio == .Instructions && modal != .Modal_Transform && modal != .Modal_Align && modal != .Modal_Auto_Select_Chord {
+		if ke.vk==VK_ESCAPE && (app.instr.property.scrubbing || app.instr.property.menu!=.None) {
+			property_cancel(app)
+			app.ui.active_key = 0
+			input_event_consume(ev)
+			return true
+		}
+		if app.instr.inserting_page {
+			if ke.vk == VK_ESCAPE { instr_cancel_page_insert(&app.instr) }
+			input_event_consume(ev)
+			return true
+		}
+		vk := ke.scan == 0 ? ke.vk : studio_key(ke.scan)
+		if modal == .None && ke.shift && !ke.ctrl && !ke.alt && vk == 'A' && app.instr.prefix == 0 &&
+		   (app.instr.place.preset == .None || app.instr.place.persistent) && instr_canvas_active(app,focused_node,input.mouse_pos) {
+			if !ke.repeated { _ = scratch_open(app,input.mouse_pos,true) }
+			input_event_consume(ev)
+			return true
+		}
+		if app.instr.place.edit!=0 && ke.shift && ke.vk>='1' && ke.vk<='3' && canvas_mode_key(app,ke^) {
+			input_event_consume(ev)
+			return true
+		}
+		if (app.instr.place.persistent || app.instr.place.edit!=0) && ke.ctrl && (ke.vk=='Z' || ke.vk=='Y') { return false }
+		if app.instr.place.preset != .None && artwork_key(app,ke.vk,true) { input_event_consume(ev); return true }
 		if ke.scan != 0 { ke.vk = studio_key(ke.scan) }
 		if ke.repeated || ke.vk == 0 { input_event_consume(ev); return true }
 		canvas := instr_canvas_active(app,focused_node,input.mouse_pos)
+		if canvas && ke.vk == VK_OEM_3 && !ke.ctrl && !ke.shift && !ke.alt {
+			app_push_command(app,Cmd_Instr{action=.Toggle_Helpers})
+			input_event_consume(ev)
+			return true
+		}
+		if artwork_key(app,ke.vk,canvas) { input_event_consume(ev); return true }
 		spline := !canvas && instr_has_rope(&app.instr)
 		if app.instr.prefix == 0 {
 			if (canvas || spline || app.draw.parts_only && ke.shift && ke.vk == '1') && canvas_mode_key(app,ke^,spline) {
@@ -3057,13 +3110,13 @@ app_route_input_events :: proc(app: ^App_State, q: ^Input_Queue, input: UI_Input
 		// Keep native text and navigation events intact until the studio shortcut layer.
 		list_input := app.palette.kind != .None || app.font_menu_item != 0 || (focused_node != nil && focused_node.search_open)
 		if ev.key.ctrl && ev.key.vk == VK_SPACE {
-			ev.key.vk, ev.key.ctrl = VK_RETURN, ev.key.shift || app.inspector_edit.field == .Label_Text
+			ev.key.vk, ev.key.ctrl = VK_RETURN, ev.key.shift || app.inspector_edit.input.multiline
 			ev.ctrl = ev.key.ctrl
 		} else if ev.key.alt && list_input && (ev.key.vk == 'W' || ev.key.vk == 'S') {
 			ev.key.vk, ev.key.alt = ev.key.vk == 'W' ? VK_UP : VK_DOWN, false
 			ev.alt = false
 		}
-		if app.font_menu_item != 0 && app.vector_space.selected_item != app.font_menu_item {
+		if app.font_menu_item != 0 && app.font_menu_item != PROPERTY_FONT && app.vector_space.selected_item != app.font_menu_item {
 			app.font_menu_item = 0
 		}
 		modal := app_active_modal(app)

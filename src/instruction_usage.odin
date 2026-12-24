@@ -100,7 +100,7 @@ instr_update_use :: proc(s: ^Instr_State,i: int) {
 	u.ranks_dirty = true
 	u.first[i] = 0
 	for v in s.views {
-		if !instr_shown(s,v.id,s.keys[i]) { continue }
+		if v.unnumbered || !instr_shown(s,v.id,s.keys[i]) { continue }
 		u.first[i] = v.id
 		break
 	}
@@ -135,7 +135,7 @@ instr_assign_cuts :: proc(app: ^App_State,model: ^BRP0_Model,linked: ^map[u32]in
 	a := context.temp_allocator
 	cuts := make([]Instr_Cut,len(s.keys),a)
 	order := make(map[u32]int,a)
-	for v,i in s.views { order[v.id] = i+1 }
+	for v,i in s.views { if !v.unnumbered { order[v.id] = i+1 } }
 	if s.manual_maps {
 		for d in s.details {
 			if d.kind != .Used { continue }
@@ -307,6 +307,7 @@ instr_resolve_maps :: proc(app: ^App_State) {
 	if len(s.views) == 0 || snap == nil { return }
 	for v,i in s.views {
 		u.order[v.id] = i
+		if v.unnumbered { continue }
 		p := &u.pages[v.page]
 		p.first = min(p.first,i)
 	}
@@ -340,7 +341,7 @@ instr_resolve_maps :: proc(app: ^App_State) {
 		item,ok := u.placement[key]
 		if !ok || item < 0 {
 			u.missing += 1
-			u.problem_step,u.problem_body = index+1,s.body_index[key]
+			u.problem_step,u.problem_body = instr_number(s,index).step,s.body_index[key]
 			return
 		}
 		p.needed[key] = true
@@ -357,7 +358,7 @@ instr_resolve_maps :: proc(app: ^App_State) {
 		append(&p.sheets,Instr_Sheet{id=id,rank=sheet.sheet_rank,first=index,size=size})
 	}
 	if s.manual_maps {
-		for d in s.details { if d.kind == .Used { add(app,&seen,d.key,u.order[d.view]) } }
+		for d in s.details { if d.kind == .Used && !s.views[u.order[d.view]].unnumbered { add(app,&seen,d.key,u.order[d.view]) } }
 	} else {
 		for cut,i in cuts {
 			if cut.step != 0 && cut.slot != 0 { add(app,&seen,s.keys[i],cut.step-1) }
@@ -412,5 +413,5 @@ instr_preview_maps :: proc(app: ^App_State) {
 		i,found := s.usage.removed[d.key]
 		if found && s.views[i].id == d.view { changes -= 1 } else { changes += 1 }
 	}
-	app_set_status(app,"%d map mark changes · %d unresolved · first conflicting page %d (0 = none) · labels preserved",changes,s.usage.missing,instr_map_conflict(s))
+	app_set_status(app,"%d map mark changes · %d unresolved · first conflicting page %d (0 = none) · labels preserved",changes,s.usage.missing,instr_map_conflict(app))
 }

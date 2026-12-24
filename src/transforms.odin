@@ -151,20 +151,21 @@ evaluate_numeric_edit :: proc(app: ^App_State,c: Cmd_Edit_Selected) -> (edit: Nu
 	expr := strings.to_lower(c.expression,context.temp_allocator)
 	edit.values = make([]f64,len(sel.item_slots),context.temp_allocator)
 	frames: []Path_Frame
-	if len(sel.curve_slots) > 0 {
-		if c.field != .Pos_X && c.field != .Pos_Y && c.field != .Rot_Deg { return }
+	if len(sel.curve_slots) > 0 && (c.field == .Pos_X || c.field == .Pos_Y || c.field == .Rot_Deg) {
 		frames = selected_path_frames(app)
 		edit.curves = make([]Draw_Curve,len(sel.curve_slots),context.temp_allocator)
 		edit.angles = make([]f64,len(sel.curve_slots),context.temp_allocator)
 	}
-	for j in 0 ..< sel.sel_cnt {
+	supported := false
+	for j in 0 ..< len(edit.values)+len(frames) {
 		k := j-len(edit.values)
 		old: f64
 		if k < 0 {
 			valid: bool
 			old,valid = inspector_number(&vs.items[sel.item_slots[j]],c.field)
-			if !valid { return }
+			if !valid { continue }
 		} else { old = path_number(frames[k],c.field) }
+		supported = true
 		e := Number_Expr{expr,old}
 		v,valid := expr_value(&e,0,0)
 		if !valid || len(e.rest) != 0 || !(math.abs(v) <= 1e9) ||
@@ -183,7 +184,7 @@ evaluate_numeric_edit :: proc(app: ^App_State,c: Cmd_Edit_Selected) -> (edit: Nu
 		apply_curve_delta(&edit.curves[k],p)
 		edit.angles[k] = normalize_deg_180(edge.rot_deg+p.angle_deg)
 	}
-	return edit,true
+	return edit,supported
 }
 
 apply_numeric_item :: proc(it: ^Flat_Item,field: Inspector_Field,v: f64) {
@@ -206,17 +207,18 @@ commit_numeric_edit :: proc(app: ^App_State,c: Cmd_Edit_Selected) -> bool {
 	record := sel.sel_cnt <= app_undo_delta_limit(vector_space_total_count(vs))
 	for i in sel.item_slots { if vs.items[i].kind == .Sheet { record = false; break } }
 	for i,k in sel.item_slots {
+		if old,valid := inspector_number(&vs.items[i],c.field); !valid || old==edit.values[k] { continue }
 		if record { append(&app.pending_undo_deltas,Undo_Delta_Slot{slot=i,before=pack_undo_item(vs,i)}) }
 		apply_numeric_item(&vs.items[i],c.field,edit.values[k])
 	}
 	// Capture every endpoint before writing through shared node references.
-	if record {
+	if record && len(edit.curves)>0 {
 		for i in sel.curve_slots {
 			slot := len(vs.items)+i
 			append(&app.pending_undo_deltas,Undo_Delta_Slot{slot=slot,before=pack_undo_item(vs,slot)})
 		}
 	}
-	for i,k in sel.curve_slots {
+	for i,k in sel.curve_slots[:len(edit.curves)] {
 		edge := &vs.curves[i]
 		edge.rot_deg = edit.angles[k]
 		c := edit.curves[k]
@@ -266,7 +268,11 @@ preview_numeric_items :: proc(app: ^App_State,edit: Numeric_Edit) {
 		}
 	}
 	vs.preview_items = make(map[int]^Flat_Item,len(sel.item_slots),context.temp_allocator)
-	for i,k in sel.item_slots { apply_numeric_item(vector_edit_item(vs,i),edit.field,edit.values[k]) }
+	for i,k in sel.item_slots {
+		if old,valid := inspector_number(&vs.items[i],edit.field); valid && old!=edit.values[k] {
+			apply_numeric_item(vector_edit_item(vs,i),edit.field,edit.values[k])
+		}
+	}
 	if (sel.parts > 0 || sel.has_sheet) && vector_update_hosts(vs,false,sel.has_sheet ? nil : sel.item_slots[:]) {
 		vector_update_part_ids(vs)
 	}

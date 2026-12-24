@@ -29,6 +29,11 @@ canvas_navigate :: proc(pan: ^Vec2_f64,zoom: ^f32,delta: Vec2,wheel: f32,anchor:
 	pan^ += Vec2_f64(delta)/max(f64(zoom^),1e-12)
 }
 
+vector_grid :: proc(vs: ^Vector_Space_State, vr: Rect) -> Vec3 {
+	origin := vector_mm_to_screen(vs,vr,{})
+	return {origin.x,origin.y,canvas_dot_step(vs.zoom)}
+}
+
 vector_mm_to_screen :: proc(vs: ^Vector_Space_State, vr: Rect, p_mm: Vec2_f64) -> Vec2 {
 	return canvas_screen({vr.x0+28,vr.y0+28},vs.pan_mm,vs.zoom,p_mm)
 }
@@ -601,7 +606,7 @@ app_emit_vector_space_geometry :: proc(app: ^App_State, vr: Rect, dl: ^Vector_2D
 	nodes := app.draw.tool == .Nodes
 	aligning := app.vec_rot_align.active && app.vec_transform_active && !nodes
 	ghost := aligning && app.vec_rot_align.has_edge
-	dl.retained = vs.preview_items == nil && vs.preview_label == nil && (app.draw.tool == .Off || nodes) && app.renderer.initialized &&
+	dl.retained = vs.preview_items == nil && vs.preview_label == nil && vs.preview_text=="" && (app.draw.tool == .Off || nodes) && app.renderer.initialized &&
 	              len(vs_search) == 0 &&
 	              (!app.vec_transform_active || app.preview.gpu_active || nodes || aligning)
 	miss := &app.profiler.sample.cache_miss

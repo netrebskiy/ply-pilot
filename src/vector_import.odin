@@ -47,6 +47,7 @@ SVG_Frame :: struct {
 	x,y,p: Vec2_f64,
 	layer: Proj_Layer,
 	skip,hidden: bool,
+	viewport: Vec2_f64,
 }
 
 svg_vector :: proc(f: SVG_Frame,v: Vec2_f64) -> Vec2_f64 { return f.x*v.x+f.y*v.y }
@@ -280,6 +281,8 @@ svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve,shapes: 
 	}
 	if shapes != nil && doc.elements[0].ident != "svg" { return false }
 	append(&stack,Visit{0,{x={unit,0},y={0,unit},layer=layer},0,false,{fill=0xff000000,width=1}})
+	gradients := SVG_Gradients{elements=doc.elements[:],ids=ids,child=child,prev=prev}
+	if shapes != nil { gradients.defs = make(map[int]SVG_Gradient_Def,context.temp_allocator) }
 	budget := len(doc.elements)+1000000
 	for len(stack)>0 {
 		item := pop(&stack)
@@ -294,6 +297,10 @@ svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve,shapes: 
 		}
 		if el.ident == "svg" {
 			view := svg_attr(&el,"viewBox")
+			if shapes != nil {
+				w,h := svg_length(&el,"width"),svg_length(&el,"height")
+				f.viewport = {w > 0 ? w : 300,h > 0 ? h : 150}
+			}
 			if len(view) > 0 {
 				v: [4]f64
 				for &x in v { ok: bool; x,ok = svg_number(&view); if !ok { return false } }
@@ -304,6 +311,7 @@ svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve,shapes: 
 				sx,sy := w/v[2],h/v[3]
 				if svg_attr(&el,"preserveAspectRatio") != "none" { sx,sy = min(sx,sy),min(sx,sy) }
 				f.p += svg_vector(f,{(w-sx*v[2])*0.5-v[0]*sx,(h-sy*v[3])*0.5-v[1]*sy})
+				f.viewport = {w/sx,h/sy}
 				f.x *= sx
 				f.y *= sy
 			}
@@ -343,12 +351,6 @@ svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve,shapes: 
 		for j := child[item.index]; j != 0; j = prev[j] { append(&stack,Visit{j,f,item.depth,false,paint}) }
 		if f.hidden { continue }
 		begin := len(out)
-		defer {
-			if shapes != nil && len(out) > begin {
-				paint.width *= math.sqrt(math.abs(draw_cross(f.x,f.y)))
-				append(shapes,SVG_Shape{begin,len(out),paint})
-			}
-		}
 		switch el.ident {
 		case "text","image","style","foreignObject":
 			if shapes != nil { return false }
@@ -376,10 +378,27 @@ svg_read :: proc(data: []u8,layer: Proj_Layer,out: ^[dynamic]Draw_Curve,shapes: 
 					svg_emit(out,f,{a=a+centers[(j+3)%4]+radial[j],b=a+center+radial[j]})
 					vector_import_ellipse(out,f,a+center,{rx,0},{0,ry},f64(j-1)*math.PI/2,math.PI/2)
 				}
-				continue
+			} else {
+				pts := [4]Vec2_f64{a,a+{w,0},a+{w,h},a+{0,h}}
+				for pt,j in pts { svg_emit(out,f,{a=pt,b=pts[(j+1)%4]}) }
 			}
-			pts := [4]Vec2_f64{a,a+{w,0},a+{w,h},a+{0,h}}
-			for pt,j in pts { svg_emit(out,f,{a=pt,b=pts[(j+1)%4]}) }
+		}
+		if shapes != nil && len(out) > begin {
+			paint.width *= math.sqrt(math.abs(draw_cross(f.x,f.y)))
+			sh := SVG_Shape{begin=begin,end=len(out),paint=paint}
+			for ref,i in paint.refs {
+				if ref == "" { continue }
+				g,ok := svg_resolve_gradient(&gradients,ref,f,out[begin:])
+				if !ok { return false }
+				sh.gradients[i] = g
+				// A zero-area object bounding box has no paint server.
+				if g == nil {
+					if i == 0 { sh.paint.fill = 0 } else { sh.paint.stroke = 0 }
+				}
+			}
+			if sh.paint.fill == 0 && (sh.paint.stroke == 0 || sh.paint.width <= 0) { continue }
+			sh.paint.refs = {}
+			append(shapes,sh)
 		}
 	}
 	return true

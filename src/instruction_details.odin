@@ -58,7 +58,6 @@ instr_detail_command :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	v := s.views[s.active]
 	if c.action == .Rope {
 		cam := instr_work_view(app).camera
-		if v.roll != 0 { camera_free_orbit(&cam,0,0,f32(v.roll)) }
 		r,u,f := camera_basis(cam)
 		size := f64(camera_ortho_half_height(cam))
 		x,y := Vec3_f64(r)*size,Vec3_f64(u)*size
@@ -234,12 +233,15 @@ instr_effects :: proc(app: ^App_State,p: ^Render_Scene_Params,view: u32,preview,
 	copying := preview && s.edit.rope && len(s.edit.copies) > 0 && s.views[s.active].id == view
 	copy_spans,editing_selected := 0,0
 	ed := &app.inspector_edit
+	proposal: Property_Preview
+	if preview && s.property.key in DETAIL_PROPERTIES { proposal = property_proposal(app) }
 	intensity := f64(-1)
 	if preview && ed.field == .Xray_Intensity {
 		if c,ok := app_inspector_command(app).(Cmd_Instr); ok { intensity = f64(c.delta.x) }
 	}
 	for saved,k in s.details {
 		d := saved
+		if proposal.valid { if item,ok := proposal.details[k]; ok { d = item } }
 		if d.view != view || d.kind == .Used || d.kind == .Engraving { continue }
 		if preview && (intensity >= 0 || ed.scrub_field == .Xray_Intensity) && xray_target(app,k) {
 			if intensity < 0 { intensity = clamp(xray_intensity(d)+ed.scrub_delta,0,200) }

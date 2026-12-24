@@ -79,11 +79,16 @@ instr_callout_valid :: proc(sp: ^String_Pool,x: Instr_Callout) -> bool {
 	return true
 }
 
+instr_set_callout :: proc(o: ^Instr_Object,link: Instr_Callout) {
+	x := link
+	mem.copy(&o.text[0],&x,size_of(x))
+}
+
 instr_pack_callout :: proc(app: ^App_State,o: ^Instr_Object,first: Instr_Callout,extra: []Instr_Dot) {
 	x := first
 	x.dot_version = 1
 	x.extra = str_pool_intern(&app.vector_space.str_pool,string(mem.slice_to_bytes(extra)))
-	mem.copy(&o.text[0],&x,size_of(x))
+	instr_set_callout(o,x)
 }
 
 // Never silently display a stale common ID if Arrange later splits a group.
@@ -137,8 +142,8 @@ instr_combine_callouts :: proc(app: ^App_State) -> bool {
 
 when #config(CALLOUT_PROFILE,false) { profile_surfaces,profile_triangles,profile_mask_triangles: int }
 
-// Pick once on the selected body. A projected box center can be in a cutout.
-// Keep the triangle centroid relative to the same pivot used by the 3D tile.
+// Seed the label search on the part. Keep this surface point as a fallback
+// for models without usable edge topology in the step.
 instr_callout_surface :: proc(app: ^App_State,v: Instr_View,i: int) -> (offset: Vec3_f64,dot: Vec2_f64,ok: bool) {
 	snap := app_get_snapshot(app)
 	when #config(CALLOUT_PROFILE,false) { profile_surfaces += 1 }
@@ -177,6 +182,8 @@ instr_callout_surface :: proc(app: ^App_State,v: Instr_View,i: int) -> (offset: 
 
 CALLOUT_INK :: 0xff111111
 CALLOUT_RADIUS :: 0.5
+CALLOUT_INSET :: 1.0
+CALLOUT_OUTLINE :: 0.18
 
 // Leave clear space around the glyphs even when the label has been rotated.
 instr_callout_leader :: proc(o: Instr_Object,target: Vec2_f64) -> Instr_Stroke {
@@ -189,24 +196,151 @@ instr_callout_leader :: proc(o: Instr_Object,target: Vec2_f64) -> Instr_Stroke {
 	return {target,k > 1 ? center+d/k : target,0.28,CALLOUT_INK,o.page}
 }
 
-instr_callout_anchor :: proc(app: ^App_State,v: Instr_View,x: Instr_Callout,preview: bool) -> (Vec2_f64,bool) {
+// Compare in paper space so the wide step's aspect ratio and the occurrence's
+// stretch both affect which edge is closest. Ignore triangulation seams.
+Callout_Projection :: struct {
+	model: u64,
+	pivot,xrow,yrow: Vec3,
+	center,size: Vec2,
+	label: Vec2_f64,
+}
+
+Callout_Edge :: struct {
+	using projection: Callout_Projection,
+	dot,normal: Vec2_f64,
+	best: f64,
+}
+
+callout_project :: proc(p: ^Callout_Edge,v: Vec3) -> Vec2 {
+	d := v-p.pivot
+	return p.center+Vec2{dot32(d,p.xrow),dot32(d,p.yrow)}
+}
+
+callout_segment :: proc(p: ^Callout_Edge,a,b: Vec2) {
+	d := b-a
+	lo,hi := instr_guide_interval({0,0,p.size.x,p.size.y},a,d,0)
+	if lo >= hi { return }
+	u := Vec2_f64(d)
+	t := clamp(draw_dot(p.label-Vec2_f64(a),u)/max(1e-20,draw_dot(u,u)),f64(lo),f64(hi))
+	q := Vec2_f64(a)+u*t
+	for k in 0..<2 { q[k] = clamp(q[k],0,f64(p.size[k])) }
+	dist := draw_dot(q-p.label,q-p.label)
+	if dist < p.best { p.best,p.dot,p.normal = dist,q,draw_perp(u) }
+}
+
+// Intersect a short section of the leader with the projected solid. Use
+// only the connected span touching the edge, including at holes and thin
+// walls. The triangles may be split across faces and arrive in any order.
+callout_inset :: proc(snap: ^Render_Snapshot,i: int,p: ^Callout_Edge) {
+	d := p.dot-p.label
+	if p.best<1e-12 { d = p.normal }
+	if draw_dot(d,d)<1e-16 { return }
+	d /= draw_len(d)
+	reach :: 2*CALLOUT_INSET
+	eps :: 1e-5 // Projected edges and mesh vertices use f32.
+	low,high := -f64(reach),f64(reach)
+	for k in 0..<2 {
+		if abs(d[k])<1e-12 { continue }
+		a,b := -p.dot[k]/d[k],(f64(p.size[k])-p.dot[k])/d[k]
+		low,high = max(low,min(a,b)),min(high,max(a,b))
+	}
+	m := &snap.model
+	body := m.bodies[i]
+	spans := make([dynamic]Vec2_f64,0,0,context.temp_allocator)
+	defer delete(spans)
+	for face in m.faces[body.face_start:][:body.face_count] {
+		idx := m.mesh_indices[face.mesh_index_start:][:face.mesh_index_count]
+		for j := 0; j+2<len(idx); j+=3 {
+			tri: [3]Vec2_f64
+			for &v,k in tri {
+				q := Vec2_f64(callout_project(p,m.mesh_verts[idx[j+k]].pos))-p.dot
+				v = {draw_dot(d,q),draw_cross(d,q)}
+			}
+			if min(tri[0].y,tri[1].y,tri[2].y)>0 || max(tri[0].y,tri[1].y,tri[2].y)<=0 { continue }
+			lo,hi := f64(reach),-f64(reach)
+			for a,k in tri {
+				b := tri[(k+1)%3]
+				if (a.y>0)==(b.y>0) { continue }
+				t := a.x+(b.x-a.x)*(a.y/(a.y-b.y))
+				lo,hi = min(lo,t),max(hi,t)
+			}
+			lo,hi = max(low,lo),min(high,hi)
+			if lo<=eps && hi>=reach {
+				p.dot += d*CALLOUT_INSET
+				return
+			}
+			if hi>lo { append(&spans,Vec2_f64{lo,hi}) }
+		}
+	}
+	slice.sort_by(spans[:],proc(a,b: Vec2_f64) -> bool { return a.x<b.x })
+	lo,hi := 0.0,-max(f64)
+	for span in spans {
+		if span.x>hi+eps {
+			if span.x>eps { break }
+			lo = span.x
+		}
+		hi = max(hi,span.y)
+	}
+	// Prefer continuing away from the label. Reverse if it is over the
+	// part. Half of the clipped span keeps the dot centered on thin stock.
+	if hi>=-eps { p.dot += d*(hi>eps ? hi : lo)*0.5 }
+}
+
+callout_nearest_edge :: proc(snap: ^Render_Snapshot,i: int,p: ^Callout_Edge) {
+	m := &snap.model
+	body := m.bodies[i]
+	// The snapshot stores segment pairs in edge ID order before the markings.
+	// Reuse the renderer's curve samples, including arcs and splines.
+	verts := snap.edge_verts[:len(snap.edge_verts)-int(snap.marking_count)]
+	for face in m.faces[body.face_start:][:body.face_count] {
+		for loop in m.loops[face.loop_start:][:face.loop_count] {
+			for co in m.coedges[loop.coedge_start:][:loop.coedge_count] {
+				e := &m.edges[co.edge_id]
+				if Curve_Type(e.curve_type) == .Line {
+					callout_segment(p,callout_project(p,Vec3(e.p0)),callout_project(p,Vec3(e.p1)))
+					continue
+				}
+				start,_ := slice.binary_search_by(verts,co.edge_id,proc(v: Edge_Vertex,id: u32) -> slice.Ordering {
+					return slice.cmp(v.edge_id,id)
+				})
+				for j := start; j<len(verts) && verts[j].edge_id==co.edge_id; j+=2 {
+					callout_segment(p,callout_project(p,verts[j].pos),callout_project(p,verts[j+1].pos))
+				}
+			}
+		}
+	}
+}
+
+instr_callout_anchor :: proc(app: ^App_State,v: Instr_View,x: Instr_Callout,label: Vec2_f64,preview: bool) -> (Vec2_f64,bool) {
 	key := x.key
 	s := &app.instr
 	snap := app_get_snapshot(app)
 	i,ok := s.body_index[key]
 	if !ok || snap == nil || i >= len(snap.body_fit) || !snap.body_fit[i].valid { return {},false }
-	o,_ := instr_override(s,v.id,key)
-	if preview && s.edit.bodies != nil {
-		if pending,exists := s.edit.overrides[{key,u64(v.id)}]; exists { o = pending }
-	}
+	o := instr_display_pose(s,v.id,key,preview)
 	if o.visibility == BODY_FLAG_HIDDEN { return {},false }
 	b := snap.body_fit[i].fit
-	center := (b.min+b.max)*0.5+o.move+instr_rotate(o,instr_stretch(o,x.anchor))
 	size := instr_size(v)
 	vp,_,_,_ := camera_view_proj(instr_viewport_camera(v,{}),size.x/size.y)
-	p := camera_project_point(vp,{0,0,size.x,size.y},Vec3(center))
-	if p.x < 0 || p.y < 0 || p.x > size.x || p.y > size.y { return {},false }
-	dot := Vec2_f64(p)+x.offset
+	pivot,center,xrow,yrow := step_projection(vp,b,o,1)
+	// A canvas drag should only revisit the edges of the moving label's parts.
+	// Store one result per occurrence in the step, independent of pan and zoom.
+	slot := [2]u32{v.id,u32(i)}
+	projection := Callout_Projection{snap.generation,pivot,xrow*size.x,yrow*size.y,center*size,size,label-v.pos}
+	p: Callout_Edge
+	if preview { p = s.callout_edges[slot] }
+	if !preview || p.projection != projection {
+		p = {projection=projection,best=max(f64)}
+		callout_nearest_edge(snap,i,&p)
+		if p.best!=max(f64) { callout_inset(snap,i,&p) }
+		if preview { s.callout_edges[slot] = p }
+	}
+	if p.best == max(f64) {
+		q := p.center+Vec2{dot32(Vec3(x.anchor),p.xrow),dot32(Vec3(x.anchor),p.yrow)}
+		if q.x < 0 || q.y < 0 || q.x > size.x || q.y > size.y { return {},false }
+		p.dot = Vec2_f64(q)
+	}
+	dot := p.dot+x.offset
 	return v.pos+dot,dot.x >= 0 && dot.y >= 0 && dot.x <= f64(size.x) && dot.y <= f64(size.y)
 }
 
@@ -242,6 +376,12 @@ instr_add_callouts :: proc(app: ^App_State,automatic: bool) -> bool {
 	links := make([]int,len(s.objects),a)
 	paper := make([]int,int(s.pages)+1,a)
 	art := make([]int,len(paper),a)
+	frames := make(map[u32][dynamic]int,a)
+	for v,i in s.views {
+		if !step_framed(app,v) { continue }
+		if v.page not_in frames { frames[v.page] = make([dynamic]int,a) }
+		append(&frames[v.page],i)
+	}
 	for o,i in s.objects {
 		if o.kind == .Page { paper[o.page] = i+1; continue }
 		if o.kind != .Callout {
@@ -294,7 +434,7 @@ instr_add_callouts :: proc(app: ^App_State,automatic: bool) -> bool {
 			x := Instr_Callout{key=key,parent=v.id,parent_center=v.pos+instr_half(v)}
 			if old,exists := placed[key]; exists {
 				x.anchor,x.offset = old.anchor,old.offset
-				if _,ok := instr_callout_anchor(app,v,x,false); !ok { skipped += 1; continue }
+				if _,ok := instr_callout_anchor(app,v,x,instr_object_center(s.objects[old.index]),false); !ok { skipped += 1; continue }
 				if added == 0 { instr_begin_callout_selection(app) }
 				s.selected[instr_object_id(s.objects[old.index])] = true
 				added += 1
@@ -307,7 +447,7 @@ instr_add_callouts :: proc(app: ^App_State,automatic: bool) -> bool {
 		}
 		if len(layout.targets) == 0 { continue }
 		if layout.mask == nil { layout.mask = new(Callout_Mask,a) }
-		callout_background(app,index,layout.mask,page,art[v.page],links)
+		callout_background(app,index,layout.mask,page,art[v.page],links,frames[v.page][:])
 		for job in layout.targets { callout_block_dot(&layout,job.dot) }
 		clear(&layout.heads)
 		clear(&layout.obstacles)
@@ -317,7 +457,7 @@ instr_add_callouts :: proc(app: ^App_State,automatic: bool) -> bool {
 			x := instr_callout(old)
 			it := instr_callout_dots(&app.vector_space.str_pool,x)
 			for {
-				dot,visible := instr_callout_anchor(app,v,x,false)
+				dot,visible := instr_callout_anchor(app,v,x,instr_object_center(old),false)
 				if !visible { dot = instr_object_center(old) }
 				callout_reserve(&layout,old,dot)
 				if !instr_next_dot(&it,&x) { break }
@@ -354,7 +494,8 @@ instr_add_callouts :: proc(app: ^App_State,automatic: bool) -> bool {
 			clear(&extra)
 			for job,i in group {
 				if i != 0 { append(&extra,Instr_Dot{job.link.key,job.link.anchor,job.link.offset}) }
-				callout_reserve(&layout,o,job.dot)
+				dot,_ := instr_callout_anchor(app,v,job.link,pos,false)
+				callout_reserve(&layout,o,dot)
 			}
 			instr_pack_callout(app,&o,group[0].link,extra[:])
 			append(&s.objects,o)
@@ -371,9 +512,14 @@ instr_add_callouts :: proc(app: ^App_State,automatic: bool) -> bool {
 	return added > 0
 }
 
+// Scale the offset of the label center without changing its printed size.
+instr_scale_callout :: proc(o: ^Instr_Object,x: Instr_Callout,ratio: f64) {
+	if ratio != 1 { o.pos += (instr_object_center(o^)-x.parent_center)*(ratio-1) }
+}
+
 // Carry labels through page layout and step moves. Explicitly moved labels
 // already have their final coordinates. A step always owns its label's page.
-instr_follow_callouts :: proc(s: ^Instr_State) {
+instr_follow_callouts :: proc(s: ^Instr_State,ratios: map[u32]f64 = nil) {
 	order: map[u32]int
 	for &o in s.objects {
 		if o.kind != .Callout { continue }
@@ -386,53 +532,79 @@ instr_follow_callouts :: proc(s: ^Instr_State) {
 		if !ok { continue }
 		v := s.views[i]
 		center := v.pos+instr_half(v)
-		if !s.selected[instr_object_id(o)] { o.pos += center-x.parent_center }
+		if !s.selected[instr_object_id(o)] {
+			if ratio,scaled := ratios[v.id]; scaled { instr_scale_callout(&o,x,ratio) }
+			o.pos += center-x.parent_center
+		}
 		o.page = v.page
 		x.parent_center = center
 		mem.copy(&o.text[0],&x,size_of(x))
 	}
 }
 
-instr_draw_callout :: proc(app: ^App_State,o: Instr_Object,carried: []bool,offsets: []Vec2_f64) {
+instr_draw_callout :: proc(app: ^App_State,o: Instr_Object,offsets: []Vec2_f64,stationary: bool) {
 	s,c := &app.instr,&app.instr.board
 	instr_resolve_maps(app)
 	x := instr_callout(o)
 	i,ok := s.usage.order[x.parent]
 	if !ok { return }
-	v := s.views[i]
+	base := s.views[i]
+	v := property_step(s,base)
 	selected := s.selected[instr_object_id(o)]
-	if s.edit.canvas && s.edit.valid && s.edit.modified && s.selected[u64(v.id)] {
-		if s.edit.mode != .Move || s.edit.placement.delta.angle_deg != 0 { instr_place_view(s.edit.placement,&v) }
+	if !stationary && s.selected[u64(v.id)] {
+		if instr_preview_placement(&s.edit) { instr_place_view(s.edit.placement,&v) }
+		v.pos += s.edit.offset
 	}
-	if s.selected[u64(v.id)] || instr_carried(carried,v.page) { v.pos += s.edit.offset }
 	label := o
-	if !selected { label.pos += v.pos+instr_half(v)-x.parent_center }
+	if !selected || instr_scale_with_parent(s,o) {
+		instr_scale_callout(&label,x,instr_half(v).x/instr_half(base).x)
+		label.pos += v.pos+instr_half(v)-x.parent_center
+	}
 	v.pos += instr_shift(offsets,i)
-	h := instr_object_half(label)
-	r := instr_position(c,label.pos,Vec2(h*2))
+	// A leader can cross the canvas even when both ends are off screen.
+	bounds := instr_object_bounds(label)
+	r := instr_position(c,bounds.min,Vec2(bounds.max-bounds.min))
+	frame := instr_position(c,v.pos,instr_size(v))
+	pad := 6+c.zoom*(CALLOUT_RADIUS+CALLOUT_OUTLINE)
+	if !s.edit.leader_drag && !instr_box_hit(c.rect,{min(r.x0,frame.x0)-pad,min(r.y0,frame.y0)-pad,
+	                                               max(r.x1,frame.x1)+pad,max(r.y1,frame.y1)+pad}) { return }
+	center := instr_object_center(label)
 	text := instr_callout_text(app,x)
+	if label.arrow_hidden {
+		if instr_object_visible(c,label) { instr_label(app,label,text) }
+		return
+	}
 	it := instr_callout_dots(&app.vector_space.str_pool,x)
+	dots: []Instr_Dot
+	if s.proposal.valid { dots = s.proposal.objects[o.id].dots }
 	for n := 1; ; n += 1 {
 		active := selected && s.leader == n
-		target,visible := instr_callout_anchor(app,v,x,true)
+		if n>1 && len(dots)>0 { x.offset = dots[n-2].offset }
+		target,visible := instr_callout_anchor(app,v,x,center,true)
 		if active { target += s.edit.leader_delta }
 		if visible {
 			l := instr_callout_leader(label,target)
 			origin := Vec2{c.rect.x0,c.rect.y0}
 			a := canvas_screen(origin,c.pan,c.zoom,l.a)
 			b := canvas_screen(origin,c.pan,c.zoom,l.b)
-			color := ui_apply_alpha(l.color,1-app.k3.cb.dim_alpha)
-			diameter := max(2.6,2*c.zoom*CALLOUT_RADIUS)
+			transparency := 1-app.k3.cb.dim_alpha
+			color := ui_apply_alpha(l.color,transparency)
+			white := ui_apply_alpha(0xffffffff,transparency)
+			width := max(active ? 2 : 1,c.zoom*f32(l.width))
+			diameter := max(active ? 10 : 2.6,2*c.zoom*CALLOUT_RADIUS)
+			extra := 2*max(0.75,c.zoom*CALLOUT_OUTLINE)
 			if selected && len(s.selected) == 1 && !app.draw.parts_only {
 				accent := ui_theme_color(&app.ui,.Selection_Outline)
-				overlay_line(app,c.rect,a,a,accent,max(9,diameter+4))
+				if !active { overlay_line(app,c.rect,a,a,accent,max(9,diameter+extra+3)) }
 				if active { color = accent }
 			}
-			overlay_line(app,c.rect,a,b,color,max(active ? 2 : 1,c.zoom*f32(l.width)))
-			overlay_line(app,c.rect,a,a,color,max(active ? 10 : 2.6,diameter))
+			overlay_line(app,c.rect,a,b,white,width+extra)
+			overlay_line(app,c.rect,a,a,white,diameter+extra)
+			overlay_line(app,c.rect,a,b,color,width)
+			overlay_line(app,c.rect,a,a,color,diameter)
 		} else { text = "?" }
 		if !instr_next_dot(&it,&x) { break }
 	}
-	if !instr_box_hit(c.rect,r) && !instr_object_visible(c,label) { return }
+	if !instr_box_hit(c.rect,{r.x0-4,r.y0-4,r.x1+4,r.y1+4}) { return }
 	instr_label(app,label,text)
 }

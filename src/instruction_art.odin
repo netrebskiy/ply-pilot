@@ -11,14 +11,20 @@ Instr_Stroke :: struct {
 	page: u32,
 }
 
+Arrow_Head :: enum u8 { Arrow, Bullet, Square }
+
 Instr_Arrow :: struct {
 	points: [4]Vec2_f64,
 	width: f64,
 	fade: bool,
 	_reserved: [7]u8, // Keep the original 80-byte payload intact.
 	color: u32,
+	_pad: u32,
+	head: Arrow_Head,
+	box_tail: bool,
+	covered: bool, // Target lies under its symbol. Retain the curve until it reappears.
 }
-#assert(size_of(Instr_Arrow) <= 96)
+#assert(offset_of(Instr_Arrow,head)==88 && size_of(Instr_Arrow)==96)
 
 // An arrow uses the fixed object payload formerly reserved for note text.
 instr_arrow :: proc(o: Instr_Object) -> Instr_Arrow {
@@ -54,10 +60,14 @@ instr_arrow_curve :: proc(shape: Instr_Arrow) -> Draw_Curve {
 	return {a=shape.points[0],u=shape.points[1],v=shape.points[2],b=shape.points[3],kind=.Cubic}
 }
 
-// Shared cross-sections. The last (collapsed) section is the tip.
+// All heads use the same strip on the canvas and in PNG/PDF. The last
+// section collapses to close the selection outline.
+BULLET_STEPS :: 20
+ARROW_SECTIONS :: 48+1+BULLET_STEPS
 Arrow_Section :: struct { a,b: Vec2_f64, alpha: u8 }
 
 instr_arrow_sections :: proc(o: Instr_Object,shape: Instr_Arrow) -> []Arrow_Section {
+	if o.arrow_hidden || shape.covered { return nil }
 	c := instr_arrow_curve(shape)
 	w := shape.width*(o.scale == 0 ? 1 : o.scale)
 	p: [49]Vec2_f64
@@ -69,8 +79,12 @@ instr_arrow_sections :: proc(o: Instr_Object,shape: Instr_Arrow) -> []Arrow_Sect
 	total := dist[48]
 	if total < 1e-6 { return nil }
 	w = min(w,total/4)
-	length := total-2.5*w
-	out := make([dynamic]Arrow_Section,0,52,context.temp_allocator)
+	// Keep the target at the arrow tip or at the center of the marker.
+	head_len := 2.5*w
+	if shape.head==.Square { head_len = w }
+	if shape.head==.Bullet { head_len = math.sqrt(1.25*1.25-0.25)*w }
+	length := total-head_len
+	out := make([dynamic]Arrow_Section,0,ARROW_SECTIONS,context.temp_allocator)
 	for i in 0 ..< 48 {
 		d := p[i+1]-p[max(0,i-1)]
 		if draw_len(d) < 1e-9 { continue }
@@ -81,11 +95,44 @@ instr_arrow_sections :: proc(o: Instr_Object,shape: Instr_Arrow) -> []Arrow_Sect
 		base := p[i]+(p[i+1]-p[i])*((length-dist[i])/(dist[i+1]-dist[i]))
 		dir := p[48]-base
 		if draw_len(dir) < 1e-9 { break }
-		n = draw_perp(dir)*(0.5*w/draw_len(dir))
-		append(&out,Arrow_Section{base-n,base+n,255},Arrow_Section{base-3*n,base+3*n,255},Arrow_Section{p[48],p[48],255})
+		dir /= draw_len(dir)
+		n = draw_perp(dir)*(0.5*w)
+		if shape.head!=.Arrow { base = p[48]-dir*head_len }
+		append(&out,Arrow_Section{base-n,base+n,255})
+		switch shape.head {
+		case .Arrow:
+			append(&out,Arrow_Section{base-3*n,base+3*n,255},Arrow_Section{p[48],p[48],255})
+		case .Square:
+			end := p[48]+dir*w
+			append(&out,Arrow_Section{base-2*n,base+2*n,255},Arrow_Section{end-2*n,end+2*n,255},Arrow_Section{end,end,255})
+		case .Bullet:
+			// Start where the two edges of the shaft meet the disc.
+			arc := math.acos(-head_len/(1.25*w))
+			for j in 1..<BULLET_STEPS {
+				angle := arc*f64(BULLET_STEPS-j)/BULLET_STEPS
+				mid := p[48]+dir*(1.25*w*math.cos(angle))
+				half := n*(2.5*math.sin(angle))
+				append(&out,Arrow_Section{mid-half,mid+half,255})
+			}
+			end := p[48]+dir*(1.25*w)
+			append(&out,Arrow_Section{end,end,255})
+		}
 		break
 	}
 	return out[:]
+}
+
+// Test the same strip as the renderer, including the marker beyond the endpoint.
+instr_arrow_contains :: proc(sections: []Arrow_Section,p: Vec2_f64) -> bool {
+	inside :: proc(a,b,c,p: Vec2_f64) -> bool {
+		x,y,z := draw_cross(b-a,p-a),draw_cross(c-b,p-b),draw_cross(a-c,p-c)
+		return min(x,y,z)>=0 && max(x,y,z)>0 || max(x,y,z)<=0 && min(x,y,z)<0
+	}
+	for i in 1..<len(sections) {
+		a,b := sections[i-1],sections[i]
+		if inside(a.a,a.b,b.a,p) || inside(a.b,b.a,b.b,p) { return true }
+	}
+	return false
 }
 
 instr_arrow_edit :: proc(s: ^Instr_State,c: Cmd_Instr) -> bool {
@@ -187,12 +234,12 @@ instr_ribbon :: proc(k: ^K3_Frame_List,id: u32,shape: Instr_Arrow) -> K3_Range {
 	if len(sections) < 2 { return {} }
 	if !found {
 		entry.span.first = u32(len(k.records))
-		resize(&k.records,len(k.records)+52)
+		resize(&k.records,len(k.records)+ARROW_SECTIONS)
 	}
 	entry.span.lines = u32(len(sections))
 	entry.shape = a
 	k.ribbons[id] = entry
-	pts: [104]Vec2
+	pts: [2*ARROW_SECTIONS]Vec2
 	n := 2*len(sections)-1
 	for section,i in sections {
 		pts[i],pts[n-1-i] = Vec2(section.a),Vec2(section.b)
@@ -383,16 +430,16 @@ instr_page_map :: proc(app: ^App_State,page: Instr_Object) -> ^Instr_Page_Map {
 	return m
 }
 
-// Unnumbered views borrow their parent's visibility and pose. The same canvas
-// transform, selection and undo paths apply to every annotation.
-Detail_Shape :: enum u8 { Square, Rounded, Circle }
+// Historical inset payload. The trailing fields are only used for transient step ink.
+Step_Shape :: enum u8 { Rectangle, Rounded, Circle }
 Instr_Inset :: struct {
 	camera: Orbit_Camera,
 	parent: u32,
-	_reserved: [4]u8, // Preserve the width and style offsets in existing projects.
+	_reserved: u32, // Preserve the width and style offsets in existing projects.
 	width: f32,
-	shape: Detail_Shape,
-	shadow,styled: bool,
+	shape: Step_Shape,
+	shadow,styled,step,wide: bool,
+	radius: f32,
 }
 #assert(size_of(Instr_Inset) <= 96)
 
@@ -409,53 +456,10 @@ instr_pack_inset :: proc(o: ^Instr_Object,x: Instr_Inset) {
 	mem.copy(&o.text[0],&inset,size_of(inset))
 }
 
-instr_selected_detail :: proc(s: ^Instr_State) -> ^Instr_Object {
-	if s.active_inset != 0 {
-		for &o in s.objects { if o.kind == .Inset && instr_object_id(o) == s.active_inset { return &o } }
-	}
-	return nil
-}
-
-instr_camera_id :: proc(s: ^Instr_State,v: Instr_View) -> u64 {
-	if v.id != 0 {
-		if o := instr_selected_detail(s); o != nil { return instr_object_id(o^) }
-	}
-	return u64(v.id)
-}
-
-instr_detail_edit :: proc(s: ^Instr_State,c: Cmd_Instr) -> bool {
-	if int(c.id) >= len(s.objects) { return false }
-	o := &s.objects[c.id]
-	if o.kind != .Inset { return false }
-	x := instr_inset(o^)
-	before := x
-	#partial switch c.action {
-	case .Detail_Width:
-		if !(c.delta.x >= 0 && c.delta.x <= 100) { return false }
-		x.width = c.delta.x
-	case .Detail_Shadow: x.shadow = !x.shadow
-	case .Detail_Shape:
-		if c.axis > u32(Detail_Shape.Circle) { return false }
-		x.shape = Detail_Shape(c.axis)
-	}
-	if x != before {
-		x.styled = true
-		instr_pack_inset(o,x)
-		s.changed = true
-	}
-	return true
-}
-
 instr_add_symbol :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	s := &app.instr
-	kind := c.action == .Checkmark ? Instr_Kind.Check : c.action == .Cross ? Instr_Kind.Cross : Instr_Kind.Inset
+	kind := c.action == .Checkmark ? Instr_Kind.Check : Instr_Kind.Cross
 	o := Instr_Object{kind=kind,pos=Vec2_f64{f64(c.delta.x),f64(c.delta.y)}}
-	if kind == .Inset {
-		if instr_draft(s) { return false }
-		view := instr_work_view(app)
-		x := Instr_Inset{camera=instr_viewport_camera(view,{}),parent=view.id}
-		instr_pack_inset(&o,x)
-	}
 	if c.keep && !instr_draft(s) {
 		v := s.views[s.active]
 		o.pos = v.pos+2*(instr_half(v)-instr_object_half(o))
@@ -464,7 +468,6 @@ instr_add_symbol :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	s.next_object += 1
 	o.id = s.next_object
 	append(&s.objects,o)
-	if kind == .Inset { instr_activate(s,s.active,instr_object_id(o)) }
 	if !app.draw.parts_only || !instr_annotation(kind) {
 		clear(&s.selected)
 		s.selected[instr_object_id(o)] = true
@@ -488,36 +491,14 @@ instr_symbol_strokes :: proc(o: Instr_Object) -> [2]Instr_Stroke {
 }
 
 // Paper dimensions in millimeters. Radius is measured at the outside edge.
-Detail_Frame :: struct { size, width, radius, shadow: f32 }
+Step_Frame :: struct { size, width, radius, shadow: f32 }
 
-instr_detail_frame :: proc(o: Instr_Object) -> Detail_Frame {
+step_frame_geometry :: proc(o: Instr_Object) -> Step_Frame {
 	x := instr_inset(o)
 	size := f32(2*instr_object_half(o).x)
-	radius := x.shape == .Circle ? size*0.5 : x.shape == .Rounded ? size*0.12 : 0
-	return {size,min(size*0.5,x.width),radius,x.shadow ? 1.5 : 0}
-}
-
-instr_inset_tile :: proc(app: ^App_State,o: Instr_Object,r: Rect,preview: bool,layout := false,index := -1) -> View_3D {
-	x := instr_inset(o)
-	for v,i in app.instr.views {
-		if v.id != x.parent { continue }
-		tile := instr_tile(app,i,r,preview,layout,o.id)
-		tile.cam = x.camera
-		tile.frame = instr_detail_frame(o)
-		if preview && index >= 0 && app.instr.selected[instr_object_id(o)] {
-			ed := &app.inspector_edit
-			if ed.scrub_field == .Detail_Width {
-				w := x.width+f32(ed.scrub_delta)
-				if w >= 0 && w <= 100 { tile.frame.width = w }
-			}
-			if ed.field == .Detail_Width && ed.item_id == u32(index) {
-				if c,ok := app_inspector_command(app).(Cmd_Instr); ok { tile.frame.width = c.delta.x }
-			}
-		}
-		if o.angle != 0 { camera_free_orbit(&tile.cam,0,0,f32(o.angle)) }
-		return tile
-	}
-	return {}
+	half := f32(instr_object_half(o).y)
+	radius := x.shape == .Circle ? half : x.shape == .Rounded ? min(half,x.radius) : 0
+	return {size,min(half,x.width),radius,x.shadow ? 1.5 : 0}
 }
 
 instr_arrow_fill :: proc(a: Instr_Arrow) -> u32 {
@@ -563,7 +544,7 @@ instr_art_space :: proc(app: ^App_State) -> ^Vector_Space_State {
 		vs.next_node_id = 0
 		n := 0
 		for o,i in s.objects {
-			if o.kind != .Arrow { continue }
+			if o.kind != .Arrow || o.arrow_hidden { continue }
 			a := instr_arrow(o)
 			for &p in a.points { p = instr_arrow_world(o,p) }
 			c := instr_arrow_curve(a)
@@ -596,7 +577,12 @@ instr_art_command :: proc(app: ^App_State,cmd: Cmd_Draw,projection: ^Vector_Spac
 			rope_clear_selection(s)
 		}
 		app.vec_lmb_down,app.ui.box_select.active = false,false
+		if s.place.edit!=0 {
+			if cmd.tool==.Nodes { return true }
+			artwork_cancel(app)
+		}
 		if cmd.tool == .Nodes {
+			if artwork_edit_begin(app) { return true }
 			rope_clear_selection(s)
 			rope_only(s,-1)
 			s.board.dirty = true
@@ -633,7 +619,7 @@ instr_art_command :: proc(app: ^App_State,cmd: Cmd_Draw,projection: ^Vector_Spac
 		else { instr_select_art(s,vs) }
 	}
 	if cmd.action == .Auto_Select {
-		if cmd.filter != .Nodes && cmd.filter != .Everything { return false }
+		if cmd.filter != .Nodes && cmd.filter != .Everything && cmd.filter != .Same_Type { return false }
 		if cmd.filter == .Everything && len(vs.contours.selected) == 0 {
 			return draw_pick_command(app,vs,{action=.All})
 		}

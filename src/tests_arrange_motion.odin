@@ -5,6 +5,42 @@ import "core:mem"
 import "core:slice"
 import "core:testing"
 
+// The first draw bakes screen coordinates. Navigation must move those same
+// sheet strokes on the GPU exactly as a fresh draw would.
+@(test)
+test_arrange_sheet_navigation :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	app: App_State
+	if !testing.expect(t,app_init(&app,true,0)) { return }
+	defer app_destroy(&app)
+	if !testing.expect(t,render_init_headless(&app.renderer,320,240,&app.ui.font)) { return }
+	if !testing.expect(t,app_execute_command(&app,Cmd_Add_Sheet{size_mm={80,40},pos_mm={40,40},has_pos=true})) { return }
+	vector_space_clear_selection(&app.vector_space)
+	vr := Rect{0,0,320,240}
+	vs := &app.vector_space
+	vs.zoom,vs.pan_mm = 1,{}
+	pixels := make([]u8,320*240*3,context.temp_allocator)
+	retained: u64
+	for pass in 0..<3 {
+		if pass == 1 { vs.pan_mm,vs.zoom = {16,8},1.5 }
+		if pass == 2 { app.renderer.vectors_valid = false }
+		ui_begin_frame(&app.ui,{viewport_w=320,viewport_h=240})
+		dl := Vector_2D_Draw_List{verts=app_vector_vertices(&app)}
+		app_emit_vector_space_geometry(&app,vr,&dl)
+		testing.expect_value(t,dl.reuse,pass == 1)
+		scene := Render_Scene_Params{has_vector_rect=true,vector_rect=vr,vec2d_list=&dl,grid=vector_grid(vs,vr)}
+		render_draw_frame(&app.renderer,&scene)
+		if !testing.expect(t,render_read_image(&app.renderer,"","",pixels)) { return }
+		if pass == 1 { retained = hash_bytes_simd(pixels) }
+		if pass == 2 { testing.expect_value(t,hash_bytes_simd(pixels),retained) }
+		for point in ([2]Vec2_f64{{80,40},{120,60}}) {
+			p := vector_mm_to_screen(vs,vr,point)
+			at := (int(p.y)*320+int(p.x))*3
+			testing.expectf(t,max(pixels[at],pixels[at-3],pixels[at-320*3]) > 80,"Sheet edge missing at %v on pass %d",p,pass)
+		}
+	}
+}
+
 // Opt in with a local .plyp file. Keep timing observations out of assertions.
 when #config(ARRANGE_PROFILE_PROJECT,"") != "" {
 	@(test)
@@ -14,7 +50,8 @@ when #config(ARRANGE_PROFILE_PROJECT,"") != "" {
 		if !testing.expect(t,app_init(&app,true,0)) { return }
 		defer app_destroy(&app)
 		if !testing.expect(t,app_execute_command(&app,Cmd_Load_Project{path=#config(ARRANGE_PROFILE_PROJECT,"")})) { return }
-		app.studio,app.headless = .Arrange,false
+		if !testing.expect(t,app_execute_command(&app,Cmd_Switch_Studio{.Arrange})) { return }
+		app.headless = false
 		defer { app.headless = true }
 		id,_,ok := panel_find_view(app.panels,.Vector_Space)
 		if !testing.expect(t,ok) { return }

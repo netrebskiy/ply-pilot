@@ -81,6 +81,13 @@ project_preview_model :: proc(st: ^Async_Load_State) -> (preview: ^Project_Previ
 	scene := Bin_Reader{data=raw[h.scene_offset:][:h.scene_size]}
 	header,ok := bin_read_val(&scene,PLYP2_Scene_Hdr)
 	if !ok || .Has_Hidden not_in header.meta.flags { return }
+	// Old inset conversion interns frame styles. Leave those manuals to the
+	// owned string pool in project_prepare_baseline, never the mapped columns.
+	if header.meta.external_masks != 0 {
+		rec: Instr_Record
+		mem.copy(&rec,&header.meta.selected_bits[8],size_of(rec))
+		if rec.magic != 0 && rec.objects != 0 && rec.finalized & 9 != 9 { return }
+	}
 	r := Bin_Reader{data=raw[h.string_pool_offset:][:h.string_pool_size]}
 	info,valid := bin_read_val(&r,PLYP2_String_Pool_Hdr)
 	if !valid { return }
@@ -258,6 +265,7 @@ project_loading_frame :: proc(app: ^App_State,input: UI_Input) {
 		}
 	}
 	rp.vector_rect,rp.has_vector_rect = app.ui.vector_rect,app.ui.has_vector_rect
+	if rp.has_vector_rect { rp.grid = vector_grid(&app.vector_space,rp.vector_rect) }
 	rp.ui_draw_list,rp.vec2d_list,rp.k3 = &app.ui.draw_list,&dl,&app.k3
 	if app.renderer.initialized { render_draw_frame(&app.renderer,&rp) }
 }

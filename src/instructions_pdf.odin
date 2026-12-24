@@ -34,6 +34,8 @@ Instr_Print :: struct {
 	score_gpu: Score_GPU_Data,
 	objects: []Instr_Object,
 	graphics: map[u32][]u8,
+	ink: map[u32]Page_Ink,
+	style: Instr_Page_Style,
 	maps,leaders: [dynamic]Instr_Stroke,
 	layers: [dynamic]Instr_Map_Layer,
 	fills: [dynamic]Instr_Map_Fill,
@@ -63,6 +65,8 @@ instr_print_destroy :: proc(p: ^Instr_Print, alloc: mem.Allocator) {
 		delete(tile.flags,alloc)
 		delete(tile.poses,alloc)
 	}
+	for _,d in p.ink { delete(d.edges); delete(d.strips); delete(d.runs) }
+	delete(p.ink)
 	delete(p.tiles,alloc)
 	delete(p.plates,alloc)
 	delete(p.score_swaps,alloc)
@@ -125,29 +129,33 @@ instr_preflight :: proc(app: ^App_State) -> Instr_Preflight {
 	for &o in s.objects { if o.kind == .Page { paper[o.page] = &o } }
 	first: u32
 	for o in s.objects {
-		if o.kind != .Callout || o.page == 0 { continue }
+		if o.kind == .Page || o.kind==.Arrow && o.arrow_hidden { continue }
+		if o.page == 0 { loose += 1; continue }
 		page := paper[o.page]
-		b := instr_object_bounds(o)
+		b := ink_bounds(&app.vector_space,o)
 		end := page.pos+instr_paper(page.format)
 		if b.min.x < page.pos.x || b.min.y < page.pos.y || b.max.x > end.x || b.max.y > end.y {
 			if first == 0 { first = page.page }
 			clipped += 1
 		}
+		if o.kind != .Callout { continue }
 		x := instr_callout(o)
 		i,ok := s.usage.order[x.parent]
 		if !ok || instr_callout_text(app,x) == "?" { unresolved += 1; continue }
 		it := instr_callout_dots(&app.vector_space.str_pool,x)
 		for {
-			_,visible := instr_callout_anchor(app,s.views[i],x,false)
+			visible := true
+			if !o.arrow_hidden { _,visible = instr_callout_anchor(app,s.views[i],x,instr_object_center(o),false) }
 			if !visible || bindings[x.key] != 1 { unresolved += 1; break }
 			if !instr_next_dot(&it,&x) { break }
 		}
 	}
-	conflict := instr_map_conflict(s)
+	conflict := instr_map_conflict(app)
 	prev := -1
 	jump := ""
 	for v,i in s.views {
 		if v.page == 0 { loose += 1; continue }
+		if v.unnumbered { continue }
 		if prev >= 0 && s.views[prev].page > v.page && jump == "" {
 			issue := s.usage.pages[v.page].first < i ? "split sequence" : "pages out of order"
 			jump = fmt.tprintf(" · %s between step %s (page %d) and step %s (page %d)",issue,
@@ -171,7 +179,7 @@ instr_preflight :: proc(app: ^App_State) -> Instr_Preflight {
 	if conflict != 0 { suffix = fmt.tprintf("%s · page %d needs more sheet map space",suffix,conflict) }
 	if missing > 0 { suffix = fmt.tprintf("%s · %d unresolved map placements (step %d, body %d)",suffix,missing,s.usage.problem_step,s.usage.problem_body) }
 	if unresolved > 0 { suffix = fmt.tprintf("%s · %d unresolved part callouts",suffix,unresolved) }
-	app_set_status(app,"%d pages · %d loose views · %d clipped%s",s.pages,loose,clipped,suffix)
+	app_set_status(app,"%d pages · %d loose items · %d clipped%s",s.pages,loose,clipped,suffix)
 	return warning ? .Warnings : .Clean
 }
 
@@ -208,7 +216,8 @@ instr_export :: proc(app: ^App_State, cmd: Cmd_Instr_PDF, png := false) -> bool 
 	if page_count == 0 { return false }
 	count := 0
 	for v in s.views { if mask[v.page] { count += 1 } }
-	for o in s.objects { if o.kind == .Inset && mask[o.page] { count += 1 } }
+	frames := 0
+	for v in s.views { if mask[v.page] && step_styled(v) { frames += 1 } }
 
 	path := cmd.path
 	if path == "" {
@@ -227,11 +236,12 @@ instr_export :: proc(app: ^App_State, cmd: Cmd_Instr_PDF, png := false) -> bool 
 	}
 	alloc := app.allocator
 	p := Instr_Print{
+		style=s.page_style,ink=make(map[u32]Page_Ink,alloc),
 		png=png,warnings=check == .Warnings,
 		fills=make([dynamic]Instr_Map_Fill,alloc),maps=make([dynamic]Instr_Stroke,alloc),leaders=make([dynamic]Instr_Stroke,alloc),
 		layers=make([dynamic]Instr_Map_Layer,alloc),
 		tiles=make([]View_3D,count,alloc), pages=make([]u32,count,alloc),
-		objects=make([]Instr_Object,len(s.objects),alloc),
+		objects=make([]Instr_Object,frames+len(s.objects),alloc),
 		dpi=cmd.dpi,
 		paper=make([]Instr_Object,page_count,alloc),page_count=u32(page_count),
 		plates=make([]Instr_Plate_GPU,len(s.plates),alloc),
@@ -242,17 +252,26 @@ instr_export :: proc(app: ^App_State, cmd: Cmd_Instr_PDF, png := false) -> bool 
 			grid_cells=slice.clone(scene.score_gpu.grid_cells,alloc),grid_ids=slice.clone(scene.score_gpu.grid_ids,alloc)},
 	}
 	copy(p.plates,s.plates[:])
-	copy(p.objects,s.objects[:])
+	copy(p.objects[frames:],s.objects[:])
+	idx := 0
+	for v in s.views {
+		if !mask[v.page] || !step_styled(v) { continue }
+		o := step_frame_object(&app.vector_space.str_pool,v)
+		o.id = s.next_object+u32(idx)+1
+		p.objects[idx] = o
+		idx += 1
+	}
 	for &o in p.objects {
 		if !mask[o.page] { continue }
+		if o.kind >= .Frame || o.kind == .Inset || o.kind == .Note && o.note_style!=0 { p.ink[o.id] = ink_copy(ink_geometry(&app.vector_space,o),alloc) }
 		if o.kind == .Callout {
 			x := instr_callout(o)
 			text := "?"
 			if i,ok := s.usage.order[x.parent]; ok {
 				text = instr_callout_text(app,x)
 				it := instr_callout_dots(&app.vector_space.str_pool,x)
-				for {
-					if target,visible := instr_callout_anchor(app,s.views[i],x,false); visible {
+				for !o.arrow_hidden {
+					if target,visible := instr_callout_anchor(app,s.views[i],x,instr_object_center(o),false); visible {
 						append(&p.leaders,instr_callout_leader(o,target))
 					} else { text = "?" }
 					if !instr_next_dot(&it,&x) { break }
@@ -275,19 +294,10 @@ instr_export :: proc(app: ^App_State, cmd: Cmd_Instr_PDF, png := false) -> bool 
 		instr_map(app,page,&p.maps,fills=&p.fills,layers=&p.layers)
 		k += 1
 		paper := instr_paper(page.format)
-		for j in 0 ..< len(s.views)+len(s.objects) {
-			tile: View_3D
-			pos: Vec2_f64
-			size: Vec2
-			if j < len(s.views) {
-				v := s.views[j]
-				if v.page != page.page { continue }
-				tile,pos,size = instr_tile(app,j,{}),v.pos,instr_size(v)
-			} else {
-				o := s.objects[j-len(s.views)]
-				if o.kind != .Inset || o.page != page.page { continue }
-				tile,pos,size = instr_inset_tile(app,o,{},false),o.pos,Vec2(2*instr_object_half(o))
-			}
+		for v,j in s.views {
+			if v.page != page.page { continue }
+			tile,pos,size := instr_tile(app,j,{}),v.pos,instr_size(v)
+			tile.frame = step_crop(app,v)
 			p.pages[n] = page.page
 			if tile.frame.size > 0 {
 				margin := 3*tile.frame.shadow
@@ -325,6 +335,7 @@ instr_pdf_job :: proc(data: rawptr) {
 
 // Absolute page points, bottom-left origin. Both publication backends use the same artwork.
 Instr_Print_Vector :: struct {
+	gradients: [2]^SVG_Gradient,
 	subpaths: []Proj_Loop,
 	fill,stroke: u32,
 	width: f64,
@@ -342,45 +353,67 @@ Instr_Print_Art :: struct {
 	text: string,
 }
 
+instr_print_rule :: proc(sheet: Instr_Object,style: Instr_Page_Style) -> []Instr_Print_Art {
+	out := make([dynamic]Instr_Print_Art,context.temp_allocator)
+	paper := sheet
+	paper.pos = {}
+	ink_print(&out,page_ink(sheet,style,false),paper,instr_paper(sheet.format)*(72.0/25.4))
+	return out[:]
+}
+
+CALLOUT_DOT_POINTS :: 16
+
+instr_print_stroke :: proc(out: ^[dynamic]Instr_Print_Art,l: Instr_Stroke,height: f64,pad := 0.0) {
+	d := l.b-l.a
+	if draw_len(d)<1e-8 { return }
+	u := d/draw_len(d)
+	n := draw_perp(u)*(l.width*0.5+pad)
+	extend := u*(min(l.width*0.12,0.08)+pad)
+	path := make([]Vec2_f64,4,context.temp_allocator)
+	path[0],path[1],path[2],path[3] = l.a+n-extend,l.b+n+extend,l.b-n+extend,l.a-n-extend
+	for &pnt in path { pnt *= 72.0/25.4; pnt.y = height-pnt.y }
+	append(out,Instr_Print_Art{path=path,fill=l.color&0xffffff})
+}
+
 instr_print_art :: proc(p: ^Instr_Print, sheet: Instr_Object) -> []Instr_Print_Art {
 	out := make([dynamic]Instr_Print_Art,context.temp_allocator)
 	dim := instr_paper(sheet.format)*(72.0/25.4)
-	lines := make([dynamic]Instr_Stroke,context.temp_allocator)
+	paper := sheet
+	paper.pos = {}
+
 	for leader in p.leaders {
 		if leader.page != sheet.page { continue }
 		l := leader
 		l.a -= sheet.pos
 		l.b -= sheet.pos
-		append(&lines,l)
-		dot := make([]Vec2_f64,7,context.temp_allocator)
-		for &v,i in dot {
-			a := f64(i)*2*math.PI/f64(len(dot))
-			v = (l.a+Vec2_f64{math.cos(a),math.sin(a)}*CALLOUT_RADIUS)*(72.0/25.4)
-			v.y = dim.y-v.y
+		for pad in ([2]f64{CALLOUT_OUTLINE,0}) {
+			l.color = pad>0 ? 0xffffffff : leader.color
+			instr_print_stroke(&out,l,dim.y,pad)
+			dot := make([]Vec2_f64,CALLOUT_DOT_POINTS,context.temp_allocator)
+			for &v,i in dot {
+				a := f64(i)*2*math.PI/f64(len(dot))
+				v = (l.a+Vec2_f64{math.cos(a),math.sin(a)}*(CALLOUT_RADIUS+pad))*(72.0/25.4)
+				v.y = dim.y-v.y
+			}
+			append(&out,Instr_Print_Art{path=dot,fill=l.color&0xffffff})
 		}
-		append(&out,Instr_Print_Art{path=dot,fill=CALLOUT_INK & 0xffffff})
 	}
 	for &o in p.objects {
 		if o.page != sheet.page { continue }
 		if o.kind == .Check || o.kind == .Cross {
 			symbol := o
 			symbol.pos -= sheet.pos
-			for l in instr_symbol_strokes(symbol) { append(&lines,l) }
+			for l in instr_symbol_strokes(symbol) { instr_print_stroke(&out,l,dim.y) }
 		}
-	}
-	for l in lines {
-		d := l.b-l.a
-		if draw_len(d) < 1e-8 { continue }
-		u := d/draw_len(d)
-		n := draw_perp(u)*(l.width*0.5)
-		extend := u*min(l.width*0.12,0.08)
-		path := make([]Vec2_f64,4,context.temp_allocator)
-		path[0],path[1],path[2],path[3] = l.a+n-extend,l.b+n+extend,l.b-n+extend,l.a-n-extend
-		for &pnt in path { pnt *= 72.0/25.4; pnt.y = dim.y-pnt.y }
-		append(&out,Instr_Print_Art{path=path,fill=l.color&0xffffff})
 	}
 	for &o in p.objects {
 		if o.page != sheet.page { continue }
+		if o.kind >= .Frame || o.kind == .Inset || o.kind == .Note && o.note_style!=0 {
+			local := o
+			local.pos -= sheet.pos
+			ink_print(&out,p.ink[o.id],local,dim)
+			continue
+		}
 		if o.kind == .SVG || o.kind == .Arrow {
 			local := o
 			local.pos -= sheet.pos
@@ -388,7 +421,7 @@ instr_print_art :: proc(p: ^Instr_Print, sheet: Instr_Object) -> []Instr_Print_A
 				instr_print_svg(&out,local,p.graphics[instr_svg(o).id],dim)
 			} else {
 				shape := instr_arrow(o)
-				append(&out,Instr_Print_Art{arrow=instr_arrow_sections(local,shape),fill=instr_arrow_fill(shape)})
+				if !o.arrow_hidden && !shape.covered { append(&out,Instr_Print_Art{arrow=instr_arrow_sections(local,shape),fill=instr_arrow_fill(shape)}) }
 			}
 			continue
 		}
@@ -401,9 +434,7 @@ instr_print_art :: proc(p: ^Instr_Print, sheet: Instr_Object) -> []Instr_Print_A
 		art := instr_annotation_art(o,center,string(o.text[:n]))
 		append(&out,art)
 	}
-	badge := make([]Vec2_f64,4,context.temp_allocator)
-	badge[0],badge[1],badge[2],badge[3] = {dim.x-28,0},{dim.x,0},{dim.x,24},{dim.x-28,24}
-	append(&out,Instr_Print_Art{path=badge,fill=0x262626,ink=0xffffff,baseline={dim.x-22,8},size=11,text=fmt.tprintf("%d",sheet.page)})
+	ink_print(&out,page_ink(sheet,p.style,true),paper,dim)
 	return out[:]
 }
 
@@ -449,6 +480,43 @@ instr_print_glyphs :: proc(art: Instr_Print_Art) -> []Proj_Loop {
 	return p.loops[:]
 }
 
+// Native shading patterns work for both fills and strokes. A matching
+// DeviceGray pattern drives the soft mask when stops have varying alpha.
+instr_pdf_gradient :: proc(g: ^SVG_Gradient,alpha: bool) -> string {
+	f := g.frame
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb,"<< /Type /Pattern /PatternType 2 /Matrix [%.9f %.9f %.9f %.9f %.9f %.9f] /Shading << ",
+	             f.x.x,f.x.y,f.y.x,f.y.y,f.p.x,f.p.y)
+	if f.radial != 0 {
+		fmt.sbprintf(&sb,"/ShadingType 3 /Coords [%.9f %.9f 0 0 0 1] ",f.focus.x,f.focus.y)
+	} else { fmt.sbprint(&sb,"/ShadingType 2 /Coords [0 0 1 0] ") }
+	fmt.sbprintf(&sb,"/ColorSpace /%s /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] /Functions [",
+	             alpha ? "DeviceGray" : "DeviceRGB")
+	component :: proc(c: u32,alpha: bool) -> string {
+		if alpha { return fmt.tprintf("%.6f",f64(c>>24)/255) }
+		return fmt.tprintf("%.6f %.6f %.6f",f64(c&255)/255,f64((c>>8)&255)/255,f64((c>>16)&255)/255)
+	}
+	left := g.stops[0]
+	left.offset = 0
+	bounds := strings.builder_make(context.temp_allocator)
+	count := 0
+	for i in 0..=len(g.stops) {
+		right := g.stops[min(i,len(g.stops)-1)]
+		if i == len(g.stops) { right.offset = 1 }
+		if right.offset > left.offset {
+			fmt.sbprintf(&sb,"<< /FunctionType 2 /Domain [0 1] /C0 [%s] /C1 [%s] /N 1 >> ",
+			             component(left.color,alpha),component(right.color,alpha))
+			if count > 0 { fmt.sbprintf(&bounds,"%.9f ",left.offset) }
+			count += 1
+		}
+		left = right
+	}
+	fmt.sbprintf(&sb,"] /Bounds [%s] /Encode [",strings.to_string(bounds))
+	for _ in 0..<count { fmt.sbprint(&sb,"0 1 ") }
+	fmt.sbprint(&sb,"] >> >> >>")
+	return strings.to_string(sb)
+}
+
 instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 	p := &job.print
 	// Slide a bounded MSAA target across a full-size viewport to preserve projection and roll.
@@ -470,7 +538,11 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 		}
 	}
 	arrows := 0
-	for o in p.objects { if o.kind == .Arrow { arrows += 1 } }
+	if p.style.gradient && !p.style.hidden { arrows += len(p.paper) }
+	for _,ink in p.ink {
+		for run in ink.runs { if run.ribbon { arrows += 1 } }
+	}
+	for o in p.objects { if o.kind == .Arrow && !o.arrow_hidden && !instr_arrow(o).covered { arrows += 1 } }
 	has_art := arrows > 0 || len(p.layers) > 0
 	if has_art { width,height = max(width,512),max(height,512) }
 	width += 2*pad
@@ -489,10 +561,21 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 	raster: Instr_Raster
 	defer instr_raster_destroy(&raster)
 	if p.png && !instr_raster_create(&raster,p) { return false }
+	if p.png && !instr_raster_rule(&raster,&gpu,p) { return false }
 
 	buf := make([dynamic]u8)
 	defer delete(buf)
-	offsets := make([]int,4+4*page_count+2*len(chunks)+2*arrows)
+	// At most one indirect transparency group per gradient paint.
+	masks := 0
+	for o in p.objects {
+		if p.png || o.kind != .SVG { continue }
+		shapes,_,_ := instr_svg_unpack(p.graphics[instr_svg(o).id])
+		for sh in shapes {
+			if sh.flags & SVG_FLAG_FILL_GRADIENT != 0 { masks += 1 }
+			if sh.flags & SVG_FLAG_STROKE_GRADIENT != 0 { masks += 1 }
+		}
+	}
+	offsets := make([]int,4+4*page_count+2*len(chunks)+2*arrows+masks)
 	defer delete(offsets)
 	write :: proc(buf: ^[dynamic]u8, str: string) { append(buf,..transmute([]u8)str) }
 	object :: proc(buf: ^[dynamic]u8, offsets: []int, id: int) {
@@ -525,7 +608,32 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 		// Acquiring an encoder can append a finished image to buf. Build the
 		// page resources separately until all its images have been submitted.
 		resources := make([dynamic]u8,context.temp_allocator)
+		patterns := make([dynamic]u8,context.temp_allocator)
+		states := make([dynamic]u8,context.temp_allocator)
+		gradient_id := 0
 		content := make([dynamic]u8,0,1024,context.temp_allocator)
+		color :: proc(v: u32,op := "rg") -> string {
+			return fmt.tprintf("%.4f %.4f %.4f %s ",f64(v&255)/255,f64((v>>8)&255)/255,f64((v>>16)&255)/255,op)
+		}
+		emit_loops :: proc(content: ^[dynamic]u8,loops: []Proj_Loop,close_all: bool) {
+			for loop in loops {
+				for seg,k in loop.segments {
+					if k == 0 { write(content,fmt.tprintf("%.4f %.4f m ",seg.p0.x,seg.p0.y)) }
+					if seg.kind == .Cubic_Bezier {
+						write(content,fmt.tprintf("%.4f %.4f %.4f %.4f %.4f %.4f c ",seg.c1.x,seg.c1.y,seg.c2.x,seg.c2.y,seg.p1.x,seg.p1.y))
+					} else { write(content,fmt.tprintf("%.4f %.4f l ",seg.p1.x,seg.p1.y)) }
+				}
+				if close_all || loop.is_outer { write(content,"h\n") }
+				else { write(content,"\n") }
+			}
+		}
+		for art in instr_print_rule(sheet,p.style) {
+			v := art.vector
+			write(&content,fmt.tprintf("q %.4f w 1 J 1 j ",v.width))
+			write(&content,color(v.stroke,"RG"))
+			emit_loops(&content,v.subpaths,false)
+			write(&content,"S Q\n")
+		}
 		write(&content,"0.15 g\n")
 		for i in start ..< stop {
 			x,y := p.tiles[i].rect.x0,p.tiles[i].rect.y0
@@ -548,21 +656,6 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 			next_image += 2
 			write(&content,fmt.tprintf("q %.6f 0 0 %.6f %.6f %.6f cm /Maps Do Q\n",f64(c.w)*unit,f64(c.h)*unit,f64(c.x)*unit,points.y-f64(c.y+c.h)*unit))
 		}
-		color :: proc(v: u32,op := "rg") -> string {
-			return fmt.tprintf("%.4f %.4f %.4f %s ",f64(v&255)/255,f64((v>>8)&255)/255,f64((v>>16)&255)/255,op)
-		}
-		emit_loops :: proc(content: ^[dynamic]u8,loops: []Proj_Loop,close_all: bool) {
-			for loop in loops {
-				for seg,k in loop.segments {
-					if k == 0 { write(content,fmt.tprintf("%.4f %.4f m ",seg.p0.x,seg.p0.y)) }
-					if seg.kind == .Cubic_Bezier {
-						write(content,fmt.tprintf("%.4f %.4f %.4f %.4f %.4f %.4f c ",seg.c1.x,seg.c1.y,seg.c2.x,seg.c2.y,seg.p1.x,seg.p1.y))
-					} else { write(content,fmt.tprintf("%.4f %.4f l ",seg.p1.x,seg.p1.y)) }
-				}
-				if close_all || loop.is_outer { write(content,"h\n") }
-				else { write(content,"\n") }
-			}
-		}
 		for art in instr_print_art(p,sheet) {
 			if len(art.arrow) != 0 {
 				scale := f64(p.dpi)/25.4
@@ -579,16 +672,38 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 				continue
 			}
 			if v := art.vector; len(v.subpaths) > 0 {
-				if v.fill != 0 {
-					write(&content,color(v.fill))
-					emit_loops(&content,v.subpaths,true)
-					write(&content,v.even_odd ? "f*\n" : "f\n")
-				}
-				if v.stroke != 0 && v.width > 0 {
-					write(&content,fmt.tprintf("q %.4f w %d J 1 j ",v.width,v.round_caps ? 1 : 0))
-					write(&content,color(v.stroke,"RG"))
-					emit_loops(&content,v.subpaths,false)
-					write(&content,"S Q\n")
+				for ink,j in ([2]u32{v.fill,v.stroke}) {
+					stroke := j == 1
+					if ink == 0 || stroke && v.width <= 0 { continue }
+					g := v.gradients[j]
+					if stroke { write(&content,fmt.tprintf("q %.4f w %d J 1 j ",v.width,v.round_caps ? 1 : 0)) }
+					else if g != nil { write(&content,"q ") }
+					if g == nil {
+						write(&content,color(ink,stroke ? "RG" : "rg"))
+					} else {
+						gradient_id += 1
+						write(&patterns,fmt.tprintf("/G%d %s ",gradient_id,instr_pdf_gradient(g,false)))
+						for stop in g.stops {
+							if stop.color>>24 == 255 { continue }
+							body := fmt.tprintf("/Pattern cs /A scn 0 0 %.6f %.6f re f",points.x,points.y)
+							object(&buf,offsets,next_image)
+							write(&buf,fmt.tprintf("<< /Type /XObject /Subtype /Form /BBox [0 0 %.6f %.6f] ",points.x,points.y))
+							write(&buf,"/Group << /S /Transparency /CS /DeviceGray /I true >> /Resources << /Pattern << /A ")
+							write(&buf,instr_pdf_gradient(g,true))
+							write(&buf,fmt.tprintf(" >> >> /Length %d >>\nstream\n%s\nendstream\nendobj\n",len(body),body))
+							write(&states,fmt.tprintf("/M%d << /SMask << /S /Luminosity /G %d 0 R >> >> ",gradient_id,next_image))
+							write(&content,fmt.tprintf("/M%d gs ",gradient_id))
+							next_image += 1
+							break
+						}
+						write(&content,fmt.tprintf(stroke ? "/Pattern CS /G%d SCN " : "/Pattern cs /G%d scn ",gradient_id))
+					}
+					emit_loops(&content,v.subpaths,!stroke)
+					if stroke { write(&content,"S Q\n") }
+					else {
+						write(&content,v.even_odd ? "f*\n" : "f\n")
+						if g != nil { write(&content,"Q\n") }
+					}
 				}
 				continue
 			}
@@ -607,6 +722,14 @@ instr_write_pdf :: proc(job: ^Export_Job) -> bool {
 		object(&buf,offsets,id)
 		write(&buf,fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.6f %.6f] /Contents %d 0 R /Resources << /ProcSet 3 0 R /XObject << ",points.x,points.y,id+1))
 		append(&buf,..resources[:])
+		if len(patterns) > 0 {
+			write(&buf,">> /Pattern << ")
+			append(&buf,..patterns[:])
+		}
+		if len(states) > 0 {
+			write(&buf,">> /ExtGState << ")
+			append(&buf,..states[:])
+		}
 		write(&buf,">> >> >>\nendobj\n")
 		object(&buf,offsets,id+1)
 		write(&buf,fmt.tprintf("<< /Length %d >>\nstream\n",len(content)))

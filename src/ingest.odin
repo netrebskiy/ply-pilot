@@ -174,6 +174,14 @@ ingest_handle_client :: proc(srv: ^Ingest_Server, client: net.TCP_Socket) {
 	snap.source_label = strings.clone(design_name, snap_alloc)
 
 	sync.mutex_lock(&srv.handoff_mu)
+	when DEV_RELOAD {
+		if dev.paused {
+			sync.mutex_unlock(&srv.handoff_mu)
+			snapshot_destroy(snap,srv.allocator)
+			http_send_response(client,"503 Service Unavailable","application/json","{\"error\":\"reloading\"}")
+			return
+		}
+	}
 	if srv.pending_snap != nil { snapshot_destroy(srv.pending_snap, srv.allocator) }
 	srv.pending_snap = snap
 	intrinsics.atomic_store_explicit(&srv.has_pending, true, .Release)

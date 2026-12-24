@@ -34,6 +34,8 @@ Joint :: struct {
 
 Joint_Results :: struct {
 	scoped: bool,
+	completed: bool,
+	issues: []string,
 	valid: bool,
 	generation: u64,
 	clearance: f64,
@@ -1201,6 +1203,11 @@ joint_run :: proc(data: rawptr) {
 	if lane_idx() == 0 { joint_prepare(job) }
 	lane_sync()
 	joint_worker(data)
+	if !job.result.scoped && lane_idx()==0 {
+		r := job.result
+		r.issues = make([]string,len(r.items),arena_allocator(&r.arena))
+		mating_claims(r,nil,make([]bool,len(r.items),context.temp_allocator),r.issues)
+	}
 	if job.snap != nil {
 		joint_mark_openings(job,job.snap,arena_allocator(&job.result.arena))
 		if lane_idx() == 0 {
@@ -1225,6 +1232,7 @@ joint_consume :: proc(app: ^App_State) {
 		s := &app.instr
 		snap := app_get_snapshot(app)
 		if snap == nil || snap.generation != s.joints.generation { joint_clear(&s.joints); return }
+		s.joints.completed = true
 		if job.resume_view != 0 {
 			action,id := job.resume,job.resume_view
 			app.joint_job = {}
@@ -1239,6 +1247,7 @@ joint_consume :: proc(app: ^App_State) {
 	r := &app.tab_slots
 	snap := app_get_snapshot(app)
 	if snap == nil || snap.generation != r.generation { joint_clear(r); return }
+	r.completed = true
 	app.show_all_joints = !r.scoped
 	app.selection.valid = false
 	changed := false

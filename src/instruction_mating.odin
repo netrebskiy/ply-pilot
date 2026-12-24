@@ -210,7 +210,7 @@ instr_mating :: proc(app: ^App_State,action: Instr_Action) -> bool {
 	all := preview || action == .All_Contacts
 	clearing := action == .Clear_Contacts
 	r := &s.joints
-	if !clearing && (!r.valid || r.scoped || r.generation != snap.generation || r.clearance != JOINT_DEFAULT_CLEARANCE) {
+	if !clearing && (!r.completed || r.scoped || r.generation != snap.generation || r.clearance != JOINT_DEFAULT_CLEARANCE) {
 		if !joint_detect(app,JOINT_DEFAULT_CLEARANCE,true) { return false }
 		if !app.headless {
 			app.joint_job.resume,app.joint_job.resume_view = action,s.views[s.active].id
@@ -241,13 +241,9 @@ instr_mating :: proc(app: ^App_State,action: Instr_Action) -> bool {
 		moves := mating_first_moves(s,order,r.clearance)
 		steps := make([]int,len(r.items),a)
 		explicit := selected == 2
-		// Bucket claims by physical opening. Distinct, disjoint tabs may share one.
-		head := make(map[u32]int,a)
-		link := make([]int,len(r.items),a)
 		issue := make([]string,len(r.items),a)
 		seat := make([]bool,len(r.items),a)
-		laps := make(map[u32]int,a)
-		bases := make(map[[2]u32]bool,a)
+		eligible := make([]bool,len(r.items),a)
 		for &j,i in r.items {
 			tab,slot := s.usage.first[j.tab],s.usage.first[j.slot]
 			t := max(order[tab],order[slot])
@@ -273,40 +269,9 @@ instr_mating :: proc(app: ^App_State,action: Instr_Action) -> bool {
 					if l > r.clearance && end > d+r.clearance { issue[i] = "diverging off axis" }
 				}
 			}
-			if j.kind != .cross_lap {
-				link[i],head[j.mouth] = head[j.mouth],i+1
-				continue
-			}
-			// A lap claims both seats. Keep the strongest seating evidence
-			// per seat when more than two occurrences compete for it.
-			base := j.contacts[j.count-1]
-			bases[{min(base.tab,base.slot),max(base.tab,base.slot)}] = true
-			for face in ([2]u32{base.tab,base.slot}) {
-				if k,ok := laps[face]; ok {
-					if !seat[i] || seat[k] { issue[i] = "competing wall" }
-					if !seat[k] || seat[i] { issue[k] = "competing wall" }
-					if seat[k] { continue }
-				}
-				laps[face] = i
-			}
+			eligible[i] = true
 		}
-		for &j,i in r.items {
-			// Both ends of a short notched arm can also look like tabs.
-			if j.kind != .open_slot { continue }
-			for ct in mating_spans(&j) {
-				if bases[{min(ct.tab,ct.slot),max(ct.tab,ct.slot)}] { issue[i] = "duplicate"; break }
-			}
-		}
-		for &j,i in r.items {
-			if issue[i]=="duplicate" { continue }
-			for k := link[i]-1; k>=0; k=link[k]-1 {
-				other := &r.items[k]
-				if issue[k]=="duplicate" || !mating_overlap(&j,other) { continue }
-				if j.tab == other.tab && j.tip == other.tip { issue[i] = "duplicate"; continue }
-				if !seat[i] || seat[k] { issue[i] = "competing wall" }
-				if !seat[k] || seat[i] { issue[k] = "competing wall" }
-			}
-		}
+		mating_claims(r,eligible,seat,issue)
 		for &j,i in r.items {
 			if explicit {
 				if !app.selected_parts[j.tab] || !app.selected_parts[j.slot] { continue }
@@ -376,4 +341,49 @@ instr_mating :: proc(app: ^App_State,action: Instr_Action) -> bool {
 	append(&s.details,..next[:])
 	s.changed = true
 	return true
+}
+
+mating_claims :: proc(r: ^Joint_Results, eligible,seat: []bool, issue: []string) {
+	a := context.temp_allocator
+	// Bucket claims by physical opening. Distinct, disjoint tabs may share one.
+	head := make(map[u32]int,a)
+	link := make([]int,len(r.items),a)
+	laps := make(map[u32]int,a)
+	bases := make(map[[2]u32]bool,a)
+	for &j,i in r.items {
+		if j.status!=.confirmed || eligible!=nil && !eligible[i] { continue }
+		if j.kind != .cross_lap {
+			link[i],head[j.mouth] = head[j.mouth],i+1
+			continue
+		}
+		// A lap claims both seats. Keep the strongest seating evidence
+		// per seat when more than two occurrences compete for it.
+		base := j.contacts[j.count-1]
+		bases[{min(base.tab,base.slot),max(base.tab,base.slot)}] = true
+		for face in ([2]u32{base.tab,base.slot}) {
+			if k,ok := laps[face]; ok {
+				if !seat[i] || seat[k] { issue[i] = "competing wall" }
+				if !seat[k] || seat[i] { issue[k] = "competing wall" }
+				if seat[k] { continue }
+			}
+			laps[face] = i
+		}
+	}
+	for &j,i in r.items {
+		// Both ends of a short notched arm can also look like tabs.
+		if j.kind != .open_slot { continue }
+		for ct in mating_spans(&j) {
+			if bases[{min(ct.tab,ct.slot),max(ct.tab,ct.slot)}] { issue[i] = "duplicate"; break }
+		}
+	}
+	for &j,i in r.items {
+		if issue[i]=="duplicate" { continue }
+		for k := link[i]-1; k>=0; k=link[k]-1 {
+			other := &r.items[k]
+			if issue[k]=="duplicate" || !mating_overlap(&j,other) { continue }
+			if j.tab == other.tab && j.tip == other.tip { issue[i] = "duplicate"; continue }
+			if !seat[i] || seat[k] { issue[i] = "competing wall" }
+			if !seat[k] || seat[i] { issue[k] = "competing wall" }
+		}
+	}
 }

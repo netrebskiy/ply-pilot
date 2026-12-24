@@ -4898,6 +4898,37 @@ test_instructions_canvas_pointer :: proc(t: ^testing.T) {
 		app_canvas_pointer(a,a.ui.input,a.panels.focused)
 		_ = app_drain_commands(a)
 	}
+	v := s.views[0]
+	id := u64(v.id)
+	r := instr_position(c,v.pos,instr_size(v))
+	m := rect_center(instr_step_pick_rect(&app,v,r))
+	testing.expect(t,rect_contains(c.rect,m) && step_hit(&app,v,r,m))
+	clear(&s.selected)
+	app.ui.input = {mouse_pos=m,mouse_left_dn=true,mouse_left=true}
+	pump(&app)
+	testing.expect(t,app.vec_lmb_down && len(s.selected)==0)
+	app.ui.input = {mouse_pos=m+{2,1},mouse_left_up=true}
+	pump(&app)
+	testing.expect(t,s.selected[id])
+	for selected in ([2]bool{true,false}) {
+		if !selected { clear(&s.selected) }
+		app.ui.input = {mouse_pos=m,mouse_left_dn=true,mouse_left=true}
+		pump(&app)
+		app.ui.input = {mouse_pos=m+{12,8},mouse_left=true}
+		pump(&app)
+		testing.expect(t,app.ui.box_select.active && app.ui.box_select.start_pos==m && s.selected[id]==selected)
+		app.ui.input = {mouse_pos=m,mouse_left=true}
+		pump(&app)
+		testing.expect(t,app.ui.box_select.active && app.ui.box_select.end_pos==m)
+		app_process_keyboard(&app,{mouse_pos=m,key_count=1,keys={0={vk=VK_ESCAPE}}})
+		testing.expect(t,!app.ui.box_select.active && !app.vec_lmb_down && s.selected[id]==selected)
+	}
+	for dx in ([2]f32{-12,12}) {
+		d := Vec2{dx,8}
+		app.ui.input = {mouse_pos=m+d,mouse_left_travel=d,mouse_left_dn=true,mouse_left_up=true}
+		pump(&app)
+		testing.expect(t,s.selected[id]==(dx<0) && s.views[0].pos==start && s.edit.mode==.None)
+	}
 	app.ui.input = {mouse_pos={380,200},mouse_left_dn=true,mouse_left=true}
 	pump(&app)
 	app.ui.input = {mouse_pos={460,240},mouse_left_up=true}

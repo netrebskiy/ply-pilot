@@ -1,11 +1,57 @@
 package main
 
 import "core:slice"
+import "core:mem"
 
-instr_can_copy_art :: proc(s: ^Instr_State,marks: []int) -> bool {
-	if len(marks) == 0 || len(marks) != len(s.selected) { return false }
+instr_copying :: proc(e: ^Instr_Edit) -> bool {
+	return len(e.copies)>0 || len(e.step_copies)>0
+}
+
+instr_can_copy_canvas :: proc(s: ^Instr_State,marks: []int) -> bool {
+	if len(s.selected)==0 { return false }
+	for id in s.selected { if instr_is_map(id) { return false } }
 	for i in marks { if s.objects[i].kind == .Page { return false } }
 	return true
+}
+
+// Open one gap after the last source. All source indices remain valid because
+// the gap is after them, regardless of the order in which they were selected.
+instr_duplicate_steps :: proc(s: ^Instr_State) -> map[u32]u32 {
+	indices := s.edit.step_copies
+	if len(indices)==0 { return nil }
+	at := indices[len(indices)-1]+1
+	n := len(s.views)
+	resize(&s.views,n+len(indices))
+	copy(s.views[at+len(indices):],s.views[at:n])
+	remap := make(map[u32]u32,len(indices),context.temp_allocator)
+	deltas := make(map[u32]u32,context.temp_allocator)
+	for i,j in indices {
+		v := s.views[i]
+		source := v.id
+		s.next_id += 1
+		v.id,v.step = s.next_id,s.next_id
+		instr_invalidate_bounds(s,v.id)
+		if instr_inherit_base(s,v.id,source) { deltas[source] = v.id }
+		remap[source] = v.id
+		s.views[at+j] = v
+		s.selected[u64(v.id)] = true
+	}
+	// Copy only local pose changes. The shared base stays independently editable.
+	if len(deltas)>0 {
+		for i in 0..<len(s.overrides) {
+			o := s.overrides[i]
+			if id,ok := deltas[o.view]; ok { o.view = id; instr_append_override(s,o) }
+		}
+	}
+	for i in 0..<len(s.details) {
+		d := s.details[i]
+		if id,ok := remap[d.view]; ok { d.view = id; append(&s.details,d) }
+	}
+	if len(s.labels)!=0 { _ = instr_import_labels(s) }
+	s.anchor = at+len(indices)-1
+	instr_activate(s,s.anchor)
+	s.usage.valid,s.usage.mapped = false,false
+	return remap
 }
 
 // Store source indices until placement. A cancelled gesture allocates no
@@ -14,9 +60,30 @@ instr_duplicate_begin :: proc(app: ^App_State,c: Cmd_Instr) -> bool {
 	s := &app.instr
 	if c.canvas {
 		marks := instr_marks(s)
-		if app.draw.tool == .Nodes || !instr_can_copy_art(s,marks) { return false }
+		if app.draw.tool == .Nodes || !instr_can_copy_canvas(s,marks) { return false }
+		steps := make([dynamic]int,context.temp_allocator)
+		if len(marks)<len(s.selected) {
+			for v,i in s.views { if s.selected[u64(v.id)] { append(&steps,i) } }
+			if len(steps)+len(marks)!=len(s.selected) || len(steps)>int(max(u32)-s.next_id) { return false }
+		}
 		if !instr_edit_begin(app,{mode=.Move,canvas=true,delta=c.delta}) { return false }
-		s.edit.copies = slice.clone(marks,app.allocator)
+		copies := make([dynamic]int,0,len(marks),context.temp_allocator)
+		for i in marks {
+			append(&copies,i)
+			o := s.objects[i]
+			if symbol_has_pointer(o) && !s.selected[1<<32|u64(o.pointer_id)] {
+				if slot := symbol_pointer_slot(s,o); slot>=0 { append(&copies,slot) }
+			}
+		}
+		if len(steps)>0 {
+			s.edit.step_copies = slice.clone(steps[:],app.allocator)
+			for o,i in s.objects {
+				if o.kind==.Callout && s.selected[u64(instr_callout(o).parent)] && !s.selected[instr_object_id(o)] {
+					append(&copies,i)
+				}
+			}
+		}
+		if len(copies)>0 { s.edit.copies = slice.clone(copies[:],app.allocator) }
 		s.leader = 0
 		return true
 	}
@@ -42,14 +109,28 @@ instr_duplicate_commit :: proc(app: ^App_State) {
 	s := &app.instr
 	if s.edit.canvas {
 		clear(&s.selected)
+		steps := instr_duplicate_steps(s)
+		remap := make(map[u32]u32,context.temp_allocator)
+		for i,j in s.edit.copies {
+			if s.objects[i].kind==.Arrow { remap[s.objects[i].id] = s.next_object+u32(j)+1 }
+		}
 		for i in s.edit.copies {
 			o := s.objects[i]
-			active := instr_object_id(o) == s.active_inset
+			if symbol_has_pointer(o) { o.pointer_id = remap[o.pointer_id] }
 			s.next_object += 1
 			o.id = s.next_object
+			if o.kind==.Callout {
+				x := instr_callout(o)
+				if parent,ok := steps[x.parent]; ok {
+					x.parent = parent
+					mem.copy(&o.text[0],&x,size_of(x))
+					// The parent moves the label once through instr_follow_callouts.
+					append(&s.objects,o)
+					continue
+				}
+			}
 			append(&s.objects,o)
 			s.selected[instr_object_id(o)] = true
-			if active { s.active_inset = instr_object_id(o) }
 		}
 		return
 	}
@@ -67,6 +148,22 @@ instr_duplicate_commit :: proc(app: ^App_State) {
 		s.rope_ids[rope_id(d)] = true
 		if i+1 == focus || s.rope_edit == 0 { s.rope_edit = len(s.details) }
 	}
+}
+
+// The board and its 3D tiles share the same draw order. Extra bounds slots
+// preview the moving copies while the original steps retain their own slots.
+instr_canvas_view :: proc(s: ^Instr_State,slot: int) -> (v: Instr_View,index,bounds: int,moving: bool) {
+	j := slot-len(s.board.visible)
+	if j>=0 {
+		index,bounds,moving = s.edit.step_copies[j],len(s.views)+j,true
+	} else {
+		index = s.board.visible[slot]
+		bounds = index
+		moving = len(s.edit.step_copies)==0 && s.selected[u64(s.views[index].id)]
+	}
+	v = property_step(s,s.views[index])
+	if moving && instr_preview_placement(&s.edit) { instr_place_view(s.edit.placement,&v) }
+	return
 }
 
 // The normal canvas transform previews the moving selection. Draw a second,

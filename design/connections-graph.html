@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ply Pilot · Connections graph</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; font:13px/1.4 var(--font-sans, "Segoe UI", system-ui, sans-serif); color:var(--foreground,#515b68) }
+main { max-width:1250px; margin:auto }
+header,footer,.tools,.key,.status { display:flex; align-items:center; gap:9px }
+header { padding:4px 0 10px }
+h1 { font-size:15px; font-weight:600; margin:0 }
+.tools { margin-left:auto; gap:3px }
+button { display:grid; place-items:center; font:inherit; color:inherit; height:29px; min-width:29px; padding:0 5px; border:0; border-radius:5px; background:transparent; cursor:pointer }
+button:hover { background:var(--secondary,#7c89931e) }
+button:disabled { opacity:.45; cursor:default }
+button:focus-visible { outline:2px solid var(--ring,#59adf1) }
+.icon { width:17px; height:17px; fill:none; stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; stroke-width:1.6 }
+#scale { font:12px var(--font-mono,monospace); min-width:46px; text-align:center }
+.stage { --ink:#e5edf5; --paper:#0a0c10; background:var(--paper); color:var(--ink); padding:16px; border-radius:var(--radius,8px); overflow:hidden }
+.status { font-size:12px; color:#aeb9c7; min-height:26px; flex-wrap:wrap }
+#subject { font-weight:600; color:var(--ink) }
+#clear { margin-left:auto; color:#d1dae5; font-size:12px; height:26px; padding:0 9px; border:1px solid #36404c }
+#clear:hover { background:#222a35 }
+#graph { width:calc(100% + 32px); margin:4px -16px; display:block; touch-action:none; user-select:none; cursor:grab; font-family:"Segoe UI",system-ui,sans-serif }
+#graph.dragging,#graph.dragging * { cursor:grabbing }
+.part { cursor:pointer; outline:none }
+.plate { stroke:#abb4c2; fill:#232831; stroke-width:1.45; stroke-linejoin:round; fill-rule:evenodd }
+.part:hover .plate,.part:focus-visible .plate { stroke:white; fill:#303946; stroke-width:2 }
+.part.on .plate { fill:color-mix(in srgb,var(--color) 13%,#141b25); stroke:var(--color); stroke-width:2.6 }
+.part:focus-visible .label { text-decoration:underline }
+.port { stroke:var(--color); stroke-width:2; fill:var(--paper) }
+.tab { fill:var(--color); stroke-width:1 }
+.label { fill:#d6dce5; font-size:16px; font-weight:500; text-anchor:middle }
+.on .label { fill:var(--color); font-weight:650 }
+.id,.count { font:600 14px var(--font-mono,Consolas,monospace); fill:var(--color) }
+.count { fill:#b5c1d1; text-anchor:middle }
+#links { pointer-events:none }
+.trace { pointer-events:stroke; cursor:crosshair }
+#links:has(.trace:hover) > g:not(:hover) { opacity:.22 }
+.dragging .trace { pointer-events:none }
+.key { gap:18px; color:#b2bdca; font-size:12px; flex-wrap:wrap }
+.key span { display:inline-flex; align-items:center; gap:7px }
+.key svg { width:38px; height:15px }
+footer { flex-wrap:wrap; gap:5px 18px; font-size:12px; padding:10px 0 }
+footer span:last-child { margin-left:auto }
+@media(max-width:540px) {
+  .status { gap:4px 7px }
+  #info { order:3; width:100% }
+  .key { gap:6px 12px; font-size:11px }
+  .key svg { width:29px }
+  footer span:last-child { margin-left:0 }
+  #graph { min-height:290px }
+  .label { font-size:24px }
+  .id { display:none }
+  .count { font-size:20px }
+  h1 { font-size:14px }
+}
+</style>
+<main>
+<header>
+  <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 9l7-5M6 11l7 5M15 6v8"/><circle cx="4" cy="10" r="2.5"/><circle cx="15" cy="4" r="2.5"/><circle cx="15" cy="16" r="2.5"/></svg>
+  <h1>Connections graph</h1>
+  <div class="tools">
+    <button id="minus" title="Zoom out" aria-label="Zoom out"><svg class="icon" viewBox="0 0 20 20"><path d="M4 10h12"/></svg></button>
+    <output id="scale">100%</output>
+    <button id="plus" title="Zoom in" aria-label="Zoom in"><svg class="icon" viewBox="0 0 20 20"><path d="M4 10h12M10 4v12"/></svg></button>
+    <button id="home" title="Reset layout and zoom" aria-label="Reset layout and zoom"><svg class="icon" viewBox="0 0 20 20"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/><rect x="7" y="7" width="6" height="6" rx="1"/></svg></button>
+  </div>
+</header>
+<section class="stage">
+  <div class="status"><span id="subject"></span><span id="info" aria-live="polite"></span><button id="clear">Clear selection</button></div>
+  <svg id="graph" viewBox="0 0 920 580" aria-label="Flat parts and their connections" role="group">
+    <defs><pattern id="dots" width="28" height="28" patternUnits="userSpaceOnUse"><circle cx="14" cy="14" r="1.15" fill="#303742"/></pattern></defs>
+    <rect width="920" height="580" fill="url(#dots)"/>
+    <g id="world"><g id="parts"></g><g id="links"></g></g>
+  </svg>
+  <div class="key">
+    <span><svg viewBox="0 0 38 15"><path d="M2 7.5h34" stroke="#919eaf" stroke-width="1.6"/><g fill="#919eaf"><circle cx="3" cy="7.5" r="2.6"/><circle cx="35" cy="7.5" r="2.6"/></g></svg>Part link</span>
+    <span><svg viewBox="0 0 38 15"><path fill="#ffc26c" d="M1 3h8v9H1zM23 3l7 4.5-7 4.5z"/><path d="M8 7.5h16" stroke="#ffc26c" stroke-width="2"/><rect x="32" y="2" width="4" height="11" stroke="#67dbfc" stroke-width="1.7" fill="none"/></svg>Tab → slot</span>
+    <span id="total" style="margin-left:auto"></span>
+  </div>
+</section>
+<footer><span>Select a part to see its joints</span><span>Shift + click to add</span><span>Drag to rearrange</span></footer>
+</main>
+<script>
+const el = id => document.getElementById(id)
+const canvas = el('graph')
+const parts = [
+  ['P01','Upper deck','#61d7fa',166,279],
+  ['P02','Lower deck','#b3a1ff',754,279],
+  ['P03','Front rib','#ffb658',460,67],
+  ['P04','Middle rib','#52e3b2',460,204],
+  ['P05','Rear rib','#ff8299',460,343],
+  ['P06','Cross brace','#e5d66e',460,480]
+].map(([id,name,color,x,y]) => ({id,name,color,x,y,origin:[x,y]}))
+// Each row holds two slots on each deck. Dimensions are illustrative.
+const seats = [[48,-116,58,-86],[73,-45,80,-15],[83,24,87,54],[95,114,99,145]]
+const pairs = seats.flatMap(([x,y,u,v],row) => [0,1].map(deck => {
+  const side = deck ? -1 : 1
+  return {rib:row+2,deck,ports:[[x*side,y],[u*side,v]],side}
+}))
+const selected = new Set([0])
+let zoom = 1, pan = [0,0], drag = null
+const rect = (x,y,w,h) => `M${x-w/2} ${y-h/2}h${w}v${h}h-${w}z`
+const hole = (x,y,r) => `M${x-r} ${y}a${r} ${r} 0 1 0 ${2*r} 0a${r} ${r} 0 1 0 ${-2*r} 0z`
+function deckShape(i) {
+  const tip = i ? 'M-65 -177Q-39 -180 -4 -180v44h8v-44Q39 -180 65 -177'
+    : 'M-65 -177L-56 -184H-42v-10a9 9 0 0 1 18 0v10H-4v48h8v-48h20v-10a9 9 0 0 1 18 0v10H56L65 -177'
+  const outline = tip + ' Q86 -129 96 -79H74v7h24Q111 -21 121 66H96v7h26Q128 130 129 179H103v7h26v10H-129v-10h26v-7h-26Q-128 130 -122 73h26v-7h-25Q-111 -21 -98 -72h24v-7h-22Q-86 -129 -65 -177Z'
+  const cuts = [[0,-50,7,18],[0,47,7,20],[0,124,7,20],[-31,-95,6,11],[31,-95,6,11],[-31,-37,6,11],[31,-37,6,11],[-31,53,6,11],[31,53,6,11],[-53,153,6,12],[53,153,6,12]]
+  const slots = pairs.filter(p=>p.deck===i).flatMap(p=>p.ports)
+  return `<path class="plate" d="${outline + cuts.map(a=>rect(...a)).join('') + (i?'':hole(-33,-193,3.5)+hole(33,-193,3.5))}"/>` +
+    slots.map(([x,y])=>`<rect class="port" x="${x-4}" y="${y-9}" width="8" height="18"/>`).join('')
+}
+function ribShape(i) {
+  const outline = i===5 ?
+    'M-85 -23L-54 -35H-4v24h8v-24H54L85 -23V23H57V6h-7v17H-50V6h-7v17H-85Z' :
+    'M-85 -25V-39H-55L-30 -29H53L85 -22V25H76V36H30L12 29H-54L-85 22Z'
+  const inner = i===5 ? rect(-26,-7,10,6)+rect(26,-7,10,6) :
+    'M-65 -23H-44L-24 -14H48Q57 -14 57 -6V2H42V-3H-32L-52 -12H-65Z' +
+    hole(-53,8,6)+hole(54,15,6)+rect(0,14,i===3?29:13,6)+
+    (i===3?rect(-26,14,6,6)+rect(26,14,6,6):'')
+  let tabs = ''
+  for (const x of [-95,84]) for (const y of [-21,9])
+    tabs += `<rect class="port tab" x="${x}" y="${y}" width="11" height="12" rx="1"/>`
+  return `<path class="plate" d="${outline+inner}"/>${tabs}`
+}
+el('parts').innerHTML = parts.map((p,i)=>`
+  <g class="part" data-index="${i}" tabindex="0" role="button" aria-label="${p.id} ${p.name}" style="--color:${p.color}">
+    <rect x="${i<2?-130:-97}" y="${i<2?-204:-40}" width="${i<2?260:194}" height="${i<2?444:110}" fill="transparent"/>
+    ${i<2?deckShape(i):ribShape(i)}
+    <text class="label" y="${i<2?230:63}"><tspan class="id">${p.id}</tspan><tspan dx="9">${p.name}</tspan></text>
+  </g>`).join('')
+const nodes = [...document.querySelectorAll('.part')]
+function curve(x,y,u,v) {
+  const bend = (u-x)*.52
+  return `M${x} ${y}C${x+bend} ${y} ${u-bend} ${v} ${u} ${v}`
+}
+function link({rib,deck,side,ports},expanded) {
+  const a=parts[rib], b=parts[deck]
+  const x=a.x-(expanded?95:85)*side
+  if (!expanded) {
+    const y=a.y, u=b.x+side*[92,108,119,127][rib-2], v=b.y+[-94,-27,39,129][rib-2]
+    return `<g stroke="#758397" stroke-width="1.8" fill="#8997ab">
+      <path d="${curve(x,y,u,v)}" fill="none"/>
+      <circle cx="${x}" cy="${y}" r="3"/><circle cx="${u}" cy="${v}" r="3"/>
+    </g><g transform="translate(${(x+u)/2} ${(y+v)/2})">
+      <circle r="11" fill="#11161f" stroke="#475262"/><text class="count" y="5">${ports.length}</text></g>`
+  }
+  return ports.map(([sx,sy],k)=>{
+    const y=a.y+(k?15:-15), u=b.x+sx+side*7, v=b.y+sy
+    const d=curve(x,y,u+side*9,v)
+    return `<g><path d="${d}" stroke="#0a0c10" stroke-width="5" fill="none"/>
+      <path d="${d}" stroke="${a.color}" stroke-width="2.3" fill="none"/>
+      <path d="M${u} ${v}l${side*11} -5.5v11Z" fill="${a.color}"/>
+      <path class="trace" d="${d}" stroke="transparent" stroke-width="13" fill="none"
+        data-detail="${a.id} tab ${deck*2+k+1} → ${b.id} slot ${(rib-2)*2+k+1}"/></g>`
+  }).join('')
+}
+function render() {
+  nodes.forEach((node,i)=>{
+    node.classList.toggle('on',selected.has(i))
+    node.setAttribute('aria-pressed',selected.has(i))
+    node.setAttribute('transform',`translate(${parts[i].x} ${parts[i].y})`)
+  })
+  let joints=0, links=0, total=0, paths=''
+  for (const pair of pairs) {
+    const expanded=selected.has(pair.deck)||selected.has(pair.rib)
+    paths+=link(pair,expanded)
+    if (expanded) joints+=pair.ports.length
+    else links++
+    total+=pair.ports.length
+  }
+  el('links').innerHTML=paths
+  const p=parts[[...selected][0]]
+  el('subject').textContent=selected.size===1 ? p.id+'  '+p.name : selected.size ? selected.size+' selected' : 'All parts'
+  el('subject').style.color=selected.size===1?p.color:''
+  el('info').textContent=[joints && joints+' joint arrows',links && links+' part '+(links===1?'link':'links')].filter(Boolean).join('  ·  ')
+  el('clear').disabled=!selected.size
+  el('total').textContent=el('total').dataset.summary=parts.length+' parts  ·  '+total+' joints'
+}
+el('links').onpointerover=e=>{
+  if (e.target.dataset.detail) el('total').textContent=e.target.dataset.detail
+}
+el('links').onpointerout=()=>el('total').textContent=el('total').dataset.summary
+function select(i,add) {
+  if (!add || i==null) selected.clear()
+  if (i!=null) selected.has(i)?selected.delete(i):selected.add(i)
+  render()
+}
+function camera() {
+  const transform=`translate(${pan.join(' ')}) scale(${zoom})`
+  el('world').setAttribute('transform',transform)
+  el('dots').setAttribute('patternTransform',transform)
+  el('scale').textContent=Math.round(zoom*100)+'%'
+}
+function magnify(factor,point=[460,290]) {
+  const next=Math.min(4,Math.max(.5,zoom*factor))
+  pan=pan.map((x,k)=>point[k]+(x-point[k])*next/zoom)
+  zoom=next
+  camera()
+}
+function coords(e) {
+  const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(canvas.getScreenCTM().inverse())
+  return [p.x,p.y]
+}
+canvas.onpointerdown=e=>{
+  if (drag || e.button>1 || e.target.matches('.trace')) return
+  const node=e.target.closest('.part')
+  const i=node && !e.button ? Number(node.dataset.index) : null
+  const base=i==null ? pan : [parts[i].x,parts[i].y]
+  drag={pointer:e.pointerId,i,base,start:coords(e),moved:false}
+  canvas.setPointerCapture(e.pointerId)
+}
+canvas.onpointermove=e=>{
+  if (!drag || e.pointerId!==drag.pointer) return
+  const {i,base,start}=drag, [x,y]=coords(e), dx=x-start[0], dy=y-start[1]
+  if (!drag.moved && Math.hypot(dx,dy)<4) return
+  drag.moved=true
+  canvas.classList.add('dragging')
+  if (i==null) { pan=[base[0]+dx,base[1]+dy]; camera() }
+  else { parts[i].x=base[0]+dx/zoom; parts[i].y=base[1]+dy/zoom; render() }
+}
+function endDrag(cancel) {
+  if (!drag) return
+  const {i,base}=drag
+  drag=null
+  canvas.classList.remove('dragging')
+  if (!cancel) return
+  if (i==null) { pan=base; camera() }
+  else { [parts[i].x,parts[i].y]=base; render() }
+}
+canvas.onpointerup=e=>{
+  if (!drag || e.pointerId!==drag.pointer) return
+  if (!drag.moved && !e.button) select(drag.i,e.shiftKey||e.ctrlKey||e.metaKey)
+  endDrag(false)
+}
+canvas.onlostpointercapture=canvas.onpointercancel=()=>endDrag(true)
+canvas.addEventListener('wheel',e=>{
+  e.preventDefault()
+  if (!drag) magnify(Math.exp(-e.deltaY*.0015),coords(e))
+},{passive:false})
+document.addEventListener('keydown',e=>{
+  if (e.key==='Escape') { drag ? endDrag(true) : select(null); return }
+  if (e.target.matches('.part') && ['Enter',' '].includes(e.key)) {
+    e.preventDefault()
+    select(Number(e.target.dataset.index),e.shiftKey||e.ctrlKey||e.metaKey)
+  }
+})
+el('clear').onclick=()=>select(null)
+el('plus').onclick=()=>magnify(1.25)
+el('minus').onclick=()=>magnify(.8)
+el('home').onclick=()=>{
+  parts.forEach(p=>{[p.x,p.y]=p.origin})
+  pan=[0,0]; zoom=1
+  camera(); render()
+}
+render()
+</script>
+</html>

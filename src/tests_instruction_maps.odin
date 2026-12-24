@@ -1,6 +1,7 @@
 package main
 
 import "core:testing"
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:c"
@@ -347,15 +348,37 @@ integration_sheet_map_callouts :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t,ink > 70 && ink < 1200)
-	target,valid := instr_callout_anchor(a,doc.views[0],instr_callout(label),false)
+	target,valid := instr_callout_anchor(a,doc.views[0],instr_callout(label),instr_object_center(label),false)
 	testing.expect(t,valid)
 	p = (target-page.pos)*(150/25.4)
 	at := 4*(int(p.y)*int(w)+int(p.x))
 	testing.expect(t,img[at] < 70 && img[at+1] < 70 && img[at+2] < 70)
+	// The PNG and PDF painters consume the same ordered, paper-space paths.
+	print := Instr_Print{leaders=make([dynamic]Instr_Stroke,context.temp_allocator)}
+	append(&print.leaders,instr_callout_leader(label,target))
+	art := instr_print_art(&print,page)
+	if !testing.expect(t,len(art)>=4) { return }
+	for i in 0..<2 {
+		outer,inner := art[i],art[i+2]
+		testing.expect(t,outer.fill==0xffffff && inner.fill==0x111111)
+		if !testing.expect(t,len(outer.path)==len(inner.path) && len(inner.path)>=4) { return }
+		// Compare the width of the stem and the diameter of the dot.
+		j := i==0 ? 1 : len(inner.path)/2
+		growth := draw_len(outer.path[0]-outer.path[j])-draw_len(inner.path[0]-inner.path[j])
+		testing.expect(t,abs(growth*25.4/72-0.36)<1e-6)
+	}
 	testing.expect(t,!app_execute_command(a,Cmd_Set_Sheet_Rank{item_id=sh.id,rank=6}))
 	instr_resolve_maps(a)
 	testing.expect(t,instr_part_label(a,instr_callout(label).key) == "A1")
 	testing.expect(t,doc.usage.pages[1].sheets[0].rank == 0 && instr_map_style(doc,sh.key).no_tab)
+	cli(&s,"instr Select 1")
+	center := doc.views[0].pos+instr_half(doc.views[0])
+	offset := instr_object_center(label)-center
+	cli(&s,"instr Transform canvas Scale 0 1.5")
+	scaled := doc.objects[1]
+	testing.expect(t,draw_len(instr_object_center(scaled)-center-offset*1.5)<1e-6 && instr_object_half(scaled)==instr_object_half(label))
+	step(&s,Cmd_Undo{})
+	testing.expect(t,doc.objects[1]==label)
 	cli(&s,"instr Select 1")
 	cli(&s,"instr Duplicate")
 	testing.expect(t,len(doc.objects) == 3 && instr_callout(doc.objects[2]).parent == doc.views[1].id)
@@ -534,7 +557,7 @@ integration_shared_callouts :: proc(t: ^testing.T) {
 		it := instr_callout_dots(&a.vector_space.str_pool,x)
 		seen := make(map[u64]bool,context.temp_allocator)
 		for {
-			_,ok := instr_callout_anchor(a,d.views[0],x,false)
+			_,ok := instr_callout_anchor(a,d.views[0],x,instr_object_center(o),false)
 			testing.expect(t,ok && !seen[x.key])
 			seen[x.key] = true
 			if !instr_next_dot(&it,&x) { break }
@@ -553,13 +576,16 @@ integration_shared_callouts :: proc(t: ^testing.T) {
 	testing.expect_value(t,string(a.last_status[:a.last_status_len]),"Part ID callouts · 0 added · 1 existing · 0 skipped")
 	step(&s,Cmd_Undo{})
 	testing.expect_value(t,len(doc.objects),base)
-	// The previously best position is now occupied by a detail view.
-	step(&s,Cmd_Instr{action=.Inset,delta={f32(center.x-30),f32(center.y-30),0}})
+	// A framed step blocks placement just like the original inset.
+	cursor := a.undo_cursor
+	test_close_up(&s,center.x-30,center.y-30)
+	frame := step_paint(a,doc.views[doc.active])
 	cli(&s,"instr Auto_Callouts")
-	if !testing.expect_value(t,len(doc.objects),base+2) { return }
-	testing.expect(t,!draw_overlaps(instr_object_bounds(doc.objects[base]),instr_object_bounds(doc.objects[base+1])))
-	step(&s,Cmd_Undo{})
-	step(&s,Cmd_Undo{})
+	if !testing.expect_value(t,len(doc.objects),base+1) { return }
+	testing.expect(t,!draw_overlaps(instr_object_bounds(frame),instr_object_bounds(doc.objects[base])))
+	edits := a.undo_cursor-cursor
+	for _ in 0..<edits { step(&s,Cmd_Undo{}) }
+	if !testing.expect_value(t,a.undo_cursor,cursor) { return }
 	step(&s,Cmd_Select_All_Parts{})
 	cli(&s,"instr Callout")
 	if !testing.expect(t,len(doc.objects)==base+3 && len(doc.selected)==3) { return }
@@ -608,6 +634,145 @@ setup_callout_brackets :: proc(s: ^Scenario) {
 }
 
 @(test)
+integration_callout_edges :: proc(t: ^testing.T) {
+	s: Scenario
+	if !scenario_begin(&s,t,".build/out/callout_edges") { return }
+	a,d := &s.app,&s.app.instr
+	defer free_all(context.temp_allocator)
+	defer app_destroy(a)
+	setup_callout_brackets(&s)
+	// One paper mm per model mm, looking straight down on a 36 x 42 plate.
+	v := &d.views[0]
+	v.square,v.scale = 0,1
+	v.camera = {target={18,21,3},distance=100,has_basis=true,basis_right={1,0,0},basis_up={0,1,0},basis_fwd={0,0,-1}}
+	center := v.pos+instr_half(v^)
+	step(&s,Cmd_Select_Part{0,false})
+	cli(&s,"instr Callout")
+	if !testing.expect(t,len(d.objects)==2) { return }
+	delta := Vec2(center+Vec2_f64{-34,8}-instr_object_center(d.objects[1]))
+	step(&s,Cmd_Instr{action=.Move,delta={delta.x,delta.y,0}})
+	check :: proc(t: ^testing.T,a: ^App_State,expected: Vec2_f64,tolerance := 1e-4) {
+		o,v := a.instr.objects[1],a.instr.views[0]
+		p,ok := instr_callout_anchor(a,v,instr_callout(o),instr_object_center(o),false)
+		testing.expect(t,ok && draw_len(p-v.pos-instr_half(v)-expected)<tolerance)
+	}
+	check(t,a,{-17,8})
+	cli(&s,"instr Offset_Leader 2 -1")
+	check(t,a,{-15,7})
+	before := d.objects[1]
+	rows := property_summary(a,instr_marks(d)).rows
+	testing.expect(t,rows[.Pointer_X].first.n==2 && rows[.Pointer_Y].first.n == -1)
+	// Drag across the plate without committing. Compare the rendered dot
+	// with the paper position through navigation and cancellation.
+	board := &d.board
+	board.rect,board.zoom,board.pan = {0,0,640,320},4,Vec2_f64{80,40}-center
+	frame :: proc(a: ^App_State,target: Vec2_f64) -> bool {
+		c := &a.instr.board
+		a.k3.overlays = {}
+		a.k3.cb.dim_alpha = 1
+		ui_begin_frame(&a.ui,{viewport_w=640,viewport_h=320})
+		instr_canvas(a,0,c.rect)
+		p := canvas_screen({},c.pan,c.zoom,target)
+		lines := a.k3.overlays[0].lines[:]
+		for line,i in lines {
+			if i<3 || line.ab.xy!=line.ab.zw || draw_len(Vec2_f64(line.ab.xy-p))>=0.001 || line.color!=CALLOUT_INK { continue }
+			outer,ring,inner := lines[i-3],lines[i-2],lines[i-1]
+			return outer.ab==inner.ab && ring.ab==line.ab && outer.color==0xffffffff && ring.color==0xffffffff &&
+			       inner.color==CALLOUT_INK && outer.anchor_pad.x>inner.anchor_pad.x && ring.anchor_pad.x>line.anchor_pad.x
+		}
+		return false
+	}
+	testing.expect(t,frame(a,center+{-15,7}))
+	d.property = {key=.Pointer_X,stamp=property_stamp(a),scrubbing=true,delta=1.5}
+	testing.expect(t,frame(a,center+{-13.5,7}) && d.objects[1]==before)
+	d.property = {}
+	testing.expect(t,frame(a,center+{-15,7}))
+	cli(&s,"instr Select_Leader 1")
+	cli(&s,"instr Property Show_Arrow off")
+	testing.expect(t,d.leader==0 && !frame(a,center+{-15,7}) && d.objects[1].text==before.text)
+	testing.expect(t,!app_execute_command(a,Cmd_Instr{action=.Select_Leader,id=1}))
+	cli(&s,"instr Property Show_Arrow on")
+	testing.expect(t,d.objects[1]==before && frame(a,center+{-15,7}))
+	from := canvas_screen({},board.pan,board.zoom,instr_object_center(before))
+	step(&s,Cmd_Instr{action=.Start_Edit,canvas=true,mode=.Move,delta={from.x,from.y,0}})
+	instr_edit_input(a,{mouse_pos=from+{272,-56}})
+	testing.expect(t,frame(a,center+{19,-7}) && d.objects[1]==before)
+	board.pan,board.zoom = Vec2_f64{60,26}-center,5
+	testing.expect(t,frame(a,center+{19,-7}))
+	step(&s,Cmd_Instr{action=.Cancel_Edit})
+	testing.expect(t,frame(a,center+{-15,7}) && d.objects[1]==before)
+	cli(&s,"instr Move 68 -14")
+	check(t,a,{19,-7})
+	testing.expect(t,d.objects[1].text==before.text)
+	step(&s,Cmd_Undo{})
+	check(t,a,{-15,7})
+	step(&s,Cmd_Redo{})
+	check(t,a,{19,-7})
+	cli(&s,"instr Reset_Leader")
+	check(t,a,{17,-6})
+	cli(&s,"instr Move -29 -27")
+	check(t,a,{5,-20})
+	// In the through hole the nearest edge is the curved inner rim.
+	cli(&s,"instr Move -2 33")
+	o := d.objects[1]
+	rim,ok := instr_callout_anchor(a,d.views[0],instr_callout(o),instr_object_center(o),false)
+	testing.expect(t,ok && abs(draw_len(rim-center)-7)<0.02 && abs(draw_len(rim-instr_object_center(o))-4)<0.02)
+	// A label over solid material must inset toward the label, too.
+	cli(&s,"instr Move 13 0")
+	check(t,a,{17,0})
+	// A 0.36 mm wide projection cannot fit the full inset.
+	v = &d.views[0]
+	v.scale = 0.01
+	v.pos = center-instr_half(v^)
+	check(t,a,{0.12,0},0.001)
+}
+
+@(test)
+integration_bulk_pointer_offsets :: proc(t: ^testing.T) {
+	s: Scenario
+	if !scenario_begin(&s,t,".build/out/bulk_pointers") { return }
+	a,d := &s.app,&s.app.instr
+	defer free_all(context.temp_allocator)
+	defer app_destroy(a)
+	setup_callout_brackets(&s)
+	cli(&s,"instr Auto_Callouts")
+	cli(&s,"instr Select_Object 1")
+	cli(&s,"instr Select_Leader 2")
+	cli(&s,"instr Property Pointer_X 1")
+	cli(&s,"instr Select_Leader 0")
+	rows := property_summary(a,instr_marks(d)).rows
+	testing.expect(t,rows[.Pointer_X].mixed && !rows[.Pointer_Y].mixed)
+	group := d.objects[1]
+	req := Property_Request{key=.Pointer_X,text="$+1"}
+	plan := property_resolve(a,&req,true)
+	change := plan.objects[group.id]
+	if !testing.expect(t,plan.valid && len(change.dots)==2 && d.objects[1]==group) { return }
+	testing.expect(t,instr_callout(change.object).offset.x==1 && change.dots[0].offset.x==2 && change.dots[1].offset.x==1)
+	cli(&s,"instr Property Pointer_X $+1")
+	cli(&s,"instr Ungroup_Callouts")
+	if !testing.expect(t,len(d.selected)==3) { return }
+	rows = property_summary(a,instr_marks(d)).rows
+	testing.expect(t,rows[.Pointer_X].count==3 && rows[.Pointer_X].mixed && !rows[.Pointer_Y].mixed)
+	cursor := a.undo_cursor
+	req = {key=.Pointer_Y,text="1",targets=[]u64{instr_object_id(d.objects[1]),instr_object_id(d.objects[2]),u64(d.views[0].id)}}
+	testing.expect(t,!app_execute_command(a,Cmd_Instr{action=.Property,property=&req}) && a.undo_cursor==cursor)
+	cli(&s,"instr Property Pointer_Y 1")
+	testing.expect(t,a.undo_cursor==cursor+1)
+	for o,i in d.objects[1:] { testing.expect(t,instr_callout(o).offset==Vec2_f64{i==1 ? 2 : 1,1}) }
+	// Reset through the actual mixed-value Inspector row.
+	step(&s,Cmd_Render_PNG{"bulk.png",1440,860,""})
+	panel,_,_ := panel_find_view(a.panels,.Inspector)
+	row := ui_box_lookup_or_create(&a.ui,fnv64a_str(fmt.tprintf("property_%d_%d",panel,int(Property_Key.Pointer_X))))
+	app_gui_frame(a,{viewport_w=1440,viewport_h=860,dt=0.016,mouse_pos=rect_center(row.rect),mouse_right_up=true})
+	testing.expect(t,a.undo_cursor==cursor+2)
+	for o in d.objects[1:] { testing.expect(t,instr_callout(o).offset=={}) }
+	step(&s,Cmd_Undo{})
+	for o,i in d.objects[1:] { testing.expect(t,instr_callout(o).offset==Vec2_f64{i==1 ? 2 : 1,1}) }
+	step(&s,Cmd_Redo{})
+	for o in d.objects[1:] { testing.expect(t,instr_callout(o).offset=={}) }
+}
+
+@(test)
 integration_callout_leaders :: proc(t: ^testing.T) {
 	s: Scenario
 	if !scenario_begin(&s,t,".build/out/leader_edits") { return }
@@ -624,7 +789,7 @@ integration_callout_leaders :: proc(t: ^testing.T) {
 	second,ok := instr_leader_at(sp,first,2)
 	if !testing.expect(t,ok) { return }
 	third,_ := instr_leader_at(sp,first,3)
-	p,visible := instr_callout_anchor(a,doc.views[0],second,false)
+	p,visible := instr_callout_anchor(a,doc.views[0],second,instr_object_center(group),false)
 	if !testing.expect(t,visible) { return }
 	cli(&s,"instr Select_Object 1")
 	step(&s,Cmd_Render_PNG{"selected.png",1440,860,""})
@@ -644,7 +809,7 @@ integration_callout_leaders :: proc(t: ^testing.T) {
 	}
 	shifted := doc.objects[base]
 	moved,_ := instr_leader_at(sp,instr_callout(shifted),2)
-	q,valid := instr_callout_anchor(a,doc.views[0],moved,false)
+	q,valid := instr_callout_anchor(a,doc.views[0],moved,instr_object_center(shifted),false)
 	testing.expect(t,valid && draw_len(q-p-Vec2_f64(end-point)/f64(c.zoom)) < 1e-5)
 	testing.expect(t,shifted.pos == group.pos && moved.key == second.key && moved.anchor == second.anchor)
 	cli(&s,"instr_png shifted.png 150 1")
@@ -653,11 +818,27 @@ integration_callout_leaders :: proc(t: ^testing.T) {
 	step(&s,Cmd_Redo{})
 	testing.expect(t,doc.objects[base] == shifted)
 	cli(&s,"instr Select_Leader 2")
-	cli(&s,"instr Reset_Leader")
+	step(&s,Cmd_Render_PNG{"offsets.png",1440,860,""})
+	panel,_,_ := panel_find_view(a.panels,.Inspector)
+	key := fnv64a_str(fmt.tprintf("property_%d_%d",panel,int(Property_Key.Pointer_X)))
+	row := ui_box_lookup_or_create(&a.ui,key)
+	if !testing.expect(t,row.last_frame_index==a.ui.frame_index && rect_width(row.rect)>0) { return }
+	cursor := a.undo_cursor
+	app_gui_frame(a,{viewport_w=1440,viewport_h=860,dt=0.016,mouse_pos=rect_center(row.rect),mouse_right_up=true})
+	testing.expect(t,a.undo_cursor==cursor+1)
 	testing.expect(t,doc.objects[base] == group)
-	cli(&s,"instr Offset_Leader 2.25 -1")
+	cli(&s,"instr Property Pointer_X 2.25")
+	cli(&s,"instr Property Pointer_Y -1")
+	rows := property_summary(a,instr_marks(doc)).rows
+	testing.expect(t,rows[.Pointer_X].first.n==2.25 && rows[.Pointer_Y].first.n == -1)
+	req := Property_Request{key=.Pointer_X,text="10000",stamp=property_stamp(a)}
+	testing.expect(t,!property_resolve(a,&req,true).valid)
+	req.text = "0"
 	testing.expect(t,!app_execute_command(a,Cmd_Instr{action=.Offset_Leader,displacement={10000,0,0}}))
 	cli(&s,"instr Select_Leader 1")
+	testing.expect(t,!property_resolve(a,&req,true).valid)
+	rows = property_summary(a,instr_marks(doc)).rows
+	testing.expect(t,rows[.Pointer_X].count==1 && rows[.Pointer_X].first.n==0 && rows[.Pointer_Y].first.n==0)
 	original_pool := instr_callout(doc.objects[base]).extra
 	cli(&s,"instr Offset_Leader -1 1")
 	inline := instr_callout(doc.objects[base])

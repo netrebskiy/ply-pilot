@@ -63,9 +63,11 @@ Win32_Platform :: struct {
 	touch_end:       bool,
 	mouse_left:      bool,
 	mouse_left_dn:   bool,
+	mouse_left_origin: Vec2,
 	mouse_left_up:   bool,
 	mouse_left_dbl:  bool,
 	mouse_right:     bool,
+	mouse_right_origin: Vec2,
 	mouse_right_dn:  bool,
 	mouse_right_up:  bool,
 	mouse_middle:    bool,
@@ -79,6 +81,7 @@ Win32_Platform :: struct {
 	cur_arrow:       windows.HCURSOR,
 	cur_size_we:     windows.HCURSOR,
 	cur_size_ns:     windows.HCURSOR,
+	cur_size_nwse,cur_size_nesw: windows.HCURSOR,
 	cur_hand:        windows.HCURSOR,
 	cur_ibeam:       windows.HCURSOR,
 
@@ -265,6 +268,10 @@ win32_apply_cursor :: proc(win: ^Win32_Platform) {
 		c = win.cur_size_we
 	case .Size_NS:
 		c = win.cur_size_ns
+	case .Size_NWSE:
+		c = win.cur_size_nwse
+	case .Size_NESW:
+		c = win.cur_size_nesw
 	case .Hand:
 		c = win.cur_hand
 	case .IBeam:
@@ -285,6 +292,14 @@ win32_wndproc :: proc "system" (
 	win := g_win32_platform
 	if win == nil {
 		return windows.DefWindowProcW(hwnd, msg, wparam, lparam)
+	}
+
+	when DEV_RELOAD {
+		if msg==WM_DEV_UPDATE {
+			dev_request(win,u32(wparam),u64(lparam))
+			return 0
+		}
+		if (dev.paused || dev.incoming) && msg==windows.WM_CLOSE { return 0 }
 	}
 
 	switch msg {
@@ -421,6 +436,7 @@ win32_wndproc :: proc "system" (
 		win.mouse_pos = {mx, my}
 		win.mouse_left = true
 		win.mouse_left_dn = true
+		win.mouse_left_origin = win.mouse_pos
 		windows.SetCapture(hwnd)
 		win.needs_redraw = true
 		return 0
@@ -431,6 +447,7 @@ win32_wndproc :: proc "system" (
 		win.mouse_left = true
 		windows.SetCapture(hwnd)
 		win.mouse_left_dbl = true
+		win.mouse_left_origin = win.mouse_pos
 		win.needs_redraw = true
 		return 0
 
@@ -449,6 +466,7 @@ win32_wndproc :: proc "system" (
 		win.prev_mouse = win.mouse_pos
 		win.mouse_right = true
 		win.mouse_right_dn = true
+		win.mouse_right_origin = win.mouse_pos
 		windows.SetCapture(hwnd)
 		win.needs_redraw = true
 		return 0
@@ -637,6 +655,7 @@ win32_wrap_arrange :: proc(win: ^Win32_Platform) {
 }
 
 win32_pump_frame :: proc(win: ^Win32_Platform) {
+	when DEV_RELOAD { if dev.paused { return } }
 	// A driver reset invalidates every GPU cache. Keep the project and CPU font atlas.
 	r := &win.app.renderer
 	// Collapse resize bursts into the last client size outside the window procedure.
@@ -707,10 +726,12 @@ win32_pump_frame :: proc(win: ^Win32_Platform) {
 		touch_end       = win.touch_end,
 		mouse_left      = win.mouse_left,
 		mouse_left_dn   = win.mouse_left_dn,
+		mouse_left_travel = win.mouse_left_dn || win.mouse_left_dbl ? win.mouse_pos-win.mouse_left_origin : Vec2{},
 		mouse_left_up   = win.mouse_left_up,
 		mouse_left_dbl  = win.mouse_left_dbl,
 		mouse_right     = win.mouse_right,
 		mouse_right_dn  = win.mouse_right_dn,
+		mouse_right_travel = win.mouse_right_dn ? win.mouse_pos-win.mouse_right_origin : Vec2{},
 		mouse_right_up  = win.mouse_right_up,
 		mouse_middle    = win.mouse_middle,
 		mouse_middle_dn = win.mouse_middle_dn,
@@ -833,6 +854,25 @@ win32_draw_empty :: proc(app: ^App_State, lines: ^Vector_2D_Draw_List) {
 		y1 := min(h,y0+height)
 		for &pixel in pixels[:w*(y1-y0)] { pixel = 0x09090a }
 		vr := ui.vector_rect
+		if ui.has_vector_rect {
+			grid := vector_grid(&app.vector_space,vr)
+			top,bot := max(y0,int(vr.y0)),min(y1,int(vr.y1))
+			left,right := max(0,int(vr.x0)),min(w,int(vr.x1))
+			step := grid.z
+			gy := grid.y+math.ceil((f32(top)-grid.y-2)/step)*step
+			gx := grid.x+math.ceil((f32(left)-grid.x-2)/step)*step
+			for py := gy; py < f32(bot)+2; py += step {
+				for px := gx; px < f32(right)+2; px += step {
+					for y in max(top,int(py)-2)..<min(bot,int(py)+3) {
+						for x in max(left,int(px)-2)..<min(right,int(px)+3) {
+							dx,dy := f32(x)+0.5-px,f32(y)+0.5-py
+							t := clamp((1.65-math.sqrt(dx*dx+dy*dy))/1.1,0,1)
+							win32_blank_pixel(&pixels[(y-y0)*w+x],pack_rgba8(60,65,76,190),u32(255*t*t*(3-2*t)))
+						}
+					}
+				}
+			}
+		}
 		for i := 0; i+1 < lines.count; i += 2 {
 			a,b := lines.verts[i],lines.verts[i+1]
 			x := max(0,int(vr.x0),int(min(a.pos.x,b.pos.x)))
@@ -866,23 +906,6 @@ win32_draw_empty :: proc(app: ^App_State, lines: ^Vector_2D_Draw_List) {
 			if left >= right { continue }
 			uv := q.uv_rect
 			flags := q.flags_border & 0xffff
-			if flags == 4 {
-				step := max(6,uv[2])
-				gy := uv[1]+math.ceil((f32(top)-uv[1]-1)/step)*step
-				gx := uv[0]+math.ceil((f32(left)-uv[0]-1)/step)*step
-				for py := gy; py < f32(bot)+1; py += step {
-					for px := gx; px < f32(right)+1; px += step {
-						for y in max(top,int(py)-1)..<min(bot,int(py)+2) {
-							for x in max(left,int(px)-1)..<min(right,int(px)+2) {
-								dx,dy := f32(x)+0.5-px,f32(y)+0.5-py
-								cov := clamp(uv[3]+0.5-math.sqrt(dx*dx+dy*dy),0,1)
-								win32_blank_pixel(&pixels[(y-y0)*w+x],q.color,u32(255*cov))
-							}
-						}
-					}
-				}
-				continue
-			}
 			border := int((q.flags_border+8)>>16)
 			color := q.color
 			opaque := (color>>24) == 255
@@ -1043,6 +1066,7 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 
 	hinst := windows.HINSTANCE(windows.GetModuleHandleW(nil))
 	class_name := windows.utf8_to_wstring("PlyPilotWindowClass", context.temp_allocator)
+	when DEV_RELOAD { class_name = dev_class() }
 	title := windows.utf8_to_wstring("Ply-Pilot", context.temp_allocator)
 
 	cur_arrow := windows.LoadCursorW(nil, transmute(windows.LPCWSTR)uintptr(32512)) // IDC_ARROW
@@ -1071,6 +1095,8 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		cur_arrow    = cur_arrow,
 		cur_size_we  = windows.LoadCursorW(nil, transmute(windows.LPCWSTR)uintptr(32644)),
 		cur_size_ns  = windows.LoadCursorW(nil, transmute(windows.LPCWSTR)uintptr(32645)),
+		cur_size_nwse = windows.LoadCursorW(nil, transmute(windows.LPCWSTR)uintptr(32642)),
+		cur_size_nesw = windows.LoadCursorW(nil, transmute(windows.LPCWSTR)uintptr(32643)),
 		cur_hand     = windows.LoadCursorW(nil, transmute(windows.LPCWSTR)uintptr(32649)),
 		cur_ibeam    = windows.LoadCursorW(nil, transmute(windows.LPCWSTR)uintptr(32513)),
 		last_tick    = time.tick_now(),
@@ -1118,6 +1144,7 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		return 1
 	}
 	defer app_destroy(&app)
+	when DEV_RELOAD { defer if dev.phase==.Writing { io_worker_wait_idle(&app.io) } }
 	defer startup_footprint(&app)
 	// A benchmark must not replace the user's last-project preference.
 	if !startup.benchmark {
@@ -1126,8 +1153,16 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		app.open_dialog_fn = platform_dialog_open_plyp
 	}
 
+	show := true
+	when DEV_RELOAD {
+		if dev.incoming {
+			show = false
+			app.dialog_ctx = nil
+			windows.EnableWindow(hwnd,false)
+		}
+	}
 	job := Startup_Job{app = &app, hwnd = hwnd, graphics = len(initial_project_path) > 0}
-	if !win32_prepare(&win, &job, true) { return win.running ? 1 : 0 }
+	if !win32_prepare(&win, &job, show) { return win.running ? 1 : 0 }
 	win.app = &app
 
 	// Present Frame 1 immediately (empty panes), then load CLI project or latest valid project
@@ -1167,6 +1202,7 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		hidden := win.minimized || app.renderer.occluded && !app.renderer.rebuild_pending
 		should_sleep := (hidden || !app.ui.animating && !app.needs_redraw) && !win.needs_redraw && !has_pending_ingest && !has_async_ready && len(app.cmd_queue) == 0
 
+		when DEV_RELOAD { if dev.paused { should_sleep = true } }
 		if (should_sleep || win.recovery_failed) && !windows.PeekMessageW(&msg,nil,0,0,windows.PM_NOREMOVE) {
 			if windows.WaitMessage() == false {
 				break
@@ -1190,6 +1226,12 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 			break
 		}
 
+		when DEV_RELOAD {
+			if dev.paused {
+				dev_tick(&win)
+				continue
+			}
+		}
 		if !app.renderer.initialized && !app.renderer.rebuild_pending && (!app_empty_workspace(&app) || ingest_server_has_pending(&app.server) ||
 		                                app.async_load.in_flight || len(app.cmd_queue) > 0) {
 			// Suppress reentrant resize frames while startup owns the device.
@@ -1201,6 +1243,12 @@ run_gui_app :: proc(port: u16, initial_project_path := "") -> int {
 		}
 		had_input := input_pending && (win.key_count > 0 || win.mouse_left_dn || win.mouse_right_dn || win.mouse_middle_dn)
 		win32_pump_frame(&win)
+		when DEV_RELOAD {
+			if dev.incoming && !app_is_loading(&app) && len(app.cmd_queue)==0 {
+				if !dev_finish_launch(&win) { return 1 }
+			}
+			dev_tick(&win)
+		}
 		if app.close_state == .Requested && app_ready_to_close(&app) {
 			windows.DestroyWindow(hwnd)
 			break

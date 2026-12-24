@@ -437,6 +437,7 @@ pack_undo_item :: proc(vs: ^Vector_Space_State,i: int) -> Packed_Flat_Item {
 
 app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,baseline: []Packed_Flat_Item = nil,pose: [2]int = {},node_edit := false,instructions := false,inherit_instr := false,step := false,prepared_meta: ^Version_Meta = nil) {
 	defer clear(&app.pending_undo_deltas)
+	defer if len(app.instr.changed_bounds)>0 { clear(&app.instr.changed_bounds) }
 	if prepared_meta == nil && instr_rank_sheets(app) {
 		// A local placement can renumber sheets outside its undo range.
 		app.undo_synced = false
@@ -561,6 +562,7 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 		has_suffixes      = len(app.instr.labels) != 0,
 		gen               = app.next_undo_gen,
 		workspace_unchanged = unchanged,
+		art_patch = unchanged && len(app.instr.object_edits)>0,
 		meta              = meta,
 		curr_blob_id      = app.curr_blob_id,
 		active_version_id = app.versions.active_id,
@@ -576,6 +578,11 @@ app_push_undo_snapshot :: proc(app: ^App_State, set_as_clean_baseline := false,b
 	}
 	if step {
 		if parent,ok := app.instr.owners[app.instr.next_id]; ok { entry.step_link = {app.instr.next_id,parent} }
+	}
+	if unchanged && len(app.instr.changed_bounds)>0 {
+		entry.changed_bounds = make([]u32,len(app.instr.changed_bounds),app.allocator)
+		i := 0
+		for id in app.instr.changed_bounds { entry.changed_bounds[i] = id; i += 1 }
 	}
 	checkpoint_note(app,&entry)
 	append(&app.undo_stack, entry)
@@ -663,6 +670,23 @@ app_restore_undo_entry :: proc(app: ^App_State, target_idx: int, prepared: ^Asyn
 	defer app.restoring_undo = false
 
 	blobs_changed := (entry.curr_blob_id != app.curr_blob_id)
+	// Re-resolve the asset in the restored project's string pool.
+	p := &app.instr.place
+	edit := p.edit
+	if edit!=0 { artwork_cancel(app) }
+	defer if edit!=0 && !blobs_changed && app.studio==.Instructions && app.instr.selected[1<<32|u64(edit)] {
+		_ = artwork_edit_begin(app)
+	}
+	slot,layout,number_start := p.slot,p.layout,p.number_start
+	keep_stamp := !blobs_changed && p.persistent
+	defer if keep_stamp && !p.persistent && app.studio==.Instructions && scratch_pick(app,slot) {
+		p.fit,p.layout = false,layout
+		if p.preset==.Text {
+			p.number_start = number_start
+			if entry.gen>number_start { p.count = art_resume_number(&app.instr,&app.vector_space.str_pool) }
+		}
+		clear(&p.points)
+	}
 	new_curr: ^Render_Snapshot = nil
 
 	if blobs_changed && prepared != nil {
@@ -1839,7 +1863,16 @@ app_consume_async_load :: proc(app: ^App_State) {
 
 	if kind == .Instruction_SVG {
 		defer async_load_cleanup_unconsumed(st,app.allocator)
+		if st.scratch_slot>0 {
+			if !ok { app_set_status(app,SVG_IMPORT_ERROR) }
+			else if app.studio==.Instructions {
+				_ = app_execute_command(app,Cmd_Instr{action=.Assign_Asset,preset=.Import,reference=u32(st.scratch_slot),graphic=&st.graphic})
+			}
+			return
+		}
+		if st.place_svg && app.instr.place.preset != .Import { return }
 		if !ok {
+			if st.place_svg { artwork_cancel(app) }
 			app_set_status(app,SVG_IMPORT_ERROR)
 		} else if app.studio != .Instructions || !app_execute_command(app,Cmd_Instr{action=.Import_SVG,graphic=&st.graphic,keep=true}) {
 			app_set_status(app,"Could not place SVG. Finish the current edit in Instructions and try again.")

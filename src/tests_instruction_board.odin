@@ -5,6 +5,78 @@ import "core:os"
 import "core:fmt"
 
 @(test)
+test_instruction_canvas_helpers :: proc(t: ^testing.T) {
+	a: App_State
+	if !testing.expect(t,app_init(&a,true,1)) { return }
+	defer app_destroy(&a)
+	defer free_all(context.temp_allocator)
+	for c in ([]Command{Cmd_Load_Sample{"cabinet_v1"},Cmd_Switch_Studio{.Instructions},
+	                     Cmd_Instr{action=.New_Step},Cmd_Instr{action=.New_Step}}) {
+		if !testing.expect(t,app_execute_command(&a,c)) { return }
+	}
+	s := &a.instr
+	for &v,i in s.views { v.pos,v.scale = {20+140*f64(i),20},0.5 }
+	s.indexed = -1
+	s.board.rect,s.board.zoom = {0,0,640,320},2
+	frame :: proc(a: ^App_State) -> []K3_Curve_GPU {
+		a.k3.overlays = {}
+		ui_begin_frame(&a.ui,{viewport_w=640,viewport_h=320})
+		instr_canvas(a,0,a.instr.board.rect)
+		return a.k3.overlays[0].lines[:]
+	}
+	press :: proc(a: ^App_State,repeated := false) {
+		app_process_keyboard(a,{mouse_pos={320,160},key_count=1,keys={0={vk=VK_OEM_3,scan=41,repeated=repeated}}})
+		_ = app_drain_commands(a)
+	}
+	testing.expect(t,len(frame(&a))==0)
+	press(&a)
+	lines := frame(&a)
+	if !testing.expect(t,len(lines)>3) { return }
+	testing.expect(t,lines[0].ab.z < lines[1].ab.x && lines[0].ab.y == s.board.bounds[0].y0)
+	link := false
+	for l,i in lines[:len(lines)-1] {
+		if l.anchor_pad.x < 0.5 && l.color>>24 < 128 && l.ab.z < lines[i+1].ab.x { link = true }
+	}
+	testing.expect(t,link)
+	cursor,active := a.undo_cursor,s.active
+	press(&a)
+	press(&a,true)
+	testing.expect(t,len(frame(&a))==0)
+	v := s.views[0]
+	r := s.board.bounds[0]
+	b := instr_step_pick_rect(&a,v,r)
+	testing.expect(t,b.x0 > r.x0 && b.x1 < r.x1)
+	outlined := false
+	for q in a.ui.draw_list.quads[:a.ui.draw_list.count] {
+		if q.border_color == ui_theme_color(&a.ui,.Selection_Outline) && q.rect == (Vec4{b.x0,b.y0,b.x1,b.y1}) { outlined = true }
+	}
+	testing.expect(t,outlined)
+	testing.expect(t,instr_apply(&a,{action=.Box,area=b}))
+	testing.expect(t,s.selected[u64(v.id)])
+	testing.expect(t,instr_apply(&a,{action=.Box,area={r.x0,r.y0,b.x0-1,r.y1},span=true}))
+	testing.expect(t,!s.selected[u64(v.id)])
+	testing.expect(t,instr_apply(&a,{action=.Select,id=v.id}))
+	press(&a)
+	testing.expect(t,len(frame(&a))==len(lines) && a.undo_cursor==cursor && s.active==active)
+	testing.expect(t,app_execute_command(&a,Cmd_Instr{action=.Select_Object,id=0,add=true}))
+	testing.expect(t,len(s.selected)==2)
+	app_process_keyboard(&a,{mouse_pos={320,160},key_count=1,keys={0={vk=VK_ESCAPE,scan=1}}})
+	_ = app_drain_commands(&a)
+	testing.expect(t,len(s.selected)==0 && s.active==active && a.undo_cursor==cursor)
+	_ = frame(&a)
+	for q in a.ui.draw_list.quads[:a.ui.draw_list.count] { testing.expect(t,q.border_color != 0xff289cef) }
+}
+
+@(test)
+test_step_triangle_clip :: proc(t: ^testing.T) {
+	b := Rect{1,1,0,0}
+	step_include_triangle(&b,{{-1,0},{1,0.5},{1,1}})
+	testing.expect(t,b == (Rect{0,0.25,1,1}))
+	step_include_triangle(&b,{{2,0},{3,0},{2,1}})
+	testing.expect(t,b == (Rect{0,0.25,1,1}))
+}
+
+@(test)
 test_instruction_board :: proc(t: ^testing.T) {
 	a: App_State
 	if !testing.expect(t,app_init(&a,true,1)) { return }
@@ -113,14 +185,15 @@ test_instruction_refinement :: proc(t: ^testing.T) {
 	defer app_destroy(&a)
 	defer free_all(context.temp_allocator)
 	for c in ([]Command{Cmd_Load_Sample{"cabinet_v1"},Cmd_Switch_Studio{.Instructions},
-	                     Cmd_Instr{action=.New_Step},Cmd_Instr{action=.Inset,delta={30,160,0}}}) {
+	                     Cmd_Instr{action=.New_Step},Cmd_Instr{action=.Insert_After}}) {
 		if !testing.expect(t,app_execute_command(&a,c)) { return }
 	}
 	r,s := &a.renderer,&a.instr
+	s.views[1].shape = .Circle
 	if !testing.expect(t,render_init_headless(r,640,320)) { return }
 	b := &s.board
 	b.rect,b.zoom,b.pan = {256,0,640,320},1,{}
-	b.bounds,b.visible = []Rect{{280,20,344,84}},[]int{0}
+	b.bounds,b.visible = []Rect{{280,20,344,84},{286,160,346,220}},[]int{0,1}
 	defer { b.bounds,b.visible = nil,nil }
 	a.ui.has_design_rect,a.ui.design_rect = true,{0,0,256,320}
 	pixels := make([]u8,640*320*3,context.temp_allocator)
@@ -265,5 +338,110 @@ test_instruction_zoom :: proc(t: ^testing.T) {
 			render_draw_frame(r,&q)
 			testing.expect(t,render_read_image(r,"","",next) && hash_bytes_simd(next)==hash_bytes_simd(first))
 		}
+	}
+}
+
+@(test)
+test_instruction_split_redraw :: proc(t: ^testing.T) {
+	a: App_State
+	if !testing.expect(t,app_init(&a,true,1)) { return }
+	defer app_destroy(&a)
+	defer free_all(context.temp_allocator)
+	for c in ([]Command{Cmd_Load_Sample{"cabinet_v1"},Cmd_Switch_Studio{.Instructions},Cmd_Instr{action=.New_Step}}) {
+		if !testing.expect(t,app_execute_command(&a,c)) { return }
+	}
+	r,b := &a.renderer,&a.instr.board
+	if !testing.expect(t,render_init_headless(r,800,400)) { return }
+	b.rect,b.zoom,b.pan = {0,0,400,400},1,{10000,10000}
+	b.bounds,b.visible = []Rect{{}},[]int{0}
+	defer { b.bounds,b.visible = nil,nil }
+	a.ui.has_design_rect,a.ui.design_rect = true,{400,0,800,400}
+	ui: UI_Draw_List
+	pixels := make([]u8,800*400*3,context.temp_allocator)
+	draw :: proc(a: ^App_State,t: ^testing.T,ui: ^UI_Draw_List,pixels: []u8) -> (board,editor: u64) {
+		p := app_build_render_params(a,nil,ui,true)
+		p.paper = []Rect{p.canvas}
+		render_draw_frame(&a.renderer,&p)
+		testing.expect(t,render_read_image(&a.renderer,"","",pixels))
+		for y in 0..<400 {
+			row := y*800*3
+			board = hash_bytes_simd(pixels[row:row+1200],board)
+			editor = hash_bytes_simd(pixels[row+1200:row+2400],editor)
+		}
+		return
+	}
+	for size in ([3]f32{640,224,660}) {
+		x := 200-size/2
+		b.bounds[0] = {x,x,400-x,400-x}
+		saved,last := draw(&a,t,&ui,pixels)
+		for _ in 0..<3 {
+			testing.expect(t,app_execute_command(&a,Cmd_Orbit_Camera{dyaw=0.2,dpitch=0.1}))
+			fixed,changed := draw(&a,t,&ui,pixels)
+			testing.expect(t,fixed==saved && changed!=last)
+			testing.expect(t,r.profile.mesh_views==1 && r.profile.pose_bytes==0)
+			last = changed
+		}
+		old := make([]u8,len(pixels),context.temp_allocator)
+		copy(old,pixels)
+		r.design_valid = false
+		board,editor := draw(&a,t,&ui,pixels)
+		// Hardware MSAA resolve and the atlas resolve shader may round
+		// half-way samples to adjacent RGBA8 values.
+		delta := 0
+		for val,i in old { delta=max(delta,abs(int(val)-int(pixels[i]))) }
+		testing.expect(t,board==saved && delta<=1)
+		b.bounds[0].x0 += 10
+		b.bounds[0].x1 += 10
+		moved,fixed := draw(&a,t,&ui,pixels)
+		testing.expect(t,moved!=saved && fixed==editor)
+	}
+}
+
+@(test)
+test_editor_identity_motion :: proc(t: ^testing.T) {
+	gallery :: #config(ACTIVE_GALLERY,false)
+	width :: 1920 when gallery else 800
+	height :: 1080 when gallery else 400
+	a: App_State
+	if !testing.expect(t,app_init(&a,true,1)) { return }
+	defer app_destroy(&a)
+	defer free_all(context.temp_allocator)
+	for c in ([]Command{Cmd_Ingest_Buffer{instance_move_sample(gallery ? 5000 : 8,0),"plates"},Cmd_Switch_Studio{.Instructions},Cmd_Instr{action=.New_Step}}) {
+		if !testing.expect(t,app_execute_command(&a,c)) { return }
+	}
+	r,s := &a.renderer,&a.instr
+	if !testing.expect(t,render_init_headless(r,width,height)) { return }
+	a.ui.has_design_rect,a.ui.design_rect = true,{0,0,width,height}
+	ui: UI_Draw_List
+	actual := make([]u8,width*height*4,context.temp_allocator)
+	expected := make([]u8,len(actual),context.temp_allocator)
+	for command,i in ([]Command{
+		Cmd_Orbit_Camera{dyaw=0.005},Cmd_Orbit_Camera{dyaw=0.002},Cmd_Orbit_Camera{dyaw=-0.002},
+		Cmd_Pan_Camera{2,1,height},Cmd_Pan_Camera{-2,-1,height},
+		Cmd_Zoom_Camera{0.05},Cmd_Zoom_Camera{-0.05},Cmd_Orbit_Camera{},
+	}) {
+		if i<7 { testing.expect(t,app_execute_command(&a,command)) }
+		p := app_build_render_params(&a,nil,&ui,true)
+		testing.expect(t,p.identity_poses)
+		if i>0 { testing.expect(t,len(p.poses)==0 && r.atlas.srv==nil) }
+		render_draw_frame(r,&p)
+		testing.expect(t,render_read_image(r,"","",actual))
+		when gallery { testing.expect(t,render_read_image(r,fmt.tprintf(".build/active-%d.png",i),"",nil)) }
+		// Force the same camera through the original pose transform.
+		p.identity_poses = false
+		r.design_valid = false
+		render_draw_frame(r,&p)
+		testing.expect(t,render_read_image(r,"","",expected))
+		when gallery { testing.expect(t,render_read_image(r,fmt.tprintf(".build/reference-%d.png",i),"",nil)) }
+		testing.expect(t,hash_bytes_simd(actual)==hash_bytes_simd(expected))
+	}
+	v := instr_work_view(&a)
+	for o in ([]Instr_Override{{move={1,0,0}},{color=0xff123456},{}}) {
+		change := o
+		change.view,change.key = v.id,s.keys[0]
+		instr_write_override(s,change)
+		r.atlas.inputs_valid = false
+		p := app_build_render_params(&a,nil,&ui,true)
+		testing.expect(t,p.identity_poses == (o=={}))
 	}
 }

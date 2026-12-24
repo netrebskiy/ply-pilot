@@ -16,9 +16,16 @@
 - Keep analytic geometry and exact SVG/DXF export in `f64` millimeters. Limit in-app edits to planar and prismatic geometry. No external solid kernel.
 - Preserve existing `.plyp` projects and save from immutable snapshots.
 
+## Studio isolation and regression testing
+
+- When a change is scoped to Arrange or Instructions, preserve the other studio’s behavior unless the user explicitly requests a change there.
+- When changing shared shaders, buffers or rendering infrastructure, verify both studios. Check that CPU and shader buffer layouts agree on field offsets and sizes.
+- Test pan, zoom, selection and transforms across consecutive frames. For cached rendering, compare the result with a fresh draw of the same view.
+
 ## Working in this repo
 
 - Native Windows app in Odin, one flat `package main` under `src/`. The Fusion 360 exporter is C++17. Use Odin’s bundled libraries or vendor necessary dependencies in `ext/`. No package managers, build generators or network fetches.
 - Prefer flat data with explicit ownership and lifetimes. Keep temporary allocations bounded.
 - Test observable behavior such as rendered pixels, exported geometry and undo round trips. Keep performance measurements separate from correctness assertions.
+- Do not open a separate copy of Ply Pilot unless the user explicitly asks. Use `build.bat dev-build` to compile a development build without launching it.
 - Run `build.bat` from the repo root for full verification. Inspect relevant outputs and report what you verified. Run `build.bat fusion` only for exporter changes or an explicit request.

@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:time"
 
 check :: proc(err: os.Error, action: string) {
 	if err != nil {
@@ -80,9 +81,9 @@ main :: proc() {
 		fusion()
 		fmt.println("Fusion checks passed.")
 		return
-	case "verify", "debug", "release", "release-only", "test", "shaders", "tracy":
+	case "dev", "dev-build", "verify", "debug", "release", "release-only", "test", "shaders", "tracy":
 	case:
-		fmt.eprintln("Usage: build.bat [verify|debug|release|release-only|test|shaders|fusion|tracy]")
+		fmt.eprintln("Usage: build.bat [dev|dev-build|verify|debug|release|release-only|test|shaders|fusion|tracy]")
 		os.exit(1)
 	}
 	check(os.make_directory_all(".build/out"), ".build/out")
@@ -104,6 +105,18 @@ main :: proc() {
 			rc = paths[len(paths)-1]
 		}
 		run(rc, "/nologo", "/fo", ".build/PlyPilot.res", "assets/PlyPilot.rc")
+		if mode == "dev" || mode == "dev-build" {
+			exe := fmt.tprintf(`.\build\PlyPilot-dev-%d.exe`,time.time_to_unix_nano(time.now()))
+			run("odin", "build", "src", fmt.tprintf("-out:%s",exe), "-resource:.build/PlyPilot.res", "-collection:ext=./ext",
+			    "-subsystem:windows", "-debug", "-vet", "-strict-style", "-define:DEV_RELOAD=true",
+			    "-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=65536",
+			    "-extra-linker-flags:/delayload:d3d11.dll /delayload:comdlg32.dll delayimp.lib")
+			if mode == "dev" {
+				_,err := os.process_start({command={exe,"--dev-update"}})
+				check(err,"start development build")
+			}
+			return
+		}
 		if mode == "tracy" {
 			run("odin", "build", "src", "-out:build/PlyPilot.exe", "-resource:.build/PlyPilot.res", "-collection:ext=./ext",
 			    "-subsystem:windows", "-o:speed", "-debug", "-vet", "-strict-style",

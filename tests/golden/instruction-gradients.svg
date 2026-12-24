@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26">
+  <defs>
+    <linearGradient id="spectrum">
+      <stop stop-color="#f00"/>
+      <stop offset="50%" style="stop-color:rgb(0,255,0)"/>
+      <stop offset="1" stop-color="blue"/>
+    </linearGradient>
+    <linearGradient id="reverse" href="#spectrum" gradientUnits="userSpaceOnUse"
+                    gradientTransform="translate(26 0) scale(-1 1)"/>
+    <radialGradient id="light">
+      <stop stop-color="white"/>
+      <stop offset="100%" stop-color="black" stop-opacity=".5"/>
+    </radialGradient>
+  </defs>
+  <rect width="26" height="10" fill="url(#spectrum)"/>
+  <path d="M0 13H26" style="fill:none;stroke:url(#reverse);stroke-width:4"/>
+  <rect y="16" width="26" height="10" fill="url(#light)"/>
+</svg>

@@ -50,14 +50,13 @@ callout_triangle :: proc(m: ^Callout_Mask,a0,b0,c0: Vec2) {
 	}
 }
 
-callout_background :: proc(app: ^App_State,index: int,m: ^Callout_Mask,page: ^Instr_Object,art: int,links: []int) {
+callout_background :: proc(app: ^App_State,index: int,m: ^Callout_Mask,page: ^Instr_Object,art: int,links: []int,frames: []int = nil) {
 	s := &app.instr
 	v := s.views[index]
 	snap := app_get_snapshot(app)
 	size := instr_size(v)
 	m^ = {origin=v.pos,scale=Vec2_f64{CALLOUT_RES,CALLOUT_RES}/Vec2_f64(size)}
 	vp,_,_,_ := camera_view_proj(instr_viewport_camera(v,{}),size.x/size.y)
-	area := Rect{0,0,CALLOUT_RES,CALLOUT_RES}
 	for key,i in s.keys {
 		fit := &snap.body_fit[i]
 		if !fit.valid { continue }
@@ -65,16 +64,7 @@ callout_background :: proc(app: ^App_State,index: int,m: ^Callout_Mask,page: ^In
 		if o.visibility == BODY_FLAG_HIDDEN { continue }
 		// The saved camera is orthographic. Fold the pose and projection
 		// into two rows once per occurrence, including nonuniform stretches.
-		pivot := (fit.fit.min+fit.fit.max)*0.5
-		center := camera_project_point(vp,area,Vec3(pivot+o.move))
-		xrow,yrow: Vec3
-		for d in 0..<3 {
-			axis: Vec3_f64
-			axis[d] = 1
-			dir := Vec3(instr_rotate(o,instr_stretch(o,axis)))
-			q := vp*Vec4{dir.x,dir.y,dir.z,0}
-			xrow[d],yrow[d] = q.x*(CALLOUT_RES/2),-q.y*(CALLOUT_RES/2)
-		}
+		pivot,center,xrow,yrow := step_projection(vp,fit.fit,o,CALLOUT_RES)
 		body := snap.model.bodies[i]
 		for face in snap.model.faces[body.face_start:][:body.face_count] {
 			indices := snap.model.mesh_indices[face.mesh_index_start:][:face.mesh_index_count]
@@ -82,7 +72,7 @@ callout_background :: proc(app: ^App_State,index: int,m: ^Callout_Mask,page: ^In
 			for j := 0; j+2 < len(indices); j += 3 {
 				points: [3]Vec2
 				for &p,k in points {
-					d := snap.model.mesh_verts[indices[j+k]].pos-Vec3(pivot)
+					d := snap.model.mesh_verts[indices[j+k]].pos-pivot
 					p = center+Vec2{dot32(d,xrow),dot32(d,yrow)}
 				}
 				callout_triangle(m,points[0],points[1],points[2])
@@ -97,12 +87,21 @@ callout_background :: proc(app: ^App_State,index: int,m: ^Callout_Mask,page: ^In
 			callout_mark(m,p*m.scale,(p+f.size)*m.scale)
 		}
 	}
-	// Insets and other paper annotations can lie inside the step frame.
+	// Other framed steps and paper annotations can lie inside the step frame.
 	// Only mark the painted ribbon of an arrow, not its entire bounding box.
 	frame := BBox2_f64{v.pos,v.pos+Vec2_f64(size)}
+	for i in frames {
+		if i == index { continue }
+		b := ink_bounds(&app.vector_space,step_paint(app,s.views[i]))
+		if draw_overlaps(frame,b) { callout_mark(m,(b.min-v.pos)*m.scale,(b.max-v.pos)*m.scale) }
+	}
 	for k := art; k!=0; k = links[k-1] {
 		o := s.objects[k-1]
-		b := instr_object_bounds(o)
+		if o.kind == .Frame || o.kind == .Divider {
+			_ = ink_intersection(&app.vector_space,o,frame,m)
+			continue
+		}
+		b := ink_bounds(&app.vector_space,o)
 		if !draw_overlaps(frame,b) { continue }
 		if o.kind == .Arrow {
 			sections := instr_arrow_sections(o,instr_arrow(o))
@@ -171,11 +170,12 @@ callout_cell :: proc(p: Vec2_f64) -> [2]int {
 callout_reserve :: proc(layout: ^Callout_Layout,o: Instr_Object,target: Vec2_f64) {
 	box := instr_object_bounds(o)
 	center := (box.min+box.max)*0.5
-	leader := instr_callout_leader(o,target)
+	dot := o.arrow_hidden ? center : target
+	leader := instr_callout_leader(o,dot)
 	slot := callout_cell(center)
-	append(&layout.obstacles,Callout_Obstacle{box,target,leader.b,layout.heads[slot]})
+	append(&layout.obstacles,Callout_Obstacle{box,dot,leader.b,layout.heads[slot]})
 	layout.heads[slot] = len(layout.obstacles)
-	layout.reach = max(layout.reach,draw_len(box.max-center),draw_len(target-center))
+	layout.reach = max(layout.reach,draw_len(box.max-center),draw_len(dot-center))
 }
 
 // Reject a site permanently only for collisions with the text. Whether the

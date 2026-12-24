@@ -48,6 +48,8 @@ UI_Cursor_Kind :: enum u8 {
 	Arrow,
 	Size_WE,
 	Size_NS,
+	Size_NWSE,
+	Size_NESW,
 	Hand,
 	IBeam,
 }
@@ -86,6 +88,7 @@ UI_Box_Flag :: enum u32 {
 	Draw_Background,
 	Draw_Border,
 	Draw_Drop_Shadow,
+	Draw_Glass,
 	Draw_Text,
 	Draw_Icon,
 	Draw_Hot_Effects,
@@ -130,6 +133,8 @@ UI_Icon :: enum u8 {
 	Sliders,
 	Table,
 	History,
+	Eyedropper,
+	Connections,
 }
 
 UI_Box_Flags :: bit_set[UI_Box_Flag; u32]
@@ -147,13 +152,18 @@ UI_Quad :: struct {
 }
 
 #assert(size_of(UI_Quad) == 64)
+#assert(offset_of(UI_Quad,rect)==0 && offset_of(UI_Quad,clip_rect)==16 && offset_of(UI_Quad,uv_rect)==32)
+#assert(offset_of(UI_Quad,color)==48 && offset_of(UI_Quad,border_color)==52)
+#assert(offset_of(UI_Quad,corner_radius)==56 && offset_of(UI_Quad,flags_border)==60)
 
 UI_Draw_List :: struct {
 	hollow_frames: bool,
+	graphs: ^Graph_View,
 	quads: []UI_Quad,
 	count: int,
 	storage: ^[dynamic]UI_Quad,
 	chrome_start: int,
+	glass_starts: [dynamic]int, // Background quad indices in paint order
 
 }
 
@@ -198,9 +208,11 @@ UI_Input :: struct {
 	touch_end:       bool,
 	mouse_left:      bool,
 	mouse_left_dn:   bool,
+	mouse_left_travel: Vec2, // Motion since button down within this input frame.
 	mouse_left_up:   bool,
 	mouse_left_dbl:  bool,
 	mouse_right:     bool,
+	mouse_right_travel: Vec2,
 	mouse_right_dn:  bool,
 	mouse_right_up:  bool,
 	mouse_middle:    bool,
@@ -317,6 +329,8 @@ UI_Box :: struct {
 
 	// Per-frame configuration
 	flags:             UI_Box_Flags,
+	wheel:             ^Color_Picker,
+	thumbnail:         ^Art_Thumbnail,
 	histogram:         []f32,
 	histogram_cursor:  int, // One-based sample from the right.
 	histogram_ms:      f32,
@@ -382,6 +396,7 @@ View_Kind :: enum u8 {
 	Instructions_Canvas = 11,
 	Export = 12,
 	Joint_Features = 13,
+	Connections_Graph = 14,
 }
 
 Panel_Split_Dir :: enum u8 {
@@ -534,6 +549,7 @@ view_kind_title :: proc(kind: View_Kind) -> string {
 		return "Outliner"
 	case .Inspector:
 		return "Inspector"
+	case .Connections_Graph: return "Connections graph"
 	case .Joint_Features: return "Joint Features"
 	case .Export: return "Export"
 	case .Export_Log:
@@ -563,6 +579,7 @@ view_kind_from_name :: proc(name: string) -> (View_Kind, bool) {
 		return .Outliner, true
 	case "inspector", "properties", "props":
 		return .Inspector, true
+	case "connections_graph": return .Connections_Graph, true
 	case "joint_features": return .Joint_Features, true
 	case "export": return .Export, true
 	case "log", "export_log":
@@ -966,6 +983,8 @@ ui_make_box :: proc(ui: ^UI_State, spec: string, flags: UI_Box_Flags) -> ^UI_Box
 	box.last_frame_index = ui.frame_index
 
 	box.flags = flags
+	box.wheel = nil
+	box.thumbnail = nil
 	box.histogram = nil
 	box.histogram_cursor,box.histogram_ms = 0,0
 	box.label = strings.clone(display, arena_allocator(&ui.frame_arena))
@@ -1335,17 +1354,6 @@ ui_push_quad :: proc(dl: ^UI_Draw_List, q: UI_Quad) {
 	dl.count += 1
 }
 
-// Emits a single 64-byte procedural bullet-grid quad (O(1) CPU & GPU cost at any resolution/zoom)
-ui_push_bullet_grid :: proc(ui: ^UI_State, rect: Rect, origin_px: Vec2, step_px: f32) {
-	ui_push_quad(&ui.draw_list, UI_Quad{
-		rect         = {rect.x0, rect.y0, rect.x1, rect.y1},
-		clip_rect    = {rect.x0, rect.y0, rect.x1, rect.y1},
-		uv_rect      = {origin_px.x, origin_px.y, step_px, 0},
-		color        = 0xffffffff,
-		flags_border = 4, // bit 2 = procedural bullet grid
-	})
-}
-
 // Emits a minimal cycling indeterminate loading bar inside an empty/uninitialized pane
 ui_emit_loading_bar :: proc(ui: ^UI_State, rect: Rect) {
 	w := rect_width(rect)
@@ -1419,6 +1427,21 @@ ui_emit_text :: proc(ui: ^UI_State, text: string, pos: Vec2, color: u32, clip: R
 	}
 }
 
+ui_popup :: proc(ui: ^UI_State, key: string) -> ^UI_Box {
+	box := ui_make_box(ui, key, {.Floating_X, .Floating_Y, .Draw_Background, .Draw_Border, .Draw_Drop_Shadow, .Draw_Glass, .Clip})
+	box.bg_color = ui_theme_color(ui, .Floating)
+	box.border_color = ui_theme_color(ui, .Border_Focused)
+	box.border_px, box.corner_radius = 1, 2
+	return box
+}
+
+// Mark the next quad so its backdrop includes earlier popups but not its own contents.
+ui_glass_tint :: proc(dl: ^UI_Draw_List, color: u32) -> u32 {
+	if dl.glass_starts == nil { dl.glass_starts = make([dynamic]int, context.temp_allocator) }
+	append(&dl.glass_starts, dl.count)
+	return ui_apply_alpha(color, 0.20)
+}
+
 ui_emit_box_recursive :: proc(ui: ^UI_State, box: ^UI_Box, parent_clip: Rect) {
 	clip := parent_clip
 	if .Clip in box.flags {
@@ -1451,6 +1474,7 @@ ui_emit_box_recursive :: proc(ui: ^UI_State, box: ^UI_Box, parent_clip: Rect) {
 			if (.Draw_Background in box.flags) && (.Draw_Active_Effects in box.flags) && box.active_bg_color != 0 && box.active_t > 0.001 {
 				bg = lerp_rgba8(bg, box.active_bg_color, box.active_t)
 			}
+			if .Draw_Glass in box.flags { bg = ui_glass_tint(&ui.draw_list, bg) }
 			bg = ui_apply_alpha(bg, box.transparency)
 			border_c := (.Draw_Border in box.flags) ? ui_apply_alpha(box.border_color, box.transparency) : 0
 			border_fixed := u32(clamp_f32(box.border_px, 0, 16) * 16.0)
@@ -1478,6 +1502,8 @@ ui_emit_box_recursive :: proc(ui: ^UI_State, box: ^UI_Box, parent_clip: Rect) {
 			})
 		}
 
+		if box.wheel != nil { color_emit_wheel(ui,box,clip) }
+		if box.thumbnail != nil { art_thumbnail_emit(ui,box,clip) }
 		if len(box.histogram) > 0 {
 			r := box.rect
 			step := rect_width(r)/f32(len(box.histogram))
@@ -2171,7 +2197,8 @@ ui_text_input_box :: proc(
 		if !ui.input.shift {
 			ti.mark = idx
 		}
-	} else if sig.dragging {
+	} else if sig.dragging && ui.input.mouse_delta.x != 0 {
+		// Holding still after focus must preserve the field's initial selection.
 		rel_x := ui.input.mouse_pos.x - (box.rect.x0 + text_x0)
 		ti.cursor = ui_text_hit_index(&ui.font, txt, rel_x)
 	}

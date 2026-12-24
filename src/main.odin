@@ -34,6 +34,7 @@ VK_F7        :: u32(0x76)
 VK_OEM_PLUS  :: u32(0xBB)
 VK_OEM_COMMA :: u32(0xBC)
 VK_OEM_MINUS :: u32(0xBD)
+VK_OEM_3     :: u32(0xC0)
 
 // --- Everything-Is-a-Command Tagged Union ---
 
@@ -45,6 +46,7 @@ Cmd_Save_BRP0 :: struct { path: string }
 Cmd_Select_Face :: struct { face_id: u32, additive: bool }
 Cmd_Select_Part :: struct { body_id: u32, additive: bool }
 Cmd_Clear_Selection :: struct {}
+Cmd_Scan_Connections :: struct {}
 Cmd_Detect_Tab_Slots :: struct { clearance_mm: f64 }
 Cmd_Check_Interference :: struct {}
 Cmd_Resize_Part_List :: struct { height_em: f32, field_id: u64 }
@@ -121,7 +123,7 @@ Export_Format :: enum { SVG, DXF, LightBurn, Send }
 Cmd_Export_Sheets :: struct { path: string, format: Export_Format }
 Cmd_Add_Label :: struct { parent_id: u32, text_height_mm: f64, anchor: Label_Anchor, ephemeral: bool }
 Cmd_Format_Text :: struct { content, family: string, mask, value: u8 }
-Cmd_Open_Font_Menu :: struct { query: string }
+Cmd_Open_Font_Menu :: struct { query: string, artwork: bool }
 Cmd_Set_Label_Height :: struct { item_id: u32, text_height_mm: f64, centered: bool }
 Cmd_Set_Label_Anchor :: struct { item_id: u32, anchor: Label_Anchor }
 Cmd_Set_Flat_Parent :: struct { item_id: u32, parent_id: u32 }
@@ -190,6 +192,7 @@ Palette_Kind :: enum u8 {
 	Command,
 	Add_Tab,
 	Studio,
+	Scratch,
 }
 
 Cmd_Open_Palette :: struct {
@@ -232,7 +235,7 @@ Command :: union {
 	Cmd_Select_Face,
 	Cmd_Select_Part,
 	Cmd_Clear_Selection,
-	Cmd_Detect_Tab_Slots,
+	Cmd_Detect_Tab_Slots, Cmd_Scan_Connections,
 	Cmd_Check_Interference,
 	Cmd_Resize_Part_List,
 	Cmd_Remove_Slot,
@@ -406,7 +409,7 @@ app_active_modal :: proc(app: ^App_State) -> Active_Modal {
 	if app.flat_prompt.active { return .Modal_Flat_Prompt }
 	if app.kb_insert.active { return .Modal_KB_Insert }
 	if outliner_editing(app) || focused_node != nil && focused_node.search_open { return .Text_Pane_Search }
-	if app.font_menu_item != 0 && app.vector_space.selected_item == app.font_menu_item { return .Text_Font_Menu }
+	if app.font_menu_item != 0 && (app.font_menu_item == PROPERTY_FONT || app.vector_space.selected_item == app.font_menu_item) { return .Text_Font_Menu }
 	if app.inspector_edit.field != .None { return .Text_Inspector }
 	if app.fx.picking { return .Modal_Effect_Pick }
 	if app.ui.drag_tab.active { return .Modal_Drag_Tab }
@@ -424,7 +427,7 @@ app_is_text_modal :: proc(m: Active_Modal) -> bool {
 }
 
 app_is_overlay_modal :: proc(app: ^App_State) -> bool {
-	return app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active
+	return app.scratch.open || app.instr.editing_color || app.font_menu_item != 0 || app.palette.kind != .None || app.ui.drag_tab.active || app.kb_insert.active || app.flat_prompt.active
 }
 
 app_is_text_editing :: proc(app: ^App_State) -> bool {
@@ -468,10 +471,11 @@ Inspector_Field :: enum u8 {
 	Label_Height,
 	Label_Parent,
 	Label_Text,
-	Rope_Diameter, Rope_Start, Rope_End, Arrow_Width, Detail_Width, Xray_Intensity, Map_Size,
+	Rope_Diameter, Rope_Start, Rope_End, Arrow_Width, Xray_Intensity, Map_Size, Entity_Property,
 }
 
 Inspector_Edit_State :: struct {
+	arrange_stamp: u64,
 	text_rect: Rect,
 	scrub_field: Inspector_Field,
 	scrub_delta: f64,
@@ -506,6 +510,8 @@ Async_Load_State :: struct {
 	project_loading: bool,
 	arrange_ready: bool,
 	analysis_ms,tessellation_ms: f64,
+	place_svg: bool,
+	scratch_slot: int,
 	graphic: Instr_SVG_Data,
 	artwork, operands: []Draw_Curve,
 	operation: Path_Op,
@@ -607,7 +613,9 @@ Undo_Delta_Slot :: struct {
 }
 
 Undo_Entry :: struct {
+	changed_bounds: []u32,
 	step_link: Instr_Owner,
+	art_patch: bool,
 	next_object: u32,
 	next_rope: u64,
 	has_suffixes: bool,
@@ -627,6 +635,8 @@ Undo_Entry :: struct {
 }
 
 undo_entry_destroy :: proc(entry: ^Undo_Entry, allocator: mem.Allocator) {
+	delete(entry.changed_bounds,allocator)
+	entry.changed_bounds = nil
 	delete(entry.art.edges,allocator)
 	delete(entry.art.moves)
 	delete(entry.art.controls)
@@ -694,6 +704,8 @@ App_State :: struct {
 	studio:               Studio_Kind,
 	studio_panels:        ^[Studio_Kind]Panel_Tree,
 	instr: Instr_State,
+	scratch: Asset_Scratch,
+	hide_canvas_helpers: bool,
 	panels:               ^Panel_Tree,
 	draw_pending: bool,
 	offset_edit: struct {
@@ -704,6 +716,7 @@ App_State :: struct {
 		anchor: Vec2_f64,
 		has_anchor: bool,
 	},
+	graphs: map[u32]^Graph_View,
 	vector_space:         Vector_Space_State,
 	k3:                   K3_Frame_List,
 
@@ -815,6 +828,7 @@ App_State :: struct {
 	design_lmb_pos:          Vec2,
 	vec_panning:             bool,
 	vec_lmb_down:            bool,
+	vec_lmb_double:          bool,
 	vec_lmb_pos:             Vec2,
 	vec_transform_active:         bool,
 	vec_original_mode: Vec_Transform_Mode,
@@ -842,7 +856,9 @@ App_State :: struct {
 	notch_mode:              bool,
 	slot_targets:            [dynamic]Slot_Target,
 	joint_picks:             [dynamic]Effect_Corner,
+	color_picker:            Color_Picker,
 	font_menu_item:          u32,
+	font_stamp:              u64,
 	font_catalog:            Font_Catalog,
 }
 
@@ -1419,6 +1435,7 @@ app_publish_snapshot :: proc(
 	app.offset_edit = {}
 	app.w_select = W_Select_State{}
 	if !updating || new_snap == nil {
+		app.scratch.open = false
 		instr_clear(&app.instr)
 		clear(&app.analysis.hits)
 		app.analysis.checked = false
@@ -1495,7 +1512,7 @@ app_command_should_record_undo :: proc(app: ^App_State, cmd: Command) -> bool {
 	     Cmd_Show_All, Cmd_Isolate_Laid, Cmd_Isolate_Unlaid:
 		return true
 	case Cmd_Undo, Cmd_Redo, Cmd_Save_Project, Cmd_New_Project, Cmd_Load_Project, Cmd_Create_Version, Cmd_Delete_Version,
-	     Cmd_Save_BRP0, Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Copy_SVG, Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection, Cmd_Detect_Tab_Slots,
+	     Cmd_Save_BRP0, Cmd_Export_SVG, Cmd_Export_DXF, Cmd_Copy_SVG, Cmd_Select_Face, Cmd_Select_Part, Cmd_Clear_Selection, Cmd_Detect_Tab_Slots, Cmd_Scan_Connections,
 	     Cmd_Select_All_Parts, Cmd_Select_Component, Cmd_Select_Flat, Cmd_Box_Select, Cmd_Resize_Part_List, Cmd_Slot_Mode, Cmd_Check_Interference,
 	     Cmd_Split_Panel, Cmd_Close_Panel, Cmd_Resize_Split, Cmd_Select_Tab,
 	     Cmd_Move_Tab, Cmd_Dock_Tab_Split, Cmd_Close_Tab, Cmd_Focus_Panel,
@@ -1529,6 +1546,7 @@ app_init :: proc(
 		allocator     = allocator,
 		headless      = headless,
 		preview_plywood = true,
+		hide_canvas_helpers = true,
 		out_dir       = out_dir,
 		camera        = camera_default(),
 		draw = {layer = .Score, mode = 1, join = .Round},
@@ -1570,7 +1588,7 @@ app_init :: proc(
 	startup_mark("workers")
 	if !ui_init(&app.ui, defer_font) { return false }
 	startup_mark("ui")
-	if !headless || server_port == 0 {
+	if (!headless || server_port == 0) && !(DEV_RELOAD && dev.incoming) {
 		_ = ingest_server_start(&app.server, server_port, wake_proc, wake_ctx, allocator)
 	}
 
@@ -1666,6 +1684,7 @@ app_destroy :: proc(app: ^App_State) {
 	ingest_server_stop(&app.server)
 	worker_pool_destroy(&app.pool)
 	io_worker_destroy(&app.io)
+	scratch_destroy(app)
 	delete(app.analysis.job.parts)
 	delete(app.analysis.job.results)
 	delete(app.analysis.hits)
@@ -1691,6 +1710,7 @@ app_destroy :: proc(app: ^App_State) {
 	delete(app.scores.live.gpu_ids)
 	warp_free(app)
 	delete(app.warp_cache.samples,app.allocator)
+	graph_destroy(app)
 	joint_clear(&app.tab_slots)
 	if app.export_job.in_flight { _ = app_finish_export(app) }
 	delete(app.exports.presets)
@@ -2117,7 +2137,7 @@ app_pane_search_match_count :: proc(app: ^App_State, kind: View_Kind, q: string)
 			s := fmt.tprintf("v%d %s", id, lbl)
 			if search_contains(pattern,s) { cnt += 1 }
 		}
-	case .Profiler, .BOM, .Step_3D, .Instructions_Canvas, .Joint_Features, .Export:
+	case .Profiler, .BOM, .Step_3D, .Instructions_Canvas, .Joint_Features, .Connections_Graph, .Export:
 		return 0
 	case .Inspector:
 		cnt = 1
@@ -2189,7 +2209,7 @@ app_pane_search_activate :: proc(app: ^App_State, kind: View_Kind, q: string, se
 			}
 			mi += 1
 		}
-	case .Inspector, .Export_Log, .Profiler, .BOM, .Step_3D, .Instructions_Canvas, .Joint_Features, .Export:
+	case .Inspector, .Export_Log, .Profiler, .BOM, .Step_3D, .Instructions_Canvas, .Joint_Features, .Connections_Graph, .Export:
 	}
 }
 
@@ -2238,22 +2258,25 @@ app_build_render_params :: proc(
 	retain := false
 	if progressive && (r.occluded || r.suspended || r.rebuild_pending) { return p }
 	if progressive && draw_list != nil && app.studio == .Instructions && r.initialized && snap != nil &&
-	   len(app.instr.views) != 0 && min(r.width,r.height) >= 64 && rect_width(app.instr.board.rect) > 0 {
+	   len(app.instr.views) != 0 && min(r.width,r.height) >= 64 {
 		s := &app.instr
 		instr_prepare(app,snap)
 		p.plates,p.plate_key,p.score_swaps = s.plates[:],s.plate_key,s.score_swaps[:]
-		p.board.enabled = board_init(r)
+		p.board.enabled = rect_width(s.board.rect)>0 && board_init(r)
 		if p.board.enabled {
 			score_refresh(app,snap,&p)
 			board_inputs(app,&p)
-			if p.has_design_rect && !layout && !board_preview(app) && len(s.rope_ids) == 0 && !app.draw.parts_only {
-				v := instr_work_view(app)
-				key := hash_bytes_simd(mem.slice_to_bytes(([]u64{p.board.poses[v.id],p.board.effects[v.id]})),r.atlas.selection)
-				if key != r.atlas.editor || !r.atlas.retained { layout_views_trim(r,0) }
-				r.atlas.editor,retain = key,true
-			}
+		}
+		retain = p.has_design_rect && !layout && !board_preview(app) && len(s.rope_ids)==0 && !app.draw.parts_only
+		if p.board.enabled || retain { board_pose_inputs(app,&p) }
+		if retain {
+			v := instr_work_view(app)
+			key := hash_bytes_simd(mem.slice_to_bytes(([]u64{p.board.poses[v.id],p.board.effects[v.id]})),r.atlas.selection)
+			if key != r.atlas.editor || !r.atlas.retained { layout_views_trim(r,0) }
+			r.atlas.editor = key
 		}
 	}
+	if p.has_vector_rect { p.grid = vector_grid(&app.vector_space,p.vector_rect) }
 	if draw_list != nil {
 		r.layout_count = 0
 		instances := app.instr.edit.instances != nil
@@ -2445,7 +2468,9 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		}
 		if finish { _ = app_execute_command(app,Cmd_Instr{action=.Finish}) }
 	}
+	scratch_poll(app)
 	app_process_keyboard(app, input)
+	if app.scratch.open { scratch_pointer(app,&input) }
 	if input.focus_lost && (app.offset_edit.active || app.offset_edit.scrubbing) {
 		_ = app_execute_command(app,Cmd_Draw{action=.Offset_Distance,p={app.offset_edit.original,0}})
 		app.offset_edit = {}
@@ -2454,6 +2479,21 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 		app.offset_edit.active = false
 	}
 	if app.fx.field != 0 && input.mouse_left_dn && !rect_contains(app.fx.rect,input.mouse_pos) { effect_commit_input(app) }
+	if app.studio == .Instructions {
+		if input.focus_lost {
+			if !app.instr.place.persistent { artwork_cancel(app) }
+			property_cancel(app)
+		}
+		if input.mouse_left_dn && !app.ui.mouse_over_ui && !app_is_overlay_modal(app) && app.palette.kind == .None {
+			if app.ui.has_design_rect && rect_contains(app.ui.design_rect,input.mouse_pos) {
+				app.instr.step_scope,app.instr.manual_scope = true,false
+			} else if rect_contains(app.instr.board.rect,input.mouse_pos) {
+				app.instr.step_scope,app.instr.manual_scope = false,false
+			}
+		}
+	}
+	if app.studio==.Arrange && app.inspector_edit.field!=.None &&
+	   (input.focus_lost || !arrange_edit_current(app,app.inspector_edit.arrange_stamp)) { app.inspector_edit.field = .None }
 	if app.inspector_edit.field != .None && input.mouse_left_dn && !rect_contains(app.inspector_edit.text_rect,input.mouse_pos) {
 		app_inspector_commit_edit(app)
 	}
@@ -2525,6 +2565,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	app.hovered_body = max(u32)
 	app.profiler.sample.input = timer_elapsed_ms(frame_timer)
 	ui_timer := timer_start()
+	color_was_open := app.instr.editing_color
 	app_build_ui(app, input, &vec2d_list, vec_modal_consumed_click)
 	app.renderer.profile.ui_ms = timer_elapsed_ms(ui_timer)
 	post_ui_timer := timer_start()
@@ -2535,7 +2576,7 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	}
 
 	snap := app_get_snapshot(app)
-	overlay_open = app_is_overlay_modal(app)
+	overlay_open = app_is_overlay_modal(app) || color_was_open
 	text_editing = app_is_text_editing(app)
 	vec_modal_active := app_is_vec_modal(app)
 	if app.draw.tool != .Off || !input.w_held || overlay_open || text_editing || vec_modal_active {
@@ -2573,6 +2614,10 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 	// --- 3D Design Space Controls (RMB = Free Orbit, MMB = Pan, LMB = Pick / Box-Select, Ctrl/Shift+LMB = Additive, Ctrl+Box = Deselect) ---
 	dr := app.ui.design_rect
 	viewer := !overlay_open && app.ui.has_design_rect && !input.focus_lost
+	if !viewer && app.design_lmb_down {
+		app.design_lmb_down = false
+		if !app.ui.box_select.in_vector { app.ui.box_select = {} }
+	}
 	in_design := viewer && rect_contains(dr,input.mouse_pos) && !app.ui.mouse_over_ui
 	edit_free := !vec_modal_active && !vec_modal_consumed_click
 	// A live edit keeps its own Escape and undo handling during orbit.
@@ -2647,9 +2692,9 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 				app.design_panning = false
 			}
 		}
-		if !app.slot_mode && in_design && input.mouse_left_dn {
+		if !app.slot_mode && input.mouse_left_dn && !app.ui.mouse_over_ui && rect_contains(dr,input.mouse_pos-input.mouse_left_travel) {
 			app.design_lmb_down = true
-			app.design_lmb_pos = input.mouse_pos
+			app.design_lmb_pos = input.mouse_pos-input.mouse_left_travel
 			if app.studio == .Instructions && app.instr.rope_nodes && instr_has_rope(&app.instr) {
 				if !input.ctrl && !input.shift { rope_only(&app.instr,-1) }
 			} else if app.flat_face_select_active {
@@ -2659,14 +2704,12 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 						app_push_command(app, Cmd_Set_Flat_Face{item_id = FLAT_ITEM_NONE, face_id = fid})
 					}
 				}
-			} else if snap != nil {
-				app_pick_design(app,snap,input)
 			}
 		}
 		if app.design_lmb_down {
 			delta := input.mouse_pos - app.design_lmb_pos
 			moved := canvas_drag_started(delta)
-			if input.mouse_left && moved && !app.flat_face_select_active {
+			if (input.mouse_left || input.mouse_left_up) && (moved || app.ui.box_select.active && !app.ui.box_select.in_vector) && !app.flat_face_select_active {
 				app.ui.box_select = UI_Box_Select{active = true, in_vector = false, start_pos = app.design_lmb_pos, end_pos = input.mouse_pos}
 			}
 			if input.mouse_left_up {
@@ -2679,6 +2722,10 @@ app_gui_frame :: proc(app: ^App_State, raw_input: UI_Input) {
 						deselect  = input.ctrl,
 					})
 					app.ui.box_select.active = false
+				} else if snap != nil && !app.flat_face_select_active && !rope_editing(app) {
+					click := input
+					click.mouse_pos = app.design_lmb_pos
+					app_pick_design(app,snap,click)
 				}
 				app.design_lmb_down = false
 			}
@@ -2879,7 +2926,16 @@ main :: proc() {
 
 	when ODIN_OS == .Windows {
 		startup_mark("arguments")
+		when DEV_RELOAD {
+			if !dev_prepare_launch() { log_msg(.Error,"Development reload unavailable"); os.exit(1) }
+			if dev.incoming { initial_project_path = dev.path }
+		}
 		code := run_gui_app(port, initial_project_path)
+		when DEV_RELOAD {
+			dev_close_handles()
+			if dev.path!="" { delete(dev.path) }
+			if dev.selection!=nil { delete(dev.selection) }
+		}
 		if startup.count > 0 && !startup_report() { code = 1 }
 		diag_shutdown()
 		os.exit(code)

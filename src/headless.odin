@@ -6,6 +6,7 @@ import "core:math"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:reflect"
 import "core:strconv"
 import "core:strings"
 
@@ -293,6 +294,7 @@ dump_state_json :: proc(app: ^App_State, path: string) -> bool {
 	if app.tab_slots.valid && snap != nil && app.tab_slots.generation == gen {
 		joint_dump(&sb, &app.tab_slots)
 	}
+	if r := assembly_results(app,snap); r!=nil { structure_dump(&sb,structure_build(&app.vector_space,snap,r,context.temp_allocator),r) }
 	strings.write_string(&sb,"  \"instructions\": {")
 	fmt.sbprintf(&sb,"\"views\": %d, \"parts\": %d, \"overrides\": %d, \"pages\": %d",len(app.instr.views),len(app.instr.keys),instr_override_count(&app.instr),app.instr.pages)
 	strings.write_string(&sb,"},\n")
@@ -447,7 +449,58 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		for action in Instr_Action {
 			if fmt.tprintf("%v",action) != toks[1] { continue }
 			cmd := Cmd_Instr{action=action}
-			if action == .Select_Leader {
+			if action == .Assign_Asset || action == .Pick_Asset || action == .Move_Asset {
+				if len(toks)<3 || len(toks[2])!=1 { return false }
+				for key,i in SCRATCH_KEYS { if u32(key)==u32(toks[2][0]) { cmd.reference = u32(i+1) } }
+				if cmd.reference==0 { return false }
+				if action==.Pick_Asset { cmd.id = cmd.reference }
+				else if action==.Move_Asset {
+					if len(toks)!=4 || len(toks[3])!=1 { return false }
+					for key,i in SCRATCH_KEYS { if u32(key)==u32(toks[3][0]) { cmd.id = u32(i+1) } }
+					if cmd.id==0 { return false }
+				} else {
+					if len(toks)<4 { return false }
+					cmd.preset = reflect.enum_from_name(Artwork_Preset,toks[3]) or_return
+					if cmd.preset==.Import && len(toks)==5 { cmd.text = toks[4] }
+				}
+			} else if action == .Insert_Page {
+				if len(toks) != 3 { return false }
+				cmd.id = parse_id(toks[2]) or_return
+			} else if action == .Same_Type {
+				if len(toks) != 3 || (toks[2] != "canvas" && toks[2] != "3d") { return false }
+				cmd.canvas = toks[2] == "canvas"
+			} else if action == .Artwork {
+				if len(toks)<5 { return false }
+				for p in Artwork_Preset { if fmt.tprintf("%v",p)==toks[2] { cmd.preset = p } }
+				args := toks[3:]
+				if cmd.preset == .Text && (len(args)==3 || len(args)==5) {
+					cmd.text = args[len(args)-1]
+					args = args[:len(args)-1]
+				}
+				if cmd.preset == .Repeat && len(args)==5 { cmd.text = args[4]; args = args[:4] }
+				if len(args)%2 != 0 { return false }
+				cmd.points = make([]Vec2_f64,len(args)/2,context.temp_allocator)
+				for t,i in args { cmd.points[i/2][i%2] = strconv.parse_f64(t) or_return }
+			} else if action == .Property {
+				if len(toks)<4 { return false }
+				req := Property_Request{text=toks[3]}
+				for k in Property_Key { if fmt.tprintf("%v",k)==toks[2] { req.key = k } }
+				req.targets = make([]u64,len(toks)-4,context.temp_allocator)
+				for t,i in toks[4:] {
+					if strings.has_prefix(t,"step-") {
+						req.targets[i] = u64(parse_id(t[5:]) or_return)
+					} else if strings.has_prefix(t,"map-") {
+						fields := strings.split(t[4:],"-",context.temp_allocator)
+						if len(fields)!=2 { return false }
+						req.targets[i] = instr_map_id(parse_id(fields[0]) or_return,parse_id(fields[1]) or_return)
+					} else { req.targets[i] = 1<<32 | u64(parse_id(t) or_return) }
+				}
+				cmd.property = &req
+				return app_execute_command(app,cmd)
+			} else if action == .Page_Style {
+				if len(toks)!=3 || toks[2]!="Framed" && toks[2]!="Original" { return false }
+				if toks[2]=="Framed" { cmd.id = 1 }
+			} else if action == .Select_Leader {
 				if len(toks) != 3 { return false }
 				cmd.id = parse_id(toks[2]) or_return
 			} else if action == .Offset_Leader {
@@ -482,19 +535,6 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 			} else if action == .Xray_Intensity {
 				if len(toks) != 3 { return false }
 				cmd.delta = parse_delta(toks[2:]) or_return
-			} else if action == .Detail_Shape || action == .Detail_Width || action == .Detail_Shadow {
-				if len(toks) != (action == .Detail_Shape || action == .Detail_Width ? 4 : 3) { return false }
-				cmd.id = parse_id(toks[2]) or_return
-				if action == .Detail_Shape {
-					switch toks[3] {
-					case "Square": cmd.axis = 0
-					case "Rounded": cmd.axis = 1
-					case "Circle": cmd.axis = 2
-					case: return false
-					}
-				} else if action == .Detail_Width {
-					cmd.delta = parse_delta(toks[3:]) or_return
-				}
 			} else if action == .Arrow_Point || action == .Arrow_Fade || action == .Arrow_Color || action == .Arrow_Width {
 				if len(toks) != (action == .Arrow_Point ? 6 : action == .Arrow_Fade ? 3 : 4) { return false }
 				cmd.id = parse_id(toks[2]) or_return
@@ -595,7 +635,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 				cmd.delta = parse_delta(toks[3:5]) or_return
 				if action == .Note || action == .Import_SVG { cmd.text = toks[2] }
 				else { cmd.id = parse_id(toks[2]) or_return }
-			} else if action == .Knot || action == .Handle_Type || action == .Rope_Controls || action == .Toggle_Rope || action == .Activate_Step || action == .Activate_Inset || action == .Select_Rope || action == .Select || action == .Place || action == .Select_Object || action == .Tree_Select || action == .Tree_Toggle {
+			} else if action == .Knot || action == .Handle_Type || action == .Rope_Controls || action == .Toggle_Rope || action == .Activate_Step || action == .Select_Rope || action == .Select || action == .Place || action == .Select_Object || action == .Tree_Select || action == .Tree_Toggle {
 				if len(toks) < 3 { return false }
 				cmd.id = parse_id(toks[2]) or_return
 				cmd.add = len(toks) == 4 && toks[3] == "add"
@@ -845,6 +885,7 @@ headless_exec_line :: proc(app: ^App_State, line_num: int, raw_line: string) -> 
 		return app_execute_command(app, Cmd_Resize_Part_List{height_em=f32(v),field_id=effect_id})
 	case "check_interference":
 		return len(toks) == 1 && app_execute_command(app, Cmd_Check_Interference{})
+	case "scan_connections": return app_execute_command(app,Cmd_Scan_Connections{})
 	case "detect_tab_slots":
 		gap := JOINT_DEFAULT_CLEARANCE
 		if len(toks) > 2 { return false }

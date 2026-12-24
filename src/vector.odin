@@ -1336,6 +1336,7 @@ Vector_Space_State :: struct {
 	preview_items: map[int]^Flat_Item,
 	preview_slots: []int,
 	preview_curves: []Draw_Curve,
+	preview_text: string, // Scoped to the selected editable labels during text input.
 	preview_label: ^Proj_Face_2D, // Scoped to the selected item's canvas draw.
 	label_heads: [256]u32, // One-based indices survive label_cache reallocations.
 	parts_revision: u64, // Component membership, displayed IDs and valid placement counts.
@@ -1515,6 +1516,7 @@ vector_space_get_label_proj :: proc(vs: ^Vector_Space_State, it: ^Flat_Item) -> 
 	}
 	if vs.preview_label != nil && it.id == vs.selected_item { return vs.preview_label }
 	t := flat_item_name(vs,it)
+	if vs.preview_text!="" && it.selected && t!="" { t = vs.preview_text }
 	if len(t) == 0 {
 		t = flat_item_computed_id(it)
 	}

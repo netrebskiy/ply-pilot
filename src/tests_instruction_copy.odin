@@ -267,6 +267,105 @@ instruction_copy_splines :: proc(t: ^testing.T) {
 }
 
 @(test)
+instruction_duplicate_steps :: proc(t: ^testing.T) {
+	s: Scenario
+	if !scenario_begin(&s,t,".build/out/duplicate-steps") { return }
+	defer free_all(context.temp_allocator)
+	defer app_destroy(&s.app)
+	a,d := &s.app,&s.app.instr
+	place_callout_parts(&s,2)
+	step(&s,Cmd_Switch_Studio{.Instructions})
+	cli(&s,"instr Deselect")
+	cli(&s,"instr Frame")
+	cli(&s,"instr Duplicate")
+	step(&s,Cmd_Select_Part{0,false})
+	cli(&s,"instr Color 115599")
+	for _ in 0..<4 { cli(&s,"instr Duplicate") }
+	if !testing.expect(t,len(d.views)==5 && d.pages==2) { return }
+	cli(&s,"instr Activate_Step 3")
+	cli(&s,"instr Color 229955")
+	cli(&s,"instr Rope")
+	cli(&s,"instr Activate_Step 1")
+	step(&s,Cmd_Select_Part{0,false})
+	cli(&s,"instr Callout")
+	cli(&s,"instr Activate_Step 5")
+	cli(&s,"instr Select 3")
+	cli(&s,"instr Select 1 add")
+	d.board.rect,d.board.zoom = {500,0,1000,500},1
+	duplicate :: proc(a: ^App_State) {
+		app_process_keyboard(a,{mouse_pos={550,40},key_count=2,keys={
+			0={vk='D',scan=32,shift=true},1={vk='D',scan=32,shift=true,repeated=true},
+		}})
+		_ = app_drain_commands(a)
+	}
+	check :: proc(t: ^testing.T,d: ^Instr_State) {
+		if !testing.expect(t,len(d.views)==7 && d.pages==2) { return }
+		for id,i in ([7]u32{1,2,3,6,7,4,5}) { testing.expect(t,d.views[i].id==id) }
+		testing.expect(t,d.views[3].page==1 && d.views[4].page==1 && d.views[6].page==2)
+		for source,i in ([2]int{0,2}) {
+			v,clone := d.views[source],d.views[i+3]
+			testing.expect(t,clone.pos==v.pos+Vec2_f64{30,10} && clone.camera==v.camera && clone.scale==v.scale)
+		}
+		for color,i in ([2]u32{0x1115599,0x1229955}) {
+			o,_ := instr_override(d,u32(i)+6,d.keys[0])
+			testing.expect(t,o.color==color)
+		}
+		callouts,ropes := 0,0
+		for o in d.objects {
+			if o.kind==.Callout && instr_callout(o).parent==6 {
+				testing.expect(t,o.page==1 && instr_callout(o).parent_center==d.views[3].pos+instr_half(d.views[3]))
+				callouts += 1
+			}
+		}
+		for item in d.details { if item.kind==.Rope && item.view==7 { ropes += 1 } }
+		testing.expect(t,callouts==1 && ropes==1 && rope_verify(d))
+	}
+	before := a.undo_cursor
+	original := d.views[0]
+	duplicate(a)
+	instr_edit_input(a,{mouse_pos={580,50},d_held=true})
+	if !testing.expect(t,len(d.edit.step_copies)==2 && d.edit.offset=={30,10} && !d.edit.insert) { return }
+	testing.expect(t,d.views[0]==original && len(d.views)==5 && d.next_id==5 && a.undo_cursor==before)
+	d.board.pan = {20,20}
+	step(&s,Cmd_Render_PNG{"preview.png",1600,960,""})
+	if !testing.expect(t,len(d.board.bounds)==7) { return }
+	testing.expect(t,rect_center(d.board.bounds[5])-rect_center(d.board.bounds[0])==Vec2{30,10})
+	instr_edit_key(a,{vk=VK_ESCAPE})
+	testing.expect(t,d.edit.mode==.None && len(d.views)==5 && d.next_id==5 && d.pages==2 && a.undo_cursor==before)
+	d.board.rect,d.board.zoom = {500,0,1000,500},1
+	duplicate(a)
+	instr_edit_input(a,{mouse_pos={580,50},mouse_left_dn=true})
+	testing.expect(t,d.views[0]==original)
+	check(t,d)
+	testing.expect(t,a.undo_cursor==before+1 && d.active==4 && len(d.selected)==2 && d.selected[6] && d.selected[7])
+	step(&s,Cmd_Undo{})
+	testing.expect(t,len(d.views)==5 && d.pages==2 && d.views[3].id==4 && 6 not_in d.owners && 7 not_in d.owners)
+	step(&s,Cmd_Redo{})
+	check(t,d)
+	step(&s,Cmd_Save_Project{path="steps.plyp"})
+	step(&s,Cmd_New_Project{})
+	step(&s,Cmd_Load_Project{path="steps.plyp"})
+	check(t,d)
+	d.board.rect,d.board.zoom = {500,0,1000,500},1
+	cli(&s,"instr Clear_Selection")
+	duplicate(a)
+	testing.expect(t,len(d.views)==7)
+	cli(&s,"instr Select 2")
+	duplicate(a)
+	instr_edit_input(a,{mouse_pos={570,80}})
+	instr_edit_key(a,{vk=VK_RETURN})
+	instr_edit_input(a,{mouse_pos={570,80}})
+	testing.expect(t,len(d.views)==8 && d.views[2].id==8 && d.views[3].id==3 && d.selected[8])
+	cli(&s,"instr Note Tip 100 90")
+	n := len(d.objects)
+	cli(&s,"instr All")
+	cli(&s,fmt.tprintf("instr Select_Object %d add",n-1))
+	cli(&s,"instr Duplicate_Objects canvas 20 15")
+	testing.expect(t,len(d.objects)==n+3 && d.objects[n].kind==.Note && d.objects[n].pos==d.objects[n-1].pos+Vec2_f64{20,15})
+	testing.expect(t,len(d.views)==16 && len(d.selected)==9 && d.views[8].id==9 && d.views[15].id==16)
+}
+
+@(test)
 instruction_duplicate_objects :: proc(t: ^testing.T) {
 	s: Scenario
 	if !scenario_begin(&s,t,".build/out/duplicate-objects") { return }

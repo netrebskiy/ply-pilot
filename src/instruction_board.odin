@@ -11,6 +11,7 @@ Board_Frame :: struct {
 	requests: []Board_Request,
 	jobs: []Board_Job,
 	scratch_inside: bool,
+	dims: [][3]Vec4,
 	poses,effects: map[u32]u64,
 	ink: u64,
 }
@@ -36,7 +37,7 @@ Board_Cell :: struct {
 
 Board_Atlas :: struct {
 	vs: ^d3d11.IVertexShader,
-	ps,resolve,erase: ^d3d11.IPixelShader,
+	ps,resolve,erase,dim: ^d3d11.IPixelShader,
 	srv,source: ^d3d11.IShaderResourceView,
 	rtv: ^d3d11.IRenderTargetView,
 	quads,paper: Scene_Buffer,
@@ -53,6 +54,7 @@ Board_Atlas :: struct {
 board_destroy :: proc(a: ^Board_Atlas) {
 	safe_release(&a.vs)
 	safe_release(&a.ps)
+	safe_release(&a.dim)
 	safe_release(&a.resolve)
 	safe_release(&a.erase)
 	safe_release(&a.srv)
@@ -95,17 +97,21 @@ board_region :: proc(slot: int,key: Board_Key) -> Rect {
 	return {f32(x),f32(y),f32(x+w),f32(y+h)}
 }
 
+board_vertex_shader :: proc(r: ^D3D11_Renderer) -> bool {
+	vs :: #load("../.build/shaders/board_vs.cso")
+	return r.atlas.vs != nil || r.device->CreateVertexShader(raw_data(vs),len(vs),nil,&r.atlas.vs) >= 0
+}
+
 board_init :: proc(r: ^D3D11_Renderer) -> bool {
 	a := &r.atlas
 	if a.source == nil && r.device->CreateShaderResourceView(r.msaa_color_tex,nil,&a.source) < 0 { return false }
 	if a.srv != nil { return true }
 	ok := false
 	defer if !ok { board_destroy(a) }
-	vs :: #load("../.build/shaders/board_vs.cso")
 	ps :: #load("../.build/shaders/board_ps.cso")
 	erase :: #load("../.build/shaders/board_erase.cso")
 	resolve :: #load("../.build/shaders/board_resolve.cso")
-	if r.device->CreateVertexShader(raw_data(vs),len(vs),nil,&a.vs) < 0 ||
+	if !board_vertex_shader(r) ||
 	   r.device->CreatePixelShader(raw_data(ps),len(ps),nil,&a.ps) < 0 ||
 	   r.device->CreatePixelShader(raw_data(erase),len(erase),nil,&a.erase) < 0 ||
 	   r.device->CreatePixelShader(raw_data(resolve),len(resolve),nil,&a.resolve) < 0 { return false }
@@ -115,8 +121,6 @@ board_init :: proc(r: ^D3D11_Renderer) -> bool {
 	if r.device->CreateTexture2D(&desc,nil,&tex) < 0 { return false }
 	defer tex->Release()
 	if r.device->CreateRenderTargetView(tex,nil,&a.rtv) < 0 || r.device->CreateShaderResourceView(tex,nil,&a.srv) < 0 { return false }
-	a.poses = make(map[u32]u64)
-	a.effects = make(map[u32]u64)
 	a.cells = make([]Board_Cell,1321)
 	a.index = make(map[Board_Key]int)
 	ok = true
@@ -160,14 +164,35 @@ board_render :: proc(r: ^D3D11_Renderer,p: ^Render_Scene_Params,b: ^Board_Job) {
 	a.index[b.key] = b.slot
 }
 
+board_clip_space :: proc(c,area: Rect) -> Vec4 {
+	return {2*(c.x0-area.x0)/rect_width(area)-1,1-2*(c.y0-area.y0)/rect_height(area),
+	        2*(c.x1-area.x0)/rect_width(area)-1,1-2*(c.y1-area.y0)/rect_height(area)}
+}
+
+// Keep local coordinates relative to the full tile when the canvas clips a rounded inset.
+// Positive opacity blends toward paper, negative toward the studio background.
+board_dim_quad :: proc(canvas,dst,clip: Rect,page: u32,radius: f32 = 0) -> [3]Vec4 {
+	center := rect_center(dst)
+	alpha := f32(1-CANVAS_EDIT_ALPHA)
+	return {
+		board_clip_space(clip,canvas),
+		{clip.x0-center.x,clip.y0-center.y,clip.x1-center.x,clip.y1-center.y},
+		{0.5*rect_width(dst),0.5*rect_height(dst),radius,page == 0 ? -alpha : alpha},
+	}
+}
+
+board_dim :: proc(r: ^D3D11_Renderer,canvas: Rect,dims: [][3]Vec4) {
+	a := &r.atlas
+	ps :: #load("../.build/shaders/board_dim.cso")
+	if !board_vertex_shader(r) { return }
+	if a.dim == nil && r.device->CreatePixelShader(raw_data(ps),len(ps),nil,&a.dim) < 0 { return }
+	board_batch(r,canvas,dims,a.dim)
+}
+
 board_draw :: proc(r: ^D3D11_Renderer,tiles: []View_3D,canvas: Rect,paper: []Rect = nil) {
 	a := &r.atlas
 	quads := make([][3]Vec4,len(tiles)+len(paper),context.temp_allocator)
-	clip_space :: proc(c,area: Rect) -> Vec4 {
-		return {2*(c.x0-area.x0)/rect_width(area)-1,1-2*(c.y0-area.y0)/rect_height(area),
-		        2*(c.x1-area.x0)/rect_width(area)-1,1-2*(c.y1-area.y0)/rect_height(area)}
-	}
-	for c,i in paper { quads[i][0] = clip_space(c,canvas) }
+	for c,i in paper { quads[i][0] = board_clip_space(c,canvas) }
 	n := len(paper)
 	for tile in tiles {
 		if tile.image < 1 { continue }
@@ -176,27 +201,32 @@ board_draw :: proc(r: ^D3D11_Renderer,tiles: []View_3D,canvas: Rect,paper: []Rec
 		src := board_region(tile.image,a.cells[tile.image].key)
 		dx,dy := rect_width(src)/rect_width(dst),rect_height(src)/rect_height(dst)
 		quads[n] = {
-			clip_space(c,canvas),
+			board_clip_space(c,canvas),
 			{src.x0+(c.x0-dst.x0)*dx,src.y0+(c.y0-dst.y0)*dy,src.x1+(c.x1-dst.x1)*dx,src.y1+(c.y1-dst.y1)*dy},
 			{src.x0,src.y0,src.x1-1,src.y1-1},
 		}
 		n += 1
 	}
-	if n == 0 { return }
-	srv := render_scene_buffer(r,len(paper)>0 ? &a.paper : &a.quads,quads[:n])
+	if n > 0 { board_batch(r,canvas,quads[:n],len(paper)>0 ? r.paper_ps : a.ps) }
+}
+
+board_batch :: proc(r: ^D3D11_Renderer,canvas: Rect,quads: [][3]Vec4,ps: ^d3d11.IPixelShader) {
+	a := &r.atlas
+	srv := render_scene_buffer(r,ps == r.paper_ps ? &a.paper : &a.quads,quads)
+	if srv == nil { return }
 	vp := d3d11.VIEWPORT{TopLeftX=canvas.x0,TopLeftY=canvas.y0,Width=rect_width(canvas),Height=rect_height(canvas),MaxDepth=1}
 	r.ctx->RSSetViewports(1,&vp)
 	r.ctx->RSSetState(nil)
 	r.ctx->OMSetDepthStencilState(r.ds_ui,0)
-	r.ctx->OMSetBlendState(len(paper)>0 ? r.bs_opaque : r.bs_ui_alpha,nil,0xffffffff)
+	r.ctx->OMSetBlendState(ps == r.paper_ps ? r.bs_opaque : r.bs_ui_alpha,nil,0xffffffff)
 	r.ctx->IASetInputLayout(nil)
 	r.ctx->IASetPrimitiveTopology(.TRIANGLESTRIP)
 	r.ctx->VSSetShader(a.vs,nil,0)
-	r.ctx->PSSetShader(len(paper)>0 ? r.paper_ps : a.ps,nil,0)
+	r.ctx->PSSetShader(ps,nil,0)
 	r.ctx->VSSetShaderResources(0,1,&srv)
 	r.ctx->PSSetSamplers(0,1,&r.font_samp)
 	r.ctx->PSSetShaderResources(1,1,&a.srv)
-	r.ctx->DrawInstanced(4,u32(n),0,0)
+	r.ctx->DrawInstanced(4,u32(len(quads)),0,0)
 	empty: ^d3d11.IShaderResourceView
 	r.ctx->PSSetShaderResources(1,1,&empty)
 	r.ctx->VSSetShaderResources(0,1,&empty)
@@ -206,7 +236,7 @@ board_draw :: proc(r: ^D3D11_Renderer,tiles: []View_3D,canvas: Rect,paper: []Rec
 // number of placements sharing them. Storage addresses and view IDs are
 // deliberately absent from the image identity.
 board_inputs :: proc(app: ^App_State,p: ^Render_Scene_Params) {
-	s,b := &app.instr,&p.board
+	b := &p.board
 	a := &app.renderer.atlas
 	if a.score_generation != p.score_generation {
 		a.score_generation = p.score_generation
@@ -218,6 +248,17 @@ board_inputs :: proc(app: ^App_State,p: ^Render_Scene_Params) {
 		a.ink = hash_bytes_simd(mem.slice_to_bytes(g.curves),h)
 	}
 	b.ink = hash_bytes_simd(mem.slice_to_bytes(p.score_swaps),a.ink)
+}
+
+// Editor-only navigation shares the sparse pose keys without allocating
+// the Canvas texture or preparing any published images.
+board_pose_inputs :: proc(app: ^App_State,p: ^Render_Scene_Params) {
+	s,b := &app.instr,&p.board
+	a := &app.renderer.atlas
+	if a.poses == nil {
+		a.poses = make(map[u32]u64,app.allocator)
+		a.effects = make(map[u32]u64,app.allocator)
+	}
 	if a.inputs_valid && app.renderer.uploaded_gen == p.curr_snap.generation {
 		b.poses,b.effects = a.poses,a.effects
 		return
@@ -259,8 +300,12 @@ board_inputs :: proc(app: ^App_State,p: ^Render_Scene_Params) {
 
 board_preview :: proc(app: ^App_State) -> bool {
 	s := &app.instr
-	return s.edit.bodies != nil || s.edit.rope || s.editing_color ||
-	       app.inspector_edit.field != .None || app.inspector_edit.scrub_field != .None
+	if s.edit.bodies != nil || s.edit.rope { return true }
+	if s.editing_color { return s.color_action != .Property || s.property.key not_in VIEW_PROPERTIES }
+	if s.property.key in VIEW_PROPERTIES && (app.inspector_edit.field == .Entity_Property || app.inspector_edit.scrub_field == .Entity_Property) {
+		return false
+	}
+	return app.inspector_edit.field != .None || app.inspector_edit.scrub_field != .None
 }
 
 board_key :: proc(s: ^Instr_State,p: ^Render_Scene_Params,v: Instr_View) -> Board_Key {

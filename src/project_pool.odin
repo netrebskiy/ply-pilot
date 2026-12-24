@@ -87,6 +87,7 @@ pool_meta :: proc(t: ^Pool_Trace,m: Version_Meta) {
 		format := rec.magic &~ (INSTR_DIRECTORY | INSTR_BLOCKS)
 		if rec.magic & INSTR_BLOCKS == 0 || (format != 0x43534e49 && format != 0x44534e49 &&
 		   format != 0x45534e49 && format != 0x46534e49) { t.valid = false; return }
+		if rec.finalized & 8 != 0 { pool_mark(t,rec.finalized>>4) }
 		key := [7]u32{rec.views,rec.objects,rec.parts,rec.knots,rec.map_styles,rec.overrides,rec.pages}
 		if t.directories[key] { return }
 		t.directories[key] = true
@@ -104,7 +105,26 @@ pool_meta :: proc(t: ^Pool_Trace,m: Version_Meta) {
 			t.valid = false
 			return
 		}
-		for o in s.objects { pool_instruction_object(t,o) }
+		if rec.finalized & 9 == 9 {
+			for v in s.views {
+				if !step_style_valid(t.sp,v) { t.valid = false; return }
+				if v.frame_style == 0 { continue }
+				pool_mark(t,v.frame_style)
+				a := art_style(t.sp,step_frame_object(t.sp,v))
+				pool_mark(t,a.label)
+				pool_mark(t,a.family)
+			}
+		}
+		for o in s.objects {
+			if rec.finalized & 8 != 0 && (o.kind >= .Frame || o.kind == .Inset || o.kind == .Note && o.note_style!=0) {
+				if !art_valid(t.sp,o) { t.valid = false; return }
+				a := art_style(t.sp,o)
+				if o.kind == .Inset { pool_mark(t,instr_inset(o)._reserved) }
+				if o.kind == .Note { pool_mark(t,o.note_style) }
+				for id in ([3]u32{a.path,a.label,a.family}) { pool_mark(t,id) }
+			}
+			pool_instruction_object(t,o)
+		}
 		return
 	}
 	magic := rec.magic &~ INSTR_BLOCKS
