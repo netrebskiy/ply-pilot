@@ -593,6 +593,50 @@ integration_workflow_update :: proc(t: ^testing.T) {
 }
 
 @(test)
+integration_inspector :: proc(t: ^testing.T) {
+	s: Scenario
+	if !scenario_begin(&s,t,".build/out/inspector") { return }
+	a := &s.app
+	defer free_all(context.temp_allocator)
+	defer app_destroy(a)
+	step(&s,Cmd_Load_Sample{"tab_slots"})
+	step(&s,Cmd_Select_All_Parts{})
+	step(&s,Cmd_Send_Flat{})
+	step(&s,Cmd_Clear_Selection{})
+	pid,tab,_ := panel_find_view(a.panels,.Joint_Features)
+	below,_,_ := panel_find_view(a.panels,.BOM)
+	step(&s,Cmd_Move_Tab{pid,tab,below,0})
+	a.panels.nodes[pid].pct_of_parent = 0.36
+	a.panels.nodes[below].pct_of_parent = 0.64
+	cli(&s,"add_joint_set")
+	cli(&s,"joint_filter 1 tabs")
+	cli(&s,"joint_type 1 bump")
+	cli(&s,"effect_name 1 Tab bumps")
+	cli(&s,"fill_joints 1")
+	cli(&s,"add_joint_set")
+	cli(&s,"joint_filter 2 slots")
+	cli(&s,"effect_name 2 Slot rounding")
+	cli(&s,"fill_joints 2")
+	a.fx.id = 1
+	step(&s,Cmd_Select_Flat{3,false})
+	step(&s,Cmd_Translate_Selected_Flats{delta_mm={-310.8,12}})
+	a.notice = .Hidden
+	step(&s,Cmd_Render_PNG{"panels.png",1340,624,""})
+	if testing.failed(t) { return }
+	input := UI_Input{viewport_w=1340,viewport_h=624,dt=0.016}
+	info := fmt.tprintf("insp_pt_h_%d",pid)
+	transform := fmt.tprintf("insp_tr_h_%d",pid)
+	undo := a.undo_cursor
+	test_click_box(a,input,info)
+	testing.expect(t,ui_box_lookup_or_create(&a.ui,fnv64a_str(info)).collapsed)
+	testing.expect(t,!ui_box_lookup_or_create(&a.ui,fnv64a_str(transform)).collapsed)
+	test_click_box(a,input,fmt.tprintf("insp_pi_%d",pid))
+	testing.expect(t,a.flat_face_select_active)
+	step(&s,Cmd_Stop_Flat_Face_Select{cancel=true})
+	testing.expect(t,!a.flat_face_select_active && a.undo_cursor==undo)
+}
+
+@(test)
 integration_vector_space :: proc(t: ^testing.T) {
 	s: Scenario
 	if !scenario_begin(&s, t, ".build/out/vector_space") { return }
@@ -699,6 +743,28 @@ integration_vector_space :: proc(t: ^testing.T) {
 	step(&s, Cmd_Render_PNG{"linked_parts.png", 1440, 820, ""})
 	step(&s, Cmd_Select_Flat{4, true})
 	step(&s, Cmd_Render_PNG{"linked_part.png", 1440, 820, ""})
+	// The normal golden-image tolerance exceeds the contrast between these surfaces.
+	// Sample near the top of each row, away from centered values and leaders.
+	if !testing.failed(t) {
+		r := &s.app.renderer
+		pixels := make([]u8,int(r.width)*int(r.height)*3,context.temp_allocator)
+		if !testing.expect(t,render_read_image(r,"","",pixels)) { return }
+		pid,_,_ := panel_find_view(s.app.panels,.Inspector)
+		sample :: proc(a: ^App_State,pixels: []u8,key: string) -> u32 {
+			rect := ui_box_lookup_or_create(&a.ui,fnv64a_str(key)).rect
+			if rect_width(rect)<3 || rect_height(rect)<3 { return 0 }
+			p := rect_center(rect)
+			p.y = rect.y0+1
+			i := 3*(int(p.y)*int(a.renderer.width)+int(p.x))
+			return pack_rgba8(pixels[i],pixels[i+1],pixels[i+2],255)
+		}
+		panel := sample(&s.app,pixels,fmt.tprintf("insp_sc_%d",pid))
+		host := sample(&s.app,pixels,fmt.tprintf("insp_ph_%d",pid))
+		x := sample(&s.app,pixels,fmt.tprintf("insp_r_%d_3_%d",pid,int(Inspector_Field.Pos_X)))
+		testing.expect_value(t,panel,ui_theme_color(&s.app.ui,.Inspector))
+		testing.expect_value(t,host,panel)
+		testing.expect_value(t,x,pack_rgba8(0,0,0,255))
+	}
 	step(&s, Cmd_Select_Flat{4, true})
 	step(&s, Cmd_Edit_Selected{.Pos_X, "$ + 1in"})
 	step(&s, Cmd_Edit_Selected{.Rot_Deg, "$ + sqrt(pow(3,2)+16)"})

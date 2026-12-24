@@ -222,7 +222,7 @@ color_popup :: proc(app: ^App_State) {
 			}
 			field := ui_text_input_box(ui,fmt.tprintf("color_field_%d",i),ti,labels[i],"","",p.field==i,ui_px(row_h))
 			field.flags += {.Draw_Background}
-			field.bg_color = ui_theme_color(ui,.Button)
+			field.bg_color = ui_theme_color(ui,.Property_Field)
 			field.pref_size[0] = ui_fill()
 			if i == p.field && p.invalid {
 				field.flags += {.Draw_Border}

@@ -912,6 +912,10 @@ win32_draw_empty :: proc(app: ^App_State, lines: ^Vector_2D_Draw_List) {
 			bgr := ((color&255)<<16) | (color&0xff00) | ((color>>16)&255)
 			for y in top..<bot {
 				row := pixels[(y-y0)*w:][:w]
+				if flags == 256 {
+					for x in left..<right { if x%3!=0 { win32_blank_pixel(&row[x],color,255) } }
+					continue
+				}
 				if flags == 1 {
 					ty := int(math.round(uv[1]*f32(font.atlas_h)))+y-int(r[1])
 					tx := int(math.round(uv[0]*f32(font.atlas_w)))-int(r[0])

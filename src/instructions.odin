@@ -2428,7 +2428,7 @@ instr_panel :: proc(app: ^App_State, panel: u32) {
 	if s.property.stamp!=0 && s.property.stamp!=property_stamp(app) { property_cancel(app) }
 	if s.editing_note {
 		ui_section_header(ui,"note_prop","NOTE","",.Tag)
-		_ = ui_text_input_box(ui,"instr_note",&s.note,"","Type text, Tab to confirm","",true,ui_em(ui,1.9,1))
+		_ = insp_input(ui,"instr_note","",&s.note,1.9,hint="Type text, Tab to confirm")
 		return
 	}
 	if s.highlight_mode!=.Off && !instr_draft(s) {

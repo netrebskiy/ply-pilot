@@ -3251,24 +3251,21 @@ draw_inspector :: proc(app: ^App_State,panel: u32) {
 	sel := app_selection(app)
 	selected := len(sel.curve_slots)>0
 	if s.tool == .Off {
-		if !selected {
-			if .Editable_Text in sel.any_capabilities { draw_layer_buttons(app,panel) }
-			return
-		}
+		if !selected { return }
 		if idx := warp_selected(vs); idx >= 0 {
 			m: Warp_Mesh
 			if warp_read(vs,&vs.items[idx],&m) && m.suspended == 0 { return }
 		}
 	}
 	if s.tool == .Nodes && !selected { return }
-	ui_section_header(ui,fmt.tprintf("draw_hdr_%d",panel),"ARTWORK",fmt.tprintf("%d",len(vs.curves)),.Sheet)
+	if !insp_section(ui,fmt.tprintf("draw_hdr_%d",panel),"Artwork",fmt.tprintf("%d",len(vs.curves))) { return }
 	if s.tool == .Offset {
 		ed := &app.offset_edit
 		if ed.active {
 			ed.rect = insp_input(ui,fmt.tprintf("offset_%d",panel),"Distance",&ed.input,1.8,unit="mm")
 		} else {
-			value := s.distance_mm == 0 ? "Auto" : fmt.tprintf("%g mm",s.distance_mm)
-			sig,_ := insp_value(ui,fmt.tprintf("###draw_distance_%d",panel),"Distance",value,1.8,numeric=true)
+			value := s.distance_mm == 0 ? "Auto" : fmt.tprintf("%g",s.distance_mm)
+			sig,_ := insp_value(ui,fmt.tprintf("###draw_distance_%d",panel),"Distance",value,numeric=true,unit=s.distance_mm==0 ? "" : "mm")
 			if sig.pressed { ed.original = s.distance_mm }
 			delta,scrub := insp_scrub(ui,sig,0.01,ed.scrubbing)
 			if scrub {
@@ -3280,11 +3277,13 @@ draw_inspector :: proc(app: ^App_State,panel: u32) {
 				ed.input.mark,ed.input.cursor = 0,ed.input.len
 			}
 		}
+		insp_choices_begin(ui,"Join","Corner",3)
 		for style in Draw_Join {
-			if ui_icon_button(ui,fmt.tprintf("%v###draw_join_%d_%d",style,panel,int(style)),.None,s.join==style,false,true).clicked {
+			if insp_choice(ui,fmt.tprintf("draw_join_%d",panel),fmt.tprintf("%v",style),int(style),3,s.join==style) {
 				app_push_command(app,Cmd_Draw{action=.Join_Style,mode=int(style)})
 			}
 		}
+		ui_pop_parent(ui)
 	}
 	draw_layer_buttons(app,panel)
 }
@@ -3304,11 +3303,13 @@ draw_layer_buttons :: proc(app: ^App_State,panel: u32) {
 		mixed = mixed || seen && layer != op
 		layer,seen = op,true
 	}
+	insp_choices_begin(ui,"Layer","Engrave",3)
 	for op in ([3]Proj_Layer{.Cut,.Score,.Engrave}) {
-		if ui_icon_button(ui,fmt.tprintf("%v###draw_layer_%d_%d",op,panel,int(op)),.None,!mixed && layer==op,false,true).clicked {
+		if insp_choice(ui,fmt.tprintf("draw_layer_%d",panel),fmt.tprintf("%v",op),int(op),3,!mixed && layer==op) {
 			app_push_command(app,Cmd_Draw{action=.Layer,layer=op})
 		}
 	}
+	ui_pop_parent(ui)
 }
 
 draw_marker :: proc(ui: ^UI_State,clip: Rect,p: Vec2,col: u32) {

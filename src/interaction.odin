@@ -20,6 +20,7 @@ Arrange_Selection :: struct {
 	revision: u64,
 	items, curves, snapshot: rawptr,
 	count, curve_count, first, first_curve, sel_cnt, members, instances: int,
+	engraves, scores: int,
 	free_art, bound_art, parts: int,
 	paths_checked, multiple_paths: bool,
 	same_kind, same_group, has_group, mixed_parent, mixed_anchor: bool,

@@ -1647,20 +1647,8 @@ joint_features_panel :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 	}
 	d := effect_read(vs,vs.effect_id)
 	groups,_ := effect_groups(app,&d,app_selection(app))
-	ui_section_header(ui,fmt.tprintf("joints_hdr_%d",panel),"JOINT FEATURE SETS",fmt.tprintf("%d",len(groups)))
 	inside := rect_contains(sc.rect,ui.input.mouse_pos)
 	muted,fg := ui_theme_color(ui,.Text_Muted),ui_theme_color(ui,.Text)
-	row :: proc(ui: ^UI_State,panel,id: u32,tag: string) -> ^UI_Box {
-		b := ui_make_box(ui,fmt.tprintf("###fx_row_%d_%d_%s",panel,id,tag),{.Clip})
-		b.pref_size = {ui_pct(1,0),ui_em(ui,1.8,1)}
-		b.child_layout_axis = .X
-		b.gap = 4
-		ui_push_parent(ui,b)
-		return b
-	}
-	add := ui_button(ui,fmt.tprintf("Add new set###joints_add_%d",panel),0,true)
-	add.box.pref_size[0] = ui_pct(1,0)
-	if add.clicked && inside { app_push_command(app,Cmd_Effect{action=.New_Set}) }
 	// Resolve the previous selection before processing this frame's clicks.
 	if fx.id != 0 {
 		active: u32
@@ -1677,66 +1665,48 @@ joint_features_panel :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 		e := &d.sets[g.first]
 		id := e.id
 		open := fx.id == id
-		header := row(ui,panel,id,"set")
-		header.flags += {.Draw_Background}
-		header.bg_color = ui_theme_color(ui,.Toolbar)
-		header.pref_size[1] = ui_em(ui,1.6,1)
-		header.gap = 2
-		header.padding = {3,math.round(ui.font_size*0.2)}
+		header := insp_header_begin(ui,fmt.tprintf("###fx_set_%d_%d",panel,id))
 		arrow := ui_mini_icon_button(ui,fmt.tprintf("###fx_fold_%d_%d",panel,id),open ? .Chevron_Down : .Chevron_Right,fg)
 		if insp_checkbox(ui,fmt.tprintf("###fx_enable_%d_%d",panel,id),e.enabled,g.mixed[0]) && inside { app_push_command(app,Cmd_Effect{action=.Toggle,id=id}) }
 		name := g.mixed[1] ? effect_default_name(e^) : effect_name(e)
-		title := ui_make_box(ui,fmt.tprintf("%s###fx_title_%d_%d",name,panel,id),{.Clickable,.Draw_Text,.Clip,.Draw_Hot_Effects})
-		title.pref_size = {ui_fill(),ui_pct(1,1)}
-		title.padding.x = 4
-		title.text_color = e.enabled || g.mixed[0] ? fg : muted
+		kind := g.mixed[6] ? "Mixed" : e.crush ? "Crush rib" : e.bump ? "Bump" : "Fillet"
+		if e.set_id==0 { kind = "Legacy" }
+		detail := fmt.tprintf("%s · %d",kind,g.count)
+		title := insp_header_text(ui,fmt.tprintf("###fx_title_%d_%d",panel,id),name,detail,e.enabled || g.mixed[0])
+		title.flags += {.Clickable}
 		title.hover_cursor = .Hand
-		if (ui_signal_from_box(ui,title).clicked || arrow.clicked) && inside { fx^ = {id=open ? 0 : id} }
-		count := g.mixed[6] ? "Mixed" : e.crush ? "Crush rib" : e.bump ? "Bump" : "Fillet"
-		if e.set_id==0 { count = "Legacy" }
-		badge := ui_make_box(ui,fmt.tprintf("%s###fx_count_%d_%d",count,panel,id),{.Draw_Text})
-		badge.pref_size = {ui_text_dim(0,1),ui_pct(1,1)}
-		badge.text_color = muted
+		fold := ui_signal_from_box(ui,title)
+		header.hot_t = title.hot_t
+		if (fold.clicked || arrow.clicked) && inside { fx^ = {id=open ? 0 : id} }
 		if ui_mini_icon_button(ui,fmt.tprintf("###fx_delete_%d_%d",panel,id),.Trash,muted,true).clicked && inside {
 			app_push_command(app,Cmd_Effect{action=.Delete,id=id})
 		}
 		ui_pop_parent(ui)
 		if !open { continue }
-		body := ui_make_box(ui,fmt.tprintf("###fx_body_%d_%d",panel,id),{})
-		body.pref_size = {ui_pct(1,0),ui_children_sum(1)}
-		body.child_layout_axis = .Y
-		body.padding,body.gap = {7,6},4
-		ui_push_parent(ui,body)
 		labels := [4]string{"Name","Radius","Width","Length"}
 		values := effect_values(e^)
 		if e.set_id!=0 {
-			_ = ui_label(ui,"Joint type",true)
-			_ = row(ui,panel,id,"filter")
+			insp_choices_begin(ui,"Joint type","Notches",4)
 			for label,k in ([4]string{"All","Tabs","Slots","Notches"}) {
-				selected := e.filter==Joint_Filter(k)
-				sig := ui_button(ui,fmt.tprintf("%s###fx_filter_%d_%d_%d",label,panel,id,k),0,selected)
-				sig.box.pref_size[0] = ui_pct(0.25,0)
-				sig.box.padding.x = 1
-				if sig.clicked && inside && !selected {
+				if insp_choice(ui,fmt.tprintf("fx_filter_%d_%d",panel,id),label,k,4,e.filter==Joint_Filter(k)) && inside {
 					app_push_command(app,Cmd_Effect{action=.Filter,id=id,value={filter=Joint_Filter(k)}})
 				}
 			}
 			ui_pop_parent(ui)
-			_ = ui_label(ui,"Joint feature",true)
-			_ = row(ui,panel,id,"type")
+			choices := e.filter==.Slots ? 1 : 3
+			insp_choices_begin(ui,"Joint feature",choices==1 ? "Fillet" : "Crush rib",choices)
 			for label,k in ([3]string{"Fillet","Bump","Crush rib"}) {
 				if e.filter==.Slots && k!=0 { continue }
 				selected := e.bump==(k!=0) && e.crush==(k==2)
-				sig := ui_button(ui,fmt.tprintf("%s###fx_type_%d_%d_%d",label,panel,id,k),0,selected)
-				sig.box.pref_size[0] = ui_pct(e.filter==.Slots ? 1 : 1.0/3,0)
-				sig.box.padding.x = 1
-				if sig.clicked && inside && !selected {
+				if insp_choice(ui,fmt.tprintf("fx_type_%d_%d",panel,id),label,k,choices,selected) && inside {
 					app_push_command(app,Cmd_Effect{action=.Type,id=id,value={bump=k!=0,crush=k==2}})
 				}
 			}
 			ui_pop_parent(ui)
 		}
-		if e.crush { labels[2] = "Distance from base" }
+		if e.crush {
+			labels[2] = ui_measure_text(&ui.font,"Distance from base").x+11 <= insp_column(ui) ? "Distance from base" : "Distance"
+		}
 		for field in 1..=4 {
 			if (field>2 && !e.bump) || (field>3 && e.crush) || (field>1 && g.mixed[6]) { break }
 			label := labels[field-1]
@@ -1748,12 +1718,12 @@ joint_features_panel :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 			}
 			value := effect_name(e)
 			if field != 1 { value = fmt.tprintf("%g",values[field-2]) }
-			display := g.mixed[field] ? "Mixed" : field > 1 ? fmt.tprintf("%s mm",value) : value
-			sig,box := insp_value(ui,key,label,display,1.8,numeric=field > 1,tint=g.mixed[field] ? ui_theme_color(ui,.Warning) : fg)
+			display := g.mixed[field] ? "Mixed" : value
+			sig,box := insp_value(ui,key,label,display,numeric=field>1,unit=field>1 ? "mm" : "",tint=g.mixed[field] ? ui_theme_color(ui,.Warning) : fg)
 			delta,scrub := insp_scrub(ui,sig,0.01)
 			if field > 1 && scrub {
 				fx.scrub,fx.delta = field,delta
-				box.label = g.mixed[field] ? fmt.tprintf("%+.2f mm",delta) : fmt.tprintf("%.3f mm",values[field-2]+delta)
+				box.label = g.mixed[field] ? fmt.tprintf("%+.2f",delta) : fmt.tprintf("%.3f",values[field-2]+delta)
 				if sig.released { effect_commit_input(app) }
 			} else if sig.clicked && inside {
 				app.inspector_edit.field = .None
@@ -1776,19 +1746,31 @@ joint_features_panel :: proc(app: ^App_State,panel: u32,sc: ^UI_Box) -> bool {
 				_ = ui_label(ui,e.filter==.Notches ? "Click a tab to include both types" : "Click a notch to include both types",true)
 			}
 			scroll = joint_input(app,panel,sc,&d,g)
-			_ = row(ui,panel,id,"assign")
+			if e.set_id==0 && g.count==0 { continue }
+			actions := ui_make_box(ui,"",{})
+			actions.pref_size = {ui_pct(1,0),ui_em(ui,1.55)}
+			ui_push_parent(ui,actions)
 			if e.set_id!=0 {
 				fill := ui_button(ui,fmt.tprintf("Fill with valid joints###fx_fill_%d_%d",panel,id))
-				fill.box.pref_size[0] = ui_fill()
+				fill.box.pref_size = {ui_fill(),ui_pct(1,1)}
 				if fill.clicked && inside { app_push_command(app,Cmd_Effect{action=.Fill,id=id}) }
 			}
-			if g.count!=0 && ui_button(ui,fmt.tprintf("Clear###fx_clear_%d_%d",panel,id)).clicked && inside {
-				app_push_command(app,Cmd_Effect{action=.Clear,id=id})
+			if g.count!=0 {
+				clear := ui_button(ui,fmt.tprintf("Clear###fx_clear_%d_%d",panel,id))
+				clear.box.pref_size[1] = ui_pct(1,1)
+				if clear.clicked && inside { app_push_command(app,Cmd_Effect{action=.Clear,id=id}) }
 			}
 			ui_pop_parent(ui)
 		}
-		ui_pop_parent(ui)
 	}
+	add := ui_button(ui,fmt.tprintf("Add new set###joints_add_%d",panel),accent=true)
+	add.box.pref_size = {ui_pct(1,0),ui_em(ui,1.45)}
+	add.box.text_align_center,add.box.corner_radius = false,0
+	ui_push_parent(ui,add.box)
+	ui_spacer(ui)
+	_ = ui_icon_box(ui,"",.Plus,muted)
+	ui_pop_parent(ui)
+	if add.clicked && inside { app_push_command(app,Cmd_Effect{action=.New_Set}) }
 	return scroll
 }
 

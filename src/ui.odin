@@ -56,6 +56,10 @@ UI_Cursor_Kind :: enum u8 {
 
 UI_Theme_Tag :: enum u8 {
 	Root,
+	Inspector,
+	Inspector_Header,
+	Property_Label,
+	Property_Field,
 	Toolbar,
 	Floating,
 	Accent,
@@ -91,6 +95,7 @@ UI_Box_Flag :: enum u32 {
 	Draw_Glass,
 	Draw_Text,
 	Draw_Icon,
+	Draw_Leader,
 	Draw_Hot_Effects,
 	Draw_Active_Effects,
 	Clip,
@@ -135,6 +140,7 @@ UI_Icon :: enum u8 {
 	History,
 	Eyedropper,
 	Connections,
+	Pick,
 }
 
 UI_Box_Flags :: bit_set[UI_Box_Flag; u32]
@@ -368,7 +374,7 @@ UI_Box :: struct {
 	view_bounds_y:     f32,
 	anim_val:          f32,
 	anim_init:         bool,
-	expanded:          bool,
+	collapsed:         bool,
 }
 
 UI_Theme :: struct {
@@ -508,6 +514,7 @@ UI_State :: struct {
 	mouse_over_ui:      bool,
 	cursor_kind:        UI_Cursor_Kind,
 	font_size:          f32,
+	property_width:     f32, // Available row width while building a compact property pane.
 	font_dirty:         bool,
 
 	drag_tab:            UI_Drag_Tab_State,
@@ -610,6 +617,10 @@ ui_chrome :: proc(ui: ^UI_State) -> UI_Chrome {
 ui_default_theme :: proc() -> UI_Theme {
 	t: UI_Theme
 	t.colors[.Root]             = pack_rgba8(9, 9, 11, 255)
+	t.colors[.Inspector]        = pack_rgba8(19, 19, 22, 255)
+	t.colors[.Inspector_Header] = pack_rgba8(29, 29, 34, 255)
+	t.colors[.Property_Label]   = pack_rgba8(169, 171, 182, 255)
+	t.colors[.Property_Field]   = pack_rgba8(0, 0, 0, 255)
 	t.colors[.Toolbar]          = pack_rgba8(14, 14, 16, 255)
 	t.colors[.Floating]         = pack_rgba8(13, 13, 15, 252)
 	t.colors[.Accent]           = pack_rgba8(242, 242, 246, 255)
@@ -1485,6 +1496,16 @@ ui_emit_box_recursive :: proc(ui: ^UI_State, box: ^UI_Box, parent_clip: Rect) {
 				border_color  = border_c,
 				corner_radius = clamp_f32(box.corner_radius, 0.0, 2.0), // 2px max rounding per UI spec
 				flags_border  = (border_fixed << 16),
+			})
+		}
+
+		if .Draw_Leader in box.flags && rect_width(box.rect)>0 {
+			y := math.round((box.rect.y0+box.rect.y1)*0.5)
+			ui_push_quad(&ui.draw_list,UI_Quad{
+				rect={box.rect.x0,y,box.rect.x1,y+1},
+				clip_rect={clip.x0,clip.y0,clip.x1,clip.y1},
+				color=ui_apply_alpha(box.bg_color,box.transparency),
+				flags_border=256, // bit 8 = dotted leader
 			})
 		}
 

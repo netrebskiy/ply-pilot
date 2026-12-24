@@ -319,6 +319,13 @@ float eval_ui_icon_sdf(uint id, float2 p, float st) {
 		float2 q = float2(p.x,abs(p.y));
 		float2 a = float2(-0.57,0), b = float2(0.52,0.56);
 		d = min(min(length(q-a),length(q-b))-0.24,sd_seg(q,a,b)-st);
+	} else if (id == 42u) { // Pick a target in the viewport
+		float2 q = abs(p+0.10);
+		float corners = sd_seg(q.x > q.y ? q : q.yx,float2(0.64,0.17),float2(0.64,0.64));
+		float2 v = p.x > p.y ? p : p.yx;
+		float cursor = min(sd_seg(v,float2(-0.27,-0.27),float2(0.85,0.22)),
+		                   sd_seg(v,float2(0.85,0.22),float2(0.34,0.34)));
+		d = min(p.x > 0 && p.y > 0 ? 1.0 : corners,cursor)-st;
 	} else if (id == 39u) { // History
 		float hands = min(sd_seg(p,float2(0,-0.41),float2(0,0)),sd_seg(p,float2(0,0),float2(0.29,0.19)));
 		d = min(abs(length(p)-0.77),hands)-st;
@@ -334,6 +341,10 @@ float4 ps_main(VS_Out i) : SV_TARGET {
 		discard;
 	}
 	if (i.flags & 192u) return i.color;
+	if (i.flags & 256u) { // One quad per dotted property leader
+		if (uint(i.px_pos.x) % 3u == 0u) discard;
+		return i.color;
+	}
 	if (i.flags & 32u) {
 		float4 col = i.color;
 		col.a *= saturate(i.corner_radius+0.5-sd_seg(i.px_pos,i.rect.xy,i.rect.zw));

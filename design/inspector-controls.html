@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ply Pilot · Inspector controls</title>
+<style>
+  :root { --panel-surface: #0d0d10 }
+  * { box-sizing: border-box }
+  body { margin: 0 }
+  main { display: flex; justify-content: center }
+  .controls {
+    color-scheme: dark;
+    font: 12px/1.2 "Segoe UI", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    color: #e6e6e9;
+    background: var(--panel-surface);
+    padding: 16px;
+    width: min(100%, 392px);
+    display: grid;
+    grid-template-columns: minmax(80px, 34%) minmax(0, 1fr);
+    gap: 4px 10px;
+    align-items: center;
+  }
+  .caption {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: #adaeb7;
+    white-space: nowrap;
+  }
+  .caption::before {
+    content: "";
+    flex: 1;
+    border-top: 1px dotted #2c2c32;
+  }
+  .choices { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 2px }
+  .choices label { position: relative; min-width: 0 }
+  .choices input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .choices span, .well {
+    display: grid;
+    align-items: center;
+    height: 22px;
+    border-radius: 2px;
+  }
+  .choices span {
+    text-align: center;
+    color: #bcbcc5;
+    background: linear-gradient(#212126, #1a1a1f);
+    box-shadow: inset 0 1px #ffffff0e, 0 1px 1px #0009;
+    text-shadow: 0 1px 1px #0009;
+  }
+  .choices input:hover + span { color: white; background: linear-gradient(#28282d, #202025) }
+  .well, .choices input:checked + span, .choices input:active + span {
+    background: var(--panel-surface);
+    /* Light from above left catches the opposite lip of the recess. */
+    box-shadow: inset 1px 1px 1px #000,
+                inset 1px 2px 2px #000d,
+                inset -1px -1px 2px #ffffff08,
+                0 1px 0 var(--edge, #ffffff20),
+                1px 0 0 #ffffff0d;
+  }
+  .choices input:checked + span, .choices input:active + span {
+    color: #fafafa;
+    font-weight: 600;
+    padding-top: 1px;
+  }
+  .well {
+    position: relative;
+    transition: box-shadow 120ms ease;
+  }
+  .well input {
+    appearance: textfield;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    color: inherit;
+    background: none;
+    border: 0;
+    padding: 0 6px;
+    text-align: center;
+    font: inherit;
+    font-variant-numeric: inherit;
+    outline: none;
+  }
+  .well input::-webkit-inner-spin-button,
+  .well input::-webkit-outer-spin-button { appearance: none; margin: 0 }
+  .well input[type=number] { padding-inline: 32px }
+  .well span { position: absolute; right: 7px; color: #868791; pointer-events: none }
+  .well:hover { --edge: #ffffff32 }
+  .well:focus-within, .choices input:focus-visible + span {
+    outline: 1px solid #888992;
+    outline-offset: -1px;
+  }
+  @media (max-width: 365px) {
+    .controls { font-size: 11px; grid-template-columns: 80px minmax(0, 1fr); column-gap: 7px }
+  }
+</style>
+<style id="standalone">
+  body { background: var(--panel-surface) }
+  main { padding-block: 48px }
+</style>
+<main>
+  <section class="controls" aria-label="Joint properties">
+    <span class="caption" id="types">Joint type</span>
+    <div class="choices" role="group" aria-labelledby="types" id="filter">
+      <label><input type="checkbox" value="all"><span>All</span></label>
+      <label><input type="checkbox" value="tabs" checked><span>Tabs</span></label>
+      <label><input type="checkbox" value="slots"><span>Slots</span></label>
+      <label><input type="checkbox" value="notches"><span>Notches</span></label>
+    </div>
+    <span class="caption" id="features">Joint feature</span>
+    <div class="choices" role="radiogroup" aria-labelledby="features" id="feature">
+      <label><input type="radio" name="feature" value="fillet"><span>Fillet</span></label>
+      <label><input type="radio" name="feature" value="bump" checked><span>Bump</span></label>
+      <label><input type="radio" name="feature" value="rib"><span>Crush rib</span></label>
+    </div>
+    <label class="caption" for="name">Name</label>
+    <div class="well"><input id="name" value="Tab bumps" spellcheck="false"></div>
+    <label class="caption" for="radius">Rounding</label>
+    <div class="well"><input id="radius" type="number" min="0" step="0.1" value="1" aria-describedby="mm"><span id="mm">mm</span></div>
+    <label class="caption" for="width">Width</label>
+    <div class="well"><input id="width" type="number" min="0" step="0.1" value="0.8" aria-describedby="mm"><span>mm</span></div>
+    <label class="caption" for="length">Length</label>
+    <div class="well"><input id="length" type="number" min="0" step="0.01" value="1.625" aria-describedby="mm"><span>mm</span></div>
+  </section>
+</main>
+<script>
+  const filter = document.querySelector('#filter')
+  const [all, ...types] = filter.querySelectorAll('input')
+  filter.addEventListener('change', event => {
+    const count = types.filter(input => input.checked).length
+    all.checked = event.target === all || count === 0 || count === types.length
+    if (all.checked) types.forEach(input => input.checked = false)
+  })
+</script>
+</html>

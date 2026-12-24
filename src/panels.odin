@@ -45,24 +45,29 @@ joint_input :: proc(app: ^App_State,panel_id: u32,sc: ^UI_Box,d: ^Effects,g: Eff
 	compact := count == 0 && !active && height == 0
 	if height == 0 { height = max(2,min(5,f32(count))*1.35+0.25) }
 	field := ui_make_box(ui, fmt.tprintf("###targets_%d",panel), {.Draw_Border,.Draw_Background,.Clickable})
-	field.pref_size = {ui_pct(1,0),ui_em(ui,compact ? 1.7 : height+2.5,1)}
+	field.pref_size = {ui_pct(1,0),ui_em(ui,compact ? INSP_ROW : height+INSP_ROW+0.8,1)}
 	field.child_layout_axis = .Y
 	field.padding = {1,1}
 	inside := rect_contains(sc.rect,ui.input.mouse_pos)
 	hover := inside && rect_contains(field.rect,ui.input.mouse_pos)
 	field.border_color = active ? ui_theme_color(ui,.Selection_Outline) : ui_theme_color(ui,hover ? .Text : .Text_Muted)
-	field.bg_color = active ? ui_apply_alpha(field.border_color,0.86) : 0
+	field.bg_color = ui_theme_color(ui,.Property_Field)
+	field.hover_cursor = .Hand
 	if hover || ui.active_key == field.key {
 		if ui_signal_from_box(ui,field).clicked {
 			app.fx.picking = !active
 			app.fx.pick_snapshot = 0
 		}
 	}
-	field.border_px = 1
+	if hover || active { field.border_px = 1 }
 	ui_push_parent(ui,field)
 	title := ui_make_box(ui, fmt.tprintf("Joints (%d)###targets_title_%d",count,panel), {.Draw_Text})
-	title.pref_size = {ui_pct(1,0),ui_em(ui,1.7,1)}
-	title.padding.x = 6
+	title.pref_size = {ui_pct(1,0),ui_em(ui,INSP_ROW,1)}
+	title.padding.x,title.text_align_center = 4,true
+	ui_push_parent(ui,title)
+	ui_spacer(ui)
+	_ = ui_icon_box(ui,"",.Pick,ui_theme_color(ui,active ? .Text : .Text_Muted))
+	ui_pop_parent(ui)
 	if compact {
 		ui_pop_parent(ui)
 		return false
@@ -950,8 +955,16 @@ app_build_view_contents :: proc(
 		sc := ui_make_box(ui, fmt.tprintf("###%s_%d", key,panel_id), {.Clip, .Scroll_Y, .Allow_Overflow_Y})
 		sc.pref_size = {ui_pct(1.0, 0.0), ui_pct(1.0, 0.0)}
 		sc.child_layout_axis = .Y
+		sc.flags += {.Draw_Background}
+		sc.bg_color = ui_theme_color(ui,.Inspector)
 		sc.padding = {math.round(ui.font_size * 0.55), math.round(ui.font_size * 0.45)}
 		sc.gap = 6
+		if app.studio==.Arrange {
+			sc.padding = {4,3}
+			sc.gap = 2
+			ui.property_width = max(1,rect_width(view_rect)-2*sc.padding.x)
+		}
+		defer ui.property_width = 0
 		ui_push_parent(ui, sc)
 		defer ui_pop_parent(ui)
 		if kind == .Joint_Features {
@@ -968,7 +981,6 @@ app_build_view_contents :: proc(
 		}
 		if app.studio == .Instructions { instr_panel(app,panel_id); return }
 		draw_inspector(app,panel_id)
-		if app.draw.tool == .Off && app_selected_part_count(app) > 0 { instr_ink_field(app,panel_id) }
 		if app.draw.tool == .Nodes { break }
 
 		summary := app_selection(app)
@@ -984,17 +996,16 @@ app_build_view_contents :: proc(
 		if summary.first_curve >= 0 { sel_curve = &app.vector_space.curves[summary.first_curve] }
 		sel_cnt := summary.sel_cnt
 		same_kind := summary.same_kind
-		same_group := summary.same_group
 		has_group := summary.has_group
 		mixed_parent := summary.mixed_parent
 		mixed_anchor := summary.mixed_anchor
 		if app.draw.tool == .Off {
-			if n := app_selected_part_count(app); n > 0 && snap != nil {
-				ui_section_header(ui,fmt.tprintf("selected_3d_%d",panel_id),"3D",fmt.tprintf("%d selected",n),.Cube)
+			if n := app_selected_part_count(app); n > 0 && snap != nil && insp_section(ui,fmt.tprintf("selected_3d_%d",panel_id),"3D",fmt.tprintf("%d selected",n)) {
+				instr_ink_field(app,panel_id)
 				if n == 1 {
 					for body,i in snap.model.bodies {
 						if !app.selected_parts[i] { continue }
-						_ = ui_label(ui,fmt.tprintf("%s###body_%d",brep_body_name(&snap.model,i),panel_id),false,1.4)
+						insp_kv_row(ui,fmt.tprintf("###body_%d",panel_id),"Body",brep_body_name(&snap.model,i))
 						if ci := int(body.component_idx); ci < len(snap.comp_analysis) {
 							a := snap.comp_analysis[ci]
 							thickness := a.thickness_mm
@@ -1002,8 +1013,7 @@ app_build_view_contents :: proc(
 								thickness = f64(app.instr.plates[i].origin.w)
 							}
 							if !a.lay_flattable { flat_issue_labels(ui,a,ci); break }
-							info := fmt.tprintf("Thickness   %g mm",thickness)
-							_ = ui_label(ui,fmt.tprintf("%s###plate_%d",info,panel_id),true,1.4)
+							insp_kv_row(ui,fmt.tprintf("###plate_%d",panel_id),"Thickness",fmt.tprintf("%g mm",thickness))
 						}
 						break
 					}
@@ -1011,176 +1021,109 @@ app_build_view_contents :: proc(
 			}
 		}
 		if sel_it != nil || sel_curve != nil {
-			{
-				cid := sel_it != nil ? flat_item_computed_id(sel_it) : ""
-				sel_id := sel_it != nil ? sel_it.id : sel_curve.id
-				h_icon := UI_Icon.Flat_Part
-				h_ic_col := ui_theme_color(ui, .Text)
-				h_title := ""
-				if sel_it != nil {
-					h_title = flat_item_name(&app.vector_space, sel_it)
-					switch sel_it.kind {
-					case .Sheet: h_icon = .Sheet; h_title = "Sheet"
-					case .Part:  h_icon = .Flat_Part
-					case .Label: h_icon = .Tag; h_title = "Label"
-					case .Group: h_icon = .Assembly
-					}
-				} else {
-					h_title = fmt.tprintf("%v %d", sel_curve.kind, sel_curve.id)
-				}
-				badge_txt := cid
-				if sel_cnt > 1 {
-					h_title = "Selection"
-					h_icon = .Assembly
-					badge_txt = fmt.tprintf("%d items", sel_cnt)
-				}
-
-				if sel_cnt == 1 && sel_it != nil && sel_it.kind == .Group {
-					if refresh {
-						items,curves := group_contents(&app.vector_space,sel_it.id)
-						summary.members = len(items)+len(curves)
-					}
-					mcnt := summary.members
-					badge_txt = fmt.tprintf("%d items", mcnt)
-				}
-
-				_ = ui_card_begin(ui, fmt.tprintf("###insp_hdr_card_%d", panel_id))
-				{
-					hrow := ui_make_box(ui, fmt.tprintf("###insp_hrow_%d", panel_id), {})
-					hrow.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.5, 1.0)}
-					hrow.child_layout_axis = .X
-					hrow.gap = 6
-					ui_push_parent(ui, hrow)
-					_ = ui_icon_box(ui, fmt.tprintf("###insp_hic_%d", panel_id), h_icon, h_ic_col, math.round(ui.font_size * 1.15), math.round(ui.font_size * 0.92))
-					hlbl := ui_make_box(ui, fmt.tprintf("%s###insp_hdr_%d", h_title, panel_id), {.Draw_Text})
-					hlbl.pref_size = {ui_text_dim(0, 0.2), ui_pct(1.0, 0.0)}
-					hlbl.text_color = ui_theme_color(ui, .Text)
-					ui_spacer(ui)
-					_ = ui_badge(ui, fmt.tprintf("%s###insp_hid_%d", badge_txt, panel_id), ui_theme_color(ui, .Text))
-					ui_pop_parent(ui)
-				}
-				ui_pop_parent(ui)
-
-				if !same_kind || sel_cnt>1 && sel_it!=nil && sel_it.kind==.Label { arrange_union(app,panel_id); return }
-				if !has_group && .Movable in summary.all_capabilities {
-					ui_section_header(ui, fmt.tprintf("insp_tr_h_%d", panel_id), "POSITION", "mm")
-					_ = ui_card_begin(ui, fmt.tprintf("###insp_tr_card_%d", panel_id))
-					{
-						insp_pair(app, panel_id, sel_id, false)
-						insp_field_row(app, panel_id, sel_id, .Rot_Deg, "Rotation (deg)")
-					}
-					ui_pop_parent(ui)
-				}
-
-				if same_kind && sel_it != nil {
+			cid := sel_it != nil ? flat_item_computed_id(sel_it) : ""
+			sel_id := sel_it != nil ? sel_it.id : sel_curve.id
+			h_icon := UI_Icon.Flat_Part
+			h_ic_col := ui_theme_color(ui, .Text)
+			h_title := ""
+			if sel_it != nil {
+				h_title = flat_item_name(&app.vector_space, sel_it)
 				switch sel_it.kind {
-				case .Group:
-				case .Sheet:
-					ui_section_header(ui, fmt.tprintf("insp_sh_h_%d", panel_id), "SHEET SIZE", "mm", .Sheet)
-					_ = ui_card_begin(ui, fmt.tprintf("###insp_sh_card_%d", panel_id))
-					{
-						if sel_cnt == 1 {
-							if len(app.instr.views) > 0 { insp_kv_row(ui,"###auto_sheet","Sheet ID",sel_it.computed_id) }
-							else { insp_field_row(app, panel_id, sel_it.id, .Sheet_ID, "Sheet ID", cid) }
-						}
-						insp_pair(app, panel_id, sel_it.id, true)
-					}
-					ui_pop_parent(ui)
-
-				case .Part:
-					host_str := "Off-Sheet (?)"
-					if sel_it.host_sheet_id != FLAT_ITEM_NONE {
-						if sidx := vector_space_find_by_id(&app.vector_space, sel_it.host_sheet_id); sidx >= 0 {
-							host_str = fmt.tprintf("Sheet %s", flat_item_computed_id(&app.vector_space.items[sidx]))
-						}
-					}
-					if refresh {
-						sz := flat_item_local_size_mm(&app.vector_space,sel_it)
-						summary.instances = sel_it.instances
-						for i in summary.item_slots {
-							it := &app.vector_space.items[i]
-							if it.host_sheet_id != sel_it.host_sheet_id { summary.mixed_host = true }
-							summary.mixed_side = summary.mixed_side || it.flipped_side != sel_it.flipped_side
-							summary.mixed_size = summary.mixed_size || it.proj_id != sel_it.proj_id && flat_item_local_size_mm(&app.vector_space,it) != sz
-						}
-					}
-					if summary.mixed_host { host_str = "Mixed" }
-					inst_cnt, mixed_side, mixed_size := summary.instances, summary.mixed_side, summary.mixed_size
-					sz := flat_item_local_size_mm(&app.vector_space, sel_it)
-					score_cnt := 0
-					engr_cnt := 0
-					if pslot := proj_pool_slot(&app.vector_space.proj_pool, sel_it.proj_id); pslot >= 0 {
-						ls := int(app.vector_space.proj_pool.loop_start[pslot])
-						lc := int(app.vector_space.proj_pool.loop_count[pslot])
-						for li in 0 ..< lc {
-							layer := Proj_Layer(app.vector_space.proj_pool.loops[ls + li].layer)
-							if layer == .Score { score_cnt += 1 } else if layer == .Engrave { engr_cnt += 1 }
-						}
-					}
-
-					ui_section_header(ui, fmt.tprintf("insp_pt_h_%d", panel_id), "PART", same_group ? fmt.tprintf("x%d", max(sel_it.qty, u32(1))) : "", .Flat_Part)
-					_ = ui_card_begin(ui, fmt.tprintf("###insp_pt_card_%d", panel_id))
-					{
-						insp_kv_row(ui, fmt.tprintf("###insp_ph_%d", panel_id), "Host", host_str)
-						if .Flippable in summary.all_capabilities {
-							insp_kv_row(ui, fmt.tprintf("###insp_pi_%d", panel_id), "Side", mixed_side ? "Mixed" : (sel_it.flipped_side ? "Flipped (Back)" : "Front"))
-						}
-						insp_kv_row(ui, fmt.tprintf("###insp_pb_%d", panel_id), "Size", mixed_size ? "Mixed" : fmt.tprintf("%.1f x %.1f mm", sz.x, sz.y))
-						insp_kv_row(ui, fmt.tprintf("###insp_pl_%d", panel_id), "Layers", !same_group ? "By part" : fmt.tprintf("Cut, Engr:%d, Score:%d", engr_cnt, score_cnt), ui_theme_color(ui, .Text_Muted))
-						if same_group && inst_cnt > 1 {
-							insp_kv_row(ui, fmt.tprintf("###insp_pins_%d", panel_id), "Instances", fmt.tprintf("%d copies", inst_cnt), ui_theme_color(ui, .Text_Muted))
-						}
-					}
-					ui_pop_parent(ui)
-
-					if sel_cnt == 1 && sel_it.overhang_warn {
-						_ = ui_card_begin(ui, fmt.tprintf("###insp_ov_card_%d", panel_id))
-						wrow := ui_make_box(ui, fmt.tprintf("###insp_ovr_%d", panel_id), {})
-						wrow.pref_size = {ui_pct(1.0, 0.0), ui_em(ui, 1.35, 1.0)}
-						wrow.child_layout_axis = .X
-						wrow.gap = 5
-						ui_push_parent(ui, wrow)
-						_ = ui_icon_box(ui, fmt.tprintf("###insp_ovic_%d", panel_id), .Warning, ui_theme_color(ui, .Warning), math.round(ui.font_size * 0.95), math.round(ui.font_size * 0.80))
-						wl := ui_label(ui, fmt.tprintf("Overhang outside sheet###insp_ov_%d", panel_id), false, 1.25)
-						wl.text_color = ui_theme_color(ui, .Warning)
-						ui_pop_parent(ui)
-						ui_pop_parent(ui)
-					}
-
-				case .Label:
-					par_disp := "None"
-					if sel_it.parent_id != FLAT_ITEM_NONE {
-						if pidx := vector_space_find_by_id(&app.vector_space, sel_it.parent_id); pidx >= 0 {
-							par_disp = fmt.tprintf("%s (#%d)", flat_item_computed_id(&app.vector_space.items[pidx]), sel_it.parent_id)
-						}
-					}
-					ui_section_header(ui, fmt.tprintf("insp_lb_h_%d", panel_id), "LABEL", "", .Tag)
-					_ = ui_card_begin(ui, fmt.tprintf("###insp_lb_card_%d", panel_id))
-					{
-						if name := flat_item_name(&app.vector_space,sel_it); name != "" && sel_cnt == 1 {
-							insp_field_row(app,panel_id,sel_it.id,.Label_Text,"Text",name,f32(text_alignment(sel_it.text_style)))
-						}
-						family := flat_item_token(&app.vector_space,sel_it)
-						if family == "" {
-							legacy := TEXT_FONTS
-							family = legacy[sel_it.text_style & TEXT_FONT_MASK]
-						}
-						inspector_font_button(app,panel_id,sel_it.id,family)
-						inspector_text_format(app,panel_id,
-							{first={n=sel_it.text_style&TEXT_BOLD!=0 ? 1 : 0}},
-							{first={n=sel_it.text_style&TEXT_ITALIC!=0 ? 1 : 0}},
-							{first={n=2*text_alignment(sel_it.text_style)}},false)
-						insp_field_row(app,panel_id,sel_it.id,.Label_Height,"Height (mm)")
-						insp_field_row(app, panel_id, sel_it.id, .Label_Parent, "Parent", mixed_parent ? "Mixed" : par_disp)
-						anc_str := mixed_anchor ? "Mixed" : (sel_it.label_anchor == .Bottom_Right ? "Bottom-Right" : "Free")
-						anchor,_ := insp_value(ui,fmt.tprintf("###insp_anc_%d",panel_id),"Anchor",anc_str)
-						if anchor.clicked {
-							nxt_anc: Label_Anchor = (sel_it.label_anchor == .Bottom_Right) ? .Free : .Bottom_Right
-							app_push_command(app, Cmd_Set_Label_Anchor{item_id = FLAT_ITEM_NONE, anchor = nxt_anc})
-						}
-					}
-					ui_pop_parent(ui)
+				case .Sheet: h_icon = .Sheet; h_title = "Sheet"
+				case .Part:  h_icon = .Flat_Part
+				case .Label: h_icon = .Tag; h_title = "Label"
+				case .Group: h_icon = .Assembly
 				}
+			} else {
+				h_title = fmt.tprintf("%v %d", sel_curve.kind, sel_curve.id)
+			}
+			badge_txt := cid
+			if sel_cnt > 1 {
+				h_title = "Selection"
+				h_icon = .Assembly
+				badge_txt = fmt.tprintf("%d items", sel_cnt)
+			}
+
+			if sel_cnt == 1 && sel_it != nil && sel_it.kind == .Group {
+				if refresh {
+					items,curves := group_contents(&app.vector_space,sel_it.id)
+					summary.members = len(items)+len(curves)
+				}
+				mcnt := summary.members
+				badge_txt = fmt.tprintf("%d items", mcnt)
+			}
+
+			hrow := ui_make_box(ui,fmt.tprintf("###insp_hrow_%d",panel_id),{.Clip})
+			hrow.pref_size = {ui_pct(1,0),ui_em(ui,1.7)}
+			hrow.padding.x,hrow.gap = 4,5
+			ui_push_parent(ui,hrow)
+			_ = ui_icon_box(ui,"",h_icon,h_ic_col)
+			hlbl := ui_make_box(ui,fmt.tprintf("###insp_hdr_%d",panel_id),{.Draw_Text,.Clip})
+			hlbl.label,hlbl.pref_size = h_title,{ui_pct(1,0),ui_pct(1,1)}
+			if sel_cnt==1 && sel_it!=nil && sel_it.kind==.Part {
+				kind_label := ui_label(ui,fmt.tprintf("Part###insp_kind_%d",panel_id),true)
+				kind_label.pref_size = {ui_text_dim(),ui_pct(1,1)}
+			}
+			badge := ui_badge(ui,fmt.tprintf("%s###insp_hid_%d",badge_txt,panel_id),ui_theme_color(ui,.Text))
+			badge.pref_size[1] = ui_pct(1,1)
+			ui_pop_parent(ui)
+
+			layers := app.draw.tool==.Off && len(summary.curve_slots)==0 && .Editable_Text in summary.any_capabilities
+			if !same_kind || sel_cnt>1 && sel_it!=nil && sel_it.kind==.Label {
+				if layers { draw_layer_buttons(app,panel_id) }
+				arrange_union(app,panel_id)
+				return
+			}
+			if sel_it!=nil && sel_it.kind==.Part {
+				insp_part(app,panel_id,sel_it,summary,refresh)
+				return
+			}
+			if !has_group && .Movable in summary.all_capabilities && insp_section(ui,fmt.tprintf("insp_tr_h_%d",panel_id),"Transform","mm") {
+				insp_pair(app,panel_id,sel_id,false)
+				insp_field_row(app,panel_id,sel_id,.Rot_Deg,"Rotation")
+			}
+			if sel_it == nil { return }
+			switch sel_it.kind {
+			case .Group,.Part:
+			case .Sheet:
+				if !insp_section(ui,fmt.tprintf("insp_sh_h_%d",panel_id),"Sheet","mm") { return }
+				if sel_cnt==1 {
+					if len(app.instr.views)>0 { insp_kv_row(ui,fmt.tprintf("###auto_sheet_%d",panel_id),"Sheet ID",sel_it.computed_id) }
+					else { insp_field_row(app,panel_id,sel_it.id,.Sheet_ID,"Sheet ID",cid) }
+				}
+				insp_pair(app,panel_id,sel_id,true)
+
+			case .Label:
+				par_disp := "None"
+				if sel_it.parent_id != FLAT_ITEM_NONE {
+					if pidx := vector_space_find_by_id(&app.vector_space, sel_it.parent_id); pidx >= 0 {
+						par_disp = fmt.tprintf("%s (#%d)", flat_item_computed_id(&app.vector_space.items[pidx]), sel_it.parent_id)
+					}
+				}
+				if !insp_section(ui,fmt.tprintf("insp_lb_h_%d",panel_id),"Label","mm") { return }
+				if layers { draw_layer_buttons(app,panel_id) }
+				{
+					if name := flat_item_name(&app.vector_space,sel_it); name != "" && sel_cnt == 1 {
+						insp_field_row(app,panel_id,sel_it.id,.Label_Text,"Text",name,f32(text_alignment(sel_it.text_style)))
+					}
+					family := flat_item_token(&app.vector_space,sel_it)
+					if family == "" {
+						legacy := TEXT_FONTS
+						family = legacy[sel_it.text_style & TEXT_FONT_MASK]
+					}
+					inspector_font_button(app,panel_id,sel_it.id,family)
+					inspector_text_format(app,panel_id,
+						{first={n=sel_it.text_style&TEXT_BOLD!=0 ? 1 : 0}},
+						{first={n=sel_it.text_style&TEXT_ITALIC!=0 ? 1 : 0}},
+						{first={n=2*text_alignment(sel_it.text_style)}},false)
+					insp_field_row(app,panel_id,sel_it.id,.Label_Height,"Height")
+					insp_field_row(app, panel_id, sel_it.id, .Label_Parent, "Parent", mixed_parent ? "Mixed" : par_disp)
+					anc_str := mixed_anchor ? "Mixed" : (sel_it.label_anchor == .Bottom_Right ? "Bottom-Right" : "Free")
+					anchor,_ := insp_value(ui,fmt.tprintf("###insp_anc_%d",panel_id),"Anchor",anc_str)
+					if anchor.clicked {
+						nxt_anc: Label_Anchor = (sel_it.label_anchor == .Bottom_Right) ? .Free : .Bottom_Right
+						app_push_command(app, Cmd_Set_Label_Anchor{item_id = FLAT_ITEM_NONE, anchor = nxt_anc})
+					}
 				}
 			}
 		}

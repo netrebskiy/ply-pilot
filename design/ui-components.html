@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ply Pilot · UI component review</title>
+<style>
+:root{color-scheme:dark;--ink:#eef1f5;--muted:#adb7c5;--line:#303642;--blue:#88c8ff;--mint:#87e4bf}
+*{box-sizing:border-box}
+body{margin:0;background:#101217;color:var(--ink);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+main{margin:auto;max-width:1130px;padding:32px clamp(14px,4vw,48px) 50px}
+h1,h2,h3,p,figure{margin:0}
+h1{font-size:clamp(29px,4vw,44px);letter-spacing:-.04em;line-height:1.14;margin:8px 0 12px}
+h2{font-size:24px;letter-spacing:-.025em;padding:25px 0 10px}
+h3{font-size:19px;line-height:1.3;margin:4px 0 8px}
+p{max-width:80ch}
+small,.tag,figcaption{font:600 12px/1.5 "Segoe UI",sans-serif;color:var(--muted);letter-spacing:.06em;text-transform:uppercase}
+a{color:var(--blue);text-underline-offset:.2em}
+a:focus-visible,select:focus-visible,input:focus-visible,button:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+pre,code{font:13px/1.45 Consolas,monospace;overflow-wrap:anywhere}
+.compare{display:flex;gap:16px;flex-wrap:wrap;margin:22px 0 12px}
+.compare figure{width:min(317px,100%)}
+figcaption{margin-bottom:6px}
+.compare aside{flex:1;min-width:220px;align-self:center;color:var(--muted)}
+strong{color:var(--ink)}
+aside p+p{margin-top:12px}
+.crop{display:block;position:relative;max-width:100%;overflow:hidden;outline:1px solid var(--line);border-radius:4px;background:#09090b}
+.crop img{display:block;position:absolute;max-width:none;height:auto}
+.crop:hover{outline:2px solid var(--blue)}
+.filters{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:14px 0;background:#101217;border-bottom:1px solid var(--line)}
+input,select,button{color:inherit;background:#191e26;border:1px solid #3d4653;border-radius:6px;font:inherit;padding:7px 10px;max-width:100%}
+button,select{cursor:pointer}button:hover{border-color:var(--blue)}
+input{flex:1;min-width:160px;background:#08090c}
+output{font-variant-numeric:tabular-nums;color:var(--muted);margin-left:auto}
+article{padding:22px 0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.18fr);gap:clamp(18px,3vw,40px);align-items:center;border-top:1px solid var(--line)}
+article figure{display:flex;justify-content:center}
+article p{margin-top:9px}
+.check,footer{color:var(--muted);font-size:14px}
+.tag{color:var(--blue)}.Changed{color:var(--mint)}.Extract{color:#ffd18b}.Specialized{color:#c8b4fc}
+footer{border-top:1px solid var(--line);padding-top:18px;margin-top:10px}
+[hidden]{display:none!important}
+@media(max-width:740px){article{grid-template-columns:1fr}article figure{justify-content:flex-start}.filters{position:static}.compare figure{width:calc(50% - 8px)}.compare aside{min-width:100%}select{flex:1}}
+@media print{.filters{display:none}article{break-inside:avoid}body{color-scheme:light;background:white;--ink:#111;--muted:#444;--blue:#035389}.tag{color:#444}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<small>Ply Pilot &nbsp; / &nbsp; Arrange + Instructions &nbsp; / &nbsp; 25 December 2026</small>
+<h1>UI component review</h1>
+<p>47 components across all 13 pane types. Open any image for the full native frame. Each entry links to its Odin source and names the procedure to start from.</p>
+<div class="compare">
+<figure><figcaption>Before</figcaption><a class="crop" href="ui-components/before.png" target="_blank" rel="noopener" aria-label="Full screenshot · Original Inspector" style="width:317px;aspect-ratio:317/274"><img alt="Original Inspector" src="ui-components/before.png" style="width:454.258675%;left:-354.258675%;top:-7.29927%"></a></figure>
+<figure><figcaption>After</figcaption><a class="crop" href="ui-components/part.png" target="_blank" rel="noopener" aria-label="Full screenshot · Updated Inspector" style="width:317px;aspect-ratio:317/274"><img alt="Updated Inspector" src="ui-components/part.png" style="width:454.258675%;left:-354.258675%;top:-7.29927%"></a></figure>
+<aside><p><strong>Inspector update</strong><br>Panel <code>#09090B → #131316</code><br>Editable properties <code>#000000</code></p>
+<p>Arrange keeps part properties in the Inspector and joint sets in Joint Features. The two panes share compact headers, label columns, pickers and fields. <a href="ui-components/panels.png">View both panes together</a>.</p></aside>
+</div>
+<h2>Where to start</h2>
+<p>Use insp_section for collapsible properties, insp_caption for aligned labels and insp_choice for short option lists. The next reusable controls are the short choice menu, color chips and repeated list rows. Keep preview, validation and undo in each caller.</p>
+<p class="check"><strong>Changed</strong> marks this patch. <strong>Reuse</strong> points to existing controls. <strong>Extract</strong> identifies remaining opportunities for shared controls. <strong>Specialized</strong> keeps distinct interaction or rendering logic local. Checks describe acceptance criteria for each entry.</p>
+</header>
+<div class="filters">
+<input id="query" type="search" aria-label="Filter components" placeholder="Find a component or procedure">
+<select id="area" aria-label="Component group"><option value="">All groups</option><option>Properties</option><option>Choices and actions</option><option>Workspace</option><option>Lists and popups</option><option>Viewport controls</option></select>
+<select id="kind" aria-label="Implementation decision"><option value="">All decisions</option><option>Changed</option><option>Reuse</option><option>Extract</option><option>Specialized</option></select>
+<button id="clear" type="button">Reset</button>
+<output aria-live="polite"></output>
+</div>
+<section>
+<h2>Properties</h2>
+<article data-kind="Changed" id="panel-background">
+<figure><a class="crop" href="ui-components/part.png" target="_blank" rel="noopener" aria-label="Full screenshot · Panel background" style="width:317px;aspect-ratio:317/226"><img alt="Panel background" src="ui-components/part.png" style="width:454.258675%;left:-354.258675%;top:-8.849558%"></a></figure>
+<div><span class="tag Changed">01 &nbsp; Changed</span>
+<h3>Panel background</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_build_view_contents</code></a>
+<p>Paint Inspector and Joint Features with .Inspector. Scope the compact property width to Arrange and keep the tab strip and neighboring views on their own surfaces.</p>
+<p class="check"><strong>Check</strong> &nbsp;Scroll past the last row, then switch to Versions. The charcoal fill ends at the panel boundary and follows the active view.</p></div>
+</article>
+<article data-kind="Changed" id="identity-and-read-only-facts">
+<figure><a class="crop" href="ui-components/part.png" target="_blank" rel="noopener" aria-label="Full screenshot · Identity and read-only facts" style="width:317px;aspect-ratio:317/95"><img alt="Identity and read-only facts" src="ui-components/part.png" style="width:454.258675%;left:-354.258675%;top:-43.157895%"></a></figure>
+<div><span class="tag Changed">02 &nbsp; Changed</span>
+<h3>Identity and read-only facts</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · insp_kv_row</code></a>
+<p>Keep the name flexible so the part ID stays visible. Use insp_kv_row for Host and Layers. The Side field starts 3D face selection. Projected W and H share the paired-field layout and remain read-only.</p>
+<p class="check"><strong>Check</strong> &nbsp;Selecting Side and cancelling leaves the pose unchanged. Neither measured dimension starts a scrub or a text edit.</p></div>
+</article>
+<article data-kind="Changed" id="section-titles-and-units">
+<figure><a class="crop" href="ui-components/sheet.png" target="_blank" rel="noopener" aria-label="Full screenshot · Section titles and units" style="width:317px;aspect-ratio:317/145"><img alt="Section titles and units" src="ui-components/sheet.png" style="width:454.258675%;left:-354.258675%;top:-27.586207%"></a></figure>
+<div><span class="tag Changed">03 &nbsp; Changed</span>
+<h3>Section titles and units</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · insp_section</code></a>
+<p>Keep fold state on the keyed section row. Share insp_header_begin and insp_header_text with Joint Features. Pass the count or units as the right-hand detail.</p>
+<p class="check"><strong>Check</strong> &nbsp;At narrow widths the unit stays with its group and labels remain readable.</p></div>
+</article>
+<article data-kind="Reuse" id="paired-dimensions">
+<figure><a class="crop" href="ui-components/sheet.png" target="_blank" rel="noopener" aria-label="Full screenshot · Paired dimensions" style="width:317px;aspect-ratio:317/124"><img alt="Paired dimensions" src="ui-components/sheet.png" style="width:454.258675%;left:-354.258675%;top:-50.806452%"></a></figure>
+<div><span class="tag Reuse">04 &nbsp; Reuse</span>
+<h3>Paired dimensions</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · insp_pair</code></a>
+<p>Share the same two-cell layout for X and Y and for width and height. Pass each field its own key, value and edit target.</p>
+<p class="check"><strong>Check</strong> &nbsp;Starting an edit in the left cell leaves the right cell in place.</p></div>
+</article>
+<article data-kind="Changed" id="numeric-input-and-focus">
+<figure><a class="crop" href="ui-components/input.png" target="_blank" rel="noopener" aria-label="Full screenshot · Numeric input and focus" style="width:317px;aspect-ratio:317/92"><img alt="Numeric input and focus" src="ui-components/input.png" style="width:454.258675%;left:-354.258675%;top:-130.434783%"></a></figure>
+<div><span class="tag Changed">05 &nbsp; Changed</span>
+<h3>Numeric input and focus</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · insp_input</code></a>
+<p>Keep the black surface through the switch from insp_value to ui_text_input_box. Preserve prefix, suffix, caret, selection and focus underline.</p>
+<p class="check"><strong>Check</strong> &nbsp;Select X, replace the value and cancel. Both the previous value and the original pose return.</p></div>
+</article>
+<article data-kind="Reuse" id="hover-and-drag-to-scrub">
+<figure><a class="crop" href="ui-components/hover.png" target="_blank" rel="noopener" aria-label="Full screenshot · Hover and drag to scrub" style="width:317px;aspect-ratio:317/92"><img alt="Hover and drag to scrub" src="ui-components/hover.png" style="width:454.258675%;left:-354.258675%;top:-130.434783%"></a></figure>
+<div><span class="tag Reuse">06 &nbsp; Reuse</span>
+<h3>Hover and drag to scrub</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · insp_scrub</code></a>
+<p>Keep the current hover feedback. Share horizontal drag threshold and delta calculation across position, effects and artwork. Let each caller supply precision and limits.</p>
+<p class="check"><strong>Check</strong> &nbsp;A click opens text entry. A drag previews from the starting value and produces one undo step on release.</p></div>
+</article>
+<article data-kind="Reuse" id="mixed-values-and-coverage">
+<figure><a class="crop" href="ui-components/scope.png" target="_blank" rel="noopener" aria-label="Full screenshot · Mixed values and coverage" style="width:317px;aspect-ratio:317/181"><img alt="Mixed values and coverage" src="ui-components/scope.png" style="width:454.258675%;left:-354.258675%;top:-11.049724%"></a></figure>
+<div><span class="tag Reuse">07 &nbsp; Reuse</span>
+<h3>Mixed values and coverage</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · arrange_union</code></a>
+<p>Use property_offer and property_sort for coverage. Feed the common field widgets the mixed state and route edits to each property’s actual targets.</p>
+<p class="check"><strong>Check</strong> &nbsp;With a part and sheet selected, Position covers both. Width changes only the sheet. Never parse Mixed as zero.</p></div>
+</article>
+<article data-kind="Changed" id="single-line-note">
+<figure><a class="crop" href="ui-components/note.png" target="_blank" rel="noopener" aria-label="Full screenshot · Single-line note" style="width:648px;aspect-ratio:648/103"><img alt="Single-line note" src="ui-components/note.png" style="width:222.222222%;left:-122.222222%;top:-620.38835%"></a></figure>
+<div><span class="tag Changed">08 &nbsp; Changed</span>
+<h3>Single-line note</h3>
+<a href="../src/instructions.odin"><code>instructions.odin · instr_panel</code></a>
+<p>Use insp_input with an empty label for the note. Keep confirmation and cancellation in Instructions.</p>
+<p class="check"><strong>Check</strong> &nbsp;The first character starts at the input padding. Tab confirms once and Escape discards the draft.</p></div>
+</article>
+<article data-kind="Changed" id="multiline-content">
+<figure><a class="crop" href="ui-components/label.png" target="_blank" rel="noopener" aria-label="Full screenshot · Multiline content" style="width:317px;aspect-ratio:317/114"><img alt="Multiline content" src="ui-components/label.png" style="width:454.258675%;left:-354.258675%;top:-102.631579%"></a></figure>
+<div><span class="tag Changed">09 &nbsp; Changed</span>
+<h3>Multiline content</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · insp_multiline</code></a>
+<p>Share the black text area and ui_multiline_box for labels, notes and badge text. Highlight focus with a border so hovering does not cover an active editor.</p>
+<p class="check"><strong>Check</strong> &nbsp;Select across a line break in mixed Latin and Japanese text. Check caret placement and cancellation.</p></div>
+</article>
+<article data-kind="Changed" id="font-picker">
+<figure><a class="crop" href="ui-components/font.png" target="_blank" rel="noopener" aria-label="Full screenshot · Font picker" style="width:317px;aspect-ratio:317/252"><img alt="Font picker" src="ui-components/font.png" style="width:454.258675%;left:-354.258675%;top:-91.666667%"></a></figure>
+<div><span class="tag Changed">10 &nbsp; Changed</span>
+<h3>Font picker</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · inspector_font_button</code></a>
+<p>Use the common property fill when closed and the button’s selected fill when open. Reuse search_dropdown_begin and search_dropdown_end for placement, filtering and scrolling.</p>
+<p class="check"><strong>Check</strong> &nbsp;Open near the pane edge, filter fonts and cancel. The family and selection stay intact.</p></div>
+</article>
+<article data-kind="Reuse" id="text-styles-and-alignment">
+<figure><a class="crop" href="ui-components/label.png" target="_blank" rel="noopener" aria-label="Full screenshot · Text styles and alignment" style="width:317px;aspect-ratio:317/91"><img alt="Text styles and alignment" src="ui-components/label.png" style="width:454.258675%;left:-354.258675%;top:-249.450549%"></a></figure>
+<div><span class="tag Reuse">11 &nbsp; Reuse</span>
+<h3>Text styles and alignment</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · inspector_text_format</code></a>
+<p>Keep one row of ui_mini_icon_button controls for labels and artwork. Bold and italic are independent. Alignment uses one selected index.</p>
+<p class="check"><strong>Check</strong> &nbsp;Mixed styling remains visible and choosing center leaves weight and slant unchanged.</p></div>
+</article>
+<article data-kind="Changed" id="checkbox-and-mixed-state">
+<figure><a class="crop" href="ui-components/material.png" target="_blank" rel="noopener" aria-label="Full screenshot · Checkbox and mixed state" style="width:648px;aspect-ratio:648/99"><img alt="Checkbox and mixed state" src="ui-components/material.png" style="width:222.222222%;left:-122.222222%;top:-565.656566%"></a></figure>
+<div><span class="tag Changed">12 &nbsp; Changed</span>
+<h3>Checkbox and mixed state</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · insp_checkbox</code></a>
+<p>Give the empty box the property fill. Use the existing check and dash icons for on and mixed. Reuse the label-free form inside effect headers.</p>
+<p class="check"><strong>Check</strong> &nbsp;Clicking a mixed box sets all supported targets on. Clicking a header checkbox leaves the fold state alone.</p></div>
+</article>
+<article data-kind="Extract" id="short-choice-menu">
+<figure><a class="crop" href="ui-components/material.png" target="_blank" rel="noopener" aria-label="Full screenshot · Short choice menu" style="width:648px;aspect-ratio:648/151"><img alt="Short choice menu" src="ui-components/material.png" style="width:222.222222%;left:-122.222222%;top:-408.609272%"></a></figure>
+<div><span class="tag Extract">13 &nbsp; Extract</span>
+<h3>Short choice menu</h3>
+<a href="../src/entity_properties.odin"><code>entity_properties.odin · property_step_panel</code></a>
+<p>Material, property choices and export presets repeat the same list. Share the trigger and ui_list_item loop. Return the chosen index to the caller and keep domain actions outside the list.</p>
+<p class="check"><strong>Check</strong> &nbsp;A mixed choice has no initial highlight. Dismissing without a choice writes nothing.</p></div>
+</article>
+<article data-kind="Changed" id="color-field-and-swatch">
+<figure><a class="crop" href="ui-components/layers.png" target="_blank" rel="noopener" aria-label="Full screenshot · Color field and swatch" style="width:317px;aspect-ratio:317/123"><img alt="Color field and swatch" src="ui-components/layers.png" style="width:454.258675%;left:-354.258675%;top:-180.487805%"></a></figure>
+<div><span class="tag Changed">14 &nbsp; Changed</span>
+<h3>Color field and swatch</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · insp_value</code></a>
+<p>Use a one-pixel outline around swatches. Retain split swatches for mixed values and distinguish automatic color from explicit black.</p>
+<p class="check"><strong>Check</strong> &nbsp;The black Engrave swatch remains visible against its field. Auto has no swatch.</p></div>
+</article>
+<article data-kind="Changed" id="color-popup-and-channels">
+<figure><a class="crop" href="ui-components/color.png" target="_blank" rel="noopener" aria-label="Full screenshot · Color popup and channels" style="width:246px;aspect-ratio:246/410"><img alt="Color popup and channels" src="ui-components/color.png" style="width:520.325203%;left:-420.325203%;top:-36.341463%"></a></figure>
+<div><span class="tag Changed">15 &nbsp; Changed</span>
+<h3>Color popup and channels</h3>
+<a href="../src/color_picker.odin"><code>color_picker.odin · color_popup</code></a>
+<p>Share black channel inputs and the popup frame. Keep the hue wheel, triangle, eyedropper and RGB conversion together in the color picker.</p>
+<p class="check"><strong>Check</strong> &nbsp;Switch between hex and channels, sample, then cancel. No preview color should remain.</p></div>
+</article>
+<article data-kind="Reuse" id="manual-and-page-defaults">
+<figure><a class="crop" href="ui-components/manual.png" target="_blank" rel="noopener" aria-label="Full screenshot · Manual and page defaults" style="width:648px;aspect-ratio:648/241"><img alt="Manual and page defaults" src="ui-components/manual.png" style="width:222.222222%;left:-122.222222%;top:-265.145228%"></a></figure>
+<div><span class="tag Reuse">16 &nbsp; Reuse</span>
+<h3>Manual and page defaults</h3>
+<a href="../src/entity_properties.odin"><code>entity_properties.odin · property_manual_panel</code></a>
+<p>Compose the page controls from the existing number, color, checkbox and enum rows. Keep the All pages scope separate from selection coverage.</p>
+<p class="check"><strong>Check</strong> &nbsp;Changing a page default does not rewrite an individual step’s override.</p></div>
+</article>
+<article data-kind="Reuse" id="detail-properties">
+<figure><a class="crop" href="ui-components/detail.png" target="_blank" rel="noopener" aria-label="Full screenshot · Detail properties" style="width:720px;aspect-ratio:720/257"><img alt="Detail properties" src="ui-components/detail.png" style="width:222.222222%;left:-122.222222%;top:-265.758755%"></a></figure>
+<div><span class="tag Reuse">17 &nbsp; Reuse</span>
+<h3>Detail properties</h3>
+<a href="../src/entity_properties.odin"><code>entity_properties.odin · property_row</code></a>
+<p>Drive scale, border, frame and badge through the same property rows as other artwork. Keep conditional visibility in the property model.</p>
+<p class="check"><strong>Check</strong> &nbsp;Changing frame shape updates the applicable fields without losing focus on an unchanged field.</p></div>
+</article>
+</section>
+<section>
+<h2>Choices and actions</h2>
+<article data-kind="Changed" id="segmented-choices">
+<figure><a class="crop" href="ui-components/joint.png" target="_blank" rel="noopener" aria-label="Full screenshot · Segmented choices" style="width:317px;aspect-ratio:317/62"><img alt="Segmented choices" src="ui-components/joint.png" style="width:454.258675%;left:-354.258675%;top:-64.516129%"></a></figure>
+<div><span class="tag Changed">18 &nbsp; Changed</span>
+<h3>Segmented choices</h3>
+<a href="../src/inspector.odin"><code>inspector.odin · insp_choices_begin</code></a>
+<p>Use insp_choice for each option. Measure the longest caption and move the choices below the label when the row is too narrow. Compare the <a href="ui-components/narrow.png">220 px view</a> with the <a href="ui-components/panels.png">295 px view</a>.</p>
+<p class="check"><strong>Check</strong> &nbsp;Slots offers Fillet only. Changing the filter never applies a second feature command.</p></div>
+</article>
+<article data-kind="Changed" id="artwork-modes">
+<figure><a class="crop" href="ui-components/offset.png" target="_blank" rel="noopener" aria-label="Full screenshot · Artwork modes" style="width:220px;aspect-ratio:220/267"><img alt="Artwork modes" src="ui-components/offset.png" style="width:654.545455%;left:-554.545455%;top:-7.490637%"></a></figure>
+<div><span class="tag Changed">19 &nbsp; Changed</span>
+<h3>Artwork modes</h3>
+<a href="../src/drawing.odin"><code>drawing.odin · draw_inspector</code></a>
+<p>Use the same segmented controls for Join and Layer. Keep the distance field separate, with the unit visible during entry and scrubbing.</p>
+<p class="check"><strong>Check</strong> &nbsp;Round, Bevel and Corner do not change Cut, Score or Engrave. The distance retains millimeters.</p></div>
+</article>
+<article data-kind="Changed" id="expandable-effect-header">
+<figure><a class="crop" href="ui-components/joint.png" target="_blank" rel="noopener" aria-label="Full screenshot · Expandable effect header" style="width:317px;aspect-ratio:317/78"><img alt="Expandable effect header" src="ui-components/joint.png" style="width:454.258675%;left:-354.258675%;top:-25.641026%"></a></figure>
+<div><span class="tag Changed">20 &nbsp; Changed</span>
+<h3>Expandable effect header</h3>
+<a href="../src/effects.odin"><code>effects.odin · joint_features_panel</code></a>
+<p>Compose the shared property header with a fold control, insp_checkbox, the set name, a type and count badge, and a delete button. Keep Add new set below the last set.</p>
+<p class="check"><strong>Check</strong> &nbsp;Fold, enable and delete each have independent hit areas. Opening a set never starts detection.</p></div>
+</article>
+<article data-kind="Specialized" id="joint-membership-list">
+<figure><a class="crop" href="ui-components/joint.png" target="_blank" rel="noopener" aria-label="Full screenshot · Joint membership list" style="width:317px;aspect-ratio:317/110"><img alt="Joint membership list" src="ui-components/joint.png" style="width:454.258675%;left:-354.258675%;top:-150.909091%"></a></figure>
+<div><span class="tag Specialized">21 &nbsp; Specialized</span>
+<h3>Joint membership list</h3>
+<a href="../src/panels.odin"><code>panels.odin · joint_input</code></a>
+<p>Use the same Pick icon as Side and the same black field surface. Keep joint assignment, target highlighting, resizing and wheel ownership in joint_input.</p>
+<p class="check"><strong>Check</strong> &nbsp;Wheel movement over the inner list scrolls exactly one region. Fill and Clear each undo once.</p></div>
+</article>
+<article data-kind="Reuse" id="primary-and-secondary-buttons">
+<figure><a class="crop" href="ui-components/versions.png" target="_blank" rel="noopener" aria-label="Full screenshot · Primary and secondary buttons" style="width:317px;aspect-ratio:317/82"><img alt="Primary and secondary buttons" src="ui-components/versions.png" style="width:454.258675%;left:-354.258675%;top:-84.146341%"></a></figure>
+<div><span class="tag Reuse">22 &nbsp; Reuse</span>
+<h3>Primary and secondary buttons</h3>
+<a href="../src/ui.odin"><code>ui.odin · ui_icon_button</code></a>
+<p>Use ui_button for text actions, ui_icon_button for named actions and ui_mini_icon_button for row tools. Let the icon supply the plus on Checkpoint and remove the extra leading plus in the label.</p>
+<p class="check"><strong>Check</strong> &nbsp;Check that the button shows one plus. A delete affordance keeps its distinct danger hover.</p></div>
+</article>
+<article data-kind="Extract" id="lightburn-mapping-grid">
+<figure><a class="crop" href="ui-components/export.png" target="_blank" rel="noopener" aria-label="Full screenshot · LightBurn mapping grid" style="width:317px;aspect-ratio:317/236"><img alt="LightBurn mapping grid" src="ui-components/export.png" style="width:454.258675%;left:-354.258675%;top:-16.949153%"></a></figure>
+<div><span class="tag Extract">23 &nbsp; Extract</span>
+<h3>LightBurn mapping grid</h3>
+<a href="../src/export_panel.odin"><code>export_panel.odin · export_panel</code></a>
+<p>Share chip fill, selected outline and hover with color_popup. Let the mapping grid supply its code label and luminance-dependent text. Keep role-to-code commands in Export.</p>
+<p class="check"><strong>Check</strong> &nbsp;A selected black chip is outlined and every code stays legible on light and dark colors.</p></div>
+</article>
+<article data-kind="Reuse" id="layer-settings">
+<figure><a class="crop" href="ui-components/layers.png" target="_blank" rel="noopener" aria-label="Full screenshot · Layer settings" style="width:317px;aspect-ratio:317/315"><img alt="Layer settings" src="ui-components/layers.png" style="width:454.258675%;left:-354.258675%;top:-105.079365%"></a></figure>
+<div><span class="tag Reuse">24 &nbsp; Reuse</span>
+<h3>Layer settings</h3>
+<a href="../src/lightburn_layers.odin"><code>lightburn_layers.odin · lb_panel</code></a>
+<p>Build fill mode, toggles and numbers with property controls. Keep unit conversion, validation and field visibility in the layer adapter.</p>
+<p class="check"><strong>Check</strong> &nbsp;Changing mode updates dependent rows. Canceling a number leaves the saved preset unchanged.</p></div>
+</article>
+<article data-kind="Extract" id="publication-actions">
+<figure><a class="crop" href="ui-components/publish.png" target="_blank" rel="noopener" aria-label="Full screenshot · Publication actions" style="width:648px;aspect-ratio:648/176"><img alt="Publication actions" src="ui-components/publish.png" style="width:222.222222%;left:-122.222222%;top:-363.068182%"></a></figure>
+<div><span class="tag Extract">25 &nbsp; Extract</span>
+<h3>Publication actions</h3>
+<a href="../src/export_panel.odin"><code>export_panel.odin · instr_export_panel</code></a>
+<p>Factor the PDF and PNG resolution button groups into one local builder using ui_button. Pass output kind, scope and DPI to the existing command.</p>
+<p class="check"><strong>Check</strong> &nbsp;The selected page and all-pages labels match the export targets. Each button starts just one job.</p></div>
+</article>
+</section>
+<section>
+<h2>Workspace</h2>
+<article data-kind="Reuse" id="title-bar-and-studio-menu">
+<figure><a class="crop" href="ui-components/studio.png" target="_blank" rel="noopener" aria-label="Full screenshot · Title bar and studio menu" style="width:317px;aspect-ratio:317/105"><img alt="Title bar and studio menu" src="ui-components/studio.png" style="width:454.258675%;left:-354.258675%;top:-0%"></a></figure>
+<div><span class="tag Reuse">26 &nbsp; Reuse</span>
+<h3>Title bar and studio menu</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_build_ui</code></a>
+<p>Reuse chrome_button and ui_chrome for the window controls. Route studio choices through the anchored palette and preserve title-bar hit registration.</p>
+<p class="check"><strong>Check</strong> &nbsp;Buttons remain clickable after changing font size. Dragging unused title space moves the window.</p></div>
+</article>
+<article data-kind="Reuse" id="tabs-overflow-and-pane-frame">
+<figure><a class="crop" href="ui-components/log.png" target="_blank" rel="noopener" aria-label="Full screenshot · Tabs, overflow and pane frame" style="width:317px;aspect-ratio:317/55"><img alt="Tabs, overflow and pane frame" src="ui-components/log.png" style="width:454.258675%;left:-354.258675%;top:-34.545455%"></a></figure>
+<div><span class="tag Reuse">27 &nbsp; Reuse</span>
+<h3>Tabs, overflow and pane frame</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_build_panel_tree_ui</code></a>
+<p>Keep tab icons, titles, close controls and zoom in the pane builder. Let draw_pane_frame draw the shared edges after layout.</p>
+<p class="check"><strong>Check</strong> &nbsp;With five tabs the current title stays visible. Moving a tab preserves its view ID and state.</p></div>
+</article>
+<article data-kind="Reuse" id="add-tab-menu">
+<figure><a class="crop" href="ui-components/tabs.png" target="_blank" rel="noopener" aria-label="Full screenshot · Add-tab menu" style="width:202px;aspect-ratio:202/296"><img alt="Add-tab menu" src="ui-components/tabs.png" style="width:712.871287%;left:-612.871287%;top:-5.067568%"></a></figure>
+<div><span class="tag Reuse">28 &nbsp; Reuse</span>
+<h3>Add-tab menu</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_build_floating_overlays</code></a>
+<p>Reuse palette results, search input and anchored placement. Supply the destination panel and filter entries with studio_allows_view.</p>
+<p class="check"><strong>Check</strong> &nbsp;The menu stays inside the viewport and inserts into the panel that opened it.</p></div>
+</article>
+<article data-kind="Extract" id="docking-and-splitters">
+<figure><a class="crop" href="ui-components/dock.png" target="_blank" rel="noopener" aria-label="Full screenshot · Docking and splitters" style="width:206px;aspect-ratio:206/222"><img alt="Docking and splitters" src="ui-components/dock.png" style="width:699.029126%;left:-323.300971%;top:-153.153153%"></a></figure>
+<div><span class="tag Extract">29 &nbsp; Extract</span>
+<h3>Docking and splitters</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_build_dock_icon_site</code></a>
+<p>Share one table of five directions, target rectangles and labels for keyboard insertion and pointer docking. Keep split resizing in layout_panels.</p>
+<p class="check"><strong>Check</strong> &nbsp;W, A, S, D and Tab preview the same destinations as dragging. Escape preserves the tree.</p></div>
+</article>
+<article data-kind="Reuse" id="shortcut-strip-and-notices">
+<figure><a class="crop" href="ui-components/part.png" target="_blank" rel="noopener" aria-label="Full screenshot · Shortcut strip and notices" style="width:671px;aspect-ratio:671/21"><img alt="Shortcut strip and notices" src="ui-components/part.png" style="width:214.605067%;left:-0%;top:-3804.761905%"></a></figure>
+<div><span class="tag Reuse">30 &nbsp; Reuse</span>
+<h3>Shortcut strip and notices</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_status_bar</code></a>
+<p>Render keycaps through ui_shortcut_key, also used by the asset grid. Keep resolve_shortcuts as the source for mode-specific hints.</p>
+<p class="check"><strong>Check</strong> &nbsp;At narrow widths the current tool and priority actions survive. Entering a field replaces transform shortcuts with editing hints.</p></div>
+</article>
+<article data-kind="Reuse" id="loading-indicator">
+<figure><a class="crop" href="ui-components/loading.png" target="_blank" rel="noopener" aria-label="Full screenshot · Loading indicator" style="width:403px;aspect-ratio:403/116"><img alt="Loading indicator" src="ui-components/loading.png" style="width:357.320099%;left:-0%;top:-119.827586%"></a></figure>
+<div><span class="tag Reuse">31 &nbsp; Reuse</span>
+<h3>Loading indicator</h3>
+<a href="../src/ui.odin"><code>ui.odin · ui_emit_loading_bar</code></a>
+<p>Reuse the clipped track in 3D and Arrange. Continue requesting frames only while the indicator is visible.</p>
+<p class="check"><strong>Check</strong> &nbsp;Resize a loading pane and finish the load. The bar stays inside the pane and animation stops.</p></div>
+</article>
+</section>
+<section>
+<h2>Lists and popups</h2>
+<article data-kind="Reuse" id="outliner-columns-and-filters">
+<figure><a class="crop" href="ui-components/part.png" target="_blank" rel="noopener" aria-label="Full screenshot · Outliner columns and filters" style="width:403px;aspect-ratio:403/115"><img alt="Outliner columns and filters" src="ui-components/part.png" style="width:357.320099%;left:-0%;top:-288.695652%"></a></figure>
+<div><span class="tag Reuse">32 &nbsp; Reuse</span>
+<h3>Outliner columns and filters</h3>
+<a href="../src/outliner.odin"><code>outliner.odin · outliner_header</code></a>
+<p>Share column geometry with outliner_cells. Keep each search buffer independent while routing edits through ui_text_input_box.</p>
+<p class="check"><strong>Check</strong> &nbsp;Dragging a divider keeps filter, header and cell edges aligned. Clearing one filter preserves the others.</p></div>
+</article>
+<article data-kind="Extract" id="tree-rows-and-visibility">
+<figure><a class="crop" href="ui-components/part.png" target="_blank" rel="noopener" aria-label="Full screenshot · Tree rows and visibility" style="width:403px;aspect-ratio:403/202"><img alt="Tree rows and visibility" src="ui-components/part.png" style="width:357.320099%;left:-0%;top:-194.554455%"></a></figure>
+<div><span class="tag Extract">33 &nbsp; Extract</span>
+<h3>Tree rows and visibility</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_emit_vec_outliner</code></a>
+<p>Share the row layout for disclosure, indentation, icon, name and visibility. Pass in the flattened 3D or Arrange row and preserve visible-range skipping.</p>
+<p class="check"><strong>Check</strong> &nbsp;Scrolling a large tree builds only the visible slice. Clicking the eye leaves selection and expansion unchanged.</p></div>
+</article>
+<article data-kind="Reuse" id="arrangement-analysis">
+<figure><a class="crop" href="ui-components/part.png" target="_blank" rel="noopener" aria-label="Full screenshot · Arrangement Analysis" style="width:317px;aspect-ratio:317/180"><img alt="Arrangement Analysis" src="ui-components/part.png" style="width:454.258675%;left:-354.258675%;top:-330.555556%"></a></figure>
+<div><span class="tag Reuse">34 &nbsp; Reuse</span>
+<h3>Arrangement Analysis</h3>
+<a href="../src/panels.odin"><code>panels.odin · analysis_row</code></a>
+<p>Keep analysis_list for visible rows and reuse the same disclosure and badge controls as the Outliner. Keep missing, interfering and unchecked states distinct.</p>
+<p class="check"><strong>Check</strong> &nbsp;Expanding a section performs no interference check. Activating a result selects the matching part.</p></div>
+</article>
+<article data-kind="Reuse" id="versions-and-find">
+<figure><a class="crop" href="ui-components/versions.png" target="_blank" rel="noopener" aria-label="Full screenshot · Versions and Find" style="width:317px;aspect-ratio:317/145"><img alt="Versions and Find" src="ui-components/versions.png" style="width:454.258675%;left:-354.258675%;top:-13.793103%"></a></figure>
+<div><span class="tag Reuse">35 &nbsp; Reuse</span>
+<h3>Versions and Find</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_build_view_contents</code></a>
+<p>Use the pane search component and the existing summary badge and row buttons. Keep checkpoint identity independent of the filtered row number.</p>
+<p class="check"><strong>Check</strong> &nbsp;Filter to one checkpoint. Check the count, active marker and restore target against its version ID.</p></div>
+</article>
+<article data-kind="Extract" id="export-log">
+<figure><a class="crop" href="ui-components/log.png" target="_blank" rel="noopener" aria-label="Full screenshot · Export Log" style="width:317px;aspect-ratio:317/288"><img alt="Export Log" src="ui-components/log.png" style="width:454.258675%;left:-354.258675%;top:-6.944444%"></a></figure>
+<div><span class="tag Extract">36 &nbsp; Extract</span>
+<h3>Export Log</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_build_view_contents</code></a>
+<p>Reuse the scroll container and visible-range calculation from analysis_list for fixed-height log entries. Preserve reverse order and search highlighting.</p>
+<p class="check"><strong>Check</strong> &nbsp;Filtering or scrolling a full log keeps the newest matching line first and Save Dump reachable.</p></div>
+</article>
+<article data-kind="Extract" id="command-palette">
+<figure><a class="crop" href="ui-components/palette.png" target="_blank" rel="noopener" aria-label="Full screenshot · Command palette" style="width:526px;aspect-ratio:526/453"><img alt="Command palette" src="ui-components/palette.png" style="width:250.95057%;left:-75.475285%;top:-7.94702%"></a></figure>
+<div><span class="tag Extract">37 &nbsp; Extract</span>
+<h3>Command palette</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_build_floating_overlays</code></a>
+<p>Replace the custom shortcut badge with ui_badge. Share the highlighted row layout with searchable dropdowns while preserving palette_choose and optional artwork samples.</p>
+<p class="check"><strong>Check</strong> &nbsp;Keyboard and pointer activate the same highlighted result. No matches and Escape dispatch nothing.</p></div>
+</article>
+<article data-kind="Specialized" id="asset-scratch-grid">
+<figure><a class="crop" href="ui-components/scratch.png" target="_blank" rel="noopener" aria-label="Full screenshot · Asset scratch grid" style="width:410px;aspect-ratio:410/262"><img alt="Asset scratch grid" src="ui-components/scratch.png" style="width:321.95122%;left:-182.926829%;top:-26.717557%"></a></figure>
+<div><span class="tag Specialized">38 &nbsp; Specialized</span>
+<h3>Asset scratch grid</h3>
+<a href="../src/instruction_scratch.odin"><code>instruction_scratch.odin · scratch_draw</code></a>
+<p>Reuse ui_glass_tint, keycaps and the searchable asset picker. Keep the five-column keyboard layout and hold, release and drag handling local.</p>
+<p class="check"><strong>Check</strong> &nbsp;Opening near an edge flips the popup without reversing the keyboard layout. Canceled drags preserve assignments.</p></div>
+</article>
+<article data-kind="Reuse" id="warning-dialog">
+<figure><a class="crop" href="ui-components/warning.png" target="_blank" rel="noopener" aria-label="Full screenshot · Warning dialog" style="width:463px;aspect-ratio:463/186"><img alt="Warning dialog" src="ui-components/warning.png" style="width:311.015119%;left:-105.399568%;top:-17.204301%"></a></figure>
+<div><span class="tag Reuse">39 &nbsp; Reuse</span>
+<h3>Warning dialog</h3>
+<a href="../src/panels.odin"><code>panels.odin · flat_issue_labels</code></a>
+<p>Compose the modal from ui_popup, warning text and normal action buttons. Share rejection details with the 3D Inspector.</p>
+<p class="check"><strong>Check</strong> &nbsp;With one valid and one rejected part, Cancel leaves the document intact and Proceed sends only the valid part.</p></div>
+</article>
+<article data-kind="Specialized" id="debug-profiler">
+<figure><a class="crop" href="ui-components/profiler.png" target="_blank" rel="noopener" aria-label="Full screenshot · Debug Profiler" style="width:700px;aspect-ratio:700/293"><img alt="Debug Profiler" src="ui-components/profiler.png" style="width:200%;left:-56%;top:-6.825939%"></a></figure>
+<div><span class="tag Specialized">40 &nbsp; Specialized</span>
+<h3>Debug Profiler</h3>
+<a href="../src/profiler.odin"><code>profiler.odin · profile_panel</code></a>
+<p>Reuse labels, toolbar actions and scrolling. Keep the histogram and history cursor in the profiler and draw from the existing samples.</p>
+<p class="check"><strong>Check</strong> &nbsp;Freeze and inspect a column. The selected frame stays fixed until recording resumes.</p></div>
+</article>
+</section>
+<section>
+<h2>Viewport controls</h2>
+<article data-kind="Reuse" id="3d-face-selection">
+<figure><a class="crop" href="ui-components/face.png" target="_blank" rel="noopener" aria-label="Full screenshot · 3D face selection" style="width:403px;aspect-ratio:403/300"><img alt="3D face selection" src="ui-components/face.png" style="width:357.320099%;left:-0%;top:-6.666667%"></a></figure>
+<div><span class="tag Reuse">41 &nbsp; Reuse</span>
+<h3>3D face selection</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_build_floating_overlays</code></a>
+<p>Use the compact ui_popup action strip for Cancel and Complete. Keep picking and face previews in 3D and the Inspector property-only.</p>
+<p class="check"><strong>Check</strong> &nbsp;Enter and Escape match their buttons. Cancel restores the previous face.</p></div>
+</article>
+<article data-kind="Reuse" id="crossing-selection">
+<figure><a class="crop" href="ui-components/crossing.png" target="_blank" rel="noopener" aria-label="Full screenshot · Crossing selection" style="width:407px;aspect-ratio:407/246"><img alt="Crossing selection" src="ui-components/crossing.png" style="width:353.808354%;left:-99.017199%;top:-16.260163%"></a></figure>
+<div><span class="tag Reuse">42 &nbsp; Reuse</span>
+<h3>Crossing selection</h3>
+<a href="../src/panels.odin"><code>panels.odin · app_build_floating_overlays</code></a>
+<p>Keep the shared box_select overlay for both view types and let each viewport resolve its own hits.</p>
+<p class="check"><strong>Check</strong> &nbsp;Reverse drag direction. The fill and containment rule change together and release removes the rectangle.</p></div>
+</article>
+<article data-kind="Specialized" id="arrange-spacing-preview">
+<figure><a class="crop" href="ui-components/spacing.png" target="_blank" rel="noopener" aria-label="Full screenshot · Arrange spacing preview" style="width:720px;aspect-ratio:720/230"><img alt="Arrange spacing preview" src="ui-components/spacing.png" style="width:200%;left:-55.972222%;top:-17.391304%"></a></figure>
+<div><span class="tag Specialized">43 &nbsp; Specialized</span>
+<h3>Arrange spacing preview</h3>
+<a href="../src/interaction.odin"><code>interaction.odin · app_prepare_spacing</code></a>
+<p>Share status hints, measurements and edit lifetimes. Leave construction guides in the vector renderer and spacing state in Arrange.</p>
+<p class="check"><strong>Check</strong> &nbsp;Pan and zoom mid-preview. Cancel restores the original placement and a committed operation undoes once.</p></div>
+</article>
+<article data-kind="Specialized" id="vector-edit-handles">
+<figure><a class="crop" href="ui-components/edit.png" target="_blank" rel="noopener" aria-label="Full screenshot · Vector edit handles" style="width:648px;aspect-ratio:648/267"><img alt="Vector edit handles" src="ui-components/edit.png" style="width:197.530864%;left:-54.938272%;top:-78.651685%"></a></figure>
+<div><span class="tag Specialized">44 &nbsp; Specialized</span>
+<h3>Vector edit handles</h3>
+<a href="../src/drawing.odin"><code>drawing.odin · draw_edit_overlay</code></a>
+<p>Share the point, control and guide drawing path for editable artwork. Keep screen-space handle sizing independent of the property controls.</p>
+<p class="check"><strong>Check</strong> &nbsp;Zoom between pointer frames, drag a control and cancel. The curve and handles align again.</p></div>
+</article>
+<article data-kind="Specialized" id="step-3d-axis-feedback">
+<figure><a class="crop" href="ui-components/step.png" target="_blank" rel="noopener" aria-label="Full screenshot · Step 3D axis feedback" style="width:590px;aspect-ratio:590/370"><img alt="Step 3D axis feedback" src="ui-components/step.png" style="width:244.067797%;left:-34.237288%;top:-100%"></a></figure>
+<div><span class="tag Specialized">45 &nbsp; Specialized</span>
+<h3>Step 3D axis feedback</h3>
+<a href="../src/panels.odin"><code>panels.odin · instr_axis_guide</code></a>
+<p>Reuse the axis theme colors and shortcut hints. Keep the active step frame, projection and constraint math in Instructions.</p>
+<p class="check"><strong>Check</strong> &nbsp;Orbit or zoom with an axis locked. The guide follows the step and never covers another pane.</p></div>
+</article>
+<article data-kind="Specialized" id="canvas-and-step-selection">
+<figure><a class="crop" href="ui-components/board.png" target="_blank" rel="noopener" aria-label="Full screenshot · Canvas and step selection" style="width:576px;aspect-ratio:576/407"><img alt="Canvas and step selection" src="ui-components/board.png" style="width:222.222222%;left:-122.222222%;top:-35.872236%"></a></figure>
+<div><span class="tag Specialized">46 &nbsp; Specialized</span>
+<h3>Canvas and step selection</h3>
+<a href="../src/entity_properties.odin"><code>entity_properties.odin · property_panel</code></a>
+<p>Reuse the property summary and mixed-value rows. Keep page bounds, step selection and the active Step 3D camera independent.</p>
+<p class="check"><strong>Check</strong> &nbsp;Select several steps, then edit their shared scale. One undo restores all scales and leaves the open step unchanged.</p></div>
+</article>
+<article data-kind="Specialized" id="connections-graph">
+<figure><a class="crop" href="ui-components/graph.png" target="_blank" rel="noopener" aria-label="Full screenshot · Connections graph" style="width:1150px;aspect-ratio:1150/397"><img alt="Connections graph" src="ui-components/graph.png" style="width:104.347826%;left:-2.173913%;top:-45.59194%"></a></figure>
+<div><span class="tag Specialized">47 &nbsp; Specialized</span>
+<h3>Connections graph</h3>
+<a href="../src/connections_graph.odin"><code>connections_graph.odin · graph_panel</code></a>
+<p>Reuse the pane frame, selection colors and input routing. Keep endpoint hit testing and graph layout local. Scan only on an explicit command.</p>
+<p class="check"><strong>Check</strong> &nbsp;Select a receiver and pan. Highlighting follows its endpoints and returning to Arrange preserves the selection.</p></div>
+</article>
+</section>
+<footer>
+<p>37 full-resolution PNGs from the Windows D3D11 renderer. The before frame comes from the earlier linked-part test output. The remaining frames use sample and fixture projects with the updated controls. Transient states such as loading and crossing selection were staged through the offscreen UI. The review covers application controls and representative states, excluding native Windows dialogs.</p>
+<p class="check">The <a href="../src/tests_integration.odin">integration_inspector test</a> captures both panes docked together. It exercises independent section folding and cancellation of the face picker. Joint membership, features and set actions stay in Joint Features.</p>
+</footer>
+</main>
+<script>
+const query = document.querySelector('#query')
+const area = document.querySelector('#area')
+const kind = document.querySelector('#kind')
+const rows = [...document.querySelectorAll('article')]
+function filter() {
+  const words = query.value.toLowerCase().trim().split(/\s+/)
+  let count = 0
+  for (const section of document.querySelectorAll('section')) {
+    const group = section.querySelector('h2').textContent
+    let visible = false
+    for (const row of section.querySelectorAll('article')) {
+      const text = (group + ' ' + row.textContent).toLowerCase()
+      row.hidden = (area.value && area.value !== group) || (kind.value && kind.value !== row.dataset.kind) || !words.every(word => text.includes(word))
+      if (!row.hidden) { count++; visible = true }
+    }
+    section.hidden = !visible
+  }
+  document.querySelector('output').textContent = count ? count + ' of ' + rows.length : 'No matches'
+}
+for (const field of [query,area,kind]) field.addEventListener('input', filter)
+document.querySelector('#clear').addEventListener('click', () => {
+  query.value = area.value = kind.value = ''
+  filter()
+  query.focus()
+})
+filter()
+</script>
+</body>
+</html>
